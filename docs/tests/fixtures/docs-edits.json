@@ -140,6 +140,10 @@
     ],
     "/configuration": [
       {
+        "from": "<td>Auto-delete saved session states older than N days.</td>",
+        "to": "<td>Auto-delete saved session states older than N days. Set to <code>0</code> to disable expiration.</td>"
+      },
+      {
         "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
         "to": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
       },
@@ -545,6 +549,10 @@
       }
     ],
     "/installation": [
+      {
+        "from": "<td>Deletes state files older than <code>AGENT_BROWSER_STATE_EXPIRE_DAYS</code> (default 30)</td>",
+        "to": "<td>Deletes state files older than <code>AGENT_BROWSER_STATE_EXPIRE_DAYS</code> (default 30). Set it to <code>0</code> to skip expiration cleanup.</td>"
+      },
       {
         "from": "pnpm install\npnpm build\npnpm build:native\n./bin/agent-browser install\npnpm link --global",
         "to": "pnpm install\npnpm build:source\npnpm link --global\nagent-browser install"
