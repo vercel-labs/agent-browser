@@ -24,4 +24,5 @@ fn ensure_dashboard_dir() {
 
 fn main() {
     ensure_dashboard_dir();
+    println!("cargo:rerun-if-changed=../skill-data");
 }
