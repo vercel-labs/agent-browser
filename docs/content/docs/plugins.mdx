@@ -82,6 +82,8 @@ agent-browser plugin run captcha captcha.solve --payload '{"siteKey":"abc","url"
 
 Credential resolution, browser launch and cleanup, and launch mutation errors omit plugin response error text and unsupported protocol values from diagnostics. Manifest discovery and `plugin run` retain detailed errors. Plugins remain trusted local executables; this redaction does not sandbox them.
 
+For credential resolution failures, a plugin can return a separate `userMessage` field with an explanation that is safe to show. The `error` field and unsupported protocol values remain redacted on this command path.
+
 ## Configure a plugin
 
 `plugin add` creates this config for you. You can also edit the `plugins` array manually:
@@ -141,6 +143,8 @@ Every successful response must include the same protocol and `success: true`:
 Only stdout is parsed. Write no logs to stdout. agent-browser suppresses plugin stderr for core integrations, so use files or your own debug mode when developing.
 
 Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic `plugin run` keeps plugin error text because it is a developer-facing command.
+
+For credential failures, agent-browser shows only a separate `userMessage` field when the plugin includes one. Do not include credentials, tokens, or other private data in this field. Other core integrations continue to omit plugin error text.
 
 ## Plugin manifest
 
@@ -314,6 +318,17 @@ Return `credential`:
     "passwordSelector": "#password",
     "submitSelector": "input[type=submit]"
   }
+}
+```
+
+When credential resolution fails, return `success: false`. You can include `userMessage` for a short explanation that is safe to show to the user. The `error` field remains hidden on this command path:
+
+```json
+{
+  "protocol": "agent-browser.plugin.v1",
+  "success": false,
+  "error": "private diagnostic details",
+  "userMessage": "The vault is locked"
 }
 ```
 

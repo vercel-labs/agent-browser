@@ -89,6 +89,14 @@ struct CredentialPluginResponse {
     credential: Option<ResolvedCredential>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginErrorPolicy {
+    Redact,
+    /// Expose only the credential plugin's explicitly user-facing message.
+    UserMessage,
+    Expose,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BrowserProviderPluginResponse {
@@ -186,7 +194,7 @@ async fn invoke_plugin(
     capability: &str,
     request: serde_json::Value,
     timeout_secs: u64,
-    expose_plugin_error: bool,
+    error_policy: PluginErrorPolicy,
 ) -> Result<serde_json::Value, String> {
     validate_plugin(plugin, capability)?;
     let payload = json!({
@@ -195,14 +203,14 @@ async fn invoke_plugin(
         "capability": capability,
         "request": request,
     });
-    invoke_plugin_process(plugin, payload, timeout_secs, expose_plugin_error).await
+    invoke_plugin_process(plugin, payload, timeout_secs, error_policy).await
 }
 
 async fn invoke_plugin_process(
     plugin: &PluginConfig,
     payload: serde_json::Value,
     timeout_secs: u64,
-    expose_plugin_error: bool,
+    error_policy: PluginErrorPolicy,
 ) -> Result<serde_json::Value, String> {
     let mut command = tokio::process::Command::new(&plugin.command);
     command
@@ -245,7 +253,7 @@ async fn invoke_plugin_process(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if protocol != PROTOCOL_VERSION {
-        if !expose_plugin_error {
+        if error_policy != PluginErrorPolicy::Expose {
             return Err(format!(
                 "Plugin '{}' used unsupported protocol",
                 plugin.name
@@ -261,12 +269,31 @@ async fn invoke_plugin_process(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        if expose_plugin_error {
-            let error = response
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("plugin returned success=false");
-            return Err(format!("Plugin '{}' failed: {}", plugin.name, error));
+        let message = match error_policy {
+            PluginErrorPolicy::Redact => None,
+            PluginErrorPolicy::UserMessage => response
+                .get("userMessage")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|message| !message.is_empty()),
+            PluginErrorPolicy::Expose => Some(
+                response
+                    .get("error")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("plugin returned success=false"),
+            ),
+        };
+        if let Some(message) = message {
+            let error = match error_policy {
+                PluginErrorPolicy::UserMessage => format!(
+                    "Credential plugin '{}' could not resolve credentials: {}",
+                    plugin.name, message
+                ),
+                PluginErrorPolicy::Redact | PluginErrorPolicy::Expose => {
+                    format!("Plugin '{}' failed: {}", plugin.name, message)
+                }
+            };
+            return Err(error);
         }
         return Err(format!("Plugin '{}' returned success=false", plugin.name));
     }
@@ -291,7 +318,7 @@ pub async fn resolve_credential_with_plugins(
             "url": request.url,
         }),
         15,
-        false,
+        PluginErrorPolicy::UserMessage,
     )
     .await?;
     let response: CredentialPluginResponse = serde_json::from_value(response)
@@ -333,7 +360,7 @@ pub async fn connect_browser_provider_with_plugins(
         CAPABILITY_BROWSER_PROVIDER,
         request,
         60,
-        false,
+        PluginErrorPolicy::Redact,
     )
     .await?;
     let response: BrowserProviderPluginResponse =
@@ -385,7 +412,7 @@ pub async fn close_browser_provider_with_plugins(
         CAPABILITY_BROWSER_PROVIDER,
         cleanup,
         15,
-        false,
+        PluginErrorPolicy::Redact,
     )
     .await?;
     Ok(())
@@ -403,7 +430,7 @@ pub async fn launch_mutations_from_plugins(
             CAPABILITY_LAUNCH_MUTATE,
             request.clone(),
             15,
-            false,
+            PluginErrorPolicy::Redact,
         )
         .await?;
         let response: LaunchMutationPluginResponse =
@@ -568,7 +595,7 @@ async fn discover_plugin_manifest(plugin: &PluginConfig) -> Result<PluginManifes
         "request": {},
     });
 
-    let response = invoke_plugin_process(plugin, payload, 60, true).await?;
+    let response = invoke_plugin_process(plugin, payload, 60, PluginErrorPolicy::Expose).await?;
     let response: PluginManifestResponse = serde_json::from_value(response)
         .map_err(|_| format!("Plugin '{}' returned invalid manifest JSON", plugin.name))?;
     if response.protocol != PROTOCOL_VERSION {
@@ -851,7 +878,7 @@ pub fn run_plugin_command(args: &[String], plugins: &[PluginConfig], json_output
                 capability,
                 payload,
                 60,
-                true,
+                PluginErrorPolicy::Expose,
             )) {
                 Ok(response) => println!("{}", response),
                 Err(e) => {
@@ -1197,7 +1224,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"credential":{
             &plugin_path,
             r#"#!/bin/sh
 cat >/dev/null
-printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value"}'
+printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"private diagnostic"}'
 "#,
         )
         .unwrap();
@@ -1225,7 +1252,49 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
         .unwrap_err();
 
         assert!(err.contains("success=false"));
-        assert!(!err.contains("secret-token-value"));
+        assert!(!err.contains("private diagnostic"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_plugin_failure_includes_user_message_without_plugin_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_path = dir.path().join("mock-failing-credential-plugin");
+        std::fs::write(
+            &plugin_path,
+            r#"#!/bin/sh
+cat >/dev/null
+printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"private diagnostic","userMessage":"The vault is locked"}'
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&plugin_path, perms).unwrap();
+
+        let plugins = vec![PluginConfig {
+            name: "mock".to_string(),
+            command: plugin_path.to_string_lossy().to_string(),
+            capabilities: vec![CAPABILITY_CREDENTIAL_READ.to_string()],
+            ..PluginConfig::default()
+        }];
+
+        let err = resolve_credential_with_plugins(
+            "mock",
+            &plugins,
+            CredentialResolveRequest {
+                profile_name: "example",
+                item_ref: Some("Example"),
+                url: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("The vault is locked"));
+        assert!(!err.contains("private diagnostic"));
     }
 
     #[cfg(unix)]
@@ -1252,10 +1321,10 @@ printf '%s' '{"protocol":"fixture-invalid-v0","success":false,"error":"fixture d
             command: plugin_path.to_string_lossy().to_string(),
             ..PluginConfig::default()
         };
-        let redacted = invoke_plugin_process(&plugin, json!({}), 5, false)
+        let redacted = invoke_plugin_process(&plugin, json!({}), 5, PluginErrorPolicy::Redact)
             .await
             .unwrap_err();
-        let detailed = invoke_plugin_process(&plugin, json!({}), 5, true)
+        let detailed = invoke_plugin_process(&plugin, json!({}), 5, PluginErrorPolicy::Expose)
             .await
             .unwrap_err();
 
@@ -1378,7 +1447,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             CAPABILITY_COMMAND_RUN,
             json!({}),
             1,
-            true,
+            PluginErrorPolicy::Expose,
         )
         .await
         .unwrap_err();

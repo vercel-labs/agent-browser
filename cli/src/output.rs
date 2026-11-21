@@ -3565,6 +3565,8 @@ Login behavior:
   Replaced or focus-redirected credential fields fail without submitting.
   Selector wait timeout follows the default action timeout.
   Plugin credentials are resolved just-in-time and are not saved locally.
+  Credential plugin failures show only an explicit userMessage; plugin error
+  text and unsupported protocol values remain redacted.
 
 Global Options:
   --json                   Output as JSON
