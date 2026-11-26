@@ -128,6 +128,30 @@ pub async fn discover_cdp_url_with_timeout(
     .await
 }
 
+/// Discover a CDP WebSocket URL using HTTP endpoints only, falling back to the
+/// generic `/devtools/browser` URL without probing it.
+///
+/// This avoids opening a throwaway WebSocket when the caller intends to keep
+/// the first WebSocket connection, which matters for Chrome approval prompts.
+pub async fn discover_cdp_url_http_with_timeout(
+    host: &str,
+    port: u16,
+    query: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    discover(
+        host,
+        port,
+        query,
+        timeout,
+        &[],
+        false,
+        &crate::tls::TrustOptions::default(),
+        false,
+    )
+    .await
+}
+
 /// HTTP and WebSocket schemes for discovery. `secure` preserves the
 /// encryption of the user-supplied CDP URL.
 fn discovery_schemes(secure: bool) -> (&'static str, &'static str) {

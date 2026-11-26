@@ -227,6 +227,7 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         engine: Some("chrome"),
         idle_timeout: None,
         default_timeout: None,
+        auto_connect_timeout: None,
         no_auto_dialog: false,
         plugins: None,
         max_sessions: None,
