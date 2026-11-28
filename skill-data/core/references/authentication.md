@@ -402,6 +402,7 @@ Commands:
 
 - `passkey enable` creates the authenticator on the active tab. Flags: `--protocol ctap2|u2f`, `--transport internal|usb|nfc|ble|hybrid`, `--no-resident-key`, `--no-user-verification`, `--user-not-verified`, `--no-presence`, `--no-backup`. The defaults describe a synced passkey. Running it again with the same options returns the existing authenticator. Different options replace it and keep the credentials the tab already holds.
 - `passkey import <file|->` loads a Bitwarden item (`login.fido2Credentials`), a Bitwarden fido2 credential, or CDP-shaped JSON, or an array of any of these. `-` reads stdin, so key material never goes in argv. `--rp-id <id>` keeps one relying party. `--no-backup` marks the credentials as not synced. Import creates the authenticator with default options if the tab has none.
+- `passkey import --sign-count <n>` sets the starting signature counter for every imported passkey. It overrides the counter in the file. See Signature counters below.
 - `passkey list` shows credential ids, relying parties, user names and sign counts. It never prints private keys.
 - `passkey export <file|->` writes every credential on the tab, private keys included, as CDP-shaped JSON. A file is created with mode 0600. `-` prints to stdout. The output is a secret.
 - `passkey remove <credential-id>` deletes one credential. The id can be base64url, base64, or a Bitwarden UUID. Put `--` before an id that starts with a dash.
@@ -414,8 +415,26 @@ Limits:
 - A passkey a site creates during registration stays in the tab where it was made. Run `passkey export` before the tab closes to keep it, then import the file into a later session.
 - Only ECDSA P-256 keys import. Other key types fail with a clear error.
 - Sign counts carry across tabs by taking the highest value any tab has reached.
+- Import, remove, and clear apply to every open tab that has an authenticator. A tab that closes takes its authenticator with it.
 - Passkey commands are never recorded in flows, and private keys never reach the dashboard.
 - MCP exposes the same commands as `agent_browser_passkey`. Its `import` takes `path` or inline `credentials`, and inline credentials travel on stdin.
+- Prefer `path` over inline `credentials` for MCP imports. Inline JSON still puts the private key in the model's context.
+
+### Signature counters
+
+Each passkey has a signature counter. Every sign-in adds one to it, and a site that enforces counters refuses a sign-in whose counter has not risen. Chrome's virtual authenticator counts every assertion, so the counter the agent sends is the imported value plus one for each sign-in.
+
+Bitwarden keeps a passkey it created at counter 0 and always sends 0. It only increments a counter that is already above 0. A vault copy that an agent has already used can therefore be refused by a site that enforces counters, such as GitHub.
+
+To keep a passkey working:
+
+- Never import a passkey at a counter the site has already seen.
+- Keep the vault counter ahead of the site. After a sign-in, read the counter with `passkey list`, then set the vault item's counter above that value before you import it again.
+- Or pass `--sign-count` with a value above the count the site has seen. The flag overrides the counter in the file for every credential in the import. A large jump is fine, because the site only requires the counter to rise.
+
+```bash
+agent-browser passkey import ./passkeys.json --sign-count 1000
+```
 
 ## Security Best Practices
 

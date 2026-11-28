@@ -563,7 +563,7 @@ agent-browser open https://github.com/login
     </tr>
     <tr>
       <td><code>passkey import &lt;file|-&gt;</code></td>
-      <td>Loads passkeys. <code>--rp-id &lt;id&gt;</code> keeps one relying party. <code>--no-backup</code> marks them as not synced.</td>
+      <td>Loads passkeys. <code>--rp-id &lt;id&gt;</code> keeps one relying party. <code>--sign-count &lt;n&gt;</code> sets the starting signature counter for every passkey. <code>--no-backup</code> marks them as not synced.</td>
     </tr>
     <tr>
       <td><code>passkey list</code></td>
@@ -590,11 +590,29 @@ agent-browser open https://github.com/login
 
 Each tab has its own authenticator. Imported passkeys are added to every tab the session opens or switches to. A passkey that a site creates during registration stays in that tab, so run `passkey export` before the tab closes to keep it. Import it into a later session with `passkey import`.
 
+`passkey import`, `passkey remove`, and `passkey clear` change every open tab that has an authenticator, not only the active tab. A tab that closes takes its authenticator with it.
+
 ```bash
 agent-browser passkey enable --protocol ctap2 --transport internal
 agent-browser passkey export ./passkeys.json
 agent-browser passkey import ./passkeys.json --rp-id example.com
 agent-browser passkey remove 6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6d
+```
+
+### Signature counters
+
+Each passkey has a signature counter. Every sign-in adds one to it, and a site that enforces counters refuses a sign-in whose counter has not risen. Chrome's virtual authenticator counts every assertion, so the counter the agent sends is the imported value plus one for each sign-in.
+
+Bitwarden keeps a passkey it created at counter 0 and always sends 0. It only increments a counter that is already above 0. A vault copy that an agent has already used can therefore be refused by a site that enforces counters, such as GitHub.
+
+To keep a passkey working:
+
+- Never import a passkey at a counter the site has already seen.
+- Keep the vault counter ahead of the site. After a sign-in, read the counter with `passkey list`, then set the vault item's counter above that value before you import it again.
+- Or pass `--sign-count` with a value above the count the site has seen. The flag overrides the counter in the file for every credential in the import. A large jump is fine, because the site only requires the counter to rise.
+
+```bash
+agent-browser passkey import ./passkeys.json --sign-count 1000
 ```
 
 ## Confirmation
