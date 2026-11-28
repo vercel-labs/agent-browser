@@ -3832,6 +3832,19 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
     "restoreCheckFn",
 ];
 
+/// The command as dashboard stream clients may see it: envelope fields dropped
+/// and any `password` (`set credentials`, `auth save`) replaced by a marker.
+fn broadcast_safe_command(cmd: &Value) -> Value {
+    let mut copy = cmd.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        obj.retain(|k, _| !ENVELOPE_KEYS.contains(&k.as_str()));
+        if obj.contains_key("password") {
+            obj.insert("password".to_string(), json!("<redacted>"));
+        }
+    }
+    copy
+}
+
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     execute_command_flow(cmd, state).await
 }
@@ -3963,11 +3976,9 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     if let Some(ref server) = state.stream_server {
         let mut broadcast_cmd;
         let has_internal_fields = ENVELOPE_KEYS.iter().any(|k| cmd.get(k).is_some());
-        let cmd_for_broadcast = if has_internal_fields {
-            broadcast_cmd = cmd.clone();
-            if let Some(obj) = broadcast_cmd.as_object_mut() {
-                obj.retain(|k, _| !ENVELOPE_KEYS.contains(&k.as_str()));
-            }
+        let has_password = cmd.get("password").is_some();
+        let cmd_for_broadcast = if has_internal_fields || has_password {
+            broadcast_cmd = broadcast_safe_command(cmd);
             &broadcast_cmd
         } else {
             cmd
@@ -18792,6 +18803,20 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broadcast_safe_command_hides_passwords_and_envelope_fields() {
+        let cmd = json!({
+            "id": "1", "action": "credentials", "username": "alice",
+            "password": "s3cret", "settings": { "x": 1 },
+        });
+        let safe = broadcast_safe_command(&cmd);
+        assert_eq!(safe["password"], "<redacted>");
+        assert_eq!(safe["username"], "alice");
+        assert!(safe.get("settings").is_none());
+        assert!(!safe.to_string().contains("s3cret"));
+    }
+
+
     #[tokio::test]
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();
