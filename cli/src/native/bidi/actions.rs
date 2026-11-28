@@ -261,6 +261,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn passkey_commands_name_the_chromium_requirement_on_firefox() {
+        let mut state = DaemonState::new();
+        for action in [
+            "passkey_enable",
+            "passkey_import",
+            "passkey_list",
+            "passkey_export",
+            "passkey_remove",
+            "passkey_clear",
+            "passkey_disable",
+        ] {
+            let e = execute(action, &json!({}), &mut state).await.unwrap_err();
+            assert_eq!(e, crate::native::webauthn::NOT_CHROMIUM, "{action}");
+        }
+        assert!(state.firefox.is_none());
+    }
+
+    #[tokio::test]
     async fn query_actions_are_routed_to_the_query_handlers() {
         let mut state = DaemonState::new();
         for action in [
