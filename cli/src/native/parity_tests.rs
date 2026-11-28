@@ -184,6 +184,13 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "mousemove",
     "mousedown",
     "mouseup",
+    "passkey_enable",
+    "passkey_import",
+    "passkey_list",
+    "passkey_export",
+    "passkey_remove",
+    "passkey_clear",
+    "passkey_disable",
 ];
 
 fn minimal_command(action: &str, id: &str) -> Value {

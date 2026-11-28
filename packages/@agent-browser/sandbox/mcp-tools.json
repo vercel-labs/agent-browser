@@ -2543,6 +2543,100 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON, given as path or inline credentials. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "enum": [
+              "enable",
+              "import",
+              "list",
+              "export",
+              "remove",
+              "clear",
+              "disable"
+            ],
+            "type": "string"
+          },
+          "credentialId": {
+            "description": "remove: base64url, base64 or UUID.",
+            "type": "string"
+          },
+          "credentials": {
+            "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv.",
+            "type": [
+              "object",
+              "array"
+            ]
+          },
+          "noBackup": {
+            "description": "enable and import: credentials are not backup eligible.",
+            "type": "boolean"
+          },
+          "noPresence": {
+            "description": "enable: no automatic user presence.",
+            "type": "boolean"
+          },
+          "noResidentKey": {
+            "description": "enable: credentials are not discoverable.",
+            "type": "boolean"
+          },
+          "noUserVerification": {
+            "description": "enable: no user verification.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "import: file to read. export: file to write.",
+            "type": "string"
+          },
+          "protocol": {
+            "description": "enable: authenticator protocol.",
+            "enum": [
+              "ctap2",
+              "u2f"
+            ],
+            "type": "string"
+          },
+          "rpId": {
+            "description": "import: keep only passkeys for this relying party.",
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          },
+          "transport": {
+            "description": "enable: authenticator transport.",
+            "enum": [
+              "internal",
+              "usb",
+              "nfc",
+              "ble",
+              "hybrid"
+            ],
+            "type": "string"
+          },
+          "userNotVerified": {
+            "description": "enable: user verification reports failure.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "agent_browser_passkey",
+      "profiles": [
+        "state"
+      ],
+      "title": "Passkeys"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Save the current page as PDF.",
       "inputSchema": {
         "properties": {

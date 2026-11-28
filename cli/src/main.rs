@@ -2056,12 +2056,27 @@ fn main() {
                 }
                 return;
             }
-            let success = resp.success;
             // Extract action for context-specific output handling
             let action = cmd.get("action").and_then(|v| v.as_str());
             if action == Some("close") && close_completed(&resp) {
                 clear_closed_session(&flags.session);
             }
+            // The export reply carries private keys. The CLI writes them itself
+            // and prints only a summary, so they never reach the terminal log.
+            if action == Some("passkey_export") && resp.success {
+                match native::webauthn::deliver_export(&cmd, &mut resp.data) {
+                    Ok(Some(text)) => {
+                        println!("{text}");
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        resp.success = false;
+                        resp.error = Some(error);
+                    }
+                }
+            }
+            let success = resp.success;
             print_response_with_opts(&resp, action, &output_opts);
             if !success {
                 exit(1);

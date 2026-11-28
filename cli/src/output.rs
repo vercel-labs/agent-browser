@@ -1140,6 +1140,71 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
     }
 }
 
+/// Human output for the `passkey` commands. Their replies carry no private
+/// keys; `passkey export` has already written the file when this runs.
+fn print_passkey_result(action: &str, data: &serde_json::Value) {
+    let ok = color::success_indicator();
+    let text = |key: &str| data.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    match action {
+        "passkey_enable" => {
+            let existing = data.get("existing").and_then(|v| v.as_bool()) == Some(true);
+            let state = if existing {
+                "already enabled on this tab"
+            } else {
+                "enabled on this tab"
+            };
+            println!("{ok} Passkeys {state}");
+        }
+        "passkey_import" => {
+            let imported = data
+                .get("imported")
+                .and_then(|v| v.as_array())
+                .map_or(&[][..], Vec::as_slice);
+            println!("{ok} Imported {} passkey(s)", imported.len());
+            for credential in imported {
+                print_passkey_line(credential);
+            }
+        }
+        "passkey_list" => {
+            let credentials = data
+                .get("credentials")
+                .and_then(|v| v.as_array())
+                .map_or(&[][..], Vec::as_slice);
+            if credentials.is_empty() {
+                println!("No passkeys on this tab");
+            }
+            for credential in credentials {
+                print_passkey_line(credential);
+            }
+        }
+        "passkey_export" => {
+            let count = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            println!("{ok} Exported {count} passkey(s) to {}", text("path"));
+            println!("  The file contains private keys. Keep it secret and delete it when done.");
+        }
+        "passkey_remove" => println!("{ok} Removed passkey {}", text("credentialId")),
+        "passkey_clear" => println!("{ok} Cleared passkeys on this tab"),
+        "passkey_disable" => println!("{ok} Passkeys turned off for this session"),
+        _ => {}
+    }
+}
+
+fn print_passkey_line(credential: &serde_json::Value) {
+    let field = |key: &str| {
+        credential
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
+    };
+    println!(
+        "  {}  {}  {}",
+        field("rpId"),
+        field("userName"),
+        field("credentialId")
+    );
+}
+
 fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
     if opts.json {
         if opts.content_boundaries {
@@ -1194,6 +1259,11 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
 
     if let Some(data) = &resp.data {
         print_lifecycle_note(data);
+
+        if let Some(action) = action.filter(|a| a.starts_with("passkey_")) {
+            print_passkey_result(action, data);
+            return;
+        }
 
         // Dialog status response
         if action == Some("dialog") {
@@ -3642,6 +3712,58 @@ Examples:
 "##
         }
 
+        // === Passkeys ===
+        "passkey" => {
+            r##"
+agent-browser passkey - Sign in with passkeys (Chromium only)
+
+Usage: agent-browser passkey <subcommand> [args]
+
+Subcommands:
+  enable                   Create a virtual passkey authenticator on the active tab
+  import <file|->          Load passkeys from a Bitwarden export or CDP-shaped JSON
+  list                     List the tab's passkeys (never private keys)
+  export <file|->          Write the tab's passkeys, with private keys, to a file (mode 0600) or stdout
+  remove <credential-id>   Remove one passkey (base64url, base64, or UUID)
+  clear                    Remove every passkey on the tab
+  disable                  Turn passkeys off for the session
+
+Enable Options:
+  --protocol <p>           ctap2 (default) or u2f
+  --transport <t>          internal (default), usb, nfc, ble, or hybrid
+  --no-resident-key        Credentials are not discoverable
+  --no-user-verification   Authenticator reports no user verification
+  --user-not-verified      Authenticator reports user verification as failed
+  --no-presence            Turn off automatic user presence
+  --no-backup              Credentials are not backup eligible (not synced)
+
+Import Options:
+  --rp-id <id>             Import only credentials for this relying party
+  --no-backup              Mark imported credentials as not backup eligible
+
+Behavior:
+  Each tab has its own authenticator. Imported passkeys are added to every tab
+  the session opens or switches to. A passkey a site creates in one tab stays
+  in that tab until you export it.
+  Import creates the authenticator with default options when none exists.
+  Private keys stay in the daemon. Only export prints them, to a file or stdout,
+  and the file is secret.
+  Firefox and other non-Chromium backends are not supported.
+
+Global Options:
+  --json                   Output as JSON
+  --session <name>         Session name
+
+Examples:
+  bw get item github.com | agent-browser passkey import -
+  agent-browser open https://github.com/login
+  agent-browser passkey list
+  agent-browser passkey export ./passkeys.json
+  agent-browser passkey import ./passkeys.json --rp-id example.com
+  agent-browser passkey remove 6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6d
+"##
+        }
+
         // === Auth ===
         "auth" => {
             r##"
@@ -4987,6 +5109,7 @@ Auth Vault:
                              Resolve credentials from a configured plugin
   auth login <name> --username-selector <s> --password-selector <s>
                              Override selectors for one login
+  passkey <subcommand>       Passkeys on Chromium: enable, import, list, export, remove, clear, disable
   auth list                  List saved auth profiles
   auth show <name>           Show auth profile metadata
   auth delete <name>         Delete auth profile

@@ -873,6 +873,7 @@ fn is_recordable(action: &str) -> bool {
         || action.starts_with("har_")
         || action.starts_with("auth_")
         || action.starts_with("credentials")
+        || action.starts_with("passkey_")
         || matches!(action, "cookies_set" | "storage_set")
         || matches!(
             action,
@@ -913,4 +914,27 @@ fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod passkey_recording_tests {
+    use super::is_recordable;
+
+    #[test]
+    fn passkey_commands_are_never_recorded() {
+        // Import carries private keys and export returns them, so neither may
+        // reach a flow. The other passkey actions are skipped too.
+        for action in [
+            "passkey_enable",
+            "passkey_import",
+            "passkey_list",
+            "passkey_export",
+            "passkey_remove",
+            "passkey_clear",
+            "passkey_disable",
+        ] {
+            assert!(!is_recordable(action), "{action} must not be recorded");
+        }
+        assert!(is_recordable("click"));
+    }
 }

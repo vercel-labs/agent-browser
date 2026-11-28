@@ -125,6 +125,7 @@ const TOOL_CLIPBOARD_COPY: &str = "agent_browser_clipboard_copy";
 const TOOL_CLIPBOARD_PASTE: &str = "agent_browser_clipboard_paste";
 const TOOL_AUTH_SAVE: &str = "agent_browser_auth_save";
 const TOOL_AUTH_LOGIN: &str = "agent_browser_auth_login";
+const TOOL_PASSKEY: &str = "agent_browser_passkey";
 const TOOL_AUTH_LIST: &str = "agent_browser_auth_list";
 const TOOL_AUTH_SHOW: &str = "agent_browser_auth_show";
 const TOOL_AUTH_DELETE: &str = "agent_browser_auth_delete";
@@ -419,6 +420,7 @@ const STATE_PROFILE_TOOLS: &[&str] = &[
     TOOL_STATE_SHOW,
     TOOL_STATE_CLEAN,
     TOOL_STATE_RENAME,
+    TOOL_PASSKEY,
     TOOL_SESSION,
     TOOL_SESSION_LIST,
     TOOL_SESSION_ID,
@@ -1658,6 +1660,26 @@ fn parity_tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            TOOL_PASSKEY,
+            "Passkeys",
+            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON, given as path or inline credentials. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
+            json!({
+                "action": { "type": "string", "enum": ["enable", "import", "list", "export", "remove", "clear", "disable"] },
+                "path": { "type": "string", "description": "import: file to read. export: file to write." },
+                "credentials": { "type": ["object", "array"], "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv." },
+                "rpId": { "type": "string", "description": "import: keep only passkeys for this relying party." },
+                "credentialId": { "type": "string", "description": "remove: base64url, base64 or UUID." },
+                "protocol": { "type": "string", "enum": ["ctap2", "u2f"], "description": "enable: authenticator protocol." },
+                "transport": { "type": "string", "enum": ["internal", "usb", "nfc", "ble", "hybrid"], "description": "enable: authenticator transport." },
+                "noResidentKey": { "type": "boolean", "description": "enable: credentials are not discoverable." },
+                "noUserVerification": { "type": "boolean", "description": "enable: no user verification." },
+                "userNotVerified": { "type": "boolean", "description": "enable: user verification reports failure." },
+                "noPresence": { "type": "boolean", "description": "enable: no automatic user presence." },
+                "noBackup": { "type": "boolean", "description": "enable and import: credentials are not backup eligible." }
+            }),
+            &["action"],
+        ),
+        tool(
             TOOL_AUTH_SAVE,
             "Auth save",
             "Save an auth profile.",
@@ -2651,6 +2673,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_CLIPBOARD_WRITE => call_one_string(arguments, "clipboard write", "text"),
         TOOL_CLIPBOARD_COPY => call_literal(arguments, &["clipboard", "copy"]),
         TOOL_CLIPBOARD_PASTE => call_literal(arguments, &["clipboard", "paste"]),
+        TOOL_PASSKEY => call_passkey(arguments),
         TOOL_AUTH_SAVE => call_auth_save(arguments),
         TOOL_AUTH_LOGIN => call_auth_login(arguments),
         TOOL_AUTH_LIST => call_literal(arguments, &["auth", "list"]),
@@ -4160,6 +4183,82 @@ fn call_clearable(arguments: &Value, command: &str) -> Result<Value, ProtocolErr
         args.push("--clear".to_string());
     }
     call_cli_tool(arguments, args, None)
+}
+
+fn call_passkey(arguments: &Value) -> Result<Value, ProtocolError> {
+    let ((args, literal_start), stdin_body) = passkey_args(arguments)?;
+    call_cli_tool_at(arguments, args, literal_start, stdin_body)
+}
+
+/// The CLI words for a `passkey` call, and the stdin body that carries inline
+/// import credentials, so key material never reaches argv.
+fn passkey_args(arguments: &Value) -> Result<(LiteralArgs, Option<String>), ProtocolError> {
+    let action = required_string(arguments, "action")?;
+    let mut options = vec!["passkey".to_string()];
+    let mut positionals = Vec::new();
+    let mut stdin_body = None;
+    match action.as_str() {
+        "enable" => {
+            options.push("enable".to_string());
+            for (key, flag) in [("protocol", "--protocol"), ("transport", "--transport")] {
+                if let Some(value) = optional_string(arguments, key)? {
+                    options.push(flag.to_string());
+                    options.push(value);
+                }
+            }
+            for (key, flag) in [
+                ("noResidentKey", "--no-resident-key"),
+                ("noUserVerification", "--no-user-verification"),
+                ("userNotVerified", "--user-not-verified"),
+                ("noPresence", "--no-presence"),
+                ("noBackup", "--no-backup"),
+            ] {
+                if optional_bool(arguments, key)?.unwrap_or(false) {
+                    options.push(flag.to_string());
+                }
+            }
+        }
+        "import" => {
+            options.push("import".to_string());
+            match (
+                optional_string(arguments, "path")?,
+                arguments.get("credentials"),
+            ) {
+                (Some(path), None) => positionals.push(path),
+                (None, Some(credentials)) => {
+                    positionals.push("-".to_string());
+                    stdin_body = Some(credentials.to_string());
+                }
+                _ => {
+                    return Err(ProtocolError::invalid_params(
+                        "passkey import needs exactly one of path or credentials",
+                    ))
+                }
+            }
+            if let Some(rp_id) = optional_string(arguments, "rpId")? {
+                options.push("--rp-id".to_string());
+                options.push(rp_id);
+            }
+            if optional_bool(arguments, "noBackup")?.unwrap_or(false) {
+                options.push("--no-backup".to_string());
+            }
+        }
+        "list" | "clear" | "disable" => options.push(action.clone()),
+        "export" => {
+            options.push("export".to_string());
+            positionals.push(required_string(arguments, "path")?);
+        }
+        "remove" => {
+            options.push("remove".to_string());
+            positionals.push(required_string(arguments, "credentialId")?);
+        }
+        other => {
+            return Err(ProtocolError::invalid_params(format!(
+                "Unknown passkey action: {other}"
+            )))
+        }
+    }
+    Ok((literal_positionals(options, positionals), stdin_body))
 }
 
 fn call_auth_save(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -6738,6 +6837,54 @@ mod tests {
         let parsed =
             crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
         assert_eq!(parsed["action"], "mainframe");
+    }
+
+    #[test]
+    fn passkey_mcp_args_parse_to_the_same_command_as_the_cli() {
+        let cli_command = |arguments: Value| {
+            let ((args, literal_start), stdin_body) = passkey_args(&arguments).unwrap();
+            let cli = cli_tool_args_at(&arguments, args, literal_start, None).unwrap();
+            let flags = crate::flags::parse_flags(&cli);
+            let parsed =
+                crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
+            (parsed, stdin_body)
+        };
+
+        let (enable, stdin) = cli_command(json!({
+            "action": "enable", "protocol": "u2f", "transport": "hybrid", "noBackup": true
+        }));
+        assert_eq!(enable["action"], "passkey_enable");
+        assert_eq!(enable["options"]["protocol"], "u2f");
+        assert_eq!(enable["options"]["transport"], "hybrid");
+        assert_eq!(enable["options"]["defaultBackupState"], false);
+        assert!(stdin.is_none());
+
+        // A credential id that starts with a dash stays an operand, not a flag.
+        let (remove, _) = cli_command(json!({ "action": "remove", "credentialId": "-abc" }));
+        assert_eq!(remove["action"], "passkey_remove");
+        assert_eq!(remove["credentialId"], "-abc");
+
+        let (list, _) = cli_command(json!({ "action": "list" }));
+        assert_eq!(list["action"], "passkey_list");
+    }
+
+    #[test]
+    fn passkey_mcp_import_sends_inline_credentials_on_stdin_not_argv() {
+        let inline = json!({ "login": { "fido2Credentials": [] } });
+        let ((args, _), stdin_body) = passkey_args(&json!({
+            "action": "import", "credentials": inline,
+        }))
+        .unwrap();
+        // A lone `-` operand starts with a dash, so the helper marks it literal.
+        assert_eq!(args, ["passkey", "import", "--", "-"]);
+        assert_eq!(stdin_body.as_deref(), Some(inline.to_string().as_str()));
+        assert!(!args.iter().any(|arg| arg.contains("fido2Credentials")));
+
+        assert!(passkey_args(&json!({ "action": "import" })).is_err());
+        assert!(passkey_args(&json!({
+            "action": "import", "path": "/tmp/x.json", "credentials": inline,
+        }))
+        .is_err());
     }
 
     #[test]

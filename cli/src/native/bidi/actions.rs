@@ -82,7 +82,9 @@ macro_rules! firefox_actions {
 
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
         pub fn unsupported_error(action: &str) -> Option<String> {
-            if CHROME_ONLY_ACTIONS.contains(&action) {
+            if crate::native::webauthn::is_passkey_action(action) {
+                Some(crate::native::webauthn::NOT_CHROMIUM.to_string())
+            } else if CHROME_ONLY_ACTIONS.contains(&action) {
                 Some(format!(
                     "`{action}` is Chrome-only and is not available with --engine firefox"
                 ))
