@@ -125,6 +125,51 @@ pub fn upsert_credential(creds: &mut Vec<HttpCredential>, credential: HttpCreden
     creds.push(credential);
 }
 
+/// Everything the daemon knows about HTTP credentials, shared by the Fetch
+/// handler, the pattern builders and the `set credentials` command.
+#[derive(Default)]
+pub struct HttpAuthStore {
+    pub credentials: Vec<HttpCredential>,
+    /// Origins where the daemon answered a Basic challenge. Chrome keeps those
+    /// answers in its HTTP auth cache.
+    pub basic_answered: HashSet<String>,
+    /// Origins cleared with `--clear` whose Basic answer Chrome may still cache.
+    /// Their requests are continued with an empty `Authorization` header, which
+    /// stops the cache from answering, and the server challenge is cancelled.
+    pub cleared: HashSet<String>,
+}
+
+impl HttpAuthStore {
+    /// Stores a credential. Setting credentials for an origin lifts its cleared mark.
+    pub fn set(&mut self, credential: HttpCredential) {
+        if let Some(origin) = credential.origin.as_deref() {
+            self.cleared.remove(origin);
+        }
+        upsert_credential(&mut self.credentials, credential);
+    }
+
+    /// Removes one origin's credential. The origin is marked cleared when Chrome
+    /// may hold a cached Basic answer for it.
+    pub fn clear_origin(&mut self, origin: &str) {
+        self.credentials
+            .retain(|cred| cred.origin.as_deref() != Some(origin));
+        if self.basic_answered.remove(origin) {
+            self.cleared.insert(origin.to_string());
+        }
+    }
+
+    /// Removes every credential and marks each origin Chrome may have cached.
+    pub fn clear_all(&mut self) {
+        self.credentials.clear();
+        self.cleared.extend(self.basic_answered.drain());
+    }
+
+    /// Whether any HTTP credential needs the Fetch domain to answer or guard requests.
+    pub fn needs_interception(&self) -> bool {
+        !self.credentials.is_empty() || !self.cleared.is_empty()
+    }
+}
+
 /// Splits a header value at commas that are outside quoted strings.
 fn split_top_level(header: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -592,6 +637,59 @@ mod tests {
         assert_eq!(data["origin"], "http://127.0.0.1:1");
         assert_eq!(data["scheme"], "Basic");
         assert_eq!(data["realm"], "lab");
+    }
+
+    #[test]
+    fn clearing_an_origin_guards_only_origins_chrome_may_have_cached() {
+        let mut store = HttpAuthStore::default();
+        store.set(cred(Some("http://a"), "alice"));
+        store.set(cred(Some("http://b"), "bob"));
+        store.basic_answered.insert("http://a".to_string());
+        store.clear_origin("http://a");
+        assert!(store.cleared.contains("http://a"));
+        assert!(!store.basic_answered.contains("http://a"));
+        assert!(store
+            .credentials
+            .iter()
+            .all(|c| c.origin.as_deref() != Some("http://a")));
+        // B was never answered with Basic, so Chrome holds nothing for it.
+        store.clear_origin("http://b");
+        assert!(!store.cleared.contains("http://b"));
+        assert_eq!(store.credentials.len(), 0);
+        assert!(store.needs_interception());
+    }
+
+    #[test]
+    fn clear_all_guards_every_origin_that_was_answered_with_basic() {
+        let mut store = HttpAuthStore::default();
+        store.set(cred(None, "legacy"));
+        store.set(cred(Some("http://a"), "alice"));
+        store.basic_answered.insert("http://a".to_string());
+        store.basic_answered.insert("http://c".to_string());
+        store.clear_all();
+        assert!(store.credentials.is_empty());
+        assert!(store.basic_answered.is_empty());
+        assert_eq!(
+            store.cleared,
+            HashSet::from(["http://a".to_string(), "http://c".to_string()])
+        );
+    }
+
+    #[test]
+    fn setting_credentials_again_lifts_the_cleared_mark() {
+        let mut store = HttpAuthStore::default();
+        store.set(cred(Some("http://a"), "alice"));
+        store.basic_answered.insert("http://a".to_string());
+        store.clear_origin("http://a");
+        assert!(store.needs_interception());
+        store.set(cred(Some("http://a"), "alice"));
+        assert!(!store.cleared.contains("http://a"));
+        assert_eq!(store.credentials.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_store_needs_no_interception() {
+        assert!(!HttpAuthStore::default().needs_interception());
     }
 
     #[test]

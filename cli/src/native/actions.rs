@@ -805,8 +805,9 @@ pub struct DaemonState {
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
     /// HTTP credentials answered to server challenges (`set credentials`).
-    /// An entry with no origin answers any origin.
-    pub http_credentials: Arc<RwLock<Vec<super::http_auth::HttpCredential>>>,
+    /// An entry with no origin answers any origin. Also tracks which origins
+    /// Chrome may hold a cached Basic answer for, so `--clear` can guard them.
+    pub http_credentials: Arc<RwLock<super::http_auth::HttpAuthStore>>,
     /// The `Authorization: Basic` header that a legacy `set credentials` (no
     /// `--origin`) sent through `Network.setExtraHTTPHeaders`, so `--clear`
     /// removes only that header and not one set with `set headers`. While it is
@@ -1082,7 +1083,7 @@ impl DaemonState {
             origin_headers: Arc::new(RwLock::new(HashMap::new())),
             blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
-            http_credentials: Arc::new(RwLock::new(Vec::new())),
+            http_credentials: Arc::new(RwLock::new(super::http_auth::HttpAuthStore::default())),
             legacy_basic_header: None,
             http_challenges: Default::default(),
             fetch_handler_task: None,
@@ -1255,10 +1256,27 @@ impl DaemonState {
                             let chosen = if refused {
                                 None
                             } else {
-                                let creds = http_credentials.read().await;
-                                super::http_auth::select_credential(&creds, origin.as_deref())
-                                    .cloned()
+                                let store = http_credentials.read().await;
+                                super::http_auth::select_credential(
+                                    &store.credentials,
+                                    origin.as_deref(),
+                                )
+                                .cloned()
                             };
+                            // Chrome caches Basic answers per origin, so remember
+                            // which origins the cache may now answer for.
+                            let basic = scheme
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("basic"));
+                            if let (true, true, Some(origin)) =
+                                (chosen.is_some(), basic, origin.as_ref())
+                            {
+                                http_credentials
+                                    .write()
+                                    .await
+                                    .basic_answered
+                                    .insert(origin.clone());
+                            }
                             // Only the document's challenge explains a navigation
                             // error, so subresource challenges are answered but not logged.
                             let is_document = event
@@ -1415,12 +1433,14 @@ impl DaemonState {
                         let df = domain_filter.read().await;
                         let rt = routes.read().await;
                         let oh = origin_headers.read().await;
+                        let auth = http_credentials.read().await;
 
                         resolve_fetch_paused(
                             &client,
                             df.as_ref(),
                             &rt,
                             &oh,
+                            &auth.cleared,
                             &blocked_documents,
                             &paused,
                         )
@@ -5075,9 +5095,9 @@ fn network_controls_required(filter: Option<&DomainFilter>, handle_auth_requests
 /// re-attach and relaunch all answer the same challenges.
 pub(crate) async fn auth_interception_needed(
     proxy_credentials: &RwLock<Option<(String, String)>>,
-    http_credentials: &RwLock<Vec<super::http_auth::HttpCredential>>,
+    http_credentials: &RwLock<super::http_auth::HttpAuthStore>,
 ) -> bool {
-    proxy_credentials.read().await.is_some() || !http_credentials.read().await.is_empty()
+    proxy_credentials.read().await.is_some() || http_credentials.read().await.needs_interception()
 }
 
 fn should_defer_url_until_network_controls(
@@ -16631,6 +16651,7 @@ async fn resolve_fetch_paused(
     domain_filter: Option<&DomainFilter>,
     routes: &[RouteEntry],
     origin_headers: &HashMap<String, HashMap<String, String>>,
+    cleared_origins: &HashSet<String>,
     blocked_documents: &std::sync::Mutex<HashMap<String, String>>,
     paused: &FetchPausedRequest,
 ) {
@@ -16746,13 +16767,27 @@ async fn resolve_fetch_paused(
         }
     }
 
-    // No matching route — continue, injecting origin-scoped headers if applicable.
-    let extra = url::Url::parse(&paused.url)
+    // No matching route: continue, injecting origin-scoped headers if applicable.
+    // A cleared origin also gets an empty Authorization header when the page sent
+    // none. Chrome adds its cached Basic answer only to requests without one.
+    let origin = url::Url::parse(&paused.url)
         .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .and_then(|o| origin_headers.get(&o));
+        .map(|u| u.origin().ascii_serialization());
+    let page_sent_auth = paused
+        .request_headers
+        .as_ref()
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("authorization")));
+    let mut extra: HashMap<String, String> = origin
+        .as_ref()
+        .and_then(|o| origin_headers.get(o))
+        .cloned()
+        .unwrap_or_default();
+    if origin.as_ref().is_some_and(|o| cleared_origins.contains(o)) && !page_sent_auth {
+        extra.insert("Authorization".to_string(), String::new());
+    }
 
-    if let Some(extra_headers) = extra {
+    if !extra.is_empty() {
+        let extra_headers = &extra;
         // Merge original request headers with extra headers.
         // Fetch.continueRequest replaces (not merges), so include originals.
         let mut combined: Vec<Value> = Vec::new();
@@ -16811,7 +16846,7 @@ async fn fetch_patterns_from(
     domain_filter: &RwLock<Option<DomainFilter>>,
     origin_headers: &RwLock<HashMap<String, HashMap<String, String>>>,
     proxy_credentials: &RwLock<Option<(String, String)>>,
-    http_credentials: &RwLock<Vec<super::http_auth::HttpCredential>>,
+    http_credentials: &RwLock<super::http_auth::HttpAuthStore>,
 ) -> Vec<Value> {
     let routes = routes.read().await;
     let mut patterns: Vec<Value> = routes
@@ -16821,20 +16856,23 @@ async fn fetch_patterns_from(
     let has_domain_filter = domain_filter.read().await.is_some();
     let has_origin_headers = !origin_headers.read().await.is_empty();
     let has_proxy_creds = proxy_credentials.read().await.is_some();
-    let http_credentials = http_credentials.read().await;
-    let any_origin_credential = http_credentials.iter().any(|cred| cred.origin.is_none());
+    let store = http_credentials.read().await;
+    let any_origin_credential = store.credentials.iter().any(|cred| cred.origin.is_none());
     if (has_domain_filter || has_origin_headers || has_proxy_creds || any_origin_credential)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
         patterns.push(json!({ "urlPattern": "*" }));
     }
-    // Origin-scoped HTTP credentials only need their own origin's requests.
-    // A wildcard already covers them, so they are added only without one.
+    // Origin-scoped HTTP credentials and cleared origins only need their own
+    // origin's requests. A wildcard already covers them, so they are added only
+    // without one.
     if !patterns.iter().any(|p| p["urlPattern"] == "*") {
-        for origin in http_credentials
+        let scoped_origins = store
+            .credentials
             .iter()
             .filter_map(|cred| cred.origin.as_deref())
-        {
+            .chain(store.cleared.iter().map(String::as_str));
+        for origin in scoped_origins {
             let pattern = json!({ "urlPattern": format!("{origin}/*") });
             if !patterns.contains(&pattern) {
                 patterns.push(pattern);
@@ -17137,14 +17175,10 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
     if cmd.get("clear").and_then(Value::as_bool).unwrap_or(false) {
         match origin.as_deref() {
             Some(origin) => {
-                state
-                    .http_credentials
-                    .write()
-                    .await
-                    .retain(|cred| cred.origin.as_deref() != Some(origin));
+                state.http_credentials.write().await.clear_origin(origin);
             }
             None => {
-                state.http_credentials.write().await.clear();
+                state.http_credentials.write().await.clear_all();
                 if let Some(legacy) = state.legacy_basic_header.take() {
                     remove_legacy_basic_header(state, &legacy).await?;
                 }
@@ -17182,7 +17216,7 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
         state.session_setup.extra_headers = Some(headers);
         state.legacy_basic_header = Some(format!("Basic {}", encoded));
     }
-    super::http_auth::upsert_credential(&mut *state.http_credentials.write().await, credential);
+    state.http_credentials.write().await.set(credential);
     reapply_fetch_interception(state).await?;
 
     Ok(json!({ "set": true, "origin": origin }))
@@ -28232,15 +28266,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let env = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
         env.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
         let state = DaemonState::new();
-        state
-            .http_credentials
-            .write()
-            .await
-            .push(super::super::http_auth::HttpCredential {
+        state.http_credentials.write().await.credentials.push(
+            super::super::http_auth::HttpCredential {
                 origin: Some("http://127.0.0.1:18431".to_string()),
                 username: "alice".to_string(),
                 password: "pw".to_string(),
-            });
+            },
+        );
         let patterns = build_fetch_patterns(&state).await;
         assert_eq!(patterns.len(), 1);
         assert_eq!(patterns[0]["urlPattern"], "http://127.0.0.1:18431/*");
@@ -28258,15 +28290,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             abort: false,
             resource_types: Vec::new(),
         });
-        state
-            .http_credentials
-            .write()
-            .await
-            .push(super::super::http_auth::HttpCredential {
+        state.http_credentials.write().await.credentials.push(
+            super::super::http_auth::HttpCredential {
                 origin: Some("http://127.0.0.1:18431".to_string()),
                 username: "alice".to_string(),
                 password: "pw".to_string(),
-            });
+            },
+        );
         let patterns = build_fetch_patterns(&state).await;
         let urls: Vec<&str> = patterns
             .iter()

@@ -19803,6 +19803,69 @@ async fn e2e_http_auth_clear_stops_answering_challenges() {
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
+/// Chrome keeps its own copy of a Basic answer in its HTTP auth cache, and no
+/// CDP call clears it. After `--clear` the cached answer must not reach the
+/// server, while cookies set before the clear survive.
+#[tokio::test]
+#[ignore]
+async fn e2e_http_auth_clear_stops_chrome_cached_basic_answer() {
+    let (base, _lab) = start_http_auth_lab().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "2", "action": "credentials",
+                "origin": base, "username": LAB_USER, "password": LAB_PASS,
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = navigate_to(&mut state, "3", &format!("{base}/basic")).await;
+    assert_success(&resp);
+    assert_eq!(page_text(&mut state, "4").await, "hello basic");
+
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "5", "action": "cookies_set",
+                "name": "clear_probe", "value": "kept",
+                "domain": "127.0.0.1", "path": "/", "expires": 2000000000
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "credentials", "origin": base, "clear": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = navigate_to(&mut state, "7", &format!("{base}/basic?after-clear")).await;
+    if resp["success"].as_bool() == Some(false) {
+        assert_error_code(&resp, "http_auth_required");
+    } else {
+        assert_eq!(get_data(&resp)["code"], "http_auth_required", "{resp}");
+    }
+    assert_ne!(page_text(&mut state, "8").await, "hello basic");
+
+    let cookies = execute_command(&json!({ "id": "9", "action": "cookies_get" }), &mut state).await;
+    assert_success(&cookies);
+    assert!(cookies.to_string().contains("clear_probe"), "{cookies}");
+
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 /// A tab opened after `set credentials --origin` answers the same challenge
 /// on its first document request.
 #[tokio::test]
