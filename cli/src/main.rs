@@ -2040,6 +2040,8 @@ fn main() {
     }
 
     let output_opts = OutputOptions::from_flags(&flags);
+    // Only this direct path may receive private keys back, for `passkey export -`.
+    native::webauthn::mark_direct_export(&mut cmd);
 
     match send_command_with_respawn(cmd.clone(), &flags.session, &daemon_opts) {
         Ok(mut resp) => {
@@ -2061,15 +2063,14 @@ fn main() {
             if action == Some("close") && close_completed(&resp) {
                 clear_closed_session(&flags.session);
             }
-            // The export reply carries private keys. The CLI writes them itself
-            // and prints only a summary, so they never reach the terminal log.
-            if action == Some("passkey_export") && resp.success {
-                match native::webauthn::deliver_export(&cmd, &mut resp.data) {
-                    Ok(Some(text)) => {
+            // Only `passkey export -` from this direct command gets the keys back,
+            // to print here. Every other export reply names a file and a count.
+            if native::webauthn::is_stdout_export(&cmd) && resp.success {
+                match native::webauthn::stdout_export_text(resp.data.as_ref()) {
+                    Ok(text) => {
                         println!("{text}");
                         return;
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         resp.success = false;
                         resp.error = Some(error);

@@ -1933,6 +1933,8 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let mut passkey_warning = None;
+            let passkeys = &mut self.passkeys;
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 bounded_auto_attached_setup("session", page_sid, async {
                     mgr.prepare_domains_pub(page_sid).await?;
@@ -1987,6 +1989,10 @@ impl DaemonState {
                             target_info.title.clone(),
                             target_info.target_type.clone(),
                         );
+                        // A popup that calls WebAuthn on load must find its
+                        // authenticator before the script runs.
+                        passkey_warning =
+                            webauthn::apply_to_tab(passkeys, &mgr.client, page_sid).await;
                     }
 
                     let resumed = mgr.resume_if_waiting_pub(page_sid).await;
@@ -2006,6 +2012,9 @@ impl DaemonState {
             } else {
                 Ok(())
             };
+            if let Some(warning) = passkey_warning {
+                self.push_action_warning(&warning);
+            }
             match setup_result {
                 Ok(()) => {}
                 // A popup that closed right away; its target is gone.
@@ -2406,6 +2415,10 @@ impl DaemonState {
                                     self.webmcp.observations.remove(&session);
                                     self.touch_sessions.remove(&session);
                                     self.frame_contexts.retain(|(s, _), _| s != &session);
+                                    // The tab's virtual authenticator went with it.
+                                    if let Some(passkeys) = self.passkeys.as_mut() {
+                                        passkeys.authenticators.remove(&session);
+                                    }
                                 }
                                 new_targets
                                     .retain(|entry| entry.target_info.target_id != te.target_id);

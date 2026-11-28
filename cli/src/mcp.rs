@@ -1662,12 +1662,13 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_PASSKEY,
             "Passkeys",
-            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON, given as path or inline credentials. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
+            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON. Prefer path to a file over inline credentials: inline JSON puts the private key in the model's context. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
             json!({
                 "action": { "type": "string", "enum": ["enable", "import", "list", "export", "remove", "clear", "disable"] },
-                "path": { "type": "string", "description": "import: file to read. export: file to write." },
-                "credentials": { "type": ["object", "array"], "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv." },
+                "path": { "type": "string", "description": "import: file to read (preferred). export: file to write, created with mode 0600." },
+                "credentials": { "type": ["object", "array"], "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv. Prefer path, because inline JSON puts the private key in the model's context." },
                 "rpId": { "type": "string", "description": "import: keep only passkeys for this relying party." },
+                "signCount": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "import: starting signature counter for every imported passkey, overriding the file. Set it above any count a site has already seen for these passkeys." },
                 "credentialId": { "type": "string", "description": "remove: base64url, base64 or UUID." },
                 "protocol": { "type": "string", "enum": ["ctap2", "u2f"], "description": "enable: authenticator protocol." },
                 "transport": { "type": "string", "enum": ["internal", "usb", "nfc", "ble", "hybrid"], "description": "enable: authenticator transport." },
@@ -4238,6 +4239,10 @@ fn passkey_args(arguments: &Value) -> Result<(LiteralArgs, Option<String>), Prot
             if let Some(rp_id) = optional_string(arguments, "rpId")? {
                 options.push("--rp-id".to_string());
                 options.push(rp_id);
+            }
+            if let Some(sign_count) = optional_u64(arguments, "signCount")? {
+                options.push("--sign-count".to_string());
+                options.push(sign_count.to_string());
             }
             if optional_bool(arguments, "noBackup")?.unwrap_or(false) {
                 options.push("--no-backup".to_string());
@@ -6873,6 +6878,31 @@ mod tests {
 
         let (list, _) = cli_command(json!({ "action": "list" }));
         assert_eq!(list["action"], "passkey_list");
+    }
+
+    #[test]
+    fn passkey_mcp_import_sign_count_reaches_the_cli_parser() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.json");
+        std::fs::write(
+            &file,
+            json!({ "login": { "fido2Credentials": [{
+                "credentialId": "6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6d",
+                "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+                "keyValue": "AAAA", "rpId": "example.test", "counter": 3,
+            }] } })
+            .to_string(),
+        )
+        .unwrap();
+        let arguments = json!({
+            "action": "import", "path": file.to_string_lossy(), "signCount": 42,
+        });
+        let ((args, literal_start), _) = passkey_args(&arguments).unwrap();
+        let cli = cli_tool_args_at(&arguments, args, literal_start, None).unwrap();
+        let flags = crate::flags::parse_flags(&cli);
+        let parsed =
+            crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap();
+        assert_eq!(parsed["credentials"][0]["signCount"], 42);
     }
 
     #[test]

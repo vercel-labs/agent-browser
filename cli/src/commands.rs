@@ -4548,14 +4548,15 @@ fn passkey_choice(
 
 /// `passkey` subcommands. `import` reads its file or stdin here, so key
 /// material travels to the daemon only inside the `passkey_import` command.
-/// `export` writes its file in the CLI after the daemon replies.
+/// `export` sends an absolute path, and the daemon writes the file itself.
 fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     const SUBCOMMANDS: &[&str] = &[
         "enable", "import", "list", "export", "remove", "clear", "disable",
     ];
     const USAGE: &str = "passkey <enable|import|list|export|remove|clear|disable>";
     const USAGE_ENABLE: &str = "passkey enable [--protocol ctap2|u2f] [--transport internal|usb|nfc|ble|hybrid] [--no-resident-key] [--no-user-verification] [--user-not-verified] [--no-presence] [--no-backup]";
-    const USAGE_IMPORT: &str = "passkey import <file|-> [--rp-id <id>] [--no-backup]";
+    const USAGE_IMPORT: &str =
+        "passkey import <file|-> [--rp-id <id>] [--sign-count <n>] [--no-backup]";
     const USAGE_EXPORT: &str = "passkey export <file|->";
     const USAGE_REMOVE: &str = "passkey remove <credential-id>";
 
@@ -4603,7 +4604,12 @@ fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             Ok(json!({ "id": id, "action": "passkey_enable", "options": options }))
         }
         "import" => {
-            let scanned = scan_passkey_args(args, USAGE_IMPORT, &["--rp-id"], &["--no-backup"])?;
+            let scanned = scan_passkey_args(
+                args,
+                USAGE_IMPORT,
+                &["--rp-id", "--sign-count"],
+                &["--no-backup"],
+            )?;
             let [source] = scanned.positional.as_slice() else {
                 return Err(ParseError::MissingArguments {
                     context: "passkey import".to_string(),
@@ -4621,12 +4627,23 @@ fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     usage: USAGE_IMPORT,
                 })?
             };
-            let credentials =
+            let mut credentials =
                 webauthn::parse_import(&text, scanned.value("--rp-id"), scanned.has("--no-backup"))
                     .map_err(|message| ParseError::InvalidValue {
                         message,
                         usage: USAGE_IMPORT,
                     })?;
+            // The flag overrides the counter in the file for every credential, so an
+            // agent can start above a count the site has already seen.
+            if let Some(raw) = scanned.value("--sign-count") {
+                let count = raw.parse::<u32>().map_err(|_| ParseError::InvalidValue {
+                    message: format!("--sign-count must be a whole number, got '{raw}'"),
+                    usage: USAGE_IMPORT,
+                })?;
+                for credential in &mut credentials {
+                    credential.sign_count = count;
+                }
+            }
             let wire: Vec<Value> = credentials
                 .iter()
                 .map(webauthn::PasskeyCredential::to_wire)
@@ -5281,6 +5298,46 @@ mod tests {
         .unwrap_err()
         .format();
         assert!(missing.contains("Could not read"), "{missing}");
+    }
+
+    #[test]
+    fn passkey_import_sign_count_overrides_every_counter_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault.json");
+        std::fs::write(
+            &file,
+            json!([
+                { "credentialId": "6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6d", "keyAlgorithm": "ECDSA", "keyCurve": "P-256", "keyValue": "AAAA", "rpId": "example.test", "counter": 3 },
+                { "credentialId": "6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6e", "keyAlgorithm": "ECDSA", "keyCurve": "P-256", "keyValue": "AAAA", "rpId": "example.test" },
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let path = file.display();
+        let cmd = parse_command(
+            &args(&format!("passkey import {path} --sign-count 42")),
+            &default_flags(),
+        )
+        .unwrap();
+        let credentials = cmd["credentials"].as_array().unwrap();
+        assert_eq!(credentials.len(), 2);
+        assert!(credentials.iter().all(|c| c["signCount"] == 42));
+
+        let format = |line: &str| {
+            parse_command(&args(line), &default_flags())
+                .unwrap_err()
+                .format()
+        };
+        let bad = format(&format!("passkey import {path} --sign-count soon"));
+        assert!(bad.contains("--sign-count must be a whole number"), "{bad}");
+        let too_big = format(&format!("passkey import {path} --sign-count 4294967296"));
+        assert!(
+            too_big.contains("--sign-count must be a whole number"),
+            "{too_big}"
+        );
+        assert!(
+            format(&format!("passkey import {path} --sign-count")).contains("Missing arguments")
+        );
     }
 
     #[test]

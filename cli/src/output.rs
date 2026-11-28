@@ -3739,12 +3739,23 @@ Enable Options:
 
 Import Options:
   --rp-id <id>             Import only credentials for this relying party
+  --sign-count <n>         Starting signature counter for every imported passkey
+                           (overrides the file)
   --no-backup              Mark imported credentials as not backup eligible
 
+Signature counters:
+  Sites that enforce counters refuse a sign-in whose counter has not risen.
+  Each sign-in adds one to the imported counter, and the counter never goes
+  back. Bitwarden keeps a passkey it created at 0 and always sends 0, so a
+  vault copy used by an agent can be refused. Set the vault counter above the
+  count `passkey list` shows after sign-in, or import with --sign-count above
+  the count the site has already seen.
+
 Behavior:
-  Each tab has its own authenticator. Imported passkeys are added to every tab
-  the session opens or switches to. A passkey a site creates in one tab stays
-  in that tab until you export it.
+  Each tab has its own authenticator. Import, remove, and clear apply to every
+  open tab, and imported passkeys are added to every tab the session opens or
+  switches to. A passkey a site creates in one tab stays in that tab until you
+  export it.
   Import creates the authenticator with default options when none exists.
   Private keys stay in the daemon. Only export prints them, to a file or stdout,
   and the file is secret.

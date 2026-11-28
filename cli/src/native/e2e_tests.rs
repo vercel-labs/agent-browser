@@ -32237,11 +32237,19 @@ async fn serve_passkey_page(body: &'static str) -> (String, tokio::task::JoinHan
     (format!("http://localhost:{port}/"), handle)
 }
 
+/// A second credential id for the same test key, so two passkeys can coexist on
+/// one tab and be told apart by `allowCredentials`.
+const PASSKEY_TEST_UUID_2: &str = "6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6e";
+
 fn passkey_bitwarden_item() -> Value {
+    passkey_bitwarden_item_for(PASSKEY_TEST_UUID)
+}
+
+fn passkey_bitwarden_item_for(uuid: &str) -> Value {
     json!({
         "id": "passkey-test-item",
         "login": { "fido2Credentials": [{
-            "credentialId": PASSKEY_TEST_UUID,
+            "credentialId": uuid,
             "keyType": "public-key",
             "keyAlgorithm": "ECDSA",
             "keyCurve": "P-256",
@@ -32255,6 +32263,49 @@ fn passkey_bitwarden_item() -> Value {
         }] }
     })
 }
+
+/// Runs a get that only accepts the credential with this UUID, and resolves to
+/// the raw id it returned as JSON. A failed get rejects the script.
+fn passkey_raw_id_script_for(uuid: &str) -> String {
+    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+    let bytes: Vec<String> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap().to_string())
+        .collect();
+    format!(
+        r#"(async () => {{
+  const hex = (buf) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const cred = await navigator.credentials.get({{ publicKey: {{
+    challenge: new Uint8Array(32).fill(7),
+    rpId: 'localhost',
+    allowCredentials: [{{ type: 'public-key', id: new Uint8Array([{}]) }}],
+    userVerification: 'required',
+  }} }});
+  return JSON.stringify({{ rawId: hex(cred.rawId) }});
+}})()"#,
+        bytes.join(", ")
+    )
+}
+
+/// A page that signs in on load when it was opened by another page, and reports
+/// the result back on `window.opener`. Opened on its own it does nothing.
+const PASSKEY_POPUP_FIXTURE_HTML: &str = r#"<!doctype html><title>passkey popup fixture</title><body>passkey popup fixture
+<script>
+(async () => {
+  if (!window.opener) return;
+  // An immediate get hangs in headless Chrome while the popup is still loading,
+  // so the popup waits a second first.
+  await new Promise((r) => setTimeout(r, 1000));
+  try {
+    const cred = await navigator.credentials.get({ publicKey: {
+      challenge: new Uint8Array(32).fill(7), rpId: 'localhost', allowCredentials: [], userVerification: 'required',
+    } });
+    window.opener.passkeyPopupRawId = Array.from(new Uint8Array(cred.rawId)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch (error) {
+    window.opener.passkeyPopupError = String(error);
+  }
+})();
+</script></body>"#;
 
 /// Runs a discoverable-credential assertion and checks it the way a relying
 /// party would: the signature over authenticatorData || SHA-256(clientDataJSON)
@@ -32412,17 +32463,14 @@ async fn e2e_passkey_registration_exports_and_imports_into_a_new_session() {
         .unwrap()
         .to_string();
 
-    // The daemon returns the keys to the CLI, which writes the file. Do the same
-    // step here so the file path is the one `passkey export` uses.
+    // The daemon writes the file itself. The reply names only the path and count.
     let export_cmd = cli_command("5", &["passkey", "export", exported.to_str().unwrap()]);
     let export_resp = execute_command(&export_cmd, &mut state).await;
     assert_success(&export_resp);
-    let mut data = export_resp.get("data").cloned();
-    super::webauthn::deliver_export(&export_cmd, &mut data).unwrap();
-    assert_eq!(data.as_ref().unwrap()["count"], 1);
+    assert_eq!(get_data(&export_resp)["count"], 1);
     assert!(
-        !data.unwrap().to_string().contains("privateKey"),
-        "the summary kept in the response must not carry keys"
+        !export_resp.to_string().contains("privateKey"),
+        "the export reply must not carry keys"
     );
     assert!(std::fs::read_to_string(&exported)
         .unwrap()
@@ -32516,6 +32564,258 @@ async fn e2e_passkey_new_tab_gets_the_authenticator_and_imported_credential() {
     assert_passkey_assertion(
         &passkey_script_result(&asserted),
         &PASSKEY_TEST_UUID.replace('-', ""),
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_export_is_written_by_the_daemon_and_refuses_stdout_and_symlinks() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault-item.json");
+    std::fs::write(&vault, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", vault.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A file: the daemon writes it privately, and the reply names only path and count.
+    let exported = dir.path().join("exported.json");
+    let file_resp = execute_command(
+        &cli_command("4", &["passkey", "export", exported.to_str().unwrap()]),
+        &mut state,
+    )
+    .await;
+    assert_success(&file_resp);
+    assert_eq!(get_data(&file_resp)["count"], 1);
+    assert!(!file_resp.to_string().contains("privateKey"), "{file_resp}");
+    assert!(std::fs::read_to_string(&exported)
+        .unwrap()
+        .contains("privateKey"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&exported).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Batch and MCP send `-` without the direct flag, so the daemon refuses and
+    // returns no keys.
+    let refused = execute_command(&cli_command("5", &["passkey", "export", "-"]), &mut state).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only available as a direct command"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("privateKey"), "{refused}");
+
+    // The direct CLI sets the flag and gets the keys back to print.
+    let mut direct = cli_command("6", &["passkey", "export", "-"]);
+    direct["exportToStdout"] = json!(true);
+    let printed = execute_command(&direct, &mut state).await;
+    assert_success(&printed);
+    let text = super::webauthn::stdout_export_text(printed.get("data")).unwrap();
+    assert!(text.contains("privateKey"));
+
+    // A symlink at the target is refused, and the file it points to is left alone.
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let linked = execute_command(
+            &cli_command("7", &["passkey", "export", link.to_str().unwrap()]),
+            &mut state,
+        )
+        .await;
+        assert_eq!(linked["success"], false, "{linked}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_import_reaches_every_open_tab() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let vault = tempfile::tempdir().unwrap();
+    let first = vault.path().join("first.json");
+    let second = vault.path().join("second.json");
+    std::fs::write(
+        &first,
+        passkey_bitwarden_item_for(PASSKEY_TEST_UUID).to_string(),
+    )
+    .unwrap();
+    // A different user handle: Chrome refuses a second discoverable credential
+    // with the same relying party and user handle.
+    let mut second_item = passkey_bitwarden_item_for(PASSKEY_TEST_UUID_2);
+    second_item["login"]["fido2Credentials"][0]["userHandle"] = json!("dGVzdC11c2VyLTI");
+    std::fs::write(&second, second_item.to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", first.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "tab_new", "url": origin }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+    let second_tab = get_data(&opened)["tabId"].as_str().unwrap().to_string();
+    // Imported on the second tab, so the first tab must receive it too.
+    assert_success(
+        &execute_command(
+            &cli_command("5", &["passkey", "import", second.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    for tab in ["t1", second_tab.as_str()] {
+        assert_success(
+            &execute_command(
+                &json!({ "id": format!("switch-{tab}"), "action": "tab_switch", "tabId": tab }),
+                &mut state,
+            )
+            .await,
+        );
+        for uuid in [PASSKEY_TEST_UUID, PASSKEY_TEST_UUID_2] {
+            let asserted = execute_command(
+                &json!({ "id": format!("{tab}-{uuid}"), "action": "evaluate", "script": passkey_raw_id_script_for(uuid) }),
+                &mut state,
+            )
+            .await;
+            assert_success(&asserted);
+            assert_eq!(
+                passkey_script_result(&asserted)["rawId"],
+                uuid.replace('-', "").as_str(),
+                "tab {tab} must sign in with {uuid}"
+            );
+        }
+    }
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_popup_opened_by_a_page_signs_in_on_load() {
+    let (origin, server) = serve_passkey_page(PASSKEY_POPUP_FIXTURE_HTML).await;
+    let vault = tempfile::tempdir().unwrap();
+    let file = vault.path().join("vault-item.json");
+    std::fs::write(&file, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", file.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The page opens a popup that calls WebAuthn as soon as it loads.
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": "window.open(location.href) !== null" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+
+    // WebAuthn needs the popup to be the focused tab, so the poll stays on the
+    // popup and reads the result the popup wrote to its opener.
+    let mut outcome = String::new();
+    for attempt in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_success(
+            &execute_command(
+                &json!({ "id": format!("switch-{attempt}"), "action": "tab_switch", "tabId": "t2" }),
+                &mut state,
+            )
+            .await,
+        );
+        let read = execute_command(
+            &json!({
+                "id": format!("read-{attempt}"),
+                "action": "evaluate",
+                "script": "window.opener.passkeyPopupRawId || window.opener.passkeyPopupError || ''",
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&read);
+        outcome = get_data(&read)["result"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if !outcome.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        outcome,
+        PASSKEY_TEST_UUID.replace('-', ""),
+        "the popup's get must succeed with the imported passkey"
     );
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;

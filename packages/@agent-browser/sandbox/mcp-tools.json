@@ -2543,7 +2543,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON, given as path or inline credentials. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
+      "description": "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON. Prefer path to a file over inline credentials: inline JSON puts the private key in the model's context. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -2563,7 +2563,7 @@
             "type": "string"
           },
           "credentials": {
-            "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv.",
+            "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv. Prefer path, because inline JSON puts the private key in the model's context.",
             "type": [
               "object",
               "array"
@@ -2586,7 +2586,7 @@
             "type": "boolean"
           },
           "path": {
-            "description": "import: file to read. export: file to write.",
+            "description": "import: file to read (preferred). export: file to write, created with mode 0600.",
             "type": "string"
           },
           "protocol": {
@@ -2604,6 +2604,12 @@
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
+          },
+          "signCount": {
+            "description": "import: starting signature counter for every imported passkey, overriding the file. Set it above any count a site has already seen for these passkeys.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
           },
           "transport": {
             "description": "enable: authenticator transport.",

@@ -10,11 +10,13 @@
 //! Credentials a site registers in one tab stay in that tab's authenticator.
 //! `passkey export` is how they are kept.
 //!
-//! Private key material moves in two places only. `passkey import` carries it
-//! from the CLI to the daemon inside the `passkey_import` command, and
-//! `passkey export` returns it to the CLI, which writes it to a 0600 file or
-//! stdout. Responses for every other action, broadcasts, flow recordings and
-//! errors never contain it.
+//! Private key material moves in three places only. `passkey import` carries it
+//! from the CLI to the daemon inside the `passkey_import` command. `passkey
+//! export` makes the daemon write a 0600 file itself, so the reply holds only a
+//! path and a count. The one exception is `passkey export -` from the direct
+//! CLI, which sets `exportToStdout` and gets the keys back to print. Responses
+//! for every other action, broadcasts, flow recordings and errors never contain
+//! it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,7 +30,7 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use super::actions::{BackendType, DaemonState};
-use super::cdp::client::CdpClient;
+use super::cdp::client::{is_session_detached_error, CdpClient};
 
 /// Error for backends that cannot host a Chrome WebAuthn virtual authenticator.
 pub const NOT_CHROMIUM: &str = "passkey commands need a Chromium browser (WebAuthn virtual authenticators are a Chrome DevTools feature)";
@@ -38,6 +40,11 @@ pub const PROTOCOLS: &[&str] = &["ctap2", "u2f"];
 
 /// Values `--transport` accepts. `hybrid` is sent to CDP as `cable`.
 pub const TRANSPORTS: &[&str] = &["internal", "usb", "nfc", "ble", "hybrid"];
+
+/// Error for `passkey export -` outside the direct CLI, which is the only caller
+/// allowed to receive private keys back.
+pub const STDOUT_EXPORT_REFUSED: &str =
+    "passkey export - is only available as a direct command; give a file path";
 
 const NO_AUTHENTICATOR: &str =
     "No passkey authenticator on this tab. Run `passkey enable` or `passkey import` first.";
@@ -494,41 +501,122 @@ async fn refresh_sign_counts(
 /// to. A tab that already has an authenticator is left alone. A failure becomes
 /// a warning on the command, because the tab itself is still usable.
 pub async fn apply_to_session(state: &mut DaemonState, session: &str) {
-    let Some(passkeys) = state.passkeys.as_ref() else {
+    let Some(client) = state.browser.as_ref().map(|mgr| mgr.client.clone()) else {
         return;
     };
-    if passkeys.authenticators.contains_key(session) {
-        return;
+    if let Some(warning) = apply_to_tab(&mut state.passkeys, &client, session).await {
+        state.push_action_warning(&warning);
     }
-    let tracked: Vec<(String, String)> = passkeys
+}
+
+/// [`apply_to_session`] for a tab reached without the daemon state in hand, such
+/// as a popup the page opened, which must be set up before it resumes. Returns
+/// the warning to show on the command, if the tab could not be set up.
+pub async fn apply_to_tab(
+    passkeys: &mut Option<PasskeyState>,
+    client: &Arc<CdpClient>,
+    session: &str,
+) -> Option<String> {
+    let state = passkeys.as_ref()?;
+    if state.authenticators.contains_key(session) {
+        return None;
+    }
+    let tracked: Vec<(String, String)> = state
         .authenticators
         .iter()
         .map(|(s, a)| (s.clone(), a.clone()))
         .collect();
-    let options = passkeys.options.clone();
-    let mut credentials = passkeys.credentials.clone();
-    let Some(client) = state.browser.as_ref().map(|mgr| mgr.client.clone()) else {
-        return;
-    };
-    refresh_sign_counts(&client, &tracked, &mut credentials).await;
+    let options = state.options.clone();
+    let mut credentials = state.credentials.clone();
+    refresh_sign_counts(client, &tracked, &mut credentials).await;
     let wire: Vec<Value> = credentials.iter().map(PasskeyCredential::to_cdp).collect();
     let tab = Tab {
-        client,
+        client: client.clone(),
         session: session.to_string(),
     };
     let outcome = create_authenticator(&tab, &options, &wire).await;
-    if let Some(passkeys) = state.passkeys.as_mut() {
-        passkeys.credentials = credentials;
-        match outcome {
-            Ok(id) => {
-                passkeys.authenticators.insert(session.to_string(), id);
-            }
-            Err(error) => {
-                state.pending_action_warning =
-                    Some(format!("Passkeys were not applied to this tab: {error}"));
-            }
+    let state = passkeys.as_mut()?;
+    state.credentials = credentials;
+    match outcome {
+        Ok(id) => {
+            state.authenticators.insert(session.to_string(), id);
+            None
         }
+        Err(error) => Some(format!("Passkeys were not applied to this tab: {error}")),
     }
+}
+
+/// Whether a CDP error means the tab's session no longer exists, so its
+/// authenticator must be forgotten rather than retried.
+fn session_gone(error: &str) -> bool {
+    is_session_detached_error(error) || error.contains("No target with given id")
+}
+
+/// Forgets the authenticator entry for a tab whose session is gone.
+fn prune_tab(state: &mut DaemonState, session: &str) {
+    if let Some(passkeys) = state.passkeys.as_mut() {
+        passkeys.authenticators.remove(session);
+    }
+}
+
+/// Handles a change that failed on another tracked tab. A gone session is
+/// forgotten. Any other failure becomes a warning on the command, since the
+/// command itself succeeded on the active tab.
+fn other_tab_failed(
+    state: &mut DaemonState,
+    session: &str,
+    error: String,
+    warnings: &mut Vec<String>,
+) {
+    if session_gone(&error) {
+        prune_tab(state, session);
+    } else {
+        warnings.push(format!(
+            "A passkey change did not reach another open tab: {error}"
+        ));
+    }
+}
+
+/// The tracked tabs other than `active`, as (session, authenticator) pairs.
+fn other_tracked(state: &DaemonState, active: &str) -> Vec<(String, String)> {
+    state
+        .passkeys
+        .as_ref()
+        .map(|p| {
+            p.authenticators
+                .iter()
+                .filter(|(session, _)| session.as_str() != active)
+                .map(|(s, a)| (s.clone(), a.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Puts each credential on `authenticator`, replacing one with the same id.
+async fn load_credentials(
+    tab: &Tab,
+    authenticator: &str,
+    credentials: &[PasskeyCredential],
+) -> Result<(), String> {
+    for credential in credentials {
+        // Importing the same id again replaces it rather than failing.
+        let _ = cdp(
+            tab,
+            "WebAuthn.removeCredential",
+            json!({
+                "authenticatorId": authenticator,
+                "credentialId": STANDARD.encode(&credential.credential_id),
+            }),
+        )
+        .await;
+        cdp(
+            tab,
+            "WebAuthn.addCredential",
+            json!({ "authenticatorId": authenticator, "credential": credential.to_cdp() }),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Returns the authenticator on `tab`, creating one with the stored options and
@@ -557,7 +645,7 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
         "passkey_enable" => enable(cmd, state).await,
         "passkey_import" => import(cmd, state).await,
         "passkey_list" => list(state).await,
-        "passkey_export" => export(state).await,
+        "passkey_export" => export(cmd, state).await,
         "passkey_remove" => remove(cmd, state).await,
         "passkey_clear" => clear(state).await,
         "passkey_disable" => disable(state).await,
@@ -639,25 +727,22 @@ async fn import(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     }
     let tab = active_tab(state)?;
     let authenticator = ensure_current(state, &tab).await?;
-    let mut imported = Vec::with_capacity(incoming.len());
-    for credential in &incoming {
-        // Importing the same id again replaces it rather than failing.
-        let _ = cdp(
-            &tab,
-            "WebAuthn.removeCredential",
-            json!({
-                "authenticatorId": authenticator,
-                "credentialId": STANDARD.encode(&credential.credential_id),
-            }),
-        )
-        .await;
-        cdp(
-            &tab,
-            "WebAuthn.addCredential",
-            json!({ "authenticatorId": authenticator, "credential": credential.to_cdp() }),
-        )
-        .await?;
-        imported.push(public_view(credential));
+    load_credentials(&tab, &authenticator, &incoming).await?;
+    let imported: Vec<Value> = incoming.iter().map(public_view).collect();
+    // Every other tracked tab gets the same passkeys, so a sign-in works whichever
+    // tab the agent switches to.
+    let mut warnings = Vec::new();
+    for (session, other) in other_tracked(state, &tab.session) {
+        let other_tab = Tab {
+            client: tab.client.clone(),
+            session: session.clone(),
+        };
+        if let Err(error) = load_credentials(&other_tab, &other, &incoming).await {
+            other_tab_failed(state, &session, error, &mut warnings);
+        }
+    }
+    for warning in &warnings {
+        state.push_action_warning(warning);
     }
     let passkeys = state.passkeys.get_or_insert_with(PasskeyState::default);
     for credential in incoming {
@@ -701,12 +786,72 @@ async fn list(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "count": views.len(), "credentials": views }))
 }
 
-/// Returns private keys to the CLI. `deliver_export` writes them, and the
-/// response that reaches broadcasts is redacted by `broadcast_data`.
-async fn export(state: &DaemonState) -> Result<Value, String> {
+/// Writes the tab's passkeys, private keys included, to the file at `path`. The
+/// reply carries only the path and count. `-` returns the keys, and only for the
+/// direct CLI, which sets `exportToStdout`. Broadcasts redact that reply.
+async fn export(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let target = cmd
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("passkey export needs an output path")?;
+    let to_stdout = cmd
+        .get("exportToStdout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    check_export_target(target, to_stdout)?;
     let credentials = current_credentials(state).await?;
     let wire: Vec<Value> = credentials.iter().map(PasskeyCredential::to_wire).collect();
-    Ok(json!({ "count": wire.len(), "credentials": wire }))
+    export_reply(target, &wire)
+}
+
+/// Refuses an export target before any key is read. `-` needs the direct CLI.
+/// A file path must be absolute, because the CLI resolves it against its own
+/// working directory and the daemon runs elsewhere.
+fn check_export_target(target: &str, to_stdout: bool) -> Result<(), String> {
+    if target == "-" {
+        return if to_stdout {
+            Ok(())
+        } else {
+            Err(STDOUT_EXPORT_REFUSED.to_string())
+        };
+    }
+    if !std::path::Path::new(target).is_absolute() {
+        return Err("passkey export needs an absolute file path".to_string());
+    }
+    Ok(())
+}
+
+/// The export reply. A file gets the keys written with mode 0600, and the reply
+/// names only the path. `-` gets the keys back for the CLI to print.
+fn export_reply(target: &str, wire: &[Value]) -> Result<Value, String> {
+    if target == "-" {
+        return Ok(json!({ "count": wire.len(), "credentials": wire }));
+    }
+    let text = serde_json::to_string_pretty(wire).map_err(|_| "could not encode passkeys")?;
+    write_secret_file(target, &text)?;
+    Ok(json!({ "path": target, "count": wire.len() }))
+}
+
+/// Marks a `passkey export -` command built by the direct CLI, so the daemon
+/// returns the keys instead of refusing. Batch and MCP commands never call this.
+pub fn mark_direct_export(cmd: &mut Value) {
+    if is_stdout_export(cmd) {
+        cmd["exportToStdout"] = json!(true);
+    }
+}
+
+/// True for a `passkey export -` command, whatever path the command came by.
+pub fn is_stdout_export(cmd: &Value) -> bool {
+    cmd.get("action").and_then(Value::as_str) == Some("passkey_export")
+        && cmd.get("path").and_then(Value::as_str) == Some("-")
+}
+
+/// The text the direct CLI prints for `passkey export -`, taken from the reply.
+pub fn stdout_export_text(data: Option<&Value>) -> Result<String, String> {
+    let credentials = data
+        .and_then(|d| d.get("credentials"))
+        .ok_or("passkey export returned no credentials")?;
+    serde_json::to_string_pretty(credentials).map_err(|_| "could not encode passkeys".to_string())
 }
 
 async fn remove(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -733,6 +878,28 @@ async fn remove(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
         }),
     )
     .await?;
+    for (session, other) in other_tracked(state, &tab.session) {
+        let other_tab = Tab {
+            client: tab.client.clone(),
+            session: session.clone(),
+        };
+        // A tab that never held this id answers with an error, which is fine. Only
+        // a tab that has gone away is forgotten.
+        let removed = cdp(
+            &other_tab,
+            "WebAuthn.removeCredential",
+            json!({
+                "authenticatorId": other,
+                "credentialId": STANDARD.encode(&bytes),
+            }),
+        )
+        .await;
+        if let Err(error) = removed {
+            if session_gone(&error) {
+                prune_tab(state, &session);
+            }
+        }
+    }
     if let Some(p) = state.passkeys.as_mut() {
         p.credentials.retain(|c| c.credential_id != bytes);
     }
@@ -748,6 +915,25 @@ async fn clear(state: &mut DaemonState) -> Result<Value, String> {
             json!({ "authenticatorId": authenticator }),
         )
         .await?;
+    }
+    let mut warnings = Vec::new();
+    for (session, other) in other_tracked(state, &tab.session) {
+        let other_tab = Tab {
+            client: tab.client.clone(),
+            session: session.clone(),
+        };
+        if let Err(error) = cdp(
+            &other_tab,
+            "WebAuthn.clearCredentials",
+            json!({ "authenticatorId": other }),
+        )
+        .await
+        {
+            other_tab_failed(state, &session, error, &mut warnings);
+        }
+    }
+    for warning in &warnings {
+        state.push_action_warning(warning);
     }
     if let Some(p) = state.passkeys.as_mut() {
         p.credentials.clear();
@@ -779,37 +965,18 @@ async fn disable(state: &mut DaemonState) -> Result<Value, String> {
     Ok(json!({ "disabled": true }))
 }
 
-/// CLI side of `passkey export`. The daemon returned the credentials with their
-/// private keys. For a file, this writes them with mode 0600 and leaves only a
-/// summary in the response. For `-`, it returns the JSON to print to stdout.
-pub fn deliver_export(cmd: &Value, data: &mut Option<Value>) -> Result<Option<String>, String> {
-    let credentials = data
-        .as_ref()
-        .and_then(|d| d.get("credentials"))
-        .cloned()
-        .ok_or("passkey export returned no credentials")?;
-    let count = credentials.as_array().map_or(0, Vec::len);
-    let output = cmd
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or("passkey export needs an output path")?;
-    let text = serde_json::to_string_pretty(&credentials)
-        .map_err(|_| "could not encode passkeys".to_string())?;
-    if output == "-" {
-        return Ok(Some(text));
-    }
-    write_secret_file(output, &text)?;
-    *data = Some(json!({ "path": output, "count": count }));
-    Ok(None)
-}
-
+/// Writes `text` to `path` with mode 0600. A symlink at `path` is refused rather
+/// than followed, so the keys cannot land at a target the caller did not name.
 fn write_secret_file(path: &str, text: &str) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("Refusing to write {path}: it is a symbolic link"));
+    }
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options
         .open(path)
@@ -1201,22 +1368,21 @@ mod tests {
         );
     }
 
+    fn one_wire_credential() -> Value {
+        PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false)
+            .unwrap()
+            .to_wire()
+    }
+
     #[test]
-    fn export_file_is_created_private_and_response_keeps_only_a_summary() {
+    fn export_file_is_written_private_and_the_reply_names_only_path_and_count() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("passkeys.json");
-        let cmd = json!({ "action": "passkey_export", "path": path.to_string_lossy() });
-        let mut data = Some(json!({
-            "count": 1,
-            "credentials": [PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false).unwrap().to_wire()],
-        }));
-        assert!(deliver_export(&cmd, &mut data).unwrap().is_none());
-        let written = fs::read_to_string(&path).unwrap();
-        assert!(written.contains("privateKey"));
-        assert_eq!(
-            data,
-            Some(json!({ "path": path.to_string_lossy(), "count": 1 }))
-        );
+        let path_text = path.to_string_lossy().into_owned();
+        let reply = export_reply(&path_text, &[one_wire_credential()]).unwrap();
+        assert_eq!(reply, json!({ "path": path_text, "count": 1 }));
+        assert!(!reply.to_string().contains("privateKey"));
+        assert!(fs::read_to_string(&path).unwrap().contains("privateKey"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1225,11 +1391,49 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn export_to_stdout_returns_the_json_without_writing_a_file() {
-        let cmd = json!({ "action": "passkey_export", "path": "-" });
-        let mut data = Some(json!({ "count": 0, "credentials": [] }));
-        let text = deliver_export(&cmd, &mut data).unwrap().unwrap();
-        assert_eq!(text, "[]");
+    fn export_refuses_a_symlink_at_the_target_and_leaves_its_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = export_reply(&link.to_string_lossy(), &[one_wire_credential()]).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[test]
+    fn export_to_stdout_needs_the_direct_flag_and_a_file_needs_an_absolute_path() {
+        assert_eq!(
+            check_export_target("-", false).unwrap_err(),
+            STDOUT_EXPORT_REFUSED
+        );
+        assert!(check_export_target("-", true).is_ok());
+        assert!(check_export_target("keys.json", false)
+            .unwrap_err()
+            .contains("absolute"));
+    }
+
+    #[test]
+    fn stdout_export_is_only_marked_for_the_direct_cli() {
+        let mut stdout = json!({ "action": "passkey_export", "path": "-" });
+        mark_direct_export(&mut stdout);
+        assert_eq!(stdout["exportToStdout"], true);
+        assert!(is_stdout_export(&stdout));
+
+        let mut file = json!({ "action": "passkey_export", "path": "/tmp/keys.json" });
+        mark_direct_export(&mut file);
+        assert!(file.get("exportToStdout").is_none());
+        assert!(!is_stdout_export(&file));
+
+        let reply = json!({ "count": 1, "credentials": [one_wire_credential()] });
+        let text = stdout_export_text(Some(&reply)).unwrap();
+        assert!(text.contains("privateKey"));
+        assert_eq!(
+            stdout_export_text(None).unwrap_err(),
+            "passkey export returned no credentials"
+        );
     }
 }
