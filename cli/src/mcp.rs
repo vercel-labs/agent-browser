@@ -4246,7 +4246,14 @@ fn passkey_args(arguments: &Value) -> Result<(LiteralArgs, Option<String>), Prot
         "list" | "clear" | "disable" => options.push(action.clone()),
         "export" => {
             options.push("export".to_string());
-            positionals.push(required_string(arguments, "path")?);
+            let path = required_string(arguments, "path")?;
+            // `-` prints private keys to stdout, which would return them to the model.
+            if path == "-" {
+                return Err(ProtocolError::invalid_params(
+                    "passkey export over MCP needs a file path, not -",
+                ));
+            }
+            positionals.push(path);
         }
         "remove" => {
             options.push("remove".to_string());
@@ -6885,6 +6892,14 @@ mod tests {
             "action": "import", "path": "/tmp/x.json", "credentials": inline,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn passkey_mcp_export_refuses_stdout() {
+        assert!(passkey_args(&json!({ "action": "export", "path": "-" })).is_err());
+        let ((args, _), _) =
+            passkey_args(&json!({ "action": "export", "path": "/tmp/keys.json" })).unwrap();
+        assert_eq!(args, ["passkey", "export", "/tmp/keys.json"]);
     }
 
     #[test]
