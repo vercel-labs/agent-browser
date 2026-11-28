@@ -18,6 +18,7 @@ Login flows, session persistence, OAuth, 2FA, and authenticated browsing.
 - [HTTP Basic Auth](#http-basic-auth)
 - [Cookie-Based Auth](#cookie-based-auth)
 - [Token Refresh Handling](#token-refresh-handling)
+- [Passkeys](#passkeys)
 - [Security Best Practices](#security-best-practices)
 
 ## Import Auth from Your Browser
@@ -384,6 +385,37 @@ else
     # ... login flow ...
 fi
 ```
+
+## Passkeys
+
+Passkeys work on Chromium. agent-browser gives each tab a Chrome WebAuthn virtual authenticator, so a site's "Sign in with a passkey" flow completes without a hardware key or phone. Firefox and other non-Chromium backends fail with a clear error.
+
+Import passkeys from a password manager, then sign in:
+
+```bash
+bw get item github.com | agent-browser passkey import -
+agent-browser open https://github.com/login
+agent-browser snapshot -i   # click "Sign in with a passkey" using its ref
+```
+
+Commands:
+
+- `passkey enable` creates the authenticator on the active tab. Flags: `--protocol ctap2|u2f`, `--transport internal|usb|nfc|ble|hybrid`, `--no-resident-key`, `--no-user-verification`, `--user-not-verified`, `--no-presence`, `--no-backup`. The defaults describe a synced passkey. Running it again with the same options returns the existing authenticator. Different options replace it and keep the credentials the tab already holds.
+- `passkey import <file|->` loads a Bitwarden item (`login.fido2Credentials`), a Bitwarden fido2 credential, or CDP-shaped JSON, or an array of any of these. `-` reads stdin, so key material never goes in argv. `--rp-id <id>` keeps one relying party. `--no-backup` marks the credentials as not synced. Import creates the authenticator with default options if the tab has none.
+- `passkey list` shows credential ids, relying parties, user names and sign counts. It never prints private keys.
+- `passkey export <file|->` writes every credential on the tab, private keys included, as CDP-shaped JSON. A file is created with mode 0600. `-` prints to stdout. The output is a secret.
+- `passkey remove <credential-id>` deletes one credential. The id can be base64url, base64, or a Bitwarden UUID. Put `--` before an id that starts with a dash.
+- `passkey clear` removes every credential on the tab.
+- `passkey disable` turns passkeys off for the whole session and forgets imported credentials.
+
+Limits:
+
+- Each tab has its own authenticator. Imported credentials are added to every tab the session opens or switches to.
+- A passkey a site creates during registration stays in the tab where it was made. Run `passkey export` before the tab closes to keep it, then import the file into a later session.
+- Only ECDSA P-256 keys import. Other key types fail with a clear error.
+- Sign counts carry across tabs by taking the highest value any tab has reached.
+- Passkey commands are never recorded in flows, and private keys never reach the dashboard.
+- MCP exposes the same commands as `agent_browser_passkey`. Its `import` takes `path` or inline `credentials`, and inline credentials travel on stdin.
 
 ## Security Best Practices
 
