@@ -26,6 +26,8 @@ pub mod bidi;
 pub mod flow;
 pub mod forms;
 #[allow(dead_code)]
+pub mod http_auth;
+#[allow(dead_code)]
 pub mod inspect_server;
 #[allow(dead_code)]
 pub mod interaction;

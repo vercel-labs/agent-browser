@@ -458,6 +458,24 @@ async fn test_state_list_without_browser() {
 }
 
 #[tokio::test]
+async fn test_set_credentials_rejects_non_http_origin_in_the_daemon() {
+    let mut state = DaemonState::new();
+    let cmd = json!({
+        "action": "credentials", "id": "c-ftp",
+        "origin": "ftp://files.example", "username": "u", "password": "p",
+    });
+    let result = execute_command(&cmd, &mut state).await;
+    assert_eq!(result["success"], false, "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("http or https"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn test_credentials_list_without_browser() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "credentials_list", "id": "nb-2" });

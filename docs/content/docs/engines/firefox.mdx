@@ -63,7 +63,7 @@ On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that requ
 
 With `--no-auto-dialog`, if the first click of `dblclick` opens a JavaScript dialog, Firefox delivers the second click after the dialog closes. Firefox resets its click count between `input.performActions` requests, so both presses share one WebDriver BiDi action chain and cannot be canceled mid-chain.
 
-Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page.
+Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page. On Firefox, `set credentials --origin` and `set credentials --clear` are not supported yet; use Chrome for origin-scoped HTTP credentials.
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 

@@ -3364,6 +3364,10 @@ Settings:
   offline [on|off]           Toggle offline mode; off restores the new-tab default
   headers <json>             Set extra HTTP headers; use {} to clear them for new tabs
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
+        [--origin <url>]     Answer challenges from one origin only (Basic, Digest, NTLM);
+                             without --origin the Basic header goes to every request
+        [--password-stdin]   Read the password from stdin instead of argv
+        [--clear]            Remove the credentials (only --origin's, or all of them)
   media [dark|light]         Set color scheme preference
         [reduced-motion]     Enable reduced motion (unsupported in Firefox)
 
@@ -3379,6 +3383,9 @@ Examples:
   agent-browser set offline on
   agent-browser set headers '{"X-Custom": "value"}'
   agent-browser set credentials admin secret123
+  agent-browser set credentials --origin https://intranet.example alice s3cret
+  printf '%s' "$PASS" | agent-browser set credentials --password-stdin --origin http://127.0.0.1:8080 alice
+  agent-browser set credentials --clear --origin https://intranet.example
   agent-browser set media dark
   agent-browser set media light reduced-motion
 "##

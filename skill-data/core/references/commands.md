@@ -111,7 +111,7 @@ agent-browser upload @e1 file.pdf # Upload files (relative to cwd; errors: file_
 
 On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that require trusted drag events are unsupported; other pointer dragging uses native pointer input.
 
-Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page.
+Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page. On Firefox, `set credentials --origin` and `--clear` are unsupported. See [authentication.md](authentication.md) for the Chrome behavior.
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 
@@ -258,6 +258,9 @@ agent-browser set geo 37.7749 -122.4194       # Set geolocation (alias: geolocat
 agent-browser set offline on                  # Toggle offline mode
 agent-browser set headers '{"X-Key":"v"}'     # Extra HTTP headers
 agent-browser set credentials user pass       # HTTP basic auth for current and future tabs (alias: auth)
+agent-browser set credentials --origin https://site.example user pass   # answer one origin's Basic, Digest, or NTLM challenge
+agent-browser set credentials --password-stdin --origin https://site.example user  # password on stdin
+agent-browser set credentials --clear --origin https://site.example     # remove one origin's credentials (omit --origin for all)
 agent-browser set media dark                  # Emulate color scheme
 agent-browser set media light reduced-motion  # Light mode + reduced motion
 ```

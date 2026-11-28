@@ -909,7 +909,15 @@ pub async fn headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 }
 
 /// `credentials`: sends HTTP basic auth with every request, as Chrome does.
+/// Origin-scoped credentials and `--clear` are not supported on Firefox: the
+/// BiDi auth path only answers proxy challenges, so they fail rather than
+/// silently send the password to every origin.
 pub async fn credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if cmd.get("origin").is_some() || cmd.get("clear").and_then(Value::as_bool) == Some(true) {
+        return Err(
+            "set credentials --origin and --clear are not supported on Firefox yet. Use the Chrome backend for origin-scoped HTTP credentials, or set credentials without --origin.".to_string(),
+        );
+    }
     let field = |key: &str| {
         cmd.get(key)
             .and_then(Value::as_str)

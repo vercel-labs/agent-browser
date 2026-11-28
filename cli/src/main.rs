@@ -1528,6 +1528,25 @@ fn forward_security_globals(flags: &Flags) {
     }
 }
 
+/// Reads one password line from stdin for `--password-stdin`, exiting with a
+/// message when it is missing or empty. The line ending is not part of it.
+fn read_password_from_stdin() -> String {
+    let mut pass = String::new();
+    if std::io::stdin().read_line(&mut pass).is_err() || pass.is_empty() {
+        eprintln!(
+            "{} Failed to read password from stdin",
+            color::error_indicator()
+        );
+        exit(1);
+    }
+    let pass = pass.trim_end_matches('\n').trim_end_matches('\r');
+    if pass.is_empty() {
+        eprintln!("{} Password from stdin is empty", color::error_indicator());
+        exit(1);
+    }
+    pass.to_string()
+}
+
 fn main() {
     // Rust ignores SIGPIPE by default, causing println! to panic on broken pipes.
     // Reset to SIG_DFL so the OS terminates the process cleanly instead.
@@ -1833,22 +1852,20 @@ fn main() {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            let mut pass = String::new();
-            if std::io::stdin().read_line(&mut pass).is_err() || pass.is_empty() {
-                eprintln!(
-                    "{} Failed to read password from stdin",
-                    color::error_indicator()
-                );
-                exit(1);
-            }
-            let pass = pass.trim_end_matches('\n').trim_end_matches('\r');
-            if pass.is_empty() {
-                eprintln!("{} Password from stdin is empty", color::error_indicator());
-                exit(1);
-            }
-            cmd["password"] = json!(pass);
+            cmd["password"] = json!(read_password_from_stdin());
             cmd.as_object_mut().unwrap().remove("passwordStdin");
         }
+    }
+    // `set credentials --password-stdin` keeps the password out of argv too.
+    // Unlike auth save it prints no argv warning, since argv never had it.
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("credentials")
+        && cmd
+            .get("passwordStdin")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        cmd["password"] = json!(read_password_from_stdin());
+        cmd.as_object_mut().unwrap().remove("passwordStdin");
     }
 
     // Send plugin config with commands so an already-running daemon can use
