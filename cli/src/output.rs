@@ -3366,7 +3366,7 @@ Settings:
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
         [--origin <url>]     Answer challenges from one origin only (Basic, Digest, NTLM);
                              without --origin the Basic header goes to every request
-        [--password-stdin]   Read the password from stdin instead of argv
+        [--password-stdin]   Read the password from stdin, keeping it out of argv (not in batch)
         [--clear]            Remove the credentials (only --origin's, or all of them)
   media [dark|light]         Set color scheme preference
         [reduced-motion]     Enable reduced motion (unsupported in Firefox)

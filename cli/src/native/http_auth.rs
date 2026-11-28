@@ -282,20 +282,17 @@ fn scheme_phrase(challenge: Option<&AuthChallenge>) -> String {
     }
 }
 
-/// Error for a server that asked for credentials and has none that match.
-pub fn required_message(origin: &str, challenge: Option<&AuthChallenge>) -> String {
+/// The fix as a command. The password goes on stdin so it stays out of argv
+/// and shell history. The argv form is also accepted.
+fn set_credentials_command(origin: &str) -> String {
     format!(
-        "{} {} asked for {}. Run agent-browser set credentials --origin {} <username> <password>, then open the page again.",
-        AUTH_REQUIRED_PREFIX,
-        origin,
-        scheme_phrase(challenge),
+        "printf '%s' \"$PASSWORD\" | agent-browser set credentials --origin {} --password-stdin <username>",
         origin
     )
 }
 
-/// Error for a server that refused the credentials the daemon sent.
-pub fn rejected_message(origin: &str, challenge: Option<&AuthChallenge>) -> String {
-    let detail = match challenge {
+fn refused_detail(challenge: Option<&AuthChallenge>) -> String {
+    match challenge {
         Some(challenge) => match challenge.realm.as_deref() {
             Some(realm) => format!(
                 "the credentials for realm \"{}\" ({})",
@@ -305,10 +302,41 @@ pub fn rejected_message(origin: &str, challenge: Option<&AuthChallenge>) -> Stri
             None => format!("the credentials ({})", scheme_name(&challenge.scheme)),
         },
         None => "the credentials".to_string(),
-    };
+    }
+}
+
+/// Error for a server that asked for credentials and has none that match.
+pub fn required_message(origin: &str, challenge: Option<&AuthChallenge>) -> String {
     format!(
-        "{} {} rejected {}. Check them with agent-browser set credentials --origin {} <username> <password>.",
-        AUTH_REJECTED_PREFIX, origin, detail, origin
+        "{} {} asked for {}. Run {}, then open the page again.",
+        AUTH_REQUIRED_PREFIX,
+        origin,
+        scheme_phrase(challenge),
+        set_credentials_command(origin)
+    )
+}
+
+/// Error for a server that refused the credentials the daemon sent.
+pub fn rejected_message(origin: &str, challenge: Option<&AuthChallenge>) -> String {
+    format!(
+        "{} {} rejected {}. Check them with {}.",
+        AUTH_REJECTED_PREFIX,
+        origin,
+        refused_detail(challenge),
+        set_credentials_command(origin)
+    )
+}
+
+/// Error for a non-Basic challenge refused while the global Basic header from
+/// `set credentials` without `--origin` is still sent. That header replays on
+/// the Digest or NTLM retry, so the server refuses the retry.
+pub fn legacy_header_rejected_message(origin: &str, challenge: Option<&AuthChallenge>) -> String {
+    format!(
+        "{} {} rejected {}. The global Basic header from set credentials without --origin breaks Digest and NTLM. Use {} instead.",
+        AUTH_REJECTED_PREFIX,
+        origin,
+        refused_detail(challenge),
+        set_credentials_command(origin)
     )
 }
 
@@ -515,7 +543,7 @@ mod tests {
         };
         assert_eq!(
             required_message("http://127.0.0.1:18431", Some(&basic)),
-            "HTTP authentication required: http://127.0.0.1:18431 asked for Basic credentials (realm \"lab\"). Run agent-browser set credentials --origin http://127.0.0.1:18431 <username> <password>, then open the page again."
+            "HTTP authentication required: http://127.0.0.1:18431 asked for Basic credentials (realm \"lab\"). Run printf '%s' \"$PASSWORD\" | agent-browser set credentials --origin http://127.0.0.1:18431 --password-stdin <username>, then open the page again."
         );
         let digest = AuthChallenge {
             scheme: "Digest".into(),
@@ -523,7 +551,11 @@ mod tests {
         };
         assert_eq!(
             rejected_message("http://127.0.0.1:18431", Some(&digest)),
-            "HTTP authentication failed: http://127.0.0.1:18431 rejected the credentials for realm \"lab\" (Digest). Check them with agent-browser set credentials --origin http://127.0.0.1:18431 <username> <password>."
+            "HTTP authentication failed: http://127.0.0.1:18431 rejected the credentials for realm \"lab\" (Digest). Check them with printf '%s' \"$PASSWORD\" | agent-browser set credentials --origin http://127.0.0.1:18431 --password-stdin <username>."
+        );
+        assert_eq!(
+            legacy_header_rejected_message("http://127.0.0.1:18431", Some(&digest)),
+            "HTTP authentication failed: http://127.0.0.1:18431 rejected the credentials for realm \"lab\" (Digest). The global Basic header from set credentials without --origin breaks Digest and NTLM. Use printf '%s' \"$PASSWORD\" | agent-browser set credentials --origin http://127.0.0.1:18431 --password-stdin <username> instead."
         );
         let unknown = required_message("http://example.test", None);
         assert!(unknown.starts_with(AUTH_REQUIRED_PREFIX));

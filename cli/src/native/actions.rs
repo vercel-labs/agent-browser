@@ -809,12 +809,9 @@ pub struct DaemonState {
     pub http_credentials: Arc<RwLock<Vec<super::http_auth::HttpCredential>>>,
     /// The `Authorization: Basic` header that a legacy `set credentials` (no
     /// `--origin`) sent through `Network.setExtraHTTPHeaders`, so `--clear`
-    /// removes only that header and not one set with `set headers`.
+    /// removes only that header and not one set with `set headers`. While it is
+    /// set, a refused Digest or NTLM challenge is explained as a header problem.
     pub legacy_basic_header: Option<String>,
-    /// The legacy header while it is still on the pages. The Fetch handler takes
-    /// it when it answers a Digest or NTLM challenge, because Chrome would
-    /// replay the Basic header over the Digest answer on every retry.
-    pub legacy_header_live: Arc<RwLock<Option<String>>>,
     /// Last server challenge per page session, read when a navigation fails
     /// with an authentication error so the error can name the scheme and realm.
     pub http_challenges: super::http_auth::ChallengeLog,
@@ -1087,7 +1084,6 @@ impl DaemonState {
             proxy_credentials: Arc::new(RwLock::new(None)),
             http_credentials: Arc::new(RwLock::new(Vec::new())),
             legacy_basic_header: None,
-            legacy_header_live: Arc::new(RwLock::new(None)),
             http_challenges: Default::default(),
             fetch_handler_task: None,
             dialog_handler_task: None,
@@ -1212,7 +1208,6 @@ impl DaemonState {
         let blocked_documents = self.blocked_documents.clone();
         let proxy_credentials = self.proxy_credentials.clone();
         let http_credentials = self.http_credentials.clone();
-        let legacy_header_live = self.legacy_header_live.clone();
         let challenge_log = self.http_challenges.clone();
         let capture_session = self.recording_state.capture_session.clone();
 
@@ -1264,39 +1259,28 @@ impl DaemonState {
                                 super::http_auth::select_credential(&creds, origin.as_deref())
                                     .cloned()
                             };
-                            let non_basic = scheme
-                                .as_deref()
-                                .is_some_and(|s| !s.eq_ignore_ascii_case("basic"));
-                            challenge_log.record(
-                                &sid,
-                                super::http_auth::ServerChallenge {
-                                    origin,
-                                    scheme,
-                                    realm,
-                                    url,
-                                    answered: chosen.is_some(),
-                                    rejected: refused,
-                                },
-                            );
+                            // Only the document's challenge explains a navigation
+                            // error, so subresource challenges are answered but not logged.
+                            let is_document = event
+                                .params
+                                .get("resourceType")
+                                .and_then(|v| v.as_str())
+                                .is_none_or(|kind| kind == "Document");
+                            if is_document {
+                                challenge_log.record(
+                                    &sid,
+                                    super::http_auth::ServerChallenge {
+                                        origin,
+                                        scheme,
+                                        realm,
+                                        url,
+                                        answered: chosen.is_some(),
+                                        rejected: refused,
+                                    },
+                                );
+                            }
                             match chosen {
                                 Some(credential) => {
-                                    // Chrome replays a global Basic header on every
-                                    // Digest or NTLM retry and the server refuses it,
-                                    // so the legacy header leaves this page first.
-                                    // Sent without waiting: the answer below must follow it
-                                    // on the same connection, and waiting here stalls the
-                                    // paused navigation.
-                                    if non_basic
-                                        && legacy_header_live.write().await.take().is_some()
-                                    {
-                                        let _ = client
-                                            .send_command_no_wait(
-                                                "Network.setExtraHTTPHeaders",
-                                                Some(json!({ "headers": {} })),
-                                                Some(&sid),
-                                            )
-                                            .await;
-                                    }
                                     answered.insert(&request_id);
                                     json!({
                                         "response": "ProvideCredentials",
@@ -1363,6 +1347,14 @@ impl DaemonState {
                         let df = domain_filter.read().await.clone();
                         let handle_auth_requests =
                             auth_interception_needed(&proxy_credentials, &http_credentials).await;
+                        let fetch_patterns = fetch_patterns_from(
+                            &routes,
+                            &domain_filter,
+                            &origin_headers,
+                            &proxy_credentials,
+                            &http_credentials,
+                        )
+                        .await;
                         setup_auto_attached_session(
                             &client,
                             &sid,
@@ -1370,6 +1362,7 @@ impl DaemonState {
                             waiting_for_debugger,
                             df.as_ref(),
                             handle_auth_requests,
+                            &fetch_patterns,
                         )
                         .await;
                     }
@@ -1962,6 +1955,14 @@ impl DaemonState {
             let handle_auth_requests =
                 auth_interception_needed(&self.proxy_credentials, &self.http_credentials).await;
             let controls_active = filter.is_some() || handle_auth_requests;
+            let fetch_patterns = fetch_patterns_from(
+                &self.routes,
+                &self.domain_filter,
+                &self.origin_headers,
+                &self.proxy_credentials,
+                &self.http_credentials,
+            )
+            .await;
             let setup_result = if let Some(ref mgr) = self.browser {
                 bounded_auto_attached_setup("session", iframe_sid, async {
                     mgr.prepare_domains_pub(iframe_sid).await?;
@@ -1980,6 +1981,7 @@ impl DaemonState {
                             filter.as_ref(),
                             handle_auth_requests,
                             drained.waiting_for_debugger_sessions.contains(iframe_sid),
+                            &fetch_patterns,
                         )
                         .await?;
                     }
@@ -2022,6 +2024,14 @@ impl DaemonState {
             let handle_auth_requests =
                 auth_interception_needed(&self.proxy_credentials, &self.http_credentials).await;
             let controls_active = filter.is_some() || handle_auth_requests;
+            let fetch_patterns = fetch_patterns_from(
+                &self.routes,
+                &self.domain_filter,
+                &self.origin_headers,
+                &self.proxy_credentials,
+                &self.http_credentials,
+            )
+            .await;
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 bounded_auto_attached_setup("session", page_sid, async {
                     mgr.prepare_domains_pub(page_sid).await?;
@@ -2032,6 +2042,7 @@ impl DaemonState {
                             filter.as_ref(),
                             handle_auth_requests,
                             drained.waiting_for_debugger_sessions.contains(page_sid),
+                            &fetch_patterns,
                         )
                         .await?;
                     }
@@ -2118,6 +2129,14 @@ impl DaemonState {
             let handle_auth_requests =
                 auth_interception_needed(&self.proxy_credentials, &self.http_credentials).await;
             let controls_active = filter.is_some() || handle_auth_requests;
+            let fetch_patterns = fetch_patterns_from(
+                &self.routes,
+                &self.domain_filter,
+                &self.origin_headers,
+                &self.proxy_credentials,
+                &self.http_credentials,
+            )
+            .await;
             let setup_result = if let Some(ref mgr) = self.browser {
                 bounded_auto_attached_setup("session", worker_sid, async {
                     prepare_network_control_target_session(&mgr.client, worker_sid, target_info)
@@ -2129,6 +2148,7 @@ impl DaemonState {
                             filter.as_ref(),
                             handle_auth_requests,
                             target_info,
+                            &fetch_patterns,
                         )
                         .await?;
                     }
@@ -2184,6 +2204,14 @@ impl DaemonState {
             let handle_auth_requests =
                 auth_interception_needed(&self.proxy_credentials, &self.http_credentials).await;
             let controls_active = filter.is_some() || handle_auth_requests;
+            let fetch_patterns = fetch_patterns_from(
+                &self.routes,
+                &self.domain_filter,
+                &self.origin_headers,
+                &self.proxy_credentials,
+                &self.http_credentials,
+            )
+            .await;
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 let target_id = te.target_info.target_id.as_str();
                 bounded_auto_attached_setup("target", target_id, async {
@@ -2206,6 +2234,7 @@ impl DaemonState {
                             filter.as_ref(),
                             handle_auth_requests,
                             false,
+                            &fetch_patterns,
                         )
                         .await?;
                     }
@@ -3918,7 +3947,6 @@ async fn warn_if_browser_outdated(state: &mut DaemonState, response: &mut Value)
 async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     state.error_data = None;
     state.pending_action_warning = None;
-    sync_dropped_legacy_header(state).await;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     // Unlike normal auth login, no-navigation mode must never launch a
     // browser or manufacture an about:blank page to satisfy the command.
@@ -3974,7 +4002,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     if let Some(ref server) = state.stream_server {
-        let mut broadcast_cmd;
+        let broadcast_cmd;
         let has_internal_fields = ENVELOPE_KEYS.iter().any(|k| cmd.get(k).is_some());
         let has_password = cmd.get("password").is_some();
         let cmd_for_broadcast = if has_internal_fields || has_password {
@@ -5284,6 +5312,7 @@ async fn setup_auto_attached_session(
     waiting_for_debugger: bool,
     domain_filter: Option<&DomainFilter>,
     handle_auth_requests: bool,
+    fetch_patterns: &[Value],
 ) -> AutoAttachedSetup {
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
     let controls_active = domain_filter.is_some() || handle_auth_requests;
@@ -5298,6 +5327,7 @@ async fn setup_auto_attached_session(
                         domain_filter,
                         handle_auth_requests,
                         target,
+                        fetch_patterns,
                     )
                     .await
                 } else {
@@ -5307,6 +5337,7 @@ async fn setup_auto_attached_session(
                         domain_filter,
                         handle_auth_requests,
                         waiting_for_debugger,
+                        fetch_patterns,
                     )
                     .await
                 }
@@ -5402,12 +5433,16 @@ async fn prepare_network_control_target_session(
     }
 }
 
+/// Installs the controls a session needs. A domain filter keeps its wildcard
+/// Fetch; otherwise `fetch_patterns` (routes, origin headers, auth) are the
+/// only requests Fetch sees, so a scoped credential does not intercept every URL.
 async fn install_network_controls_for_session(
     client: &CdpClient,
     session_id: &str,
     filter: Option<&DomainFilter>,
     handle_auth_requests: bool,
     paused_before_document: bool,
+    fetch_patterns: &[Value],
 ) -> Result<(), String> {
     if let Some(filter) = filter {
         network::install_domain_filter(
@@ -5419,7 +5454,7 @@ async fn install_network_controls_for_session(
         )
         .await?;
     } else if handle_auth_requests {
-        network::install_domain_filter_fetch(client, session_id, true).await?;
+        network::install_fetch_patterns(client, session_id, fetch_patterns, true).await?;
     }
 
     Ok(())
@@ -5431,13 +5466,14 @@ async fn install_worker_network_controls_for_session(
     filter: Option<&DomainFilter>,
     handle_auth_requests: bool,
     target: &TargetInfo,
+    fetch_patterns: &[Value],
 ) -> Result<(), String> {
     if filter.is_some() {
         if target_supports_worker_fetch_controls(target) {
             network::install_domain_filter_fetch(client, session_id, handle_auth_requests).await?;
         }
     } else if handle_auth_requests && target_supports_worker_fetch_controls(target) {
-        network::install_domain_filter_fetch(client, session_id, true).await?;
+        network::install_fetch_patterns(client, session_id, fetch_patterns, true).await?;
     }
 
     Ok(())
@@ -5474,6 +5510,7 @@ async fn install_active_network_controls(
         state.network_auto_attach_installed = true;
     }
 
+    let fetch_patterns = build_fetch_patterns(state).await;
     let mgr = state
         .browser
         .as_ref()
@@ -5488,6 +5525,7 @@ async fn install_active_network_controls(
             filter.as_ref(),
             handle_auth_requests,
             false,
+            &fetch_patterns,
         )
         .await?;
         mgr.resume_if_waiting_pub(&session_id).await?;
@@ -8433,20 +8471,10 @@ async fn navigate_active_page(
     if let Some(session_id) = page_session.as_deref() {
         state.http_challenges.clear(session_id);
     }
-    let legacy_live_before = state.legacy_header_live.read().await.is_some();
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let mut navigated = mgr.navigate(url, wait_until).await;
-    // The Fetch handler drops the legacy Basic header when it answers a Digest
-    // or NTLM challenge. The request already in flight kept that header, so
-    // retry once; the retry carries no Basic header.
-    if legacy_live_before && state.legacy_header_live.read().await.is_none() {
-        if let Some(session_id) = page_session.as_deref() {
-            state.http_challenges.clear(session_id);
-        }
-        navigated = mgr.navigate(url, wait_until).await;
-    }
+    let navigated = mgr.navigate(url, wait_until).await;
     let observed_failure = mgr.last_auth_failure.take();
-    let result = match navigated {
+    let mut result = match navigated {
         Ok(result) => result,
         Err(error) => {
             return Err(auth_navigation_error(
@@ -8459,8 +8487,22 @@ async fn navigate_active_page(
         }
     };
     state.refresh_active_iframe_sessions().await;
-    if let Some(warning) = auth_navigation_warning(state, page_session.as_deref(), url) {
+    // The 401 body loaded, so the navigation succeeded. Its code and challenge
+    // go into the data next to the warning, for --json and MCP callers.
+    let final_url = result
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or(url)
+        .to_string();
+    if let Some((warning, details)) =
+        auth_navigation_warning(state, page_session.as_deref(), &final_url)
+    {
         state.push_action_warning(&warning);
+        if let (Some(target), Some(fields)) = (result.as_object_mut(), details.as_object()) {
+            for (key, value) in fields {
+                target.insert(key.clone(), value.clone());
+            }
+        }
     }
 
     // The domain filter answers a blocked document with a 403 page, so a
@@ -8533,37 +8575,66 @@ fn auth_navigation_error(
         });
     state.error_data = Some(h::error_data(Some(&origin), challenge.as_ref()));
     if source.as_ref().is_some_and(|source| source.rejected) {
-        h::rejected_message(&origin, challenge.as_ref())
+        refused_message(state, &origin, challenge.as_ref())
     } else {
         h::required_message(&origin, challenge.as_ref())
     }
 }
 
+/// A refused challenge. A Digest or NTLM refusal while the legacy Basic header
+/// is set is explained as that header's fault, because the header replays on
+/// the retry.
+fn refused_message(
+    state: &DaemonState,
+    origin: &str,
+    challenge: Option<&super::http_auth::AuthChallenge>,
+) -> String {
+    use super::http_auth as h;
+    let non_basic = challenge.is_some_and(|c| !c.scheme.eq_ignore_ascii_case("basic"));
+    if non_basic && state.legacy_basic_header.is_some() {
+        h::legacy_header_rejected_message(origin, challenge)
+    } else {
+        h::rejected_message(origin, challenge)
+    }
+}
+
 /// The warning for a navigation that loaded the server's 401 body because the
-/// challenge was cancelled, or that the server refused again.
+/// challenge was cancelled, or that the server refused again. The challenge is
+/// the latest document challenge of the session whose origin is the final
+/// page's, so redirects and normalized URLs still match. The second value holds
+/// the code and challenge fields for the navigation's data.
 fn auth_navigation_warning(
     state: &DaemonState,
     session_id: Option<&str>,
-    url: &str,
-) -> Option<String> {
+    final_url: &str,
+) -> Option<(String, Value)> {
     use super::http_auth as h;
     let challenge = session_id.and_then(|id| state.http_challenges.get(id))?;
-    if challenge.url != url || challenge.origin != h::origin_of_url(url) {
+    let origin = h::origin_of_url(final_url)?;
+    if challenge.origin.as_deref() != Some(origin.as_str()) {
         return None;
     }
-    let origin = challenge.origin.clone()?;
     let info = h::AuthChallenge {
         scheme: challenge.scheme.clone().unwrap_or_default(),
         realm: challenge.realm.clone(),
     };
     let info = (!info.scheme.is_empty()).then_some(info);
-    if challenge.rejected {
-        Some(h::rejected_message(&origin, info.as_ref()))
+    let (message, code) = if challenge.rejected {
+        (
+            refused_message(state, &origin, info.as_ref()),
+            "http_auth_rejected",
+        )
     } else if !challenge.answered {
-        Some(h::required_message(&origin, info.as_ref()))
+        (
+            h::required_message(&origin, info.as_ref()),
+            "http_auth_required",
+        )
     } else {
-        None
-    }
+        return None;
+    };
+    let mut data = h::error_data(Some(&origin), info.as_ref());
+    data["code"] = json!(code);
+    Some((message, data))
 }
 
 async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
@@ -10412,7 +10483,6 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     state.session_setup.extra_headers = (!headers.is_empty()).then_some(headers);
     // The header map was replaced, so the legacy Basic header is gone.
     state.legacy_basic_header = None;
-    *state.legacy_header_live.write().await = None;
     Ok(json!({ "set": true }))
 }
 
@@ -16724,15 +16794,34 @@ async fn resolve_fetch_paused(
 /// and origin headers state.  When domain filtering or origin-scoped headers
 /// are active a wildcard pattern is included so all requests are intercepted.
 async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
-    let routes = state.routes.read().await;
+    fetch_patterns_from(
+        &state.routes,
+        &state.domain_filter,
+        &state.origin_headers,
+        &state.proxy_credentials,
+        &state.http_credentials,
+    )
+    .await
+}
+
+/// `build_fetch_patterns` from the shared handles, for the background tasks
+/// that attach sessions without the daemon state.
+async fn fetch_patterns_from(
+    routes: &RwLock<Vec<RouteEntry>>,
+    domain_filter: &RwLock<Option<DomainFilter>>,
+    origin_headers: &RwLock<HashMap<String, HashMap<String, String>>>,
+    proxy_credentials: &RwLock<Option<(String, String)>>,
+    http_credentials: &RwLock<Vec<super::http_auth::HttpCredential>>,
+) -> Vec<Value> {
+    let routes = routes.read().await;
     let mut patterns: Vec<Value> = routes
         .iter()
         .map(|r| json!({ "urlPattern": collapse_wildcards(&r.url_pattern) }))
         .collect();
-    let has_domain_filter = state.domain_filter.read().await.is_some();
-    let has_origin_headers = !state.origin_headers.read().await.is_empty();
-    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    let http_credentials = state.http_credentials.read().await;
+    let has_domain_filter = domain_filter.read().await.is_some();
+    let has_origin_headers = !origin_headers.read().await.is_empty();
+    let has_proxy_creds = proxy_credentials.read().await.is_some();
+    let http_credentials = http_credentials.read().await;
     let any_origin_credential = http_credentials.iter().any(|cred| cred.origin.is_none());
     if (has_domain_filter || has_origin_headers || has_proxy_creds || any_origin_credential)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
@@ -17056,7 +17145,6 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
             }
             None => {
                 state.http_credentials.write().await.clear();
-                *state.legacy_header_live.write().await = None;
                 if let Some(legacy) = state.legacy_basic_header.take() {
                     remove_legacy_basic_header(state, &legacy).await?;
                 }
@@ -17092,40 +17180,12 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
         // Network.setExtraHTTPHeaders replaces the target's complete global
         // header set, so keep the same replacement ready for tabs opened later.
         state.session_setup.extra_headers = Some(headers);
-        let legacy = format!("Basic {}", encoded);
-        *state.legacy_header_live.write().await = Some(legacy.clone());
-        state.legacy_basic_header = Some(legacy);
+        state.legacy_basic_header = Some(format!("Basic {}", encoded));
     }
     super::http_auth::upsert_credential(&mut *state.http_credentials.write().await, credential);
     reapply_fetch_interception(state).await?;
 
     Ok(json!({ "set": true, "origin": origin }))
-}
-
-/// Removes the legacy preemptive header from every page and from the session
-/// setup, unless `set headers` replaced it with a different Authorization.
-/// Makes the daemon's copy of the session setup match a legacy header that the
-/// Fetch handler already dropped from the pages, so new tabs do not get it back.
-async fn sync_dropped_legacy_header(state: &mut DaemonState) {
-    let Some(legacy) = state.legacy_basic_header.clone() else {
-        return;
-    };
-    if state.legacy_header_live.read().await.is_some() {
-        return;
-    }
-    state.legacy_basic_header = None;
-    let emptied = match state.session_setup.extra_headers.as_mut() {
-        Some(headers) => {
-            if headers.get("Authorization") == Some(&legacy) {
-                headers.remove("Authorization");
-            }
-            headers.is_empty()
-        }
-        None => false,
-    };
-    if emptied {
-        state.session_setup.extra_headers = None;
-    }
 }
 
 async fn remove_legacy_basic_header(state: &mut DaemonState, legacy: &str) -> Result<(), String> {
@@ -17144,23 +17204,29 @@ async fn remove_legacy_basic_header(state: &mut DaemonState, legacy: &str) -> Re
     Ok(())
 }
 
-/// Re-sends the Fetch patterns for the active page after the HTTP credentials
-/// change, disabling Fetch when nothing else needs it.
+/// Re-sends the Fetch patterns to every page and tracked iframe session after
+/// the HTTP credentials change. Auth handling is switched off wherever nothing
+/// needs it, and routes, domain filter and origin headers stay in place.
 async fn reapply_fetch_interception(state: &DaemonState) -> Result<(), String> {
     let Some(mgr) = state.browser.as_ref() else {
         return Ok(());
     };
-    let session_id = mgr.active_session_id()?.to_string();
     let patterns = build_fetch_patterns(state).await;
-    if patterns.is_empty() {
-        mgr.client
-            .send_command("Fetch.disable", None, Some(&session_id))
+    let handle_auth_requests =
+        auth_interception_needed(&state.proxy_credentials, &state.http_credentials).await;
+    for session_id in network_control_session_ids(mgr)? {
+        network::install_fetch_patterns(&mgr.client, &session_id, &patterns, handle_auth_requests)
             .await?;
-    } else {
-        let params = build_fetch_enable_params(state, patterns).await;
-        mgr.client
-            .send_command("Fetch.enable", Some(params), Some(&session_id))
-            .await?;
+    }
+    // A session that detached leaves a stale entry here; its failure is not ours.
+    for session_id in state.iframe_sessions.values() {
+        let _ = network::install_fetch_patterns(
+            &mgr.client,
+            session_id,
+            &patterns,
+            handle_auth_requests,
+        )
+        .await;
     }
     Ok(())
 }
@@ -18815,7 +18881,6 @@ mod tests {
         assert!(safe.get("settings").is_none());
         assert!(!safe.to_string().contains("s3cret"));
     }
-
 
     #[tokio::test]
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
@@ -21677,7 +21742,7 @@ mod tests {
                 let target = setup_test_target(target_id, target_type);
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    setup_auto_attached_session(&client, sid, Some(&target), true, None, true),
+                    setup_auto_attached_session(&client, sid, Some(&target), true, None, true, &[]),
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{target_type} {sid}: setup must not stall"));
@@ -21765,6 +21830,7 @@ mod tests {
                     false,
                     Some(&filter),
                     false,
+                    &[],
                 ),
             )
             .await
@@ -28159,6 +28225,57 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let patterns = build_fetch_patterns(&state).await;
         assert_eq!(patterns.len(), 1);
         assert_eq!(patterns[0]["urlPattern"], "*");
+    }
+
+    #[tokio::test]
+    async fn test_build_fetch_patterns_scoped_credential_uses_origin_pattern_not_wildcard() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
+        env.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+        let state = DaemonState::new();
+        state
+            .http_credentials
+            .write()
+            .await
+            .push(super::super::http_auth::HttpCredential {
+                origin: Some("http://127.0.0.1:18431".to_string()),
+                username: "alice".to_string(),
+                password: "pw".to_string(),
+            });
+        let patterns = build_fetch_patterns(&state).await;
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0]["urlPattern"], "http://127.0.0.1:18431/*");
+        assert!(auth_interception_needed(&state.proxy_credentials, &state.http_credentials).await);
+    }
+
+    #[tokio::test]
+    async fn test_build_fetch_patterns_keeps_routes_beside_scoped_credentials() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
+        env.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+        let state = DaemonState::new();
+        state.routes.write().await.push(super::RouteEntry {
+            url_pattern: "http://127.0.0.1:18431/api/*".to_string(),
+            response: None,
+            abort: false,
+            resource_types: Vec::new(),
+        });
+        state
+            .http_credentials
+            .write()
+            .await
+            .push(super::super::http_auth::HttpCredential {
+                origin: Some("http://127.0.0.1:18431".to_string()),
+                username: "alice".to_string(),
+                password: "pw".to_string(),
+            });
+        let patterns = build_fetch_patterns(&state).await;
+        let urls: Vec<&str> = patterns
+            .iter()
+            .filter_map(|p| p["urlPattern"].as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec!["http://127.0.0.1:18431/api/*", "http://127.0.0.1:18431/*"]
+        );
     }
 
     #[tokio::test]

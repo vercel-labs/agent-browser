@@ -19596,7 +19596,7 @@ async fn e2e_http_auth_without_credentials_explains_the_challenge() {
     );
     assert!(
         error.contains(&format!(
-            "set credentials --origin {base} <username> <password>"
+            "set credentials --origin {base} --password-stdin <username>"
         )),
         "{error}"
     );
@@ -19701,6 +19701,12 @@ async fn e2e_http_auth_wrong_password_is_reported_without_looping() {
         assert_error_code(&resp, "http_auth_rejected");
         resp["error"].as_str().unwrap_or_default().to_string()
     } else {
+        // The 401 body loaded, so the code and challenge travel in the data
+        // next to the warning.
+        assert_eq!(get_data(&resp)["code"], "http_auth_rejected", "{resp}");
+        assert_eq!(get_data(&resp)["origin"], base.as_str(), "{resp}");
+        assert_eq!(get_data(&resp)["scheme"], "Digest", "{resp}");
+        assert_eq!(get_data(&resp)["realm"], "lab", "{resp}");
         resp["warning"].as_str().unwrap_or_default().to_string()
     };
     assert!(message.contains("HTTP authentication failed:"), "{message}");
@@ -19714,11 +19720,12 @@ async fn e2e_http_auth_wrong_password_is_reported_without_looping() {
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
-/// The legacy form (no origin) still sends the Basic header, and Digest now
-/// works through the any-origin credential it also stores.
+/// The legacy form (no origin) keeps the preemptive Basic header, so Basic
+/// works. The same header breaks Digest: Chrome replays it on the Digest retry,
+/// so the refusal says to use --origin instead of failing with no explanation.
 #[tokio::test]
 #[ignore]
-async fn e2e_http_auth_legacy_credentials_answer_basic_and_digest() {
+async fn e2e_http_auth_legacy_credentials_answer_basic_and_explain_digest() {
     let (base, _lab) = start_http_auth_lab().await;
     let mut state = DaemonState::new();
     assert_success(
@@ -19738,8 +19745,21 @@ async fn e2e_http_auth_legacy_credentials_answer_basic_and_digest() {
 
     assert_success(&navigate_to(&mut state, "3", &format!("{base}/basic")).await);
     assert_eq!(page_text(&mut state, "4").await, "hello basic");
-    assert_success(&navigate_to(&mut state, "5", &format!("{base}/digest")).await);
-    assert_eq!(page_text(&mut state, "6").await, "hello digest");
+
+    let resp = navigate_to(&mut state, "5", &format!("{base}/digest")).await;
+    let message = if resp["success"].as_bool() == Some(false) {
+        assert_error_code(&resp, "http_auth_rejected");
+        resp["error"].as_str().unwrap_or_default().to_string()
+    } else {
+        assert_eq!(get_data(&resp)["code"], "http_auth_rejected", "{resp}");
+        resp["warning"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(
+        message.contains(
+            "The global Basic header from set credentials without --origin breaks Digest and NTLM. Use printf"
+        ),
+        "{message}"
+    );
 
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }

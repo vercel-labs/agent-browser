@@ -2044,7 +2044,7 @@ fn parse_command_inner(
         "mouse" => parse_mouse(&rest, &id),
 
         // === Set (browser settings) ===
-        "set" => parse_set(&rest, &id),
+        "set" => parse_set(&rest, &id, batch_item),
 
         // === Network ===
         "network" => parse_network(&rest, &id, batch_item),
@@ -4460,7 +4460,7 @@ fn parse_finite_f64(raw: &str, what: &str, usage: &'static str) -> Result<f64, P
         })
 }
 
-fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
+fn parse_set(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
     const VALID: &[&str] = &[
         "viewport",
         "device",
@@ -4554,7 +4554,7 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 })?;
             Ok(json!({ "id": id, "action": "headers", "headers": headers }))
         }
-        Some("credentials") | Some("auth") => parse_set_credentials(&rest[1..], id),
+        Some("credentials") | Some("auth") => parse_set_credentials(&rest[1..], id, batch_item),
         Some("media") => {
             let color = if rest.contains(&"dark") {
                 "dark"
@@ -4588,7 +4588,7 @@ const SET_CREDENTIALS_USAGE: &str = "set credentials <username> <password> [--or
 /// Parses `set credentials`. Flags may appear in any order before the
 /// operands. A lone `--` ends the flags, so a username or password that starts
 /// with a dash is read as data.
-fn parse_set_credentials(args: &[&str], id: &str) -> Result<Value, ParseError> {
+fn parse_set_credentials(args: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
     let mut origin: Option<&str> = None;
     let mut clear = false;
     let mut password_stdin = false;
@@ -4616,6 +4616,12 @@ fn parse_set_credentials(args: &[&str], id: &str) -> Result<Value, ParseError> {
                 origin = Some(value);
             }
             "--clear" => clear = true,
+            "--password-stdin" if batch_item => {
+                return Err(ParseError::InvalidValue {
+                    message: "--password-stdin is not available inside batch".to_string(),
+                    usage: SET_CREDENTIALS_USAGE,
+                });
+            }
             "--password-stdin" => password_stdin = true,
             other if other.starts_with("--") => {
                 return Err(ParseError::InvalidValue {
@@ -6141,6 +6147,20 @@ mod tests {
         assert_eq!(cmd["passwordStdin"], true);
         assert_eq!(cmd["username"], "alice");
         assert!(cmd.get("password").is_none());
+    }
+
+    #[test]
+    fn test_set_credentials_password_stdin_is_a_parse_error_inside_batch() {
+        let err = parse_batch_command(
+            &args("set credentials --password-stdin alice"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        let text = err.format();
+        assert!(
+            text.contains("--password-stdin is not available inside batch"),
+            "{text}"
+        );
     }
 
     #[test]

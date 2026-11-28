@@ -491,9 +491,31 @@ pub async fn install_domain_filter_fetch(
     session_id: &str,
     handle_auth_requests: bool,
 ) -> Result<(), String> {
-    let mut params = json!({
-        "patterns": [{ "urlPattern": "*" }]
-    });
+    install_fetch_patterns(
+        client,
+        session_id,
+        &[json!({ "urlPattern": "*" })],
+        handle_auth_requests,
+    )
+    .await
+}
+
+/// Enable Fetch for the given URL patterns on one session, answering auth
+/// challenges when `handle_auth_requests` is set. An empty list disables
+/// Fetch: `Fetch.enable` without patterns would intercept every request.
+pub async fn install_fetch_patterns(
+    client: &CdpClient,
+    session_id: &str,
+    patterns: &[Value],
+    handle_auth_requests: bool,
+) -> Result<(), String> {
+    if patterns.is_empty() {
+        client
+            .send_command("Fetch.disable", None, Some(session_id))
+            .await?;
+        return Ok(());
+    }
+    let mut params = json!({ "patterns": patterns });
     if handle_auth_requests {
         params["handleAuthRequests"] = json!(true);
     }
