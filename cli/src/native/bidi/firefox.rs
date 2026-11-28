@@ -17,6 +17,8 @@ const MIN_MAJOR: u32 = 150;
 pub const NONCE_PREF: &str = "agent-browser.devtools-nonce";
 const STDERR_TAIL_LINES: usize = 40;
 const BIDI_PREFIX: &str = "WebDriver BiDi listening on ";
+/// Gecko forks looked up on `PATH` when no Firefox is found.
+const GECKO_FORKS: &[&str] = &["zen", "zen-beta"];
 const FIXED_PATHS: &[&str] = &[
     "/Applications/Firefox.app/Contents/MacOS/firefox",
     r"C:\Program Files\Mozilla Firefox\firefox.exe",
@@ -111,7 +113,8 @@ pub fn validate_firefox_settings(
     Ok(())
 }
 
-/// Locates Firefox: `explicit`, then `AGENT_BROWSER_EXECUTABLE_PATH`, `PATH`, then standard install paths.
+/// Locates Firefox: `explicit`, then `AGENT_BROWSER_EXECUTABLE_PATH`, `PATH`, standard install
+/// paths, then Gecko forks on `PATH`.
 pub fn find_firefox(explicit: Option<&str>) -> Result<PathBuf, String> {
     let env = std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok();
     let explicit = explicit.or(env.as_deref()).filter(|p| !p.is_empty());
@@ -123,19 +126,20 @@ fn find_firefox_with(
     path: Option<OsString>,
     fixed: &[&str],
 ) -> Result<PathBuf, String> {
-    let exe = if cfg!(windows) {
-        "firefox.exe"
-    } else {
-        "firefox"
+    let dirs: Vec<PathBuf> = path.iter().flat_map(std::env::split_paths).collect();
+    let on_path = |names: &'static [&'static str]| {
+        let dirs = &dirs;
+        names.iter().flat_map(move |exe| {
+            let exe = format!("{exe}{}", std::env::consts::EXE_SUFFIX);
+            dirs.iter().map(move |d| d.join(&exe))
+        })
     };
     let found = match explicit {
         Some(p) if Path::new(p).is_file() || is_snap(Path::new(p)) => PathBuf::from(p),
         Some(p) => return Err(format!("Firefox executable not found at {p}")),
-        None => path
-            .iter()
-            .flat_map(std::env::split_paths)
-            .map(|d| d.join(exe))
+        None => on_path(&["firefox"])
             .chain(fixed.iter().map(PathBuf::from))
+            .chain(on_path(GECKO_FORKS))
             .find(|p| p.is_file())
             .ok_or_else(|| {
                 format!("Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
@@ -160,13 +164,16 @@ pub fn parse_bidi_url(line: &str) -> Option<String> {
     url.starts_with("ws://").then(|| url.to_string())
 }
 
-/// Fails unless `version` (the BiDi `browserVersion`) is Firefox 150 or newer.
-pub fn check_firefox_version(version: &str) -> Result<(), String> {
-    match version
-        .split('.')
-        .next()
-        .and_then(|m| m.parse::<u32>().ok())
-    {
+/// Fails unless the browser is Gecko 150 or newer. `version` is the BiDi `browserVersion`; Gecko
+/// forks such as Zen report their own product version there, so the `Firefox/` token of
+/// `user_agent` is accepted too.
+pub fn check_firefox_version(version: &str, user_agent: &str) -> Result<(), String> {
+    let major = |v: &str| v.split('.').next().and_then(|m| m.parse::<u32>().ok());
+    let gecko = user_agent
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("Firefox/"))
+        .and_then(major);
+    match major(version).max(gecko) {
         Some(m) if m >= MIN_MAJOR => Ok(()),
         _ => Err(format!(
             "Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
@@ -546,11 +553,37 @@ mod tests {
 
     #[test]
     fn version_gate() {
-        let e = check_firefox_version("149.0").unwrap_err();
+        let e = check_firefox_version("149.0", "").unwrap_err();
         assert!(e.contains("149.0") && e.contains(DOWNLOAD_LINK), "{e}");
-        assert!(check_firefox_version("150.0").is_ok());
-        assert!(check_firefox_version("158.0.1").is_ok());
-        assert!(check_firefox_version("garbage").is_err());
+        assert!(check_firefox_version("150.0", "").is_ok());
+        assert!(check_firefox_version("158.0.1", "").is_ok());
+        assert!(check_firefox_version("garbage", "").is_err());
+        let ua = "Mozilla/5.0 (X11; Linux x86_64; rv:149.0) Gecko/20100101 Firefox/149.0";
+        assert!(check_firefox_version("149.0", ua).is_err());
+    }
+
+    #[test]
+    fn version_gate_reads_gecko_version_of_forks() {
+        let ua = "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0";
+        assert!(check_firefox_version("1.24.2b", ua).is_ok());
+        let old = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+        let e = check_firefox_version("1.24.2b", old).unwrap_err();
+        assert!(e.contains("1.24.2b"), "{e}");
+    }
+
+    #[test]
+    fn find_falls_back_to_zen_after_firefox() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = |n: &str| {
+            dir.path()
+                .join(format!("{n}{}", std::env::consts::EXE_SUFFIX))
+        };
+        std::fs::write(exe("zen-beta"), "").unwrap();
+        let got = find_firefox_with(None, Some(dir.path().into()), &[]).unwrap();
+        assert_eq!(got, exe("zen-beta"));
+        std::fs::write(exe("firefox"), "").unwrap();
+        let got = find_firefox_with(None, Some(dir.path().into()), &[]).unwrap();
+        assert_eq!(got, exe("firefox"));
     }
 
     #[test]

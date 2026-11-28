@@ -399,7 +399,10 @@ impl FirefoxSession {
             .as_str()
             .unwrap_or("")
             .to_string();
-        check_firefox_version(&browser_version)?;
+        check_firefox_version(
+            &browser_version,
+            created["capabilities"]["userAgent"].as_str().unwrap_or(""),
+        )?;
         let events_to_watch: Vec<&str> = CONTEXT_EVENTS
             .into_iter()
             .chain(PROMPT_EVENTS)
