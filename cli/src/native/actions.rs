@@ -17861,9 +17861,28 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         super::element::set_active_frame(None);
         Some(origin)
     } else {
-        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
+        let page = mgr.active_session_id().ok().map(str::to_string);
+        if let Some(id) = page.as_deref() {
+            state.http_challenges.clear(id);
+        }
+        if let Err(error) = mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await {
+            let observed = mgr.last_auth_failure.take();
+            return Err(auth_navigation_error(
+                state,
+                page.as_deref(),
+                &url,
+                &error,
+                observed,
+            ));
+        }
+        // An HTTP auth page that loaded has no login form, so explain it
+        // instead of waiting for form fields that never appear.
+        if let Some((message, _)) = auth_navigation_warning(state, page.as_deref(), &url) {
+            return Err(message);
+        }
         None
     };
+    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
 
     let session_id = mgr.active_session_id()?.to_string();
 

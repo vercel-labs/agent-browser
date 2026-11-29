@@ -19607,6 +19607,43 @@ async fn e2e_http_auth_without_credentials_explains_the_challenge() {
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
+/// `auth login` on a page behind an HTTP challenge reports the challenge, the
+/// same as `open`, instead of a raw network error or a form-field timeout.
+#[tokio::test]
+#[ignore]
+async fn e2e_http_auth_auth_login_explains_the_challenge() {
+    let (base, _lab) = start_http_auth_lab().await;
+    let mut state = DaemonState::new();
+    let profile = unique_auth_profile_name("http-auth-login");
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "auth_save", "name": profile,
+            "url": format!("{base}/basic"), "username": "form-user", "password": "form-password" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "auth_login", "name": profile }),
+        &mut state,
+    )
+    .await;
+    assert_error_code(&resp, "http_auth_required");
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("HTTP authentication required: "),
+        "{error}"
+    );
+    assert!(!error.contains("form-password"), "{error}");
+
+    let _ = execute_command(
+        &json!({ "id": "4", "action": "auth_delete", "name": profile }),
+        &mut state,
+    )
+    .await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 /// A scoped credential answers Basic and Digest challenges from its origin,
 /// and a page's request to another origin carries no Authorization header.
 #[tokio::test]
