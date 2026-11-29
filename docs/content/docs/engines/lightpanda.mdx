@@ -79,6 +79,7 @@ Lightpanda is a purpose-built headless engine. Some Chrome-specific features are
     <tr><td>File access (<code>--allow-file-access</code>)</td><td>Not supported</td></tr>
     <tr><td>Headed mode (<code>--headed</code>)</td><td>Not applicable (headless only)</td></tr>
     <tr><td>Screenshots</td><td>Depends on Lightpanda CDP support</td></tr>
+    <tr><td>HTTP auth (<code>set credentials --origin</code>)</td><td>Basic only. A Digest or NTLM challenge is cancelled and reported with code <code>http_auth_unsupported</code></td></tr>
   </tbody>
 </table>
 

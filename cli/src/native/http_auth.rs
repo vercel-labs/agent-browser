@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex};
 pub const AUTH_REQUIRED_PREFIX: &str = "HTTP authentication required:";
 /// Stable prefix of the error for credentials that the server refused.
 pub const AUTH_REJECTED_PREFIX: &str = "HTTP authentication failed:";
+/// Stable prefix of the error for a challenge the engine cannot answer.
+pub const AUTH_UNSUPPORTED_PREFIX: &str = "HTTP authentication unsupported:";
+
+/// Obscura's navigation error for a 401 document with an empty body.
+pub const EMPTY_401_FAILURE: &str = "ERR_HTTP_RESPONSE_CODE_FAILURE: HTTP 401";
 
 /// Chrome's net error for a server challenge that was cancelled or unanswered.
 pub const INVALID_AUTH_CREDENTIALS: &str = "net::ERR_INVALID_AUTH_CREDENTIALS";
@@ -130,8 +135,8 @@ pub fn upsert_credential(creds: &mut Vec<HttpCredential>, credential: HttpCreden
 #[derive(Default)]
 pub struct HttpAuthStore {
     pub credentials: Vec<HttpCredential>,
-    /// Origins where the daemon answered a Basic challenge. Chrome keeps those
-    /// answers in its HTTP auth cache.
+    /// Origins whose answer the browser may replay from its own HTTP auth cache:
+    /// Basic answers on Chrome, any answer on Firefox.
     pub basic_answered: HashSet<String>,
     /// Origins cleared with `--clear` whose Basic answer Chrome may still cache.
     /// Their requests are continued with an empty `Authorization` header, which
@@ -140,28 +145,83 @@ pub struct HttpAuthStore {
 }
 
 impl HttpAuthStore {
-    /// Stores a credential. Setting credentials for an origin lifts its cleared mark.
-    pub fn set(&mut self, credential: HttpCredential) {
+    /// Stores a credential. Setting credentials for an origin lifts its cleared
+    /// mark: Chrome does not answer a challenge for a request that already carries
+    /// an `Authorization` header, so the guard would block the new credential.
+    ///
+    /// Returns the origin when the browser may replay a cached answer there from
+    /// a different or cleared credential. It does so while the server accepts
+    /// it, and no protocol call clears that cache.
+    pub fn set(&mut self, credential: HttpCredential) -> Option<String> {
+        let mut stale = None;
         if let Some(origin) = credential.origin.as_deref() {
-            self.cleared.remove(origin);
+            let was_cleared = self.cleared.remove(origin);
+            if was_cleared {
+                // The browser still holds the cleared answer.
+                self.basic_answered.insert(origin.to_string());
+            }
+            let changed = self
+                .credentials
+                .iter()
+                .find(|cred| cred.origin.as_deref() == Some(origin))
+                .is_some_and(|cred| cred != &credential);
+            if was_cleared || (changed && self.basic_answered.contains(origin)) {
+                stale = Some(origin.to_string());
+            }
         }
         upsert_credential(&mut self.credentials, credential);
+        stale
+    }
+
+    /// Records an answer the browser now caches for an origin.
+    pub fn note_basic_answer(&mut self, origin: &str) {
+        self.basic_answered.insert(origin.to_string());
+    }
+
+    /// The `Authorization` value to add to a request the page sent without one:
+    /// an empty value for a guarded origin, and on an engine that cannot answer
+    /// challenges (`preemptive_basic`) the Basic header of the credential scoped
+    /// to exactly this origin. The any-origin credential is never sent this way.
+    pub fn request_authorization(&self, url: &str, preemptive_basic: bool) -> Option<String> {
+        let origin = origin_of_url(url)?;
+        if self.cleared.contains(&origin) {
+            return Some(String::new());
+        }
+        if !preemptive_basic {
+            return None;
+        }
+        let credential = self
+            .credentials
+            .iter()
+            .find(|cred| cred.origin.as_deref() == Some(origin.as_str()))?;
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("{}:{}", credential.username, credential.password),
+        );
+        Some(format!("Basic {encoded}"))
     }
 
     /// Removes one origin's credential. The origin is marked cleared when Chrome
     /// may hold a cached Basic answer for it.
-    pub fn clear_origin(&mut self, origin: &str) {
+    /// Returns whether the browser may hold a cached Basic answer for it.
+    pub fn clear_origin(&mut self, origin: &str) -> bool {
         self.credentials
             .retain(|cred| cred.origin.as_deref() != Some(origin));
-        if self.basic_answered.remove(origin) {
+        let cached = self.basic_answered.remove(origin);
+        if cached {
             self.cleared.insert(origin.to_string());
         }
+        cached
     }
 
     /// Removes every credential and marks each origin Chrome may have cached.
-    pub fn clear_all(&mut self) {
+    /// Returns those origins, sorted.
+    pub fn clear_all(&mut self) -> Vec<String> {
         self.credentials.clear();
-        self.cleared.extend(self.basic_answered.drain());
+        let mut cached: Vec<String> = self.basic_answered.drain().collect();
+        cached.sort();
+        self.cleared.extend(cached.iter().cloned());
+        cached
     }
 
     /// Whether any HTTP credential needs the Fetch domain to answer or guard requests.
@@ -385,6 +445,58 @@ pub fn legacy_header_rejected_message(origin: &str, challenge: Option<&AuthChall
     )
 }
 
+/// Whether an engine can answer a challenge of this scheme at all. Lightpanda
+/// answers Basic through Fetch.authRequired, but it re-challenges a Digest or
+/// NTLM retry under a new request id, so those cannot succeed there. Obscura has
+/// no challenge events, so Basic is sent as a header (see `preemptive_basic`).
+pub fn engine_can_answer(engine: &str, scheme: &str) -> bool {
+    !matches!(engine, "lightpanda" | "obscura") || scheme.eq_ignore_ascii_case("basic")
+}
+
+/// Whether an engine keeps its own cache of Basic answers per origin that it
+/// replays without a new challenge (Chrome, Firefox). Lightpanda does not.
+pub fn caches_basic_answers(engine: &str) -> bool {
+    !matches!(engine, "lightpanda" | "obscura")
+}
+
+/// Engines without challenge events, where `set credentials --origin` sends
+/// `Authorization: Basic` to that exact origin instead.
+pub fn preemptive_basic(engine: &str) -> bool {
+    engine == "obscura"
+}
+
+/// Error for a challenge the current engine cannot answer.
+pub fn unsupported_engine_message(
+    engine: &str,
+    origin: &str,
+    challenge: Option<&AuthChallenge>,
+) -> String {
+    let scheme = challenge
+        .map(|c| scheme_name(&c.scheme))
+        .unwrap_or_default();
+    format!(
+        "{} {} asked for {}, and the {} engine cannot answer {} challenges. Use --engine chrome or --engine firefox for this site.",
+        AUTH_UNSUPPORTED_PREFIX,
+        origin,
+        scheme_phrase(challenge),
+        engine,
+        scheme
+    )
+}
+
+/// Warning for a credential change the browser's own HTTP auth cache can outlast.
+/// `cleared` is true for `--clear`, false for a new credential on the same origin.
+pub fn cached_auth_warning(browser: &str, origin: &str, cleared: bool) -> String {
+    let effect = if cleared {
+        "the cleared credential"
+    } else {
+        "the previous credential"
+    };
+    format!(
+        "{browser} cached the HTTP auth answer it sent to {origin} and keeps sending {effect} while the server accepts it. Close the browser to drop it."
+    )
+}
+
 /// Error for a navigation that the proxy refused for lack of credentials.
 pub fn proxy_auth_message() -> String {
     "Navigation failed: net::ERR_PROXY_AUTH_REQUESTED. The proxy requires credentials. Start the browser with --proxy that includes a username and password, for example http://user:pass@host:port.".to_string()
@@ -401,6 +513,8 @@ pub fn error_code(error: &str) -> Option<&'static str> {
         Some("http_auth_required")
     } else if error.starts_with(AUTH_REJECTED_PREFIX) {
         Some("http_auth_rejected")
+    } else if error.starts_with(AUTH_UNSUPPORTED_PREFIX) {
+        Some("http_auth_unsupported")
     } else {
         None
     }
@@ -685,6 +799,85 @@ mod tests {
         store.set(cred(Some("http://a"), "alice"));
         assert!(!store.cleared.contains("http://a"));
         assert_eq!(store.credentials.len(), 1);
+    }
+
+    #[test]
+    fn preemptive_basic_goes_only_to_the_exact_scoped_origin() {
+        let mut store = HttpAuthStore::default();
+        store.set(cred(Some("http://127.0.0.1:18431"), "alice"));
+        store.set(cred(None, "legacy"));
+        let expected = format!(
+            "Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "alice:pw",)
+        );
+        assert_eq!(
+            store.request_authorization("http://127.0.0.1:18431/a?b", true),
+            Some(expected)
+        );
+        for other in [
+            "http://127.0.0.1:18432/",
+            "https://127.0.0.1:18431/",
+            "http://localhost:18431/",
+            "about:blank",
+        ] {
+            assert_eq!(store.request_authorization(other, true), None, "{other}");
+        }
+        // Engines that answer challenges never get a preemptive header.
+        assert_eq!(
+            store.request_authorization("http://127.0.0.1:18431/", false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cleared_origin_gets_an_empty_header_until_credentials_return() {
+        let mut store = HttpAuthStore::default();
+        store.set(cred(Some("http://a"), "alice"));
+        store.note_basic_answer("http://a");
+        assert!(store.clear_origin("http://a"));
+        assert_eq!(
+            store.request_authorization("http://a/x", false),
+            Some(String::new())
+        );
+        assert_eq!(store.request_authorization("http://b/x", false), None);
+        store.set(cred(Some("http://a"), "alice"));
+        assert_eq!(store.request_authorization("http://a/x", false), None);
+    }
+
+    #[test]
+    fn a_changed_credential_for_a_cached_origin_is_reported_stale() {
+        let mut store = HttpAuthStore::default();
+        assert_eq!(store.set(cred(Some("http://a"), "alice")), None);
+        assert_eq!(store.set(cred(Some("http://a"), "bob")), None);
+        store.note_basic_answer("http://a");
+        assert_eq!(store.set(cred(Some("http://a"), "bob")), None);
+        assert_eq!(
+            store.set(cred(Some("http://a"), "carol")).as_deref(),
+            Some("http://a")
+        );
+        // A cleared answer stays cached, so any credential set after it warns.
+        assert!(store.clear_origin("http://a"));
+        assert_eq!(
+            store.set(cred(Some("http://a"), "dave")).as_deref(),
+            Some("http://a")
+        );
+        assert!(store.basic_answered.contains("http://a"));
+    }
+
+    #[test]
+    fn engines_report_what_they_can_answer() {
+        assert!(engine_can_answer("chrome", "ntlm"));
+        assert!(engine_can_answer("firefox", "Digest"));
+        assert!(engine_can_answer("lightpanda", "basic"));
+        assert!(!engine_can_answer("lightpanda", "digest"));
+        assert!(engine_can_answer("obscura", "Basic"));
+        assert!(!engine_can_answer("obscura", "ntlm"));
+        assert!(preemptive_basic("obscura") && !preemptive_basic("chrome"));
+        assert!(caches_basic_answers("chrome") && !caches_basic_answers("lightpanda"));
+        assert_eq!(
+            error_code(&unsupported_engine_message("lightpanda", "http://a", None)),
+            Some("http_auth_unsupported")
+        );
     }
 
     #[test]

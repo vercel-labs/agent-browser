@@ -356,7 +356,7 @@ agent-browser open http://127.0.0.1:18431/basic
 
 The argv form, `set credentials --origin <origin> alice s3cret`, is also accepted.
 
-The same command answers Basic and Digest challenges. NTLM takes the same path but has not been verified. A scoped credential is sent only to its origin, so a page's requests to other sites never carry it. A later `set credentials` for the same origin replaces the earlier one.
+The same command answers Basic, Digest, and NTLM challenges on Chrome. A scoped credential is sent only to its origin, so a page's requests to other sites never carry it. A later `set credentials` for the same origin replaces the earlier one.
 
 When the server refuses the credentials, the error is `HTTP authentication failed: ... rejected the credentials for realm "lab" (Digest)`, with code `http_auth_rejected`. Check the username and password, then run `set credentials --origin` again. The daemon does not retry a refused challenge, so a wrong password fails quickly.
 
@@ -366,7 +366,7 @@ Pass the password on stdin so it stays out of argv and shell history:
 printf '%s' "$SITE_PASSWORD" | agent-browser set credentials --password-stdin --origin https://intranet.example alice
 ```
 
-Remove the credentials with `--clear`. Pass `--origin` to remove one origin's credentials, or omit it to remove all of them. The daemon then stops supplying them and stops answering challenges. Chrome may still replay a credential it already accepted for the same origin and realm until the session closes, so run `close` when the secret must be gone from the browser:
+Remove the credentials with `--clear`. Pass `--origin` to remove one origin's credentials, or omit it to remove all of them. The daemon then stops supplying them and stops answering challenges. Chrome and Firefox cache a Basic answer per origin. Chrome is stopped from sending it after `--clear` (its requests to that origin get an empty `Authorization` header). Firefox cannot be stopped, so `--clear` returns a warning. After a new credential for the same origin, including one set after `--clear`, both keep sending the previous answer while the server accepts it, and the command warns. Run `close` when the secret must be gone from the browser:
 
 ```bash
 agent-browser set credentials --clear --origin https://intranet.example
@@ -377,7 +377,14 @@ If a challenge is cancelled because no credential matches, Chrome shows the serv
 
 A proxy that asks for credentials is a different case. Start the browser with `--proxy` that includes the username and password. A TLS client certificate request cannot be answered: the error says `The site requires a TLS client certificate, which agent-browser cannot supply.`
 
-Without `--origin`, `set credentials` sends a Basic `Authorization` header on every request to every origin, as it always has. Basic works that way. Digest is refused in that mode, because the header replays on its retry; the error says to use `--origin`. NTLM is expected to behave the same way but has not been verified. Prefer `--origin` unless the site needs the header on every origin. Firefox does not support `--origin` or `--clear`.
+Without `--origin`, `set credentials` sends a Basic `Authorization` header on every request to every origin, as it always has. Basic works that way. Digest is refused in that mode, because the header replays on its retry; the error says to use `--origin`. NTLM is expected to behave the same way but has not been verified. Prefer `--origin` unless the site needs the header on every origin.
+
+Engines differ:
+
+- Chrome: Basic, Digest, and NTLM.
+- Firefox: Basic and Digest. A missing or refused credential loads the 401 page with a warning and the code. NTLM is not verified.
+- Lightpanda: Basic. Digest and NTLM are cancelled with code `http_auth_unsupported`.
+- Obscura: no challenge events, so `--origin` sends Basic as a header on every request to that exact origin. Digest and NTLM get `http_auth_unsupported`.
 
 ## Cookie-Based Auth
 

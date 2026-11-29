@@ -1202,6 +1202,7 @@ impl DaemonState {
             "Fetch.authRequired",
             "Target.attachedToTarget",
             "Fetch.requestPaused",
+            "Network.responseReceived",
         ]);
         let domain_filter = self.domain_filter.clone();
         let routes = self.routes.clone();
@@ -1211,6 +1212,8 @@ impl DaemonState {
         let http_credentials = self.http_credentials.clone();
         let challenge_log = self.http_challenges.clone();
         let capture_session = self.recording_state.capture_session.clone();
+        let engine = self.engine.clone();
+        let preemptive_basic = super::http_auth::preemptive_basic(&engine);
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
             // Requests answered with credentials, so a repeat challenge is refused.
@@ -1231,18 +1234,6 @@ impl DaemonState {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         let response = if source == "Server" {
-                            let origin = challenge
-                                .and_then(|c| c.get("origin"))
-                                .and_then(|v| v.as_str())
-                                .and_then(|o| super::http_auth::normalize_origin(o).ok());
-                            let scheme = challenge
-                                .and_then(|c| c.get("scheme"))
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string);
-                            let realm = challenge
-                                .and_then(|c| c.get("realm"))
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string);
                             let url = event
                                 .params
                                 .get("request")
@@ -1250,10 +1241,33 @@ impl DaemonState {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
+                            // Engines differ: Chrome names the challenge origin, Lightpanda
+                            // sends an empty one. The challenged request's origin is the same.
+                            let origin = challenge
+                                .and_then(|c| c.get("origin"))
+                                .and_then(|v| v.as_str())
+                                .filter(|o| !o.is_empty())
+                                .and_then(|o| super::http_auth::normalize_origin(o).ok())
+                                .or_else(|| super::http_auth::origin_of_url(&url));
+                            let scheme = challenge
+                                .and_then(|c| c.get("scheme"))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let realm = challenge
+                                .and_then(|c| c.get("realm"))
+                                .and_then(|v| v.as_str())
+                                .filter(|r| !r.is_empty())
+                                .map(ToString::to_string);
                             // A second server challenge for a request we already
                             // answered means the credentials were refused.
                             let refused = answered.contains(&request_id);
-                            let chosen = if refused {
+                            // An engine that cannot complete this scheme would only
+                            // loop or downgrade, so the challenge is cancelled.
+                            let unsupported = scheme
+                                .as_deref()
+                                .is_some_and(|s| !super::http_auth::engine_can_answer(&engine, s));
+                            let chosen = if refused || unsupported {
                                 None
                             } else {
                                 let store = http_credentials.read().await;
@@ -1268,14 +1282,11 @@ impl DaemonState {
                             let basic = scheme
                                 .as_deref()
                                 .is_some_and(|s| s.eq_ignore_ascii_case("basic"));
+                            let cached = basic && super::http_auth::caches_basic_answers(&engine);
                             if let (true, true, Some(origin)) =
-                                (chosen.is_some(), basic, origin.as_ref())
+                                (chosen.is_some(), cached, origin.as_ref())
                             {
-                                http_credentials
-                                    .write()
-                                    .await
-                                    .basic_answered
-                                    .insert(origin.clone());
+                                http_credentials.write().await.note_basic_answer(origin);
                             }
                             // Only the document's challenge explains a navigation
                             // error, so subresource challenges are answered but not logged.
@@ -1433,18 +1444,97 @@ impl DaemonState {
                         let df = domain_filter.read().await;
                         let rt = routes.read().await;
                         let oh = origin_headers.read().await;
-                        let auth = http_credentials.read().await;
+                        let authorization = http_credentials
+                            .read()
+                            .await
+                            .request_authorization(&paused.url, preemptive_basic);
 
                         resolve_fetch_paused(
                             &client,
                             df.as_ref(),
                             &rt,
                             &oh,
-                            &auth.cleared,
+                            authorization,
                             &blocked_documents,
                             &paused,
                         )
                         .await;
+                    }
+                    Some(event) if event.method == "Network.responseReceived" => {
+                        // Engines that cancel or skip the challenge never send
+                        // Fetch.authRequired, so a 401 document is recorded here.
+                        // The record is still needed to explain the navigation.
+                        let params = &event.params;
+                        if params.get("type").and_then(Value::as_str) != Some("Document") {
+                            continue;
+                        }
+                        let response = params.get("response");
+                        let status = response
+                            .and_then(|r| r.get("status"))
+                            .and_then(Value::as_u64);
+                        let sid = event.session_id.clone().unwrap_or_default();
+                        let url = response
+                            .and_then(|r| r.get("url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        // Fetch.authRequired already recorded this document with
+                        // its answer state, which must not be overwritten. A page
+                        // that loaded past its challenge is no longer a failure.
+                        let logged = challenge_log.get(&sid).filter(|c| c.url == url);
+                        if status != Some(401) {
+                            if logged.is_some() {
+                                challenge_log.clear(&sid);
+                            }
+                            continue;
+                        }
+                        let challenge = super::browser::header_value(
+                            response.and_then(|r| r.get("headers")),
+                            "WWW-Authenticate",
+                        )
+                        .and_then(|header| {
+                            super::http_auth::preferred_challenge(
+                                &super::http_auth::parse_www_authenticate(&header),
+                            )
+                            .cloned()
+                        });
+                        if let Some(mut logged) = logged {
+                            // Lightpanda's challenge event can leave the scheme and
+                            // realm empty; the header still names them.
+                            if let (Some(c), true) =
+                                (challenge, logged.scheme.is_none() || logged.realm.is_none())
+                            {
+                                logged.scheme.get_or_insert(c.scheme);
+                                if logged.realm.is_none() {
+                                    logged.realm = c.realm;
+                                }
+                                challenge_log.record(&sid, logged);
+                            }
+                            continue;
+                        }
+                        // With no challenge event, a credential for this origin was
+                        // sent as a header (or could not be used), so the 401 is
+                        // its refusal rather than a missing credential.
+                        let origin = super::http_auth::origin_of_url(&url);
+                        let held = {
+                            let store = http_credentials.read().await;
+                            super::http_auth::select_credential(
+                                &store.credentials,
+                                origin.as_deref(),
+                            )
+                            .is_some()
+                        };
+                        challenge_log.record(
+                            &sid,
+                            super::http_auth::ServerChallenge {
+                                origin,
+                                scheme: challenge.as_ref().map(|c| c.scheme.clone()),
+                                realm: challenge.and_then(|c| c.realm),
+                                url,
+                                answered: held,
+                                rejected: false,
+                            },
+                        );
                     }
                     Some(_) => continue,
                     None => break,
@@ -7404,10 +7494,11 @@ async fn launch_firefox_prepared(
         Some(_) => SessionSetup::default(),
         None => state.session_setup.for_owned_firefox_launch(&options),
     };
-    let net = bidi::network::NetContext::from_state(
+    let mut net = bidi::network::NetContext::from_state(
         state,
         setup.extra_headers.clone().unwrap_or_default(),
     );
+    net.attached = attach_target.is_some();
     let mut session = match attach_target.as_ref() {
         Some(target) => {
             bidi::session::FirefoxSession::attach(target, &options, net, state.auto_dialog).await?
@@ -8561,6 +8652,25 @@ fn auth_navigation_error(
     observed: Option<super::http_auth::ServerChallenge>,
 ) -> String {
     use super::http_auth as h;
+    // Obscura fails a 401 document with an empty body instead of loading it.
+    // The navigation read the challenge from its Network events.
+    if error.contains(h::EMPTY_401_FAILURE) {
+        if let (Some(id), Some(mut seen)) = (session_id, observed) {
+            if state.http_challenges.get(id).is_none() {
+                // A credential held for this origin went out as a header, so the
+                // 401 refused it.
+                seen.answered = state.http_credentials.try_read().is_ok_and(|store| {
+                    h::select_credential(&store.credentials, seen.origin.as_deref()).is_some()
+                });
+                state.http_challenges.record(id, seen);
+            }
+        }
+        if let Some((message, data)) = auth_navigation_warning(state, session_id, url) {
+            state.error_data = Some(data);
+            return message;
+        }
+        return error.to_string();
+    }
     let Some(net_error) = error.strip_prefix("Navigation failed: ") else {
         return error.to_string();
     };
@@ -8623,7 +8733,7 @@ fn refused_message(
 /// the latest document challenge of the session whose origin is the final
 /// page's, so redirects and normalized URLs still match. The second value holds
 /// the code and challenge fields for the navigation's data.
-fn auth_navigation_warning(
+pub(crate) fn auth_navigation_warning(
     state: &DaemonState,
     session_id: Option<&str>,
     final_url: &str,
@@ -8639,18 +8749,26 @@ fn auth_navigation_warning(
         realm: challenge.realm.clone(),
     };
     let info = (!info.scheme.is_empty()).then_some(info);
-    let (message, code) = if challenge.rejected {
+    let (message, code) = if let Some(unsupported) = info
+        .as_ref()
+        .filter(|c| !h::engine_can_answer(&state.engine, &c.scheme))
+    {
+        (
+            h::unsupported_engine_message(&state.engine, &origin, Some(unsupported)),
+            "http_auth_unsupported",
+        )
+    } else if challenge.rejected || challenge.answered {
+        // A 401 after credentials were sent means they were refused, even when
+        // the engine retried under a new request id instead of repeating it.
         (
             refused_message(state, &origin, info.as_ref()),
             "http_auth_rejected",
         )
-    } else if !challenge.answered {
+    } else {
         (
             h::required_message(&origin, info.as_ref()),
             "http_auth_required",
         )
-    } else {
-        return None;
     };
     let mut data = h::error_data(Some(&origin), info.as_ref());
     data["code"] = json!(code);
@@ -16651,7 +16769,7 @@ async fn resolve_fetch_paused(
     domain_filter: Option<&DomainFilter>,
     routes: &[RouteEntry],
     origin_headers: &HashMap<String, HashMap<String, String>>,
-    cleared_origins: &HashSet<String>,
+    authorization: Option<String>,
     blocked_documents: &std::sync::Mutex<HashMap<String, String>>,
     paused: &FetchPausedRequest,
 ) {
@@ -16768,8 +16886,9 @@ async fn resolve_fetch_paused(
     }
 
     // No matching route: continue, injecting origin-scoped headers if applicable.
-    // A cleared origin also gets an empty Authorization header when the page sent
-    // none. Chrome adds its cached Basic answer only to requests without one.
+    // `authorization` (from `HttpAuthStore::request_authorization`) is added only
+    // when the page sent no Authorization of its own. An empty value stops
+    // Chrome's cached Basic answer, which it adds only to requests without one.
     let origin = url::Url::parse(&paused.url)
         .ok()
         .map(|u| u.origin().ascii_serialization());
@@ -16782,8 +16901,11 @@ async fn resolve_fetch_paused(
         .and_then(|o| origin_headers.get(o))
         .cloned()
         .unwrap_or_default();
-    if origin.as_ref().is_some_and(|o| cleared_origins.contains(o)) && !page_sent_auth {
-        extra.insert("Authorization".to_string(), String::new());
+    let header_set = extra
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"));
+    if let (Some(value), false, false) = (authorization, page_sent_auth, header_set) {
+        extra.insert("Authorization".to_string(), value);
     }
 
     if !extra.is_empty() {
@@ -17178,7 +17300,7 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
                 state.http_credentials.write().await.clear_origin(origin);
             }
             None => {
-                state.http_credentials.write().await.clear_all();
+                let _ = state.http_credentials.write().await.clear_all();
                 if let Some(legacy) = state.legacy_basic_header.take() {
                     remove_legacy_basic_header(state, &legacy).await?;
                 }
@@ -17216,7 +17338,12 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
         state.session_setup.extra_headers = Some(headers);
         state.legacy_basic_header = Some(format!("Basic {}", encoded));
     }
-    state.http_credentials.write().await.set(credential);
+    let stale = state.http_credentials.write().await.set(credential);
+    if let Some(stale) = stale {
+        state.push_action_warning(&super::http_auth::cached_auth_warning(
+            "Chrome", &stale, false,
+        ));
+    }
     reapply_fetch_interception(state).await?;
 
     Ok(json!({ "set": true, "origin": origin }))

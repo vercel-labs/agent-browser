@@ -103,6 +103,9 @@ pub struct FirefoxSession {
     pub net: NetContext,
     /// True once the single global network intercept is installed; it is never installed twice.
     pub intercepting: bool,
+    /// True once auth challenges are intercepted. A launched browser has it from the start; an
+    /// attached one only after `set credentials`.
+    pub auth_intercepting: bool,
     /// Unfinished requests mapped to their reported browsing contexts.
     pub inflight: HashMap<String, Option<String>>,
     /// Origins of pages this session navigated to, kept so state saves still cover them after the tab moves on.
@@ -483,6 +486,7 @@ impl FirefoxSession {
             network_events,
             net,
             intercepting: false,
+            auth_intercepting: !attached,
             inflight: HashMap::new(),
             visited_origins: HashSet::new(),
             _dispatcher: dispatcher,
@@ -1452,6 +1456,7 @@ pub(crate) mod tests {
             network_events,
             net: NetContext::default(),
             intercepting: false,
+            auth_intercepting: true,
             inflight: HashMap::new(),
             _dispatcher: None,
             browser_version: "159.0".into(),

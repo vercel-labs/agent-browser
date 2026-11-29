@@ -797,7 +797,7 @@ pub struct BrowserManager {
 }
 
 /// Case-insensitive lookup of one header in a CDP `headers` object.
-fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
+pub(crate) fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
     headers?
         .as_object()?
         .iter()
@@ -1784,7 +1784,7 @@ impl BrowserManager {
         let mut lifecycle_rx = self.client.subscribe();
         self.last_auth_failure = None;
 
-        let nav_result: PageNavigateResult = self
+        let nav_result: PageNavigateResult = match self
             .client
             .send_command_typed(
                 "Page.navigate",
@@ -1794,7 +1794,19 @@ impl BrowserManager {
                 },
                 Some(&session_id),
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // Obscura fails a 401 with an empty body as a protocol error.
+                if error.contains(super::http_auth::EMPTY_401_FAILURE) {
+                    self.last_auth_failure = self
+                        .observe_document_challenge(&session_id, None, url, &mut lifecycle_rx)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
 
         if let Some(ref error_text) = nav_result.error_text {
             if super::http_auth::is_auth_net_error(error_text) {
@@ -1844,9 +1856,9 @@ impl BrowserManager {
     }
 
     /// Reads the 401 response of the failed document request from the Network
-    /// events that Chrome emits before the navigation error. The events are
-    /// buffered on the subscription, so a short bounded wait is enough. Returns
-    /// `None` when Chrome did not report a challenge for this document.
+    /// events that Chrome or Obscura emit around the navigation error. The events
+    /// are buffered on the subscription, so a short bounded wait is enough.
+    /// Returns `None` when the engine did not report a challenge for this document.
     async fn observe_document_challenge(
         &self,
         session_id: &str,
@@ -1870,30 +1882,38 @@ impl BrowserManager {
             if loader_id.is_some_and(|id| request_id != Some(id)) {
                 continue;
             }
-            match event.method.as_str() {
+            // Chrome reports the raw 401 in the extra info; Obscura only in the response.
+            let (status, headers) = match event.method.as_str() {
                 "Network.responseReceivedExtraInfo" => {
-                    if params.get("statusCode").and_then(Value::as_u64) != Some(401) {
-                        continue;
-                    }
-                    let challenge = header_value(params.get("headers"), "WWW-Authenticate")
-                        .and_then(|header| {
-                            super::http_auth::preferred_challenge(
-                                &super::http_auth::parse_www_authenticate(&header),
-                            )
-                            .cloned()
-                        });
-                    return Some(super::http_auth::ServerChallenge {
-                        origin: super::http_auth::origin_of_url(url),
-                        scheme: challenge.as_ref().map(|c| c.scheme.clone()),
-                        realm: challenge.and_then(|c| c.realm),
-                        url: url.to_string(),
-                        answered: false,
-                        rejected: false,
-                    });
+                    (params.get("statusCode"), params.get("headers"))
+                }
+                "Network.responseReceived" => {
+                    let response = params.get("response");
+                    (
+                        response.and_then(|r| r.get("status")),
+                        response.and_then(|r| r.get("headers")),
+                    )
                 }
                 "Network.loadingFailed" if request_id.is_some() => return None,
-                _ => {}
+                _ => continue,
+            };
+            if status.and_then(Value::as_u64) != Some(401) {
+                continue;
             }
+            let challenge = header_value(headers, "WWW-Authenticate").and_then(|header| {
+                super::http_auth::preferred_challenge(&super::http_auth::parse_www_authenticate(
+                    &header,
+                ))
+                .cloned()
+            });
+            return Some(super::http_auth::ServerChallenge {
+                origin: super::http_auth::origin_of_url(url),
+                scheme: challenge.as_ref().map(|c| c.scheme.clone()),
+                realm: challenge.and_then(|c| c.realm),
+                url: url.to_string(),
+                answered: false,
+                rejected: false,
+            });
         }
     }
 

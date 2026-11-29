@@ -92,6 +92,7 @@ Obscura is a purpose-built headless engine. Some Chrome-specific features are no
     <tr><td>Headed mode (<code>--headed</code>)</td><td>Not applicable (headless only)</td></tr>
     <tr><td>Proxy bypass (<code>--proxy-bypass</code>, config, or environment)</td><td>Rejected, even without a proxy</td></tr>
     <tr><td>WebGPU, custom CA certificates, Chrome arguments</td><td>Not supported</td></tr>
+    <tr><td>HTTP auth (<code>set credentials --origin</code>)</td><td>Basic only, sent as an <code>Authorization</code> header on every request to that exact origin, because Obscura has no challenge events. Digest and NTLM are reported with code <code>http_auth_unsupported</code></td></tr>
   </tbody>
 </table>
 

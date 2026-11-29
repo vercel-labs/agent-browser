@@ -3364,7 +3364,8 @@ Settings:
   offline [on|off]           Toggle offline mode; off restores the new-tab default
   headers <json>             Set extra HTTP headers; use {} to clear them for new tabs
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
-        [--origin <url>]     Answer challenges from one origin only (Basic, Digest, NTLM);
+        [--origin <url>]     Answer challenges from one origin only (Basic, Digest, NTLM;
+                             Lightpanda: Basic; Obscura: Basic header to that origin);
                              without --origin the Basic header goes to every request
         [--password-stdin]   Read the password from stdin, keeping it out of argv (not in batch)
         [--clear]            Remove the credentials (only --origin's, or all of them)

@@ -19866,6 +19866,404 @@ async fn e2e_http_auth_clear_stops_chrome_cached_basic_answer() {
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 
+/// Lightpanda answers Basic through Fetch.authRequired. Without credentials the
+/// 401 must not pass as a silent success, and Digest is explained as unsupported.
+/// Requires LIGHTPANDA_BIN and fails when it is missing, so it cannot pass silently.
+#[tokio::test]
+#[ignore = "requires LIGHTPANDA_BIN; run serially"]
+async fn e2e_lightpanda_http_auth_answers_scoped_basic_and_explains_the_rest() {
+    let lightpanda_bin = std::env::var("LIGHTPANDA_BIN")
+        .expect("LIGHTPANDA_BIN is required for Lightpanda HTTP auth verification");
+    let (base, _lab) = start_http_auth_lab().await;
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "engine": "lightpanda", "executablePath": lightpanda_bin,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = navigate_to(&mut state, "2", &format!("{base}/basic")).await;
+    let message = if resp["success"].as_bool() == Some(false) {
+        assert_error_code(&resp, "http_auth_required");
+        resp["error"].as_str().unwrap_or_default().to_string()
+    } else {
+        assert_eq!(get_data(&resp)["code"], "http_auth_required", "{resp}");
+        resp["warning"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(message.contains("asked for Basic credentials"), "{message}");
+
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "3", "action": "credentials",
+                "origin": base, "username": LAB_USER, "password": LAB_PASS,
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = navigate_to(&mut state, "4", &format!("{base}/basic")).await;
+    assert_success(&resp);
+    assert_eq!(page_text(&mut state, "5").await, "hello basic");
+
+    let resp = navigate_to(&mut state, "6", &format!("{base}/digest")).await;
+    let message = if resp["success"].as_bool() == Some(false) {
+        assert_error_code(&resp, "http_auth_unsupported");
+        resp["error"].as_str().unwrap_or_default().to_string()
+    } else {
+        assert_eq!(get_data(&resp)["code"], "http_auth_unsupported", "{resp}");
+        resp["warning"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(
+        message.contains("cannot answer Digest challenges"),
+        "{message}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "7", "action": "credentials", "origin": base, "clear": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = navigate_to(&mut state, "8", &format!("{base}/basic?cleared")).await;
+    assert_eq!(get_data(&resp)["code"], "http_auth_required", "{resp}");
+
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// Minimal NTLM server on keep-alive HTTP/1.1. A bare request gets
+/// `WWW-Authenticate: NTLM`, a type 1 message gets a type 2 with a fixed
+/// challenge, and a type 3 is answered 200 with its UTF-16LE user name. The
+/// cryptography is not checked: this proves the stored credential answers the
+/// challenge, and the response math is the browser's.
+async fn start_ntlm_lab() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    buf.drain(..end + 4);
+                    let token = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        let value = value.trim();
+                        (name.eq_ignore_ascii_case("authorization") && value.starts_with("NTLM "))
+                            .then(|| STANDARD.decode(&value[5..]).unwrap_or_default())
+                    });
+                    let (status, challenge, body) = match token.as_deref().and_then(|t| t.get(8)) {
+                        Some(1) => ("401 Unauthorized", Some(ntlm_type2()), String::new()),
+                        Some(3) => {
+                            let user = ntlm_type3_user(token.as_deref().unwrap_or_default());
+                            (
+                                "200 OK",
+                                None,
+                                format!("<html><body>ntlm {user}</body></html>"),
+                            )
+                        }
+                        _ => ("401 Unauthorized", Some("NTLM".to_string()), String::new()),
+                    };
+                    let mut response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+                        body.len()
+                    );
+                    if let Some(challenge) = challenge {
+                        response.push_str(&format!("WWW-Authenticate: {challenge}\r\n"));
+                    }
+                    response.push_str("\r\n");
+                    response.push_str(&body);
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (base_url, handle)
+}
+
+/// Type 2: Unicode, NTLM, extended session security and target info flags, a
+/// fixed challenge, and target info holding only the terminator.
+fn ntlm_type2() -> String {
+    let mut msg = b"NTLMSSP\0".to_vec();
+    msg.extend_from_slice(&2u32.to_le_bytes());
+    msg.extend_from_slice(&[0, 0, 0, 0, 56, 0, 0, 0]); // empty target name
+    msg.extend_from_slice(&0x0288_8205u32.to_le_bytes());
+    msg.extend_from_slice(b"\x01\x23\x45\x67\x89\xab\xcd\xef");
+    msg.extend_from_slice(&[0; 8]);
+    msg.extend_from_slice(&[4, 0, 4, 0, 56, 0, 0, 0]); // target info at 56
+    msg.extend_from_slice(&[6, 1, 0, 0, 0, 0, 0, 15]); // version
+    msg.extend_from_slice(&[0, 0, 0, 0]); // MsvAvEOL
+    format!("NTLM {}", STANDARD.encode(msg))
+}
+
+/// The user name of a type 3 message, from its security buffer at offset 36.
+fn ntlm_type3_user(msg: &[u8]) -> String {
+    let field = |at: usize| {
+        msg.get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+    };
+    let (Some(len), Some(offset)) = (
+        field(36),
+        msg.get(40..44)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize),
+    ) else {
+        return String::new();
+    };
+    let units: Vec<u16> = msg
+        .get(offset..offset + len)
+        .unwrap_or_default()
+        .chunks(2)
+        .filter(|c| c.len() == 2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// NTLM is answered with the stored credential for its origin only.
+#[tokio::test]
+#[ignore]
+async fn e2e_http_auth_scoped_credentials_answer_ntlm() {
+    let (base, _lab) = start_ntlm_lab().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = navigate_to(&mut state, "2", &format!("{base}/")).await;
+    assert_error_code(&resp, "http_auth_required");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("asked for NTLM credentials"),
+        "{resp}"
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "3", "action": "credentials",
+                "origin": base, "username": LAB_USER, "password": LAB_PASS,
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&navigate_to(&mut state, "4", &format!("{base}/")).await);
+    assert_eq!(page_text(&mut state, "5").await, format!("ntlm {LAB_USER}"));
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// Firefox answers origin-scoped Basic and Digest through BiDi, explains a
+/// missing or refused credential with a warning and code on the 401 page, keeps
+/// the credential off other origins, and warns that `--clear` cannot drop its
+/// cached Basic answer.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_http_auth_scoped_credentials() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let (base, _lab) = start_http_auth_lab().await;
+    let (other, _other_lab) = start_http_auth_lab().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "n1", "action": "navigate", "url": format!("{base}/basic") }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["code"], "http_auth_required", "{resp}");
+    assert_eq!(get_data(&resp)["scheme"], "Basic", "{resp}");
+    assert_eq!(get_data(&resp)["realm"], "lab", "{resp}");
+
+    let set = |id: &str, password: &str| {
+        json!({
+            "id": id, "action": "credentials", "origin": base, "username": LAB_USER, "password": password,
+        })
+    };
+    let resp = firefox_command(&mut state, set("c1", LAB_PASS)).await;
+    assert_success(&resp);
+    assert!(!resp.to_string().contains(LAB_PASS), "{resp}");
+    firefox_open(&mut state, &format!("{base}/basic")).await;
+    assert_eq!(
+        firefox_eval(&mut state, "document.body.innerText").await,
+        json!("hello basic")
+    );
+    firefox_open(&mut state, &format!("{base}/digest")).await;
+    assert_eq!(
+        firefox_eval(&mut state, "document.body.innerText").await,
+        json!("hello digest")
+    );
+    let echoed = firefox_eval(
+        &mut state,
+        &format!("fetch('{other}/echo').then(r => r.json()).then(j => j.authorization)"),
+    )
+    .await;
+    assert!(
+        echoed.is_null(),
+        "a scoped credential must not reach another origin: {echoed}"
+    );
+
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "c2", "action": "credentials", "origin": base, "clear": true }),
+    )
+    .await;
+    assert_success(&resp);
+    assert!(
+        resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Firefox cached the HTTP auth answer"),
+        "{resp}"
+    );
+    // --clear removes the stored credential: an origin Firefox never answered
+    // is not answered after it. Origins it answered keep its cache (the warning).
+    let (third, _third_lab) = start_http_auth_lab().await;
+    let set_third = json!({
+        "id": "c4", "action": "credentials", "origin": third, "username": LAB_USER, "password": LAB_PASS,
+    });
+    assert_success(&firefox_command(&mut state, set_third).await);
+    let clear_third =
+        json!({ "id": "c5", "action": "credentials", "origin": third, "clear": true });
+    let resp = firefox_command(&mut state, clear_third).await;
+    assert!(resp.get("warning").is_none_or(Value::is_null), "{resp}");
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "n2", "action": "navigate", "url": format!("{third}/digest") }),
+    )
+    .await;
+    assert_eq!(get_data(&resp)["code"], "http_auth_required", "{resp}");
+
+    // A new credential for an origin Firefox answered cannot displace its cache.
+    let resp = firefox_command(&mut state, set("c3", "wrong-pass")).await;
+    assert!(
+        resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keeps sending the previous credential"),
+        "{resp}"
+    );
+
+    let set_wrong = json!({
+        "id": "c6", "action": "credentials", "origin": third, "username": LAB_USER, "password": "wrong-pass",
+    });
+    assert_success(&firefox_command(&mut state, set_wrong).await);
+    let started = std::time::Instant::now();
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "n3", "action": "navigate", "url": format!("{third}/digest?wrong") }),
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{resp}"
+    );
+    assert_eq!(get_data(&resp)["code"], "http_auth_rejected", "{resp}");
+    assert_eq!(get_data(&resp)["scheme"], "Digest", "{resp}");
+    firefox_close(&mut state).await;
+}
+
+/// Obscura has no challenge events, so `--origin` sends Basic as a header to
+/// that exact origin, Digest is reported as unsupported, and `--clear` stops it.
+#[tokio::test]
+#[ignore = "requires OBSCURA_BIN; run serially"]
+async fn e2e_obscura_http_auth_scoped_basic_header() {
+    let obscura_bin = required_obscura_binary();
+    let _env = obscura_test_environment();
+    let (base, _lab) = start_http_auth_lab().await;
+    let (other, _other_lab) = start_http_auth_lab().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &obscura_command(
+            &mut state,
+            json!({ "id": "1", "action": "launch", "headless": true, "engine": "obscura", "executablePath": obscura_bin }),
+        )
+        .await,
+    );
+    // An empty 401 body fails the navigation; a non-empty one loads with a warning.
+    let code = |resp: &Value| {
+        let code = if resp["success"] == false {
+            &resp["code"]
+        } else {
+            &resp["data"]["code"]
+        };
+        code.as_str().map(String::from)
+    };
+    let resp = obscura_command(
+        &mut state,
+        json!({ "id": "2", "action": "navigate", "url": format!("{base}/basic") }),
+    )
+    .await;
+    assert_eq!(code(&resp).as_deref(), Some("http_auth_required"), "{resp}");
+    let set = json!({ "id": "3", "action": "credentials", "origin": base, "username": LAB_USER, "password": LAB_PASS });
+    assert_success(&obscura_command(&mut state, set).await);
+    assert_success(
+        &obscura_command(
+            &mut state,
+            json!({ "id": "4", "action": "navigate", "url": format!("{base}/basic") }),
+        )
+        .await,
+    );
+    assert_eq!(page_text(&mut state, "5").await, "hello basic");
+    let resp = obscura_command(
+        &mut state,
+        json!({ "id": "6", "action": "evaluate", "script": format!("fetch('{other}/echo').then(r => r.text())") }),
+    )
+    .await;
+    assert!(
+        get_data(&resp)["result"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("null"),
+        "{resp}"
+    );
+    let resp = obscura_command(
+        &mut state,
+        json!({ "id": "7", "action": "navigate", "url": format!("{base}/digest") }),
+    )
+    .await;
+    assert_eq!(
+        code(&resp).as_deref(),
+        Some("http_auth_unsupported"),
+        "{resp}"
+    );
+    assert_success(
+        &obscura_command(
+            &mut state,
+            json!({ "id": "8", "action": "credentials", "origin": base, "clear": true }),
+        )
+        .await,
+    );
+    let resp = obscura_command(
+        &mut state,
+        json!({ "id": "9", "action": "navigate", "url": format!("{base}/basic?cleared") }),
+    )
+    .await;
+    assert_eq!(code(&resp).as_deref(), Some("http_auth_required"), "{resp}");
+    assert_success(&obscura_command(&mut state, json!({ "id": "99", "action": "close" })).await);
+}
+
 /// A tab opened after `set credentials --origin` answers the same challenge
 /// on its first document request.
 #[tokio::test]

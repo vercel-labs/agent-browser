@@ -1341,7 +1341,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_SET_CREDENTIALS,
             "Set credentials",
-            "Set HTTP credentials for the current tab and tabs opened later. Without origin, the credentials are also sent as a Basic header on every request. With origin, they answer Basic, Digest, and NTLM challenges only from that origin.",
+            "Set HTTP credentials for the current tab and tabs opened later. Without origin, the credentials are also sent as a Basic header on every request. With origin, they answer Basic, Digest, and NTLM challenges only from that origin (Lightpanda answers Basic only; Obscura sends Basic as a header to that origin only).",
             json!({
                 "username": { "type": "string" },
                 "password": { "type": "string" },
@@ -1352,7 +1352,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_CLEAR_CREDENTIALS,
             "Clear credentials",
-            "Remove HTTP credentials set with set credentials. With origin, removes that origin's credentials; without it, removes all of them and the Basic header set without an origin. The browser can still replay a credential it already accepted for the same origin and realm until the session closes.",
+            "Remove HTTP credentials set with set credentials. With origin, removes that origin's credentials; without it, removes all of them and the Basic header set without an origin. Firefox keeps sending a Basic answer it cached for that origin until the session closes, and the result warns.",
             json!({ "origin": { "type": "string", "description": "http or https URL; only its origin is used." } }),
             &[],
         ),
