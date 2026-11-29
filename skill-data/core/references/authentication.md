@@ -416,6 +416,11 @@ Limits:
 - Only ECDSA P-256 keys import. Other key types fail with a clear error.
 - Sign counts carry across tabs by taking the highest value any tab has reached.
 - Import, remove, and clear apply to every open tab that has an authenticator. A tab that closes takes its authenticator with it.
+- Sign-in works in any tab, including a background or hidden tab running site scripts.
+- Registration (`navigator.credentials.create`) needs a visible tab: the front tab of a window that is not covered or minimized. Elsewhere Chrome refuses it with "the page does not have focus". Run `tab <id>` first to bring the tab to the front.
+- A popup that signs in the moment it opens can start before agent-browser attaches its authenticator. The request then waits for a real device and never finishes. Switch to the popup with `tab <popup>`, then run `reload`.
+- One authenticator holds one discoverable passkey per user and site. Import refuses a second one before touching the browser and names the rpId and user. Remove the old one with `passkey remove`, or import only one of them.
+- Passkeys need Chrome or another Chromium browser. Firefox, Lightpanda, and Obscura fail every passkey command with a clear error.
 - Passkey commands are never recorded in flows, and private keys never reach the dashboard.
 - MCP exposes the same commands as `agent_browser_passkey`. Its `import` takes `path` or inline `credentials`, and inline credentials travel on stdin.
 - Prefer `path` over inline `credentials` for MCP imports. Inline JSON still puts the private key in the model's context.

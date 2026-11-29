@@ -1662,7 +1662,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_PASSKEY,
             "Passkeys",
-            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON. Prefer path to a file over inline credentials: inline JSON puts the private key in the model's context. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session.",
+            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON. Prefer path to a file over inline credentials: inline JSON puts the private key in the model's context. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session. Sign-in works in any tab; registration needs a visible tab. Firefox, Lightpanda, and Obscura return an error.",
             json!({
                 "action": { "type": "string", "enum": ["enable", "import", "list", "export", "remove", "clear", "disable"] },
                 "path": { "type": "string", "description": "import: file to read (preferred). export: file to write, created with mode 0600." },

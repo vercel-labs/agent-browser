@@ -3759,7 +3759,16 @@ Behavior:
   Import creates the authenticator with default options when none exists.
   Private keys stay in the daemon. Only export prints them, to a file or stdout,
   and the file is secret.
-  Firefox and other non-Chromium backends are not supported.
+  Sign-in works in any tab, including a hidden one running site scripts.
+  Registration needs a visible tab (the front tab of a window that is not
+  covered or minimized); Chrome refuses it elsewhere with "the page does not
+  have focus". Switch to the tab with `tab <id>` first.
+  A popup that signs in the moment it opens can start before its authenticator
+  is attached, and then waits for a real device. Reload the popup.
+  One authenticator holds one discoverable passkey per user and site, so import
+  refuses a second one and names the rpId and user.
+  Needs Chrome or another Chromium browser. Firefox, Lightpanda, and Obscura
+  return a clear error.
 
 Global Options:
   --json                   Output as JSON
