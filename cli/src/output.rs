@@ -4164,6 +4164,7 @@ Usage: agent-browser dashboard [start|stop] [options]
 
 Manage the observability dashboard, a local web UI that shows live
 browser viewports and command activity feeds for all sessions.
+On touch screens, drag to scroll or tap a field and use Send to enter text.
 The dashboard is bundled into the binary and requires no separate install.
 
 Subcommands:
