@@ -246,6 +246,14 @@
       {
         "from": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). Requires",
         "to": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). An empty value is rejected; unset the variable to run unrestricted. Requires"
+      },
+      {
+        "from": "<code>browserless</code>, <code>agentcore</code>, or a configured <code>browser.provider</code> plugin name.",
+        "to": "<code>browserless</code>, <code>agentcore</code>, <code>serpbit</code>, or a configured <code>browser.provider</code> plugin name."
+      },
+      {
+        "from": "browserless, agentcore, or a configured browser.provider plugin name.",
+        "to": "browserless, agentcore, serpbit, or a configured browser.provider plugin name."
       }
     ],
     "/plugins": [
@@ -346,6 +354,22 @@
       {
         "from": "Pin the session to its bound tab (strict tab binding)",
         "to": "Pin the session to its bound tab (CDP only; Firefox attach rejects it)"
+      },
+      {
+        "from": "<code>agentcore</code>, or a configured <code>browser.provider</code> plugin)",
+        "to": "<code>agentcore</code>, <code>serpbit</code>, or a configured <code>browser.provider</code> plugin)"
+      },
+      {
+        "from": "agentcore, or a configured browser.provider plugin)",
+        "to": "agentcore, serpbit, or a configured browser.provider plugin)"
+      },
+      {
+        "from": "[Kernel](/providers/kernel), and [AgentCore](/providers/agentcore).",
+        "to": "[Kernel](/providers/kernel), [Serpbit](/providers/serpbit), and [AgentCore](/providers/agentcore)."
+      },
+      {
+        "from": "Browserless, Kernel, and AgentCore.",
+        "to": "Browserless, Kernel, Serpbit, and AgentCore."
       }
     ],
     "/engines/chrome": [
@@ -476,6 +500,10 @@
       {
         "from": "pnpm install\npnpm build\npnpm build:native\n./bin/agent-browser install\npnpm link --global",
         "to": "pnpm install\npnpm build:source\npnpm link --global\nagent-browser install"
+      },
+      {
+        "from": "Browser Use, Kernel, AgentCore (AWS creds)",
+        "to": "Browser Use, Kernel, Serpbit, AgentCore (AWS creds)"
       }
     ],
     "/dashboard": [
@@ -490,6 +518,10 @@
       {
         "from": "it fetches a tool's input schema with webmcp list <tool> --frame <frame-id> --json, then calls webmcp invoke with the same --frame.",
         "to": "it fetches a tool's input schema with webmcp list <tool> --frame <frame-id> --json when the announced description does not show the arguments, then calls webmcp invoke with the same --frame."
+      },
+      {
+        "from": "Browserless, Browser Use, Kernel)",
+        "to": "Browserless, Browser Use, Kernel, Serpbit)"
       }
     ],
     "/webmcp": [

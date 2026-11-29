@@ -1,0 +1,60 @@
+---
+title: "Serpbit"
+navTitle: "Serpbit"
+---
+
+[Serpbit](https://serpbit.com/browser-api/) Browser API runs a stealth Chrome or Firefox on a residential connection in the country you choose. It solves Cloudflare Turnstile and reCAPTCHA v2 challenges on its own, gives each session a live view, and is priced by traffic. agent-browser connects over CDP, so the sessions it opens run Chrome.
+
+## Setup
+
+```bash
+export SERPBIT_API_KEY="your-api-key"
+agent-browser -p serpbit open https://example.com
+```
+
+Or use environment variables for CI/scripts:
+
+```bash
+export AGENT_BROWSER_PROVIDER=serpbit
+export SERPBIT_API_KEY="your-api-key"
+agent-browser open https://example.com
+```
+
+The `-p` flag takes precedence over `AGENT_BROWSER_PROVIDER`.
+
+## Configuration
+
+<table>
+  <thead>
+    <tr><th>Variable</th><th>Description</th><th>Default</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>SERPBIT_API_KEY</code></td><td>API key (required)</td><td></td></tr>
+    <tr><td><code>SERPBIT_COUNTRY</code></td><td>Two-letter country code for the residential connection</td><td><code>us</code></td></tr>
+    <tr><td><code>SERPBIT_SITE</code></td><td>The site the session is for, such as <code>www.amazon.de</code>. Serpbit picks the Chrome platform that suits it.</td><td>(none)</td></tr>
+    <tr><td><code>SERPBIT_BLOCK</code></td><td>Comma-separated resource types Serpbit doesn't load, such as <code>image,font,media</code></td><td>(none)</td></tr>
+    <tr><td><code>SERPBIT_CONNECT_URL</code></td><td>Base connect URL</td><td><code>wss://connect.serpbit.com</code></td></tr>
+  </tbody>
+</table>
+
+For example, to open a German site from a German connection without loading images, fonts, or media:
+
+```bash
+export SERPBIT_API_KEY="your-api-key"
+export SERPBIT_COUNTRY=de
+export SERPBIT_SITE=www.amazon.de
+export SERPBIT_BLOCK=image,font,media
+agent-browser -p serpbit open https://www.amazon.de
+```
+
+Since Serpbit charges by traffic, blocking resources you don't need lowers the cost of each page.
+
+## Sessions
+
+agent-browser builds a connect URL from these variables, and Serpbit opens a session when agent-browser connects to it. The session ends when agent-browser disconnects, for example on `agent-browser close`, so there is no separate session API or cleanup call.
+
+The connect URL carries your API key as a query parameter. `agent-browser get cdp-url` prints that URL, so treat its output as a secret.
+
+When enabled, agent-browser connects to a Serpbit session instead of launching a local browser. All commands work identically.
+
+Get your API key from the [Serpbit dashboard](https://app.serpbit.com/keys). The [Serpbit docs](https://serpbit.com/docs/#browser) describe the Browser API and its connect parameters.

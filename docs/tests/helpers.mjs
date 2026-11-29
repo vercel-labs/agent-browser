@@ -100,6 +100,16 @@ export const addedPages = [
     ogAlt: "Ladybird - agent-browser",
     twitterTitle: "Ladybird | agent-browser",
   },
+  {
+    path: "/providers/serpbit",
+    markdownTitle: "Serpbit",
+    title: "Serpbit | agent-browser",
+    description: "Browser automation CLI for AI agents",
+    ogTitle: "Serpbit | agent-browser",
+    ogDescription: "Browser automation CLI for AI agents",
+    ogAlt: "Serpbit - agent-browser",
+    twitterTitle: "Serpbit | agent-browser",
+  },
 ];
 
 /** Every public page: the baseline floor plus pages added since. */

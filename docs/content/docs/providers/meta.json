@@ -6,6 +6,7 @@
     "browserbase",
     "browserless",
     "kernel",
+    "serpbit",
     "remote-agent-browser"
   ]
 }

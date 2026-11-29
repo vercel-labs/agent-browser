@@ -5087,7 +5087,7 @@ Options:
   --allow-file-access        Allow file:// URLs to access local files (Chromium only)
   --hide-scrollbars <bool>   Hide native scrollbars in headless Chromium screenshots (default: true)
                              Use --hide-scrollbars false to keep scrollbars visible
-  -p, --provider <name>      Browser provider: ios, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name
+  -p, --provider <name>      Browser provider: ios, ladybird, browserbase, kernel, browseruse, browserless, agentcore, serpbit, or plugin name
                              A plugin provider that returns directPage: true connects to a page socket;
                              console messages, network requests, HAR recording, tracing, and profiling apply to that page
   --device <name>            iOS device name (e.g., "iPhone 15 Pro")
@@ -5224,7 +5224,7 @@ Environment:
   AGENT_BROWSER_CA_CERT          Path to CA certificate to trust (HTTPS interception proxies)
   AGENT_BROWSER_CLEAR_CA_CERT    Clear CA trust retained by the running browser session
   AGENT_BROWSER_USE_SYSTEM_CA    Use the OS trust store for CLI requests
-  AGENT_BROWSER_PROVIDER         Browser provider (ios, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name)
+  AGENT_BROWSER_PROVIDER         Browser provider (ios, ladybird, browserbase, kernel, browseruse, browserless, agentcore, serpbit, or plugin name)
   BROWSER_USE_API_KEY            Browser Use Cloud API key
   BROWSER_USE_PROFILE_ID         Browser Use profile UUID
   BROWSER_USE_PROXY_COUNTRY      Managed proxy country; none/direct disables proxy
@@ -5232,6 +5232,11 @@ Environment:
                                  Browser Use setup: 18s total, plus up to 4s timeout cleanup.
                                  close fails and stays retryable until the Cloud session confirms it
                                  stopped. After daemon exit, inspect and stop the browser in Cloud.
+  SERPBIT_API_KEY                Serpbit API key (required for --provider serpbit)
+  SERPBIT_COUNTRY                Two-letter country for the Serpbit session (Serpbit default: us)
+  SERPBIT_SITE                   Site the Serpbit session is for; picks Chrome's platform for it
+  SERPBIT_BLOCK                  Resource types Serpbit blocks, e.g. image,font,media
+  SERPBIT_CONNECT_URL            Serpbit connect URL (default: wss://connect.serpbit.com)
   AGENT_BROWSER_AUTO_CONNECT     Auto-discover and connect to running Chrome
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
