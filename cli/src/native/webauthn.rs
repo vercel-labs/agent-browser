@@ -639,9 +639,15 @@ async fn ensure_current(state: &mut DaemonState, tab: &Tab) -> Result<String, St
     Ok(id)
 }
 
+/// Engines that speak CDP but have no WebAuthn domain.
+const ENGINES_WITHOUT_WEBAUTHN: &[&str] = &["lightpanda", "obscura"];
+
 /// Runs one `passkey_*` action on the active tab.
 pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    match action {
+    if ENGINES_WITHOUT_WEBAUTHN.contains(&state.engine.as_str()) {
+        return Err(no_webauthn_error(&state.engine));
+    }
+    let result = match action {
         "passkey_enable" => enable(cmd, state).await,
         "passkey_import" => import(cmd, state).await,
         "passkey_list" => list(state).await,
@@ -650,7 +656,80 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
         "passkey_clear" => clear(state).await,
         "passkey_disable" => disable(state).await,
         other => Err(format!("Unknown passkey action: {other}")),
+    };
+    result.map_err(|error| {
+        if lacks_webauthn(&error) {
+            no_webauthn_error(&state.engine)
+        } else {
+            error
+        }
+    })
+}
+
+/// Whether a CDP error says the browser has no WebAuthn domain, as any other
+/// CDP browser without it answers.
+fn lacks_webauthn(error: &str) -> bool {
+    error.contains("Unknown domain: WebAuthn")
+        || (error.contains("WebAuthn.")
+            && (error.contains("wasn't found") || error.contains("Method not found")))
+}
+
+fn no_webauthn_error(engine: &str) -> String {
+    // An attached CDP endpoint reports as "chrome" whatever it really is.
+    let name = if engine == "chrome" {
+        "this browser"
+    } else {
+        engine
+    };
+    format!(
+        "passkey commands need Chrome or another Chromium browser; {name} has no WebAuthn support"
+    )
+}
+
+/// The import error for a discoverable credential that would give one relying
+/// party a second passkey for the same user. Chrome refuses that on one
+/// authenticator, so the check runs before any CDP call. A credential with the
+/// same id as an existing one replaces it and is not a clash.
+fn duplicate_discoverable_error(
+    existing: &[PasskeyCredential],
+    incoming: &[PasskeyCredential],
+) -> Option<String> {
+    let same_user = |a: &PasskeyCredential, b: &PasskeyCredential| {
+        a.is_resident
+            && b.is_resident
+            && a.user_handle.is_some()
+            && a.rp_id == b.rp_id
+            && a.user_handle == b.user_handle
+            && a.credential_id != b.credential_id
+    };
+    let kept: Vec<&PasskeyCredential> = existing
+        .iter()
+        .filter(|e| !incoming.iter().any(|c| c.credential_id == e.credential_id))
+        .collect();
+    for (index, credential) in incoming.iter().enumerate() {
+        let user = || {
+            credential.user_name.clone().unwrap_or_else(|| {
+                URL_SAFE_NO_PAD.encode(credential.user_handle.as_deref().unwrap_or_default())
+            })
+        };
+        if let Some(old) = kept.iter().find(|e| same_user(e, credential)) {
+            return Some(format!(
+                "rpId `{}` already has an imported discoverable passkey for user `{}`, and Chrome allows one per user on an authenticator. Remove it first with `passkey remove {}`, or keep it and skip this one.",
+                credential.rp_id,
+                user(),
+                URL_SAFE_NO_PAD.encode(&old.credential_id)
+            ));
+        }
+        if incoming[..index].iter().any(|e| same_user(e, credential)) {
+            return Some(format!(
+                "the input has two discoverable passkeys for user `{}` on rpId `{}`, and Chrome allows one per user on an authenticator. Import one of them, for example with `--rp-id {}` and a file holding a single item.",
+                user(),
+                credential.rp_id,
+                credential.rp_id
+            ));
+        }
     }
+    None
 }
 
 async fn enable(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -724,6 +803,14 @@ async fn import(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
         .collect::<Result<Vec<_>, _>>()?;
     if incoming.is_empty() {
         return Err("no passkeys to import".to_string());
+    }
+    let existing: &[PasskeyCredential] = state
+        .passkeys
+        .as_ref()
+        .map(|p| p.credentials.as_slice())
+        .unwrap_or(&[]);
+    if let Some(error) = duplicate_discoverable_error(existing, &incoming) {
+        return Err(error);
     }
     let tab = active_tab(state)?;
     let authenticator = ensure_current(state, &tab).await?;
@@ -1435,5 +1522,135 @@ mod tests {
             stdout_export_text(None).unwrap_err(),
             "passkey export returned no credentials"
         );
+    }
+
+    fn passkey(id: u8, rp: &str, user: u8, resident: bool) -> PasskeyCredential {
+        PasskeyCredential {
+            credential_id: vec![id; 16],
+            rp_id: rp.to_string(),
+            private_key: vec![1, 2, 3],
+            user_handle: Some(vec![user]),
+            sign_count: 0,
+            is_resident: resident,
+            backup_eligibility: true,
+            backup_state: true,
+            user_name: Some(format!("user{user}")),
+            user_display_name: None,
+        }
+    }
+
+    #[test]
+    fn a_second_discoverable_passkey_for_the_same_user_is_refused_by_name() {
+        let existing = [passkey(1, "example.test", 7, true)];
+        let incoming = [passkey(2, "example.test", 7, true)];
+        let error = duplicate_discoverable_error(&existing, &incoming).unwrap();
+        assert!(error.contains("`example.test`"), "{error}");
+        assert!(error.contains("`user7`"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "passkey remove {}",
+                URL_SAFE_NO_PAD.encode([1u8; 16])
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_clash_inside_one_import_is_refused() {
+        let incoming = [
+            passkey(1, "example.test", 7, true),
+            passkey(2, "example.test", 7, true),
+        ];
+        let error = duplicate_discoverable_error(&[], &incoming).unwrap();
+        assert!(error.contains("`example.test`"), "{error}");
+        assert!(error.contains("`user7`"), "{error}");
+        assert!(error.contains("--rp-id example.test"), "{error}");
+    }
+
+    #[test]
+    fn an_existing_passkey_replaced_in_the_same_import_does_not_clash() {
+        let existing = [passkey(1, "example.test", 7, true)];
+        let incoming = [
+            passkey(1, "example.test", 8, true),
+            passkey(2, "example.test", 7, true),
+        ];
+        assert!(duplicate_discoverable_error(&existing, &incoming).is_none());
+    }
+
+    #[test]
+    fn different_users_different_sites_or_non_resident_keys_do_not_clash() {
+        let existing = [passkey(1, "example.test", 7, true)];
+        assert!(
+            duplicate_discoverable_error(&existing, &[passkey(2, "example.test", 8, true)])
+                .is_none()
+        );
+        assert!(
+            duplicate_discoverable_error(&existing, &[passkey(2, "other.test", 7, true)]).is_none()
+        );
+        assert!(
+            duplicate_discoverable_error(&existing, &[passkey(2, "example.test", 7, false)])
+                .is_none()
+        );
+        assert!(duplicate_discoverable_error(
+            &[passkey(1, "example.test", 7, false)],
+            &[passkey(2, "example.test", 7, true)]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reimporting_the_same_credential_replaces_it_and_is_not_a_clash() {
+        let existing = [passkey(1, "example.test", 7, true)];
+        assert!(
+            duplicate_discoverable_error(&existing, &[passkey(1, "example.test", 7, true)])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn engines_without_webauthn_get_one_clear_error_naming_the_engine() {
+        assert_eq!(
+            no_webauthn_error("lightpanda"),
+            "passkey commands need Chrome or another Chromium browser; lightpanda has no WebAuthn support"
+        );
+        assert_eq!(
+            no_webauthn_error("chrome"),
+            "passkey commands need Chrome or another Chromium browser; this browser has no WebAuthn support"
+        );
+    }
+
+    #[test]
+    fn missing_webauthn_domain_errors_are_recognized_and_others_are_not() {
+        // Lightpanda's and Obscura's answers.
+        assert!(lacks_webauthn(
+            "CDP error (WebAuthn.enable): 'WebAuthn.enable' wasn't found"
+        ));
+        assert!(lacks_webauthn(
+            "CDP error (WebAuthn.enable): Unknown domain: WebAuthn"
+        ));
+        assert!(!lacks_webauthn(
+            "CDP error (WebAuthn.addCredential): Could not find a virtual authenticator matching the ID"
+        ));
+        assert!(!lacks_webauthn("Browser not launched"));
+    }
+
+    #[tokio::test]
+    async fn lightpanda_and_obscura_fail_every_passkey_command_before_cdp() {
+        for engine in ["lightpanda", "obscura"] {
+            let mut state = DaemonState::new();
+            state.engine = engine.to_string();
+            for action in [
+                "passkey_enable",
+                "passkey_import",
+                "passkey_list",
+                "passkey_export",
+                "passkey_remove",
+                "passkey_clear",
+                "passkey_disable",
+            ] {
+                let error = execute(action, &json!({}), &mut state).await.unwrap_err();
+                assert_eq!(error, no_webauthn_error(engine), "{engine} {action}");
+            }
+        }
     }
 }
