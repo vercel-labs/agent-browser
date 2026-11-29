@@ -267,9 +267,6 @@ mod tests {
             "passkey_enable",
             "passkey_import",
             "passkey_list",
-            "passkey_export",
-            "passkey_remove",
-            "passkey_clear",
             "passkey_disable",
         ] {
             let e = execute(action, &json!({}), &mut state).await.unwrap_err();

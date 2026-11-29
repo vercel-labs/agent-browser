@@ -4710,8 +4710,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .get("status")
             .and_then(|v| v.as_str())
             .is_some_and(|s| s == "success");
-        let data =
-            webauthn::broadcast_data(action, resp.get("data").cloned().unwrap_or(Value::Null));
+        let data = resp.get("data").cloned().unwrap_or(Value::Null);
         server.broadcast_result(&id, action, success, &data, duration_ms);
 
         if let Some(ref mgr) = state.browser {

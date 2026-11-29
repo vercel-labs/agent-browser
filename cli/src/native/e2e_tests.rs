@@ -32433,10 +32433,8 @@ async fn e2e_passkey_bitwarden_import_signs_a_get_assertion() {
 
 #[tokio::test]
 #[ignore]
-async fn e2e_passkey_registration_exports_and_imports_into_a_new_session() {
+async fn e2e_passkey_registration_is_listed_without_keys_and_disable_removes_it() {
     let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
-    let dir = tempfile::tempdir().unwrap();
-    let exported = dir.path().join("exported-passkeys.json");
     let mut state = DaemonState::new();
     assert_success(
         &execute_command(
@@ -32465,44 +32463,28 @@ async fn e2e_passkey_registration_exports_and_imports_into_a_new_session() {
         .unwrap()
         .to_string();
 
-    // The daemon writes the file itself. The reply names only the path and count.
-    let export_cmd = cli_command("5", &["passkey", "export", exported.to_str().unwrap()]);
-    let export_resp = execute_command(&export_cmd, &mut state).await;
-    assert_success(&export_resp);
-    assert_eq!(get_data(&export_resp)["count"], 1);
-    assert!(
-        !export_resp.to_string().contains("privateKey"),
-        "the export reply must not carry keys"
-    );
-    assert!(std::fs::read_to_string(&exported)
+    // The site's passkey is listed by id, and the reply never carries its key.
+    let listed = execute_command(&cli_command("5", &["passkey", "list"]), &mut state).await;
+    assert_success(&listed);
+    assert_eq!(get_data(&listed)["count"], 1);
+    let listed_id = get_data(&listed)["credentials"][0]["credentialId"]
+        .as_str()
         .unwrap()
-        .contains("privateKey"));
+        .to_string();
+    let listed_hex: String = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&listed_id)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(listed_hex, created_raw_id);
+    assert!(
+        !listed.to_string().contains("privateKey"),
+        "the list reply must not carry keys: {listed}"
+    );
 
-    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
-    let mut state = DaemonState::new();
-    assert_success(
-        &execute_command(
-            &json!({ "id": "7", "action": "launch", "headless": true }),
-            &mut state,
-        )
-        .await,
-    );
-    assert_success(
-        &execute_command(
-            &json!({ "id": "8", "action": "navigate", "url": origin }),
-            &mut state,
-        )
-        .await,
-    );
-    assert_success(
-        &execute_command(
-            &cli_command("9", &["passkey", "import", exported.to_str().unwrap()]),
-            &mut state,
-        )
-        .await,
-    );
     let asserted = execute_command(
-        &json!({ "id": "10", "action": "evaluate", "script": PASSKEY_RAW_ID_SCRIPT }),
+        &json!({ "id": "6", "action": "evaluate", "script": PASSKEY_RAW_ID_SCRIPT }),
         &mut state,
     )
     .await;
@@ -32510,6 +32492,18 @@ async fn e2e_passkey_registration_exports_and_imports_into_a_new_session() {
     assert_eq!(
         passkey_script_result(&asserted)["rawId"],
         created_raw_id.as_str()
+    );
+
+    // Disable removes the authenticator, so the tab has no passkeys left.
+    assert_success(&execute_command(&cli_command("7", &["passkey", "disable"]), &mut state).await);
+    let after = execute_command(&cli_command("8", &["passkey", "list"]), &mut state).await;
+    assert_eq!(after["success"], false, "{after}");
+    assert!(
+        after["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No passkey authenticator on this tab"),
+        "{after}"
     );
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
@@ -32567,97 +32561,6 @@ async fn e2e_passkey_new_tab_gets_the_authenticator_and_imported_credential() {
         &passkey_script_result(&asserted),
         &PASSKEY_TEST_UUID.replace('-', ""),
     );
-
-    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    server.abort();
-}
-
-#[tokio::test]
-#[ignore]
-async fn e2e_passkey_export_is_written_by_the_daemon_and_refuses_stdout_and_symlinks() {
-    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
-    let dir = tempfile::tempdir().unwrap();
-    let vault = dir.path().join("vault-item.json");
-    std::fs::write(&vault, passkey_bitwarden_item().to_string()).unwrap();
-    let mut state = DaemonState::new();
-    assert_success(
-        &execute_command(
-            &json!({ "id": "1", "action": "launch", "headless": true }),
-            &mut state,
-        )
-        .await,
-    );
-    assert_success(
-        &execute_command(
-            &json!({ "id": "2", "action": "navigate", "url": origin }),
-            &mut state,
-        )
-        .await,
-    );
-    assert_success(
-        &execute_command(
-            &cli_command("3", &["passkey", "import", vault.to_str().unwrap()]),
-            &mut state,
-        )
-        .await,
-    );
-
-    // A file: the daemon writes it privately, and the reply names only path and count.
-    let exported = dir.path().join("exported.json");
-    let file_resp = execute_command(
-        &cli_command("4", &["passkey", "export", exported.to_str().unwrap()]),
-        &mut state,
-    )
-    .await;
-    assert_success(&file_resp);
-    assert_eq!(get_data(&file_resp)["count"], 1);
-    assert!(!file_resp.to_string().contains("privateKey"), "{file_resp}");
-    assert!(std::fs::read_to_string(&exported)
-        .unwrap()
-        .contains("privateKey"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&exported).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    // Batch and MCP send `-` without the direct flag, so the daemon refuses and
-    // returns no keys.
-    let refused = execute_command(&cli_command("5", &["passkey", "export", "-"]), &mut state).await;
-    assert_eq!(refused["success"], false, "{refused}");
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("only available as a direct command"),
-        "{refused}"
-    );
-    assert!(!refused.to_string().contains("privateKey"), "{refused}");
-
-    // The direct CLI sets the flag and gets the keys back to print.
-    let mut direct = cli_command("6", &["passkey", "export", "-"]);
-    direct["exportToStdout"] = json!(true);
-    let printed = execute_command(&direct, &mut state).await;
-    assert_success(&printed);
-    let text = super::webauthn::stdout_export_text(printed.get("data")).unwrap();
-    assert!(text.contains("privateKey"));
-
-    // A symlink at the target is refused, and the file it points to is left alone.
-    #[cfg(unix)]
-    {
-        let victim = dir.path().join("victim.txt");
-        std::fs::write(&victim, "keep").unwrap();
-        let link = dir.path().join("link.json");
-        std::os::unix::fs::symlink(&victim, &link).unwrap();
-        let linked = execute_command(
-            &cli_command("7", &["passkey", "export", link.to_str().unwrap()]),
-            &mut state,
-        )
-        .await;
-        assert_eq!(linked["success"], false, "{linked}");
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-    }
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     server.abort();

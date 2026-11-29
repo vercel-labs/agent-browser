@@ -2,26 +2,19 @@
 //! domain).
 //!
 //! A virtual authenticator belongs to one CDP target session, so the daemon
-//! keeps two things. [`PasskeyState`] holds the authenticator options and the
-//! credentials the user imported, which are re-applied to every tab the daemon
-//! opens or switches to. It also maps each tab's CDP session id to the
-//! authenticator id created on that tab.
+//! keeps two things. [`PasskeyState`] holds the credentials the user imported,
+//! which are re-applied to every tab the daemon opens or switches to. It also
+//! maps each tab's CDP session id to the authenticator id created on that tab.
+//! Every authenticator uses the same synced-passkey options.
 //!
 //! Credentials a site registers in one tab stay in that tab's authenticator.
-//! `passkey export` is how they are kept.
 //!
-//! Private key material moves in three places only. `passkey import` carries it
-//! from the CLI to the daemon inside the `passkey_import` command. `passkey
-//! export` makes the daemon write a 0600 file itself, so the reply holds only a
-//! path and a count. The one exception is `passkey export -` from the direct
-//! CLI, which sets `exportToStdout` and gets the keys back to print. Responses
-//! for every other action, broadcasts, flow recordings and errors never contain
-//! it.
+//! Private key material moves in one direction only: `passkey import` carries
+//! it from the CLI to the daemon inside the `passkey_import` command. Responses,
+//! broadcasts, flow recordings and errors never contain it.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
-use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,17 +28,6 @@ use super::cdp::client::{is_session_detached_error, CdpClient};
 /// Error for backends that cannot host a Chrome WebAuthn virtual authenticator.
 pub const NOT_CHROMIUM: &str = "passkey commands need a Chromium browser (WebAuthn virtual authenticators are a Chrome DevTools feature)";
 
-/// Values `--protocol` accepts, matching the CDP `protocol` field.
-pub const PROTOCOLS: &[&str] = &["ctap2", "u2f"];
-
-/// Values `--transport` accepts. `hybrid` is sent to CDP as `cable`.
-pub const TRANSPORTS: &[&str] = &["internal", "usb", "nfc", "ble", "hybrid"];
-
-/// Error for `passkey export -` outside the direct CLI, which is the only caller
-/// allowed to receive private keys back.
-pub const STDOUT_EXPORT_REFUSED: &str =
-    "passkey export - is only available as a direct command; give a file path";
-
 const NO_AUTHENTICATOR: &str =
     "No passkey authenticator on this tab. Run `passkey enable` or `passkey import` first.";
 
@@ -56,102 +38,19 @@ pub fn is_passkey_action(action: &str) -> bool {
     action.starts_with("passkey_")
 }
 
-/// The data a broadcast may show for a passkey action. An export reply carries
-/// private keys, so only a marker goes out.
-pub fn broadcast_data(action: &str, data: Value) -> Value {
-    if action == "passkey_export" {
-        json!({ "redacted": true })
-    } else {
-        data
-    }
-}
-
-/// Authenticator options. The defaults are synced-passkey semantics, which is
-/// what Bitwarden, iCloud and Google passkeys report.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PasskeyOptions {
-    /// `ctap2` or `u2f`.
-    pub protocol: String,
-    /// `internal`, `usb`, `nfc`, `ble` or `hybrid`, as the CLI names them.
-    pub transport: String,
-    pub has_resident_key: bool,
-    pub has_user_verification: bool,
-    pub is_user_verified: bool,
-    pub automatic_presence_simulation: bool,
-    pub default_backup_eligibility: bool,
-    pub default_backup_state: bool,
-}
-
-impl Default for PasskeyOptions {
-    fn default() -> Self {
-        Self {
-            protocol: "ctap2".to_string(),
-            transport: "internal".to_string(),
-            has_resident_key: true,
-            has_user_verification: true,
-            is_user_verified: true,
-            automatic_presence_simulation: true,
-            default_backup_eligibility: true,
-            default_backup_state: true,
-        }
-    }
-}
-
-impl PasskeyOptions {
-    /// Reads the options the CLI sends. Missing keys keep their defaults.
-    pub fn from_wire(value: Option<&Value>) -> Result<Self, String> {
-        let mut options = Self::default();
-        let Some(value) = value.filter(|v| !v.is_null()) else {
-            return Ok(options);
-        };
-        let obj = value
-            .as_object()
-            .ok_or("passkey options must be an object")?;
-        if let Some(protocol) = opt_str(obj, "protocol")? {
-            check_one_of(&protocol, PROTOCOLS, "protocol")?;
-            options.protocol = protocol;
-        }
-        if let Some(transport) = opt_str(obj, "transport")? {
-            check_one_of(&transport, TRANSPORTS, "transport")?;
-            options.transport = transport;
-        }
-        options.has_resident_key = bool_field(obj, "hasResidentKey", options.has_resident_key)?;
-        options.has_user_verification =
-            bool_field(obj, "hasUserVerification", options.has_user_verification)?;
-        options.is_user_verified = bool_field(obj, "isUserVerified", options.is_user_verified)?;
-        options.automatic_presence_simulation = bool_field(
-            obj,
-            "automaticPresenceSimulation",
-            options.automatic_presence_simulation,
-        )?;
-        options.default_backup_eligibility = bool_field(
-            obj,
-            "defaultBackupEligibility",
-            options.default_backup_eligibility,
-        )?;
-        options.default_backup_state =
-            bool_field(obj, "defaultBackupState", options.default_backup_state)?;
-        Ok(options)
-    }
-
-    /// The `WebAuthn.addVirtualAuthenticator` options.
-    pub fn to_cdp(&self) -> Value {
-        let transport = if self.transport == "hybrid" {
-            "cable"
-        } else {
-            self.transport.as_str()
-        };
-        json!({
-            "protocol": self.protocol,
-            "transport": transport,
-            "hasResidentKey": self.has_resident_key,
-            "hasUserVerification": self.has_user_verification,
-            "isUserVerified": self.is_user_verified,
-            "automaticPresenceSimulation": self.automatic_presence_simulation,
-            "defaultBackupEligibility": self.default_backup_eligibility,
-            "defaultBackupState": self.default_backup_state,
-        })
-    }
+/// The `WebAuthn.addVirtualAuthenticator` options. They are synced-passkey
+/// semantics, which is what Bitwarden, iCloud and Google passkeys report.
+fn authenticator_options() -> Value {
+    json!({
+        "protocol": "ctap2",
+        "transport": "internal",
+        "hasResidentKey": true,
+        "hasUserVerification": true,
+        "isUserVerified": true,
+        "automaticPresenceSimulation": true,
+        "defaultBackupEligibility": true,
+        "defaultBackupState": true,
+    })
 }
 
 /// One passkey, with its private key. Debug output hides the key.
@@ -186,9 +85,9 @@ impl fmt::Debug for PasskeyCredential {
 
 impl PasskeyCredential {
     /// Converts one Bitwarden `fido2Credentials` entry, as `bw get item` prints
-    /// it. Only ECDSA P-256 keys are accepted. Backup flags are set unless
-    /// `no_backup` is true.
-    pub fn from_bitwarden(value: &Value, no_backup: bool) -> Result<Self, String> {
+    /// it. Only ECDSA P-256 keys are accepted. Backup flags are set, as for a
+    /// synced passkey.
+    pub fn from_bitwarden(value: &Value) -> Result<Self, String> {
         let obj = value
             .as_object()
             .ok_or("Bitwarden fido2 credential must be an object")?;
@@ -209,7 +108,6 @@ impl PasskeyCredential {
             Some(handle) if !handle.is_empty() => Some(decode_b64url(&handle, "userHandle")?),
             _ => None,
         };
-        let backup = !no_backup;
         Ok(Self {
             credential_id,
             rp_id: str_field(obj, "rpId")?.to_string(),
@@ -217,15 +115,16 @@ impl PasskeyCredential {
             user_handle,
             sign_count: counter_field(obj, "counter")?,
             is_resident: bool_field(obj, "discoverable", true)?,
-            backup_eligibility: backup,
-            backup_state: backup,
+            backup_eligibility: true,
+            backup_state: true,
             user_name: opt_str(obj, "userName")?,
             user_display_name: opt_str(obj, "userDisplayName")?,
         })
     }
 
-    /// Reads a CDP-shaped credential, the shape `passkey export` writes. Base64
-    /// may use either alphabet. A backup state of true implies eligibility.
+    /// Reads a CDP-shaped credential, the shape `WebAuthn.getCredentials`
+    /// returns. Base64 may use either alphabet. A backup state of true implies
+    /// eligibility.
     pub fn from_wire(value: &Value) -> Result<Self, String> {
         let obj = value
             .as_object()
@@ -269,8 +168,8 @@ impl PasskeyCredential {
         value
     }
 
-    /// The CDP-shaped form the CLI sends and `passkey export` writes. It adds
-    /// the user name fields, which CDP does not store.
+    /// The CDP-shaped form the CLI sends to the daemon. It adds the user name
+    /// fields, which CDP does not store.
     pub fn to_wire(&self) -> Value {
         let mut value = self.to_cdp();
         if let Some(name) = &self.user_name {
@@ -296,12 +195,6 @@ pub fn bitwarden_credential_id(id: &str) -> Result<Vec<u8>, String> {
     decode_b64url(id, "credentialId")
 }
 
-/// Reads a credential id typed by the user: a UUID, base64url or standard base64.
-pub fn parse_credential_id(input: &str) -> Result<Vec<u8>, String> {
-    let input = input.trim();
-    bitwarden_credential_id(input).or_else(|_| decode_any(input, "credentialId"))
-}
-
 fn uuid_bytes(id: &str) -> Option<Vec<u8>> {
     let bytes = id.as_bytes();
     if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&i| bytes[i] != b'-') {
@@ -314,22 +207,18 @@ fn uuid_bytes(id: &str) -> Option<Vec<u8>> {
 /// Reads passkeys from `passkey import` input. The input may be a Bitwarden
 /// item, a Bitwarden fido2 credential, a CDP-shaped credential, or an array of
 /// any of these. `rp_id` keeps only credentials for that relying party.
-pub fn parse_import(
-    text: &str,
-    rp_id: Option<&str>,
-    no_backup: bool,
-) -> Result<Vec<PasskeyCredential>, String> {
+pub fn parse_import(text: &str, rp_id: Option<&str>) -> Result<Vec<PasskeyCredential>, String> {
     let value: Value = serde_json::from_str(text.trim())
         .map_err(|_| "passkey import input is not valid JSON".to_string())?;
     let mut credentials = match &value {
         Value::Array(items) => {
             let mut all = Vec::new();
             for item in items {
-                all.extend(collect_entry(item, no_backup)?);
+                all.extend(collect_entry(item)?);
             }
             all
         }
-        other => collect_entry(other, no_backup)?,
+        other => collect_entry(other)?,
     };
     if credentials.is_empty() {
         return Err("no passkeys found in the import input".to_string());
@@ -343,7 +232,7 @@ pub fn parse_import(
     Ok(credentials)
 }
 
-fn collect_entry(value: &Value, no_backup: bool) -> Result<Vec<PasskeyCredential>, String> {
+fn collect_entry(value: &Value) -> Result<Vec<PasskeyCredential>, String> {
     let obj = value.as_object().ok_or(UNRECOGNIZED_INPUT)?;
     if let Some(login) = obj.get("login") {
         // A vault item without passkeys contributes nothing rather than failing an
@@ -351,13 +240,10 @@ fn collect_entry(value: &Value, no_backup: bool) -> Result<Vec<PasskeyCredential
         let Some(list) = login.get("fido2Credentials").and_then(Value::as_array) else {
             return Ok(Vec::new());
         };
-        return list
-            .iter()
-            .map(|c| PasskeyCredential::from_bitwarden(c, no_backup))
-            .collect();
+        return list.iter().map(PasskeyCredential::from_bitwarden).collect();
     }
     if obj.contains_key("keyValue") {
-        return Ok(vec![PasskeyCredential::from_bitwarden(value, no_backup)?]);
+        return Ok(vec![PasskeyCredential::from_bitwarden(value)?]);
     }
     if obj.contains_key("privateKey") {
         return Ok(vec![PasskeyCredential::from_wire(value)?]);
@@ -368,8 +254,6 @@ fn collect_entry(value: &Value, no_backup: bool) -> Result<Vec<PasskeyCredential
 /// Passkey setup the daemon holds for the session.
 #[derive(Default)]
 pub struct PasskeyState {
-    /// Options used for every authenticator the daemon creates.
-    pub options: PasskeyOptions,
     /// Imported credentials, re-applied to each new tab. Private keys live here
     /// in daemon memory only.
     pub credentials: Vec<PasskeyCredential>,
@@ -414,16 +298,12 @@ fn current_authenticator(state: &DaemonState, tab: &Tab) -> Option<String> {
 
 /// Creates a virtual authenticator on `tab` and loads `credentials` into it.
 /// A failed load removes the new authenticator, so no half-set tab is left.
-async fn create_authenticator(
-    tab: &Tab,
-    options: &PasskeyOptions,
-    credentials: &[Value],
-) -> Result<String, String> {
+async fn create_authenticator(tab: &Tab, credentials: &[Value]) -> Result<String, String> {
     cdp(tab, "WebAuthn.enable", json!({ "enableUI": false })).await?;
     let created = cdp(
         tab,
         "WebAuthn.addVirtualAuthenticator",
-        json!({ "options": options.to_cdp() }),
+        json!({ "options": authenticator_options() }),
     )
     .await?;
     let id = created
@@ -526,7 +406,6 @@ pub async fn apply_to_tab(
         .iter()
         .map(|(s, a)| (s.clone(), a.clone()))
         .collect();
-    let options = state.options.clone();
     let mut credentials = state.credentials.clone();
     refresh_sign_counts(client, &tracked, &mut credentials).await;
     let wire: Vec<Value> = credentials.iter().map(PasskeyCredential::to_cdp).collect();
@@ -534,7 +413,7 @@ pub async fn apply_to_tab(
         client: client.clone(),
         session: session.to_string(),
     };
-    let outcome = create_authenticator(&tab, &options, &wire).await;
+    let outcome = create_authenticator(&tab, &wire).await;
     let state = passkeys.as_mut()?;
     state.credentials = credentials;
     match outcome {
@@ -619,18 +498,19 @@ async fn load_credentials(
     Ok(())
 }
 
-/// Returns the authenticator on `tab`, creating one with the stored options and
-/// credentials when the tab has none yet.
+/// Returns the authenticator on `tab`, creating one with the stored credentials
+/// when the tab has none yet.
 async fn ensure_current(state: &mut DaemonState, tab: &Tab) -> Result<String, String> {
     if let Some(id) = current_authenticator(state, tab) {
         return Ok(id);
     }
-    let (options, stored) = match state.passkeys.as_ref() {
-        Some(p) => (p.options.clone(), p.credentials.clone()),
-        None => (PasskeyOptions::default(), Vec::new()),
-    };
+    let stored = state
+        .passkeys
+        .as_ref()
+        .map(|p| p.credentials.clone())
+        .unwrap_or_default();
     let wire: Vec<Value> = stored.iter().map(PasskeyCredential::to_cdp).collect();
-    let id = create_authenticator(tab, &options, &wire).await?;
+    let id = create_authenticator(tab, &wire).await?;
     state
         .passkeys
         .get_or_insert_with(PasskeyState::default)
@@ -648,12 +528,9 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
         return Err(no_webauthn_error(&state.engine));
     }
     let result = match action {
-        "passkey_enable" => enable(cmd, state).await,
+        "passkey_enable" => enable(state).await,
         "passkey_import" => import(cmd, state).await,
         "passkey_list" => list(state).await,
-        "passkey_export" => export(cmd, state).await,
-        "passkey_remove" => remove(cmd, state).await,
-        "passkey_clear" => clear(state).await,
         "passkey_disable" => disable(state).await,
         other => Err(format!("Unknown passkey action: {other}")),
     };
@@ -714,7 +591,7 @@ fn duplicate_discoverable_error(
         };
         if let Some(old) = kept.iter().find(|e| same_user(e, credential)) {
             return Some(format!(
-                "rpId `{}` already has an imported discoverable passkey for user `{}`, and Chrome allows one per user on an authenticator. Remove it first with `passkey remove {}`, or keep it and skip this one.",
+                "rpId `{}` already has an imported discoverable passkey for user `{}` (credential {}), and Chrome allows one per user on an authenticator. Keep it and skip this one, or run `passkey disable` and import again.",
                 credential.rp_id,
                 user(),
                 URL_SAFE_NO_PAD.encode(&old.credential_id)
@@ -732,53 +609,14 @@ fn duplicate_discoverable_error(
     None
 }
 
-async fn enable(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let requested = PasskeyOptions::from_wire(cmd.get("options"))?;
+/// Creates the authenticator on the active tab, loaded with the imported
+/// credentials. A tab that already has one keeps it.
+async fn enable(state: &mut DaemonState) -> Result<Value, String> {
     let tab = active_tab(state)?;
-    let existing = current_authenticator(state, &tab);
-    if let Some(id) = &existing {
-        if state
-            .passkeys
-            .as_ref()
-            .is_some_and(|p| p.options == requested)
-        {
-            return Ok(json!({ "authenticatorId": id, "enabled": true, "existing": true }));
-        }
+    if let Some(id) = current_authenticator(state, &tab) {
+        return Ok(json!({ "authenticatorId": id, "enabled": true, "existing": true }));
     }
-    // Different options replace the authenticator on this tab. Credentials the
-    // tab already holds, including ones a site registered, move to the new one.
-    let mut all: Vec<PasskeyCredential> = state
-        .passkeys
-        .as_ref()
-        .map(|p| p.credentials.clone())
-        .unwrap_or_default();
-    if let Some(old) = &existing {
-        let carried = get_credentials(&tab, old).await.unwrap_or_default();
-        let _ = cdp(
-            &tab,
-            "WebAuthn.removeVirtualAuthenticator",
-            json!({ "authenticatorId": old }),
-        )
-        .await;
-        if let Some(p) = state.passkeys.as_mut() {
-            p.authenticators.remove(&tab.session);
-        }
-        for credential in carried {
-            if !all
-                .iter()
-                .any(|c| c.credential_id == credential.credential_id)
-            {
-                all.push(credential);
-            }
-        }
-    }
-    let wire: Vec<Value> = all.iter().map(PasskeyCredential::to_cdp).collect();
-    let id = create_authenticator(&tab, &requested, &wire).await?;
-    let passkeys = state.passkeys.get_or_insert_with(PasskeyState::default);
-    passkeys.options = requested;
-    passkeys
-        .authenticators
-        .insert(tab.session.clone(), id.clone());
+    let id = ensure_current(state, &tab).await?;
     Ok(json!({ "authenticatorId": id, "enabled": true, "existing": false }))
 }
 
@@ -873,161 +711,6 @@ async fn list(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "count": views.len(), "credentials": views }))
 }
 
-/// Writes the tab's passkeys, private keys included, to the file at `path`. The
-/// reply carries only the path and count. `-` returns the keys, and only for the
-/// direct CLI, which sets `exportToStdout`. Broadcasts redact that reply.
-async fn export(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let target = cmd
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or("passkey export needs an output path")?;
-    let to_stdout = cmd
-        .get("exportToStdout")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    check_export_target(target, to_stdout)?;
-    let credentials = current_credentials(state).await?;
-    let wire: Vec<Value> = credentials.iter().map(PasskeyCredential::to_wire).collect();
-    export_reply(target, &wire)
-}
-
-/// Refuses an export target before any key is read. `-` needs the direct CLI.
-/// A file path must be absolute, because the CLI resolves it against its own
-/// working directory and the daemon runs elsewhere.
-fn check_export_target(target: &str, to_stdout: bool) -> Result<(), String> {
-    if target == "-" {
-        return if to_stdout {
-            Ok(())
-        } else {
-            Err(STDOUT_EXPORT_REFUSED.to_string())
-        };
-    }
-    if !std::path::Path::new(target).is_absolute() {
-        return Err("passkey export needs an absolute file path".to_string());
-    }
-    Ok(())
-}
-
-/// The export reply. A file gets the keys written with mode 0600, and the reply
-/// names only the path. `-` gets the keys back for the CLI to print.
-fn export_reply(target: &str, wire: &[Value]) -> Result<Value, String> {
-    if target == "-" {
-        return Ok(json!({ "count": wire.len(), "credentials": wire }));
-    }
-    let text = serde_json::to_string_pretty(wire).map_err(|_| "could not encode passkeys")?;
-    write_secret_file(target, &text)?;
-    Ok(json!({ "path": target, "count": wire.len() }))
-}
-
-/// Marks a `passkey export -` command built by the direct CLI, so the daemon
-/// returns the keys instead of refusing. Batch and MCP commands never call this.
-pub fn mark_direct_export(cmd: &mut Value) {
-    if is_stdout_export(cmd) {
-        cmd["exportToStdout"] = json!(true);
-    }
-}
-
-/// True for a `passkey export -` command, whatever path the command came by.
-pub fn is_stdout_export(cmd: &Value) -> bool {
-    cmd.get("action").and_then(Value::as_str) == Some("passkey_export")
-        && cmd.get("path").and_then(Value::as_str) == Some("-")
-}
-
-/// The text the direct CLI prints for `passkey export -`, taken from the reply.
-pub fn stdout_export_text(data: Option<&Value>) -> Result<String, String> {
-    let credentials = data
-        .and_then(|d| d.get("credentials"))
-        .ok_or("passkey export returned no credentials")?;
-    serde_json::to_string_pretty(credentials).map_err(|_| "could not encode passkeys".to_string())
-}
-
-async fn remove(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let input = cmd
-        .get("credentialId")
-        .and_then(Value::as_str)
-        .ok_or("passkey remove needs a credential id")?;
-    let bytes = parse_credential_id(input)?;
-    let tab = active_tab(state)?;
-    let authenticator = current_authenticator(state, &tab).ok_or(NO_AUTHENTICATOR)?;
-    let present = get_credentials(&tab, &authenticator)
-        .await?
-        .iter()
-        .any(|c| c.credential_id == bytes);
-    if !present {
-        return Err("No passkey with that credential id on this tab".to_string());
-    }
-    cdp(
-        &tab,
-        "WebAuthn.removeCredential",
-        json!({
-            "authenticatorId": authenticator,
-            "credentialId": STANDARD.encode(&bytes),
-        }),
-    )
-    .await?;
-    for (session, other) in other_tracked(state, &tab.session) {
-        let other_tab = Tab {
-            client: tab.client.clone(),
-            session: session.clone(),
-        };
-        // A tab that never held this id answers with an error, which is fine. Only
-        // a tab that has gone away is forgotten.
-        let removed = cdp(
-            &other_tab,
-            "WebAuthn.removeCredential",
-            json!({
-                "authenticatorId": other,
-                "credentialId": STANDARD.encode(&bytes),
-            }),
-        )
-        .await;
-        if let Err(error) = removed {
-            if session_gone(&error) {
-                prune_tab(state, &session);
-            }
-        }
-    }
-    if let Some(p) = state.passkeys.as_mut() {
-        p.credentials.retain(|c| c.credential_id != bytes);
-    }
-    Ok(json!({ "removed": true, "credentialId": URL_SAFE_NO_PAD.encode(&bytes) }))
-}
-
-async fn clear(state: &mut DaemonState) -> Result<Value, String> {
-    let tab = active_tab(state)?;
-    if let Some(authenticator) = current_authenticator(state, &tab) {
-        cdp(
-            &tab,
-            "WebAuthn.clearCredentials",
-            json!({ "authenticatorId": authenticator }),
-        )
-        .await?;
-    }
-    let mut warnings = Vec::new();
-    for (session, other) in other_tracked(state, &tab.session) {
-        let other_tab = Tab {
-            client: tab.client.clone(),
-            session: session.clone(),
-        };
-        if let Err(error) = cdp(
-            &other_tab,
-            "WebAuthn.clearCredentials",
-            json!({ "authenticatorId": other }),
-        )
-        .await
-        {
-            other_tab_failed(state, &session, error, &mut warnings);
-        }
-    }
-    for warning in &warnings {
-        state.push_action_warning(warning);
-    }
-    if let Some(p) = state.passkeys.as_mut() {
-        p.credentials.clear();
-    }
-    Ok(json!({ "cleared": true }))
-}
-
 /// Turns passkeys off for the whole session: every tracked tab loses its
 /// authenticator and the imported credentials are forgotten.
 async fn disable(state: &mut DaemonState) -> Result<Value, String> {
@@ -1050,45 +733,6 @@ async fn disable(state: &mut DaemonState) -> Result<Value, String> {
         }
     }
     Ok(json!({ "disabled": true }))
-}
-
-/// Writes `text` to `path` with mode 0600. A symlink at `path` is refused rather
-/// than followed, so the keys cannot land at a target the caller did not name.
-fn write_secret_file(path: &str, text: &str) -> Result<(), String> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!("Refusing to write {path}: it is a symbolic link"));
-    }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("Could not open {path}: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Could not restrict {path}: {e}"))?;
-    }
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .map_err(|e| format!("Could not write {path}: {e}"))
-}
-
-/// Rejects an option value outside `allowed`, naming the accepted values.
-pub fn check_one_of(value: &str, allowed: &[&str], name: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "passkey {name} must be one of: {}",
-            allowed.join(", ")
-        ))
-    }
 }
 
 fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
@@ -1177,7 +821,7 @@ mod tests {
 
     #[test]
     fn bitwarden_uuid_id_becomes_sixteen_raw_bytes() {
-        let credential = PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false).unwrap();
+        let credential = PasskeyCredential::from_bitwarden(&bitwarden(json!({}))).unwrap();
         assert_eq!(credential.credential_id, hex::decode(UUID_HEX).unwrap());
         assert_eq!(credential.credential_id.len(), 16);
     }
@@ -1198,7 +842,7 @@ mod tests {
 
     #[test]
     fn bitwarden_key_and_user_handle_convert_to_standard_base64_for_cdp() {
-        let credential = PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false).unwrap();
+        let credential = PasskeyCredential::from_bitwarden(&bitwarden(json!({}))).unwrap();
         let cdp = credential.to_cdp();
         assert_eq!(
             cdp["privateKey"],
@@ -1216,33 +860,29 @@ mod tests {
         let missing = bitwarden(json!({}));
         let mut missing_obj = missing.as_object().unwrap().clone();
         missing_obj.remove("userHandle");
-        let credential =
-            PasskeyCredential::from_bitwarden(&Value::Object(missing_obj), false).unwrap();
+        let credential = PasskeyCredential::from_bitwarden(&Value::Object(missing_obj)).unwrap();
         assert!(credential.user_handle.is_none());
         assert!(credential.to_cdp().get("userHandle").is_none());
 
         let empty =
-            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "userHandle": "" })), false)
-                .unwrap();
+            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "userHandle": "" }))).unwrap();
         assert!(empty.user_handle.is_none());
     }
 
     #[test]
     fn counter_accepts_string_and_number_and_defaults_to_zero() {
         let from_string =
-            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "counter": "41" })), false)
-                .unwrap();
+            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "counter": "41" }))).unwrap();
         assert_eq!(from_string.sign_count, 41);
         let from_number =
-            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "counter": 9 })), false).unwrap();
+            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "counter": 9 }))).unwrap();
         assert_eq!(from_number.sign_count, 9);
         let mut no_counter = bitwarden(json!({})).as_object().unwrap().clone();
         no_counter.remove("counter");
-        let missing = PasskeyCredential::from_bitwarden(&Value::Object(no_counter), false).unwrap();
+        let missing = PasskeyCredential::from_bitwarden(&Value::Object(no_counter)).unwrap();
         assert_eq!(missing.sign_count, 0);
         assert!(
-            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "counter": "many" })), false)
-                .is_err()
+            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "counter": "many" }))).is_err()
         );
     }
 
@@ -1254,43 +894,35 @@ mod tests {
             (json!(false), false),
             (json!(true), true),
         ] {
-            let c = PasskeyCredential::from_bitwarden(
-                &bitwarden(json!({ "discoverable": value })),
-                false,
-            )
-            .unwrap();
+            let c = PasskeyCredential::from_bitwarden(&bitwarden(json!({ "discoverable": value })))
+                .unwrap();
             assert_eq!(c.is_resident, expected);
         }
         let mut no_flag = bitwarden(json!({})).as_object().unwrap().clone();
         no_flag.remove("discoverable");
         assert!(
-            PasskeyCredential::from_bitwarden(&Value::Object(no_flag), false)
+            PasskeyCredential::from_bitwarden(&Value::Object(no_flag))
                 .unwrap()
                 .is_resident
         );
-        assert!(PasskeyCredential::from_bitwarden(
-            &bitwarden(json!({ "discoverable": "yes" })),
-            false
-        )
-        .is_err());
+        assert!(
+            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "discoverable": "yes" })))
+                .is_err()
+        );
     }
 
     #[test]
     fn unsupported_key_types_are_rejected() {
-        let rsa =
-            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "keyAlgorithm": "RSA" })), false);
+        let rsa = PasskeyCredential::from_bitwarden(&bitwarden(json!({ "keyAlgorithm": "RSA" })));
         assert!(rsa.unwrap_err().contains("ECDSA P-256"));
-        let curve =
-            PasskeyCredential::from_bitwarden(&bitwarden(json!({ "keyCurve": "P-384" })), false);
+        let curve = PasskeyCredential::from_bitwarden(&bitwarden(json!({ "keyCurve": "P-384" })));
         assert!(curve.unwrap_err().contains("ECDSA P-256"));
     }
 
     #[test]
-    fn backup_flags_default_on_and_no_backup_forces_off() {
-        let on = PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false).unwrap();
+    fn bitwarden_passkeys_import_as_synced() {
+        let on = PasskeyCredential::from_bitwarden(&bitwarden(json!({}))).unwrap();
         assert!(on.backup_eligibility && on.backup_state);
-        let off = PasskeyCredential::from_bitwarden(&bitwarden(json!({})), true).unwrap();
-        assert!(!off.backup_eligibility && !off.backup_state);
     }
 
     #[test]
@@ -1316,7 +948,7 @@ mod tests {
 
     #[test]
     fn wire_form_round_trips_without_loss() {
-        let original = PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false).unwrap();
+        let original = PasskeyCredential::from_bitwarden(&bitwarden(json!({}))).unwrap();
         let back = PasskeyCredential::from_wire(&original.to_wire()).unwrap();
         assert_eq!(back, original);
     }
@@ -1337,7 +969,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_private_key() {
-        let credential = PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false).unwrap();
+        let credential = PasskeyCredential::from_bitwarden(&bitwarden(json!({}))).unwrap();
         let text = format!("{credential:?}");
         assert!(text.contains("example.test"));
         assert!(!text.contains(KEY_B64URL));
@@ -1351,11 +983,11 @@ mod tests {
             "name": "example",
             "login": { "fido2Credentials": [bitwarden(json!({})), bitwarden(json!({ "rpId": "other.test" }))] }
         });
-        let all = parse_import(&item.to_string(), None, false).unwrap();
+        let all = parse_import(&item.to_string(), None).unwrap();
         assert_eq!(all.len(), 2);
 
         let single = bitwarden(json!({})).to_string();
-        assert_eq!(parse_import(&single, None, false).unwrap().len(), 1);
+        assert_eq!(parse_import(&single, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -1370,7 +1002,7 @@ mod tests {
             bitwarden(json!({ "rpId": "single.test" })),
             cdp,
         ]);
-        let all = parse_import(&input.to_string(), None, false).unwrap();
+        let all = parse_import(&input.to_string(), None).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(all[2].rp_id, "cdp.test");
     }
@@ -1381,147 +1013,57 @@ mod tests {
             bitwarden(json!({})),
             bitwarden(json!({ "rpId": "other.test" }))
         ]);
-        let kept = parse_import(&input.to_string(), Some("other.test"), false).unwrap();
+        let kept = parse_import(&input.to_string(), Some("other.test")).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].rp_id, "other.test");
-        let none = parse_import(&input.to_string(), Some("absent.test"), false).unwrap_err();
+        let none = parse_import(&input.to_string(), Some("absent.test")).unwrap_err();
         assert!(none.contains("absent.test"));
     }
 
     #[test]
     fn import_errors_never_echo_key_material() {
         let bad = json!({ "keyValue": "!!!", "credentialId": UUID, "rpId": "x.test" });
-        let err = parse_import(&bad.to_string(), None, false).unwrap_err();
+        let err = parse_import(&bad.to_string(), None).unwrap_err();
         assert!(err.contains("keyValue"));
         assert!(!err.contains("!!!"));
-        let unknown = parse_import(r#"{"privateKeyish": "secret-value-123"}"#, None, false);
+        let unknown = parse_import(r#"{"privateKeyish": "secret-value-123"}"#, None);
         assert!(!unknown.unwrap_err().contains("secret-value-123"));
-        let not_json = parse_import("secret-looking-text-not-json", None, false).unwrap_err();
+        let not_json = parse_import("secret-looking-text-not-json", None).unwrap_err();
         assert!(!not_json.contains("secret-looking-text"));
     }
 
     #[test]
     fn empty_input_has_no_passkeys() {
-        assert!(parse_import("[]", None, false)
+        assert!(parse_import("[]", None)
             .unwrap_err()
             .contains("no passkeys"));
         let no_login = json!({ "login": { "username": "x" } });
-        assert!(parse_import(&no_login.to_string(), None, false)
+        assert!(parse_import(&no_login.to_string(), None)
             .unwrap_err()
             .contains("no passkeys"));
     }
 
     #[test]
-    fn options_default_to_synced_passkey_semantics_and_map_hybrid_to_cable() {
-        let options = PasskeyOptions::from_wire(None).unwrap();
-        assert_eq!(options, PasskeyOptions::default());
-        assert!(options.default_backup_state && options.default_backup_eligibility);
-        let hybrid = PasskeyOptions {
-            transport: "hybrid".to_string(),
-            ..PasskeyOptions::default()
-        };
-        assert_eq!(hybrid.to_cdp()["transport"], json!("cable"));
-        assert!(PasskeyOptions::from_wire(Some(&json!({ "protocol": "fido9" }))).is_err());
-        assert!(PasskeyOptions::from_wire(Some(&json!({ "transport": "smoke" }))).is_err());
-    }
-
-    #[test]
-    fn credential_id_input_accepts_uuid_base64url_and_standard_base64() {
-        let raw = [4u8, 5, 6, 7, 8, 9, 10, 11];
-        assert_eq!(
-            parse_credential_id(UUID).unwrap(),
-            hex::decode(UUID_HEX).unwrap()
-        );
-        assert_eq!(
-            parse_credential_id(&URL_SAFE_NO_PAD.encode(raw)).unwrap(),
-            raw.to_vec()
-        );
-        assert_eq!(
-            parse_credential_id(&STANDARD.encode(raw)).unwrap(),
-            raw.to_vec()
-        );
-    }
-
-    #[test]
-    fn broadcast_redacts_exports_and_marks_passkey_actions() {
-        assert!(is_passkey_action("passkey_import"));
-        assert!(!is_passkey_action("auth_save"));
-        let exported = json!({ "count": 1, "credentials": [{ "privateKey": "x" }] });
-        let shown = broadcast_data("passkey_export", exported);
-        assert_eq!(shown, json!({ "redacted": true }));
-        assert_eq!(
-            broadcast_data("passkey_list", json!({"count": 0})),
-            json!({"count": 0})
-        );
-    }
-
-    fn one_wire_credential() -> Value {
-        PasskeyCredential::from_bitwarden(&bitwarden(json!({})), false)
-            .unwrap()
-            .to_wire()
-    }
-
-    #[test]
-    fn export_file_is_written_private_and_the_reply_names_only_path_and_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("passkeys.json");
-        let path_text = path.to_string_lossy().into_owned();
-        let reply = export_reply(&path_text, &[one_wire_credential()]).unwrap();
-        assert_eq!(reply, json!({ "path": path_text, "count": 1 }));
-        assert!(!reply.to_string().contains("privateKey"));
-        assert!(fs::read_to_string(&path).unwrap().contains("privateKey"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+    fn authenticators_use_synced_passkey_options() {
+        let options = authenticator_options();
+        assert_eq!(options["protocol"], "ctap2");
+        assert_eq!(options["transport"], "internal");
+        for key in [
+            "hasResidentKey",
+            "hasUserVerification",
+            "isUserVerified",
+            "automaticPresenceSimulation",
+            "defaultBackupEligibility",
+            "defaultBackupState",
+        ] {
+            assert_eq!(options[key], true, "{key}");
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn export_refuses_a_symlink_at_the_target_and_leaves_its_file_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let victim = dir.path().join("victim.txt");
-        fs::write(&victim, "keep").unwrap();
-        let link = dir.path().join("link.json");
-        std::os::unix::fs::symlink(&victim, &link).unwrap();
-        let err = export_reply(&link.to_string_lossy(), &[one_wire_credential()]).unwrap_err();
-        assert!(err.contains("symbolic link"), "{err}");
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
-    }
-
-    #[test]
-    fn export_to_stdout_needs_the_direct_flag_and_a_file_needs_an_absolute_path() {
-        assert_eq!(
-            check_export_target("-", false).unwrap_err(),
-            STDOUT_EXPORT_REFUSED
-        );
-        assert!(check_export_target("-", true).is_ok());
-        assert!(check_export_target("keys.json", false)
-            .unwrap_err()
-            .contains("absolute"));
-    }
-
-    #[test]
-    fn stdout_export_is_only_marked_for_the_direct_cli() {
-        let mut stdout = json!({ "action": "passkey_export", "path": "-" });
-        mark_direct_export(&mut stdout);
-        assert_eq!(stdout["exportToStdout"], true);
-        assert!(is_stdout_export(&stdout));
-
-        let mut file = json!({ "action": "passkey_export", "path": "/tmp/keys.json" });
-        mark_direct_export(&mut file);
-        assert!(file.get("exportToStdout").is_none());
-        assert!(!is_stdout_export(&file));
-
-        let reply = json!({ "count": 1, "credentials": [one_wire_credential()] });
-        let text = stdout_export_text(Some(&reply)).unwrap();
-        assert!(text.contains("privateKey"));
-        assert_eq!(
-            stdout_export_text(None).unwrap_err(),
-            "passkey export returned no credentials"
-        );
+    fn passkey_actions_are_recognized() {
+        assert!(is_passkey_action("passkey_import"));
+        assert!(!is_passkey_action("auth_save"));
     }
 
     fn passkey(id: u8, rp: &str, user: u8, resident: bool) -> PasskeyCredential {
@@ -1548,11 +1090,12 @@ mod tests {
         assert!(error.contains("`user7`"), "{error}");
         assert!(
             error.contains(&format!(
-                "passkey remove {}",
+                "(credential {})",
                 URL_SAFE_NO_PAD.encode([1u8; 16])
             )),
             "{error}"
         );
+        assert!(error.contains("passkey disable"), "{error}");
     }
 
     #[test]
@@ -1643,9 +1186,6 @@ mod tests {
                 "passkey_enable",
                 "passkey_import",
                 "passkey_list",
-                "passkey_export",
-                "passkey_remove",
-                "passkey_clear",
                 "passkey_disable",
             ] {
                 let error = execute(action, &json!({}), &mut state).await.unwrap_err();

@@ -1141,10 +1141,9 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
 }
 
 /// Human output for the `passkey` commands. Their replies carry no private
-/// keys; `passkey export` has already written the file when this runs.
+/// keys.
 fn print_passkey_result(action: &str, data: &serde_json::Value) {
     let ok = color::success_indicator();
-    let text = |key: &str| data.get(key).and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "passkey_enable" => {
             let existing = data.get("existing").and_then(|v| v.as_bool()) == Some(true);
@@ -1177,13 +1176,6 @@ fn print_passkey_result(action: &str, data: &serde_json::Value) {
                 print_passkey_line(credential);
             }
         }
-        "passkey_export" => {
-            let count = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-            println!("{ok} Exported {count} passkey(s) to {}", text("path"));
-            println!("  The file contains private keys. Keep it secret and delete it when done.");
-        }
-        "passkey_remove" => println!("{ok} Removed passkey {}", text("credentialId")),
-        "passkey_clear" => println!("{ok} Cleared passkeys on this tab"),
         "passkey_disable" => println!("{ok} Passkeys turned off for this session"),
         _ => {}
     }
@@ -3723,25 +3715,12 @@ Subcommands:
   enable                   Create a virtual passkey authenticator on the active tab
   import <file|->          Load passkeys from a Bitwarden export or CDP-shaped JSON
   list                     List the tab's passkeys (never private keys)
-  export <file|->          Write the tab's passkeys, with private keys, to a file (mode 0600) or stdout
-  remove <credential-id>   Remove one passkey (base64url, base64, or UUID)
-  clear                    Remove every passkey on the tab
   disable                  Turn passkeys off for the session
-
-Enable Options:
-  --protocol <p>           ctap2 (default) or u2f
-  --transport <t>          internal (default), usb, nfc, ble, or hybrid
-  --no-resident-key        Credentials are not discoverable
-  --no-user-verification   Authenticator reports no user verification
-  --user-not-verified      Authenticator reports user verification as failed
-  --no-presence            Turn off automatic user presence
-  --no-backup              Credentials are not backup eligible (not synced)
 
 Import Options:
   --rp-id <id>             Import only credentials for this relying party
   --sign-count <n>         Starting signature counter for every imported passkey
                            (overrides the file)
-  --no-backup              Mark imported credentials as not backup eligible
 
 Signature counters:
   Sites that enforce counters refuse a sign-in whose counter has not risen.
@@ -3752,13 +3731,13 @@ Signature counters:
   the count the site has already seen.
 
 Behavior:
-  Each tab has its own authenticator. Import, remove, and clear apply to every
-  open tab, and imported passkeys are added to every tab the session opens or
-  switches to. A passkey a site creates in one tab stays in that tab until you
-  export it.
-  Import creates the authenticator with default options when none exists.
-  Private keys stay in the daemon. Only export prints them, to a file or stdout,
-  and the file is secret.
+  The authenticator is a synced passkey: discoverable, user verification on,
+  backup eligible. Import creates it when the tab has none.
+  Each tab has its own authenticator. Import applies to every open tab, and
+  imported passkeys are added to every tab the session opens or switches to.
+  A passkey a site creates in one tab stays in that tab and is lost when the
+  tab closes.
+  Private keys stay in the daemon. No passkey command prints them.
   Sign-in works in any tab, including a hidden one running site scripts.
   Registration needs a visible tab (the front tab of a window that is not
   covered or minimized); Chrome refuses it elsewhere with "the page does not
@@ -3778,9 +3757,8 @@ Examples:
   bw get item github.com | agent-browser passkey import -
   agent-browser open https://github.com/login
   agent-browser passkey list
-  agent-browser passkey export ./passkeys.json
   agent-browser passkey import ./passkeys.json --rp-id example.com
-  agent-browser passkey remove 6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6d
+  agent-browser passkey import ./passkeys.json --sign-count 1000
 "##
         }
 
@@ -5129,7 +5107,7 @@ Auth Vault:
                              Resolve credentials from a configured plugin
   auth login <name> --username-selector <s> --password-selector <s>
                              Override selectors for one login
-  passkey <subcommand>       Passkeys on Chromium: enable, import, list, export, remove, clear, disable
+  passkey <subcommand>       Passkeys on Chromium: enable, import, list, disable
   auth list                  List saved auth profiles
   auth show <name>           Show auth profile metadata
   auth delete <name>         Delete auth profile
