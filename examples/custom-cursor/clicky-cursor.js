@@ -2,6 +2,19 @@
   if (window.__abCursor) return;
   window.__abCursor = true;
 
+  // --- config: edit these, or set window.__AB_CURSOR_* before the script loads ---
+  // Flip ENABLED to false to turn this overlay off and fall back to agent-browser's
+  // built-in --cursor pointer instead.
+  const ENABLED = window.__AB_CURSOR_ENABLED !== undefined ? window.__AB_CURSOR_ENABLED : true;
+  if (!ENABLED) return;
+
+  // Palette + selection live in cursor-presets.js — load it as an init script BEFORE this one.
+  // Falls back to a built-in blue if that file isn't loaded.
+  const PRESETS = window.__AB_CURSOR_PRESETS || { blue: '#2b7fff' };
+  const pick = (window.__AB_CURSOR_COLOR || 'blue').toLowerCase();
+  const COLOR = PRESETS[pick] || (/^#[0-9a-f]{6}$/.test(pick) ? pick : (PRESETS.blue || '#2b7fff'));
+  const FILL = COLOR.replace('#', '%23'); // URL-encoded for the SVG data URI
+
   let cursorEl, rafId;
   let tx = (window.innerWidth || 1280) / 2;
   let ty = (window.innerHeight || 720) / 2;
@@ -9,11 +22,11 @@
 
   // Cursor is a plain div with an SVG background-image — no innerHTML,
   // so it works under Trusted Types CSP (YouTube, etc.).
-  var SVG =
+  const SVG =
     "data:image/svg+xml;utf8," +
     "<svg xmlns='http://www.w3.org/2000/svg' width='38' height='38' viewBox='0 0 24 24'>" +
     "<path d='M5 2.5 L5 19.5 L9.6 14.9 L12.7 21.3 L15.3 20.1 L12.2 13.8 L18.8 13.8 Z' " +
-    "fill='%232b7fff' stroke='%23ffffff' stroke-width='1.4' stroke-linejoin='round'/></svg>";
+    "fill='" + FILL + "' stroke='%23ffffff' stroke-width='1.4' stroke-linejoin='round'/></svg>";
 
   function makeCursor() {
     const d = document.createElement('div');
@@ -39,7 +52,7 @@
       "filter:drop-shadow(0 3px 5px rgba(0,0,0,.5));}" +
       "#__ab_cursor.__press{transform:translate(-4px,-2px) scale(.78);}" +
       ".__ab_ripple{position:fixed;z-index:2147483646;pointer-events:none;border-radius:50%;" +
-      "border:3px solid rgba(43,127,255,.9);background:rgba(43,127,255,.12);" +
+      "border:3px solid " + COLOR + ";background:" + COLOR + "20;" +
       "transform:translate(-50%,-50%);animation:__abrip .6s ease-out forwards;}" +
       "@keyframes __abrip{from{width:14px;height:14px;opacity:.9}" +
       "to{width:84px;height:84px;opacity:0}}";
