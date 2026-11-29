@@ -1662,13 +1662,21 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_PASSKEY,
             "Passkeys",
-            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON. Prefer path to a file over inline credentials: inline JSON puts the private key in the model's context. list shows credential ids and users, never private keys. disable turns passkeys off for the session. Sign-in works in any tab; registration needs a visible tab. Firefox, Lightpanda, and Obscura return an error.",
+            "Manage passkeys on the active tab (Chromium only). enable creates a virtual authenticator. import loads passkeys from a Bitwarden item or CDP-shaped JSON. Prefer path to a file over inline credentials: inline JSON puts the private key in the model's context. list shows credential ids and users, never private keys. export writes private keys to path; the file is secret and is created with mode 0600. remove deletes one credential by credentialId. clear removes this tab's passkeys. disable turns passkeys off for the session. Sign-in works in any tab; registration needs a visible tab. Firefox, Lightpanda, and Obscura return an error.",
             json!({
-                "action": { "type": "string", "enum": ["enable", "import", "list", "disable"] },
-                "path": { "type": "string", "description": "import: file to read (preferred)." },
+                "action": { "type": "string", "enum": ["enable", "import", "list", "export", "remove", "clear", "disable"] },
+                "path": { "type": "string", "description": "import: file to read (preferred). export: file to write, created with mode 0600." },
                 "credentials": { "type": ["object", "array"], "description": "import: inline Bitwarden or CDP-shaped passkey JSON, sent on stdin rather than in argv. Prefer path, because inline JSON puts the private key in the model's context." },
                 "rpId": { "type": "string", "description": "import: keep only passkeys for this relying party." },
-                "signCount": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "import: starting signature counter for every imported passkey, overriding the file. Set it above any count a site has already seen for these passkeys." }
+                "signCount": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "import: starting signature counter for every imported passkey, overriding the file. Set it above any count a site has already seen for these passkeys." },
+                "credentialId": { "type": "string", "description": "remove: base64url, base64 or UUID." },
+                "protocol": { "type": "string", "enum": ["ctap2", "u2f"], "description": "enable: authenticator protocol." },
+                "transport": { "type": "string", "enum": ["internal", "usb", "nfc", "ble", "hybrid"], "description": "enable: authenticator transport." },
+                "noResidentKey": { "type": "boolean", "description": "enable: credentials are not discoverable." },
+                "noUserVerification": { "type": "boolean", "description": "enable: no user verification." },
+                "userNotVerified": { "type": "boolean", "description": "enable: user verification reports failure." },
+                "noPresence": { "type": "boolean", "description": "enable: no automatic user presence." },
+                "noBackup": { "type": "boolean", "description": "enable and import: credentials are not backup eligible." }
             }),
             &["action"],
         ),
@@ -4191,6 +4199,26 @@ fn passkey_args(arguments: &Value) -> Result<(LiteralArgs, Option<String>), Prot
     let mut positionals = Vec::new();
     let mut stdin_body = None;
     match action.as_str() {
+        "enable" => {
+            options.push("enable".to_string());
+            for (key, flag) in [("protocol", "--protocol"), ("transport", "--transport")] {
+                if let Some(value) = optional_string(arguments, key)? {
+                    options.push(flag.to_string());
+                    options.push(value);
+                }
+            }
+            for (key, flag) in [
+                ("noResidentKey", "--no-resident-key"),
+                ("noUserVerification", "--no-user-verification"),
+                ("userNotVerified", "--user-not-verified"),
+                ("noPresence", "--no-presence"),
+                ("noBackup", "--no-backup"),
+            ] {
+                if optional_bool(arguments, key)?.unwrap_or(false) {
+                    options.push(flag.to_string());
+                }
+            }
+        }
         "import" => {
             options.push("import".to_string());
             match (
@@ -4216,8 +4244,26 @@ fn passkey_args(arguments: &Value) -> Result<(LiteralArgs, Option<String>), Prot
                 options.push("--sign-count".to_string());
                 options.push(sign_count.to_string());
             }
+            if optional_bool(arguments, "noBackup")?.unwrap_or(false) {
+                options.push("--no-backup".to_string());
+            }
         }
-        "enable" | "list" | "disable" => options.push(action.clone()),
+        "list" | "clear" | "disable" => options.push(action.clone()),
+        "export" => {
+            options.push("export".to_string());
+            let path = required_string(arguments, "path")?;
+            // `-` prints private keys to stdout, which would return them to the model.
+            if path == "-" {
+                return Err(ProtocolError::invalid_params(
+                    "passkey export over MCP needs a file path, not -",
+                ));
+            }
+            positionals.push(path);
+        }
+        "remove" => {
+            options.push("remove".to_string());
+            positionals.push(required_string(arguments, "credentialId")?);
+        }
         other => {
             return Err(ProtocolError::invalid_params(format!(
                 "Unknown passkey action: {other}"
@@ -6816,18 +6862,22 @@ mod tests {
             (parsed, stdin_body)
         };
 
-        for action in ["enable", "list", "disable"] {
-            let (parsed, stdin) = cli_command(json!({ "action": action }));
-            assert_eq!(parsed["action"], format!("passkey_{action}"));
-            assert!(stdin.is_none());
-        }
+        let (enable, stdin) = cli_command(json!({
+            "action": "enable", "protocol": "u2f", "transport": "hybrid", "noBackup": true
+        }));
+        assert_eq!(enable["action"], "passkey_enable");
+        assert_eq!(enable["options"]["protocol"], "u2f");
+        assert_eq!(enable["options"]["transport"], "hybrid");
+        assert_eq!(enable["options"]["defaultBackupState"], false);
+        assert!(stdin.is_none());
 
-        for action in ["export", "remove", "clear"] {
-            assert!(
-                passkey_args(&json!({ "action": action })).is_err(),
-                "{action}"
-            );
-        }
+        // A credential id that starts with a dash stays an operand, not a flag.
+        let (remove, _) = cli_command(json!({ "action": "remove", "credentialId": "-abc" }));
+        assert_eq!(remove["action"], "passkey_remove");
+        assert_eq!(remove["credentialId"], "-abc");
+
+        let (list, _) = cli_command(json!({ "action": "list" }));
+        assert_eq!(list["action"], "passkey_list");
     }
 
     #[test]
@@ -6872,6 +6922,14 @@ mod tests {
             "action": "import", "path": "/tmp/x.json", "credentials": inline,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn passkey_mcp_export_refuses_stdout() {
+        assert!(passkey_args(&json!({ "action": "export", "path": "-" })).is_err());
+        let ((args, _), _) =
+            passkey_args(&json!({ "action": "export", "path": "/tmp/keys.json" })).unwrap();
+        assert_eq!(args, ["passkey", "export", "/tmp/keys.json"]);
     }
 
     #[test]

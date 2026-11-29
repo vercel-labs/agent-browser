@@ -4471,6 +4471,10 @@ struct PasskeyArgs<'a> {
 }
 
 impl PasskeyArgs<'_> {
+    fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|(name, _)| *name == flag)
+    }
+
     fn value(&self, flag: &str) -> Option<&str> {
         self.flags
             .iter()
@@ -4484,6 +4488,7 @@ fn scan_passkey_args<'a>(
     args: &[&'a str],
     usage: &'static str,
     value_flags: &[&str],
+    bool_flags: &[&str],
 ) -> Result<PasskeyArgs<'a>, ParseError> {
     let mut scanned = PasskeyArgs {
         flags: Vec::new(),
@@ -4510,6 +4515,11 @@ fn scan_passkey_args<'a>(
                 i += 2;
                 continue;
             }
+            if bool_flags.contains(&arg) {
+                scanned.flags.push((arg, None));
+                i += 1;
+                continue;
+            }
             return Err(ParseError::InvalidValue {
                 message: format!("unknown flag '{arg}' for passkey"),
                 usage,
@@ -4521,12 +4531,34 @@ fn scan_passkey_args<'a>(
     Ok(scanned)
 }
 
+fn passkey_choice(
+    value: &str,
+    allowed: &[&str],
+    flag: &str,
+    usage: &'static str,
+) -> Result<(), ParseError> {
+    if allowed.contains(&value) {
+        return Ok(());
+    }
+    Err(ParseError::InvalidValue {
+        message: format!("{flag} must be one of: {}", allowed.join(", ")),
+        usage,
+    })
+}
+
 /// `passkey` subcommands. `import` reads its file or stdin here, so key
 /// material travels to the daemon only inside the `passkey_import` command.
+/// `export` sends an absolute path, and the daemon writes the file itself.
 fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
-    const SUBCOMMANDS: &[&str] = &["enable", "import", "list", "disable"];
-    const USAGE: &str = "passkey <enable|import|list|disable>";
-    const USAGE_IMPORT: &str = "passkey import <file|-> [--rp-id <id>] [--sign-count <n>]";
+    const SUBCOMMANDS: &[&str] = &[
+        "enable", "import", "list", "export", "remove", "clear", "disable",
+    ];
+    const USAGE: &str = "passkey <enable|import|list|export|remove|clear|disable>";
+    const USAGE_ENABLE: &str = "passkey enable [--protocol ctap2|u2f] [--transport internal|usb|nfc|ble|hybrid] [--no-resident-key] [--no-user-verification] [--user-not-verified] [--no-presence] [--no-backup]";
+    const USAGE_IMPORT: &str =
+        "passkey import <file|-> [--rp-id <id>] [--sign-count <n>] [--no-backup]";
+    const USAGE_EXPORT: &str = "passkey export <file|->";
+    const USAGE_REMOVE: &str = "passkey remove <credential-id>";
 
     let Some((&sub, args)) = rest.split_first() else {
         return Err(ParseError::MissingArguments {
@@ -4535,8 +4567,49 @@ fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
         });
     };
     match sub {
+        "enable" => {
+            let scanned = scan_passkey_args(
+                args,
+                USAGE_ENABLE,
+                &["--protocol", "--transport"],
+                &[
+                    "--no-resident-key",
+                    "--no-user-verification",
+                    "--user-not-verified",
+                    "--no-presence",
+                    "--no-backup",
+                ],
+            )?;
+            if !scanned.positional.is_empty() {
+                return Err(ParseError::InvalidValue {
+                    message: "passkey enable takes no positional arguments".to_string(),
+                    usage: USAGE_ENABLE,
+                });
+            }
+            let protocol = scanned.value("--protocol").unwrap_or("ctap2");
+            passkey_choice(protocol, webauthn::PROTOCOLS, "--protocol", USAGE_ENABLE)?;
+            let transport = scanned.value("--transport").unwrap_or("internal");
+            passkey_choice(transport, webauthn::TRANSPORTS, "--transport", USAGE_ENABLE)?;
+            let backup = !scanned.has("--no-backup");
+            let options = json!({
+                "protocol": protocol,
+                "transport": transport,
+                "hasResidentKey": !scanned.has("--no-resident-key"),
+                "hasUserVerification": !scanned.has("--no-user-verification"),
+                "isUserVerified": !scanned.has("--user-not-verified"),
+                "automaticPresenceSimulation": !scanned.has("--no-presence"),
+                "defaultBackupEligibility": backup,
+                "defaultBackupState": backup,
+            });
+            Ok(json!({ "id": id, "action": "passkey_enable", "options": options }))
+        }
         "import" => {
-            let scanned = scan_passkey_args(args, USAGE_IMPORT, &["--rp-id", "--sign-count"])?;
+            let scanned = scan_passkey_args(
+                args,
+                USAGE_IMPORT,
+                &["--rp-id", "--sign-count"],
+                &["--no-backup"],
+            )?;
             let [source] = scanned.positional.as_slice() else {
                 return Err(ParseError::MissingArguments {
                     context: "passkey import".to_string(),
@@ -4555,12 +4628,11 @@ fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 })?
             };
             let mut credentials =
-                webauthn::parse_import(&text, scanned.value("--rp-id")).map_err(|message| {
-                    ParseError::InvalidValue {
+                webauthn::parse_import(&text, scanned.value("--rp-id"), scanned.has("--no-backup"))
+                    .map_err(|message| ParseError::InvalidValue {
                         message,
                         usage: USAGE_IMPORT,
-                    }
-                })?;
+                    })?;
             // The flag overrides the counter in the file for every credential, so an
             // agent can start above a count the site has already seen.
             if let Some(raw) = scanned.value("--sign-count") {
@@ -4578,7 +4650,32 @@ fn parse_passkey(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 .collect();
             Ok(json!({ "id": id, "action": "passkey_import", "credentials": wire }))
         }
-        "enable" | "list" | "disable" => {
+        "export" => {
+            let scanned = scan_passkey_args(args, USAGE_EXPORT, &[], &[])?;
+            let [target] = scanned.positional.as_slice() else {
+                return Err(ParseError::MissingArguments {
+                    context: "passkey export".to_string(),
+                    usage: USAGE_EXPORT,
+                });
+            };
+            let path = if *target == "-" {
+                "-".to_string()
+            } else {
+                absolute_path_arg(target)
+            };
+            Ok(json!({ "id": id, "action": "passkey_export", "path": path }))
+        }
+        "remove" => {
+            let scanned = scan_passkey_args(args, USAGE_REMOVE, &[], &[])?;
+            let [credential] = scanned.positional.as_slice() else {
+                return Err(ParseError::MissingArguments {
+                    context: "passkey remove".to_string(),
+                    usage: USAGE_REMOVE,
+                });
+            };
+            Ok(json!({ "id": id, "action": "passkey_remove", "credentialId": credential }))
+        }
+        "list" | "clear" | "disable" => {
             if !args.is_empty() {
                 return Err(ParseError::InvalidValue {
                     message: format!("passkey {sub} takes no arguments"),
@@ -5089,29 +5186,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passkey_enable_list_and_disable_take_no_arguments() {
-        for sub in ["enable", "list", "disable"] {
-            let cmd = parse_command(&args(&format!("passkey {sub}")), &default_flags()).unwrap();
-            assert_eq!(cmd["action"], format!("passkey_{sub}"));
-            assert_eq!(cmd.as_object().unwrap().len(), 2, "{cmd}");
-        }
+    fn passkey_enable_builds_default_and_flagged_options() {
+        let cmd = parse_command(&args("passkey enable"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "passkey_enable");
+        assert_eq!(cmd["options"]["protocol"], "ctap2");
+        assert_eq!(cmd["options"]["transport"], "internal");
+        assert_eq!(cmd["options"]["hasResidentKey"], true);
+        assert_eq!(cmd["options"]["defaultBackupEligibility"], true);
+        assert_eq!(cmd["options"]["defaultBackupState"], true);
+
+        let cmd = parse_command(
+            &args("passkey enable --protocol u2f --transport hybrid --no-resident-key --no-user-verification --user-not-verified --no-presence --no-backup"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["options"]["protocol"], "u2f");
+        assert_eq!(cmd["options"]["transport"], "hybrid");
+        assert_eq!(cmd["options"]["hasResidentKey"], false);
+        assert_eq!(cmd["options"]["hasUserVerification"], false);
+        assert_eq!(cmd["options"]["isUserVerified"], false);
+        assert_eq!(cmd["options"]["automaticPresenceSimulation"], false);
+        assert_eq!(cmd["options"]["defaultBackupEligibility"], false);
+        assert_eq!(cmd["options"]["defaultBackupState"], false);
     }
 
     #[test]
-    fn passkey_rejects_unknown_flags_stray_arguments_and_subcommands() {
+    fn passkey_rejects_bad_values_unknown_flags_and_stray_arguments() {
         let format = |line: &str| {
             parse_command(&args(line), &default_flags())
                 .unwrap_err()
                 .format()
         };
-        assert!(format("passkey enable --transport usb").contains("takes no arguments"));
+        assert!(format("passkey enable --protocol fido9")
+            .contains("--protocol must be one of: ctap2, u2f"));
+        assert!(format("passkey enable --transport smoke").contains("--transport must be one of"));
+        assert!(format("passkey enable --bogus").contains("unknown flag '--bogus' for passkey"));
+        assert!(format("passkey enable --protocol").contains("Missing arguments"));
         assert!(format("passkey list extra").contains("takes no arguments"));
-        assert!(format("passkey import ./x.json --bogus")
-            .contains("unknown flag '--bogus' for passkey"));
-        assert!(format("passkey import ./x.json --rp-id").contains("Missing arguments"));
         assert!(format("passkey frobnicate").contains("Unknown subcommand: frobnicate"));
-        assert!(format("passkey export ./x.json").contains("Unknown subcommand: export"));
         assert!(format("passkey").contains("Missing arguments for: passkey"));
+        assert!(format("passkey remove").contains("Missing arguments for: passkey remove"));
         assert!(format("passkey import").contains("Missing arguments for: passkey import"));
     }
 
@@ -5149,17 +5263,14 @@ mod tests {
         assert_eq!(credentials[0]["isResidentCredential"], false);
         assert_eq!(credentials[0]["backupState"], true);
 
-        let cmd =
-            parse_command(&args(&format!("passkey import {path}")), &default_flags()).unwrap();
-        assert_eq!(cmd["credentials"].as_array().unwrap().len(), 2);
-
-        // A lone `--` ends the options, so the file is still the operand.
         let cmd = parse_command(
-            &args(&format!("passkey import -- {path}")),
+            &args(&format!("passkey import {path} --no-backup")),
             &default_flags(),
         )
         .unwrap();
-        assert_eq!(cmd["credentials"].as_array().unwrap().len(), 2);
+        let credentials = cmd["credentials"].as_array().unwrap();
+        assert_eq!(credentials.len(), 2);
+        assert_eq!(credentials[1]["backupEligibility"], false);
     }
 
     #[test]
@@ -5227,6 +5338,24 @@ mod tests {
         assert!(
             format(&format!("passkey import {path} --sign-count")).contains("Missing arguments")
         );
+    }
+
+    #[test]
+    fn passkey_export_resolves_the_file_and_keeps_stdout_as_dash() {
+        let cmd = parse_command(&args("passkey export ./keys.json"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "passkey_export");
+        assert!(std::path::Path::new(cmd["path"].as_str().unwrap()).is_absolute());
+        let cmd = parse_command(&args("passkey export -"), &default_flags()).unwrap();
+        assert_eq!(cmd["path"], "-");
+    }
+
+    #[test]
+    fn passkey_remove_takes_a_credential_id_after_the_end_of_options_marker() {
+        let cmd = parse_command(&args("passkey remove -abc"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "passkey_remove");
+        assert_eq!(cmd["credentialId"], "-abc");
+        let cmd = parse_command(&args("passkey remove -- -abc"), &default_flags()).unwrap();
+        assert_eq!(cmd["credentialId"], "-abc");
     }
 
     #[test]

@@ -922,12 +922,15 @@ mod passkey_recording_tests {
 
     #[test]
     fn passkey_commands_are_never_recorded() {
-        // Import carries private keys, so it may not reach a flow. The other
-        // passkey actions are skipped too.
+        // Import carries private keys and export returns them, so neither may
+        // reach a flow. The other passkey actions are skipped too.
         for action in [
             "passkey_enable",
             "passkey_import",
             "passkey_list",
+            "passkey_export",
+            "passkey_remove",
+            "passkey_clear",
             "passkey_disable",
         ] {
             assert!(!is_recordable(action), "{action} must not be recorded");

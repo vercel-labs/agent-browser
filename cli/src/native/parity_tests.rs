@@ -187,6 +187,9 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "passkey_enable",
     "passkey_import",
     "passkey_list",
+    "passkey_export",
+    "passkey_remove",
+    "passkey_clear",
     "passkey_disable",
 ];
 
