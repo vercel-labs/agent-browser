@@ -6,7 +6,7 @@ use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{
     document_gone, place_object_click_point, resolve_element_center, resolve_element_object_id,
-    session_viewport_offset, target_frame_id, RefMap,
+    session_viewport_offset, target_frame_id, PressCheck, RefMap,
 };
 use super::forms::{CallError, FormControl};
 use super::pointer::{ClickSpec, Modifiers, MouseButton};
@@ -79,7 +79,7 @@ pub async fn click(
         selector_or_ref,
         spec,
         iframe_sessions,
-        true,
+        PressCheck::Click,
     )
     .await
 }
@@ -92,7 +92,7 @@ async fn click_element(
     selector_or_ref: &str,
     spec: ClickSpec,
     iframe_sessions: &HashMap<String, String>,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<ClickResult, String> {
     let (x, y, effective_session_id) = resolve_element_center(
         client,
@@ -100,7 +100,7 @@ async fn click_element(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        require_actionable,
+        check,
     )
     .await?;
     // A click-triggered dialog can fire on the frame's own session (OOPIF) or
@@ -136,7 +136,7 @@ pub async fn hover(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        PressCheck::Unobscured,
     )
     .await?;
     let offset =
@@ -909,7 +909,7 @@ pub async fn tap_touch(
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        PressCheck::Unobscured,
     )
     .await?;
 

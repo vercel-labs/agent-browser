@@ -33,7 +33,7 @@ use super::cdp::types::{
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
-use super::element::RefMap;
+use super::element::{PressCheck, RefMap};
 use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
@@ -9263,7 +9263,7 @@ async fn handle_click(
             &state.ref_map,
             selector,
             &state.iframe_sessions,
-            true,
+            PressCheck::Click,
         )
         .await?;
         let offset = super::element::session_viewport_offset(
@@ -14416,22 +14416,32 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .and_then(|v| v.as_str())
         .ok_or("Missing 'target' parameter")?;
 
+    // Scrolling to the source can cause the page to render the drop target.
+    let _ = super::element::resolve_element_center(
+        &mgr.client,
+        &session_id,
+        &state.ref_map,
+        source,
+        &state.iframe_sessions,
+        PressCheck::Drag,
+    )
+    .await?;
+    let _ = super::element::resolve_element_center(
+        &mgr.client,
+        &session_id,
+        &state.ref_map,
+        target,
+        &state.iframe_sessions,
+        PressCheck::Drag,
+    )
+    .await?;
     let (sx, sy, source_session_id) = super::element::resolve_element_center(
         &mgr.client,
         &session_id,
         &state.ref_map,
         source,
         &state.iframe_sessions,
-        false,
-    )
-    .await?;
-    let (tx, ty, target_session_id) = super::element::resolve_element_center(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        target,
-        &state.iframe_sessions,
-        false,
+        PressCheck::Drag,
     )
     .await?;
 
@@ -14443,13 +14453,6 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &mgr.client,
         &session_id,
         &source_session_id,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let target_offset = super::element::session_viewport_offset(
-        &mgr.client,
-        &session_id,
-        &target_session_id,
         &state.iframe_sessions,
     )
     .await?;
@@ -14480,40 +14483,107 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         cursor.record(sx + source_offset.0, sy + source_offset.1, 1);
     }
 
-    // Move in steps to target, keeping the left button held (buttons: 1) so
-    // that the browser sees a drag rather than a plain pointer move.
     state.mouse_state.x = sx + source_offset.0;
     state.mouse_state.y = sy + source_offset.1;
     state.mouse_state.buttons = 1;
-    move_mouse_interpolated(
-        &mgr.client,
-        &target_session_id,
-        &mut state.mouse_state,
-        tx,
-        ty,
-        &PointerMoveOptions {
-            duration_ms: if human { 250 } else { 100 },
-            steps: (!human).then_some(10),
-            seed: options.seed.wrapping_add(1),
-            ..options
-        },
-        1,
-        target_offset,
-        &state.recording_state.shared_cursor,
-    )
-    .await?;
 
-    // Mouse up at target
-    mgr.client
-        .send_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1 })),
-            Some(&target_session_id),
+    let held_result: Result<(), String> = async {
+        let (tx, ty, target_session_id) = super::element::resolve_element_center(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            target,
+            &state.iframe_sessions,
+            PressCheck::DropTarget,
         )
         .await?;
-    state.mouse_state.buttons = 0;
-    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(tx + target_offset.0, ty + target_offset.1, 0);
+        let target_offset = super::element::session_viewport_offset(
+            &mgr.client,
+            &session_id,
+            &target_session_id,
+            &state.iframe_sessions,
+        )
+        .await?;
+
+        // Scrolling both ends to the center of the viewport can leave zero
+        // pointer travel for drag listeners with a movement threshold.
+        const MIN_DRAG_TRAVEL: f64 = 10.0;
+        let start_x = state.mouse_state.x - target_offset.0;
+        let start_y = state.mouse_state.y - target_offset.1;
+        if (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL {
+            let waypoint_x = if start_x >= MIN_DRAG_TRAVEL {
+                start_x - MIN_DRAG_TRAVEL
+            } else {
+                start_x.max(0.0) + MIN_DRAG_TRAVEL
+            };
+            move_mouse_interpolated(
+                &mgr.client,
+                &target_session_id,
+                &mut state.mouse_state,
+                waypoint_x,
+                ty,
+                &PointerMoveOptions {
+                    duration_ms: 0,
+                    steps: (!human).then_some(2),
+                    seed: options.seed.wrapping_add(1),
+                    ..options.clone()
+                },
+                1,
+                target_offset,
+                &state.recording_state.shared_cursor,
+            )
+            .await?;
+        }
+
+        move_mouse_interpolated(
+            &mgr.client,
+            &target_session_id,
+            &mut state.mouse_state,
+            tx,
+            ty,
+            &PointerMoveOptions {
+                duration_ms: if human { 250 } else { 100 },
+                steps: (!human).then_some(10),
+                seed: options.seed.wrapping_add(1),
+                ..options
+            },
+            1,
+            target_offset,
+            &state.recording_state.shared_cursor,
+        )
+        .await?;
+
+        mgr.client
+            .send_command(
+                "Input.dispatchMouseEvent",
+                Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1 })),
+                Some(&target_session_id),
+            )
+            .await?;
+        state.mouse_state.buttons = 0;
+        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
+            cursor.record(tx + target_offset.0, ty + target_offset.1, 0);
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = held_result {
+        // Blink synthesizes a click when mouseReleased hits the pressed
+        // element, even with clickCount 0.
+        let _ = mgr
+            .client
+            .send_command(
+                "Input.dispatchMouseEvent",
+                Some(json!({ "type": "mouseReleased", "x": -1.0, "y": -1.0, "button": "left", "buttons": 0, "clickCount": 0 })),
+                Some(&source_session_id),
+            )
+            .await;
+        state.mouse_state.buttons = 0;
+        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
+            cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
+        }
+        return Err(err);
     }
 
     Ok(json!({ "dragged": true, "source": source, "target": target }))

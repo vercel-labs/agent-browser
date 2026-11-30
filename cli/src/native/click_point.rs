@@ -41,6 +41,7 @@ pub async fn place_in_dispatch_viewport(
     backend_node_id: i64,
     measured: &mut ClickPoint,
     target: &str,
+    check_blocker: bool,
 ) -> Result<(), String> {
     place_in_dispatch_viewport_with_relation(
         client,
@@ -50,6 +51,7 @@ pub async fn place_in_dispatch_viewport(
         measured,
         target,
         RELATION_JS,
+        check_blocker,
     )
     .await
 }
@@ -74,10 +76,12 @@ pub async fn place_form_control_in_dispatch_viewport(
         measured,
         target,
         FORM_CONTROL_RELATION_JS,
+        true,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn place_in_dispatch_viewport_with_relation(
     client: &CdpClient,
     dispatch_session: &str,
@@ -86,6 +90,7 @@ async fn place_in_dispatch_viewport_with_relation(
     measured: &mut ClickPoint,
     target: &str,
     relation_js: &str,
+    check_blocker: bool,
 ) -> Result<(), String> {
     let tree = frame_tree(client, dispatch_session).await?;
     let root_frame = root_frame_id(&tree)
@@ -101,6 +106,10 @@ async fn place_in_dispatch_viewport_with_relation(
         target,
     )
     .await?;
+    if !check_blocker && ref_frame == root_frame {
+        *measured = point;
+        return Ok(());
+    }
     let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
     let receiver = hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
     if receiver.backend_node_id == backend_node_id {
@@ -108,15 +117,16 @@ async fn place_in_dispatch_viewport_with_relation(
         return Ok(());
     }
     if receiver.frame_id == ref_frame {
-        if node_activates_ref(
-            client,
-            dispatch_session,
-            ref_frame,
-            &receiver,
-            backend_node_id,
-            relation_js,
-        )
-        .await?
+        if !check_blocker
+            || node_activates_ref(
+                client,
+                dispatch_session,
+                ref_frame,
+                &receiver,
+                backend_node_id,
+                relation_js,
+            )
+            .await?
         {
             *measured = point;
             return Ok(());
