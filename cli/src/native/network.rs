@@ -180,27 +180,39 @@ fn parse_domain_list(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Returns true when an already-open page should be navigated to `about:blank`
+/// under `filter`. Empty and `about:blank` URLs are left alone; every other URL
+/// must be an `http` or `https` URL allowed by `filter`. Non-HTTP schemes such
+/// as `file:`, `data:`, `blob:`, `chrome:`, or malformed URLs fail closed.
+pub(crate) fn should_blank_existing_url(url: &str, filter: &DomainFilter) -> bool {
+    if url.is_empty() || url == "about:blank" {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return true;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
+    parsed
+        .host_str()
+        .is_none_or(|hostname| !filter.is_allowed(hostname))
+}
+
 pub async fn sanitize_existing_pages(
     client: &CdpClient,
     pages: &[super::browser::PageInfo],
     filter: &DomainFilter,
 ) {
     for page in pages {
-        if page.url.is_empty() || page.url == "about:blank" {
-            continue;
-        }
-        if let Ok(parsed) = url::Url::parse(&page.url) {
-            if let Some(hostname) = parsed.host_str() {
-                if !filter.is_allowed(hostname) {
-                    let _ = client
-                        .send_command(
-                            "Page.navigate",
-                            Some(json!({ "url": "about:blank" })),
-                            Some(&page.session_id),
-                        )
-                        .await;
-                }
-            }
+        if should_blank_existing_url(&page.url, filter) {
+            let _ = client
+                .send_command(
+                    "Page.navigate",
+                    Some(json!({ "url": "about:blank" })),
+                    Some(&page.session_id),
+                )
+                .await;
         }
     }
 }
@@ -1361,6 +1373,114 @@ mod tests {
         );
         assert!(filter.check_url("data:text/html,hi").is_err());
         assert!(check_navigation_allowed(None, "https://evil.example/").is_ok());
+    }
+
+    #[test]
+    fn should_blank_existing_url_fails_closed_for_non_http_and_invalid_urls() {
+        let filter = DomainFilter::new("example.com, *.api.io");
+
+        for kept in [
+            "",
+            "about:blank",
+            "https://example.com/page",
+            "http://sub.api.io:8080/path",
+        ] {
+            assert!(
+                !should_blank_existing_url(kept, &filter),
+                "expected {kept:?} to remain open"
+            );
+        }
+
+        for blanked in [
+            "https://evil.example/",
+            "file:///etc/passwd",
+            "file://example.com/etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://evil.example/1234",
+            "blob:https://example.com/1234",
+            "javascript:alert(1)",
+            "view-source:https://evil.example/",
+            "chrome://settings",
+            "chrome://example.com/",
+            "chrome-extension://abcdef/popup.html",
+            "ftp://example.com/file",
+            "not a valid url",
+        ] {
+            assert!(
+                should_blank_existing_url(blanked, &filter),
+                "expected {blanked:?} to be blanked"
+            );
+        }
+
+        let empty = DomainFilter::new("");
+        assert!(!should_blank_existing_url("", &empty));
+        assert!(!should_blank_existing_url("about:blank", &empty));
+        assert!(should_blank_existing_url("https://example.com/", &empty));
+    }
+
+    #[tokio::test]
+    async fn sanitize_existing_pages_blanks_non_http_and_disallowed_tabs() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let navigated = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen = navigated.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request["method"].as_str() == Some("Page.navigate") {
+                    let sid = request["sessionId"].as_str().unwrap_or("").to_string();
+                    let target_url = request["params"]["url"].as_str().unwrap_or("").to_string();
+                    seen.lock().unwrap().push((sid, target_url));
+                }
+                let response = json!({ "id": request["id"], "result": {} });
+                ws.send(Message::Text(response.to_string())).await.unwrap();
+            }
+        });
+
+        let make_page =
+            |tab_id: u32, session_id: &str, page_url: &str| super::super::browser::PageInfo {
+                tab_id,
+                label: None,
+                target_id: format!("target-{tab_id}"),
+                session_id: session_id.to_string(),
+                url: page_url.to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            };
+
+        let pages = vec![
+            make_page(1, "s-empty", ""),
+            make_page(2, "s-blank", "about:blank"),
+            make_page(3, "s-allowed", "https://example.com/app"),
+            make_page(4, "s-disallowed", "https://evil.example/"),
+            make_page(5, "s-file", "file:///etc/passwd"),
+            make_page(6, "s-data", "data:text/html,secret"),
+            make_page(7, "s-blob", "blob:https://evil.example/uuid"),
+            make_page(8, "s-chrome-host", "chrome://example.com/"),
+        ];
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let filter = DomainFilter::new("example.com");
+        sanitize_existing_pages(&client, &pages, &filter).await;
+        drop(client);
+        server.abort();
+
+        let navigated = navigated.lock().unwrap().clone();
+        assert_eq!(
+            navigated,
+            vec![
+                ("s-disallowed".to_string(), "about:blank".to_string()),
+                ("s-file".to_string(), "about:blank".to_string()),
+                ("s-data".to_string(), "about:blank".to_string()),
+                ("s-blob".to_string(), "about:blank".to_string()),
+                ("s-chrome-host".to_string(), "about:blank".to_string()),
+            ]
+        );
     }
 
     #[test]
