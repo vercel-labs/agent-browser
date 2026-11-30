@@ -187,39 +187,47 @@ async fn in_current_document(ff: &FirefoxSession, target: &Target) -> bool {
         .is_ok_and(|same| same == true)
 }
 
-/// Types `text` one character at a time. Typing ends early, still as a success, when a dialog opens
-/// or a navigation replaces the target's document.
+/// Types `text` one character at a time, using BiDi key down/up actions for
+/// printable characters when `key_events` is set. Typing ends early, still as
+/// a success, when a dialog opens or a navigation replaces the target's document.
 async fn send_text(
     ff: &FirefoxSession,
     target: Option<&Target>,
     text: &str,
-    delay_ms: Option<u64>,
-) -> Result<(), String> {
+    options: forms::TypingOptions,
+) -> Result<bool, String> {
     if text.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let context = edit_context(ff, target).await?;
     for ch in text.chars() {
         let text = ch.to_string();
-        let ended = if matches!(ch, '\n' | '\r' | '\t') {
-            match target {
-                Some(target) if !in_current_document(ff, target).await => true,
-                _ => perform_actions(ff, &context, key_text_actions(&text)).await?,
+        let dialog = if options.key_events || matches!(ch, '\n' | '\r' | '\t') {
+            if let Some(target) = target {
+                if !in_current_document(ff, target).await {
+                    break;
+                }
             }
+            perform_actions(
+                ff,
+                &context,
+                key_text_actions(&text, ff.key_modifiers(&context)),
+            )
+            .await?
         } else {
             match literal_edit_in_context(ff, &context, target, &text, false).await {
-                Err(e) if target.is_some() && e.starts_with("no such node") => true,
+                Err(e) if target.is_some() && e.starts_with("no such node") => break,
                 result => result?,
             }
         };
-        if ended {
-            break;
+        if dialog {
+            return Ok(true);
         }
-        if let Some(delay) = delay_ms.filter(|delay| *delay > 0) {
+        if let Some(delay) = options.delay_ms.filter(|delay| *delay > 0) {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn absolute_files(files: &[String]) -> Vec<String> {
@@ -341,12 +349,20 @@ impl FormControl for FirefoxControl<'_> {
         Ok(())
     }
 
-    async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
+    async fn type_text(
+        &mut self,
+        text: &str,
+        options: forms::TypingOptions,
+    ) -> Result<(), CallError> {
         let target = self.target.clone();
         let ff = self.session()?;
-        send_text(ff, Some(&target), text, delay_ms)
+        if send_text(ff, Some(&target), text, options)
             .await
-            .map_err(resolve_error)
+            .map_err(resolve_error)?
+        {
+            return Err(CallError::Dialog);
+        }
+        Ok(())
     }
 
     async fn click(&mut self) -> Result<(f64, f64), CallError> {
@@ -391,8 +407,31 @@ pub async fn type_text(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let text = require(cmd, "text")?;
     let clear = cmd.get("clear").and_then(Value::as_bool).unwrap_or(false);
     let delay = cmd.get("delay").and_then(Value::as_u64);
+    let key_events = cmd
+        .get("keyEvents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // BiDi reserves these private-use code points for non-text keys. Reject
+    // them before focusing or clearing instead of silently pressing those keys.
+    if key_events
+        && text
+            .chars()
+            .any(|ch| ('\u{E000}'..='\u{E05D}').contains(&ch))
+    {
+        return Err("Firefox --key-events cannot type WebDriver reserved key code points; use fill or keyboard inserttext for literal text".to_string());
+    }
     let mut control = FirefoxControl::resolve(state, selector).await?;
-    let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
+    let outcome = Box::pin(forms::type_text(
+        &mut control,
+        text,
+        clear,
+        forms::TypingOptions {
+            delay_ms: delay,
+            key_events,
+            ..Default::default()
+        },
+    ))
+    .await?;
     Ok(chrome::form_response(
         state,
         json!({ "typed": text }),
@@ -430,7 +469,7 @@ pub async fn keyboard(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         Some("type") => {
             let text = require(cmd, "text")?;
             let ff = session(state)?;
-            send_text(ff, None, text, None).await?;
+            send_text(ff, None, text, forms::TypingOptions::default()).await?;
             Ok(json!({ "typed": text }))
         }
         Some("insertText") => inserttext(cmd, state).await,
@@ -898,11 +937,36 @@ mod tests {
         type_text(&json!({"selector": "#a", "text": "\n"}), &mut state)
             .await
             .unwrap();
+        type_text(
+            &json!({"selector": "#a", "text": "private text", "keyEvents": true}),
+            &mut state,
+        )
+        .await
+        .unwrap();
 
         assert!(!calls
             .lock()
             .unwrap()
             .contains(&"input.performActions".to_string()));
+    }
+
+    #[tokio::test]
+    async fn keyboard_typing_rejects_reserved_code_points_before_clearing() {
+        let (ff, _tx, calls) = fake_session().await;
+        let mut state = state_with(ff);
+        for text in ["before\u{E004}after", "\u{E000}", "\u{E05D}"] {
+            let error = type_text(
+                &json!({"selector": "#a", "text": text, "keyEvents": true, "clear": true}),
+                &mut state,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("WebDriver reserved key code points"),
+                "{error}"
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

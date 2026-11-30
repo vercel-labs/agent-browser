@@ -24706,6 +24706,242 @@ async fn e2e_firefox_form_entry() {
     firefox_close(&mut state).await;
 }
 
+async fn assert_typing_keeps_held_shift(state: &mut DaemonState) {
+    assert_evaluate(
+        state,
+        "reset",
+        "document.querySelector('#keys').value = ''; document.querySelector('#keys').focus(); true",
+        json!(true),
+    )
+    .await;
+    assert_success(
+        &execute_command(
+            &json!({ "id": "down", "action": "keydown", "key": "Shift" }),
+            state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        state,
+        "reset-events",
+        "window.__keys = []; true",
+        json!(true),
+    )
+    .await;
+    for step in [
+        json!({ "id": "type", "action": "type", "selector": "#keys", "text": "A", "keyEvents": true }),
+        json!({ "id": "press", "action": "press", "key": "b" }),
+        json!({ "id": "up", "action": "keyup", "key": "Shift" }),
+    ] {
+        assert_success(&execute_command(&step, state).await);
+    }
+    assert_evaluate(
+        state,
+        "held-shift",
+        "({value: document.querySelector('#keys').value, shift: __keys.filter(e => e.key === 'Shift').map(e => e.type), held: __keys.filter(e => e.type === 'keydown' && e.key !== 'Shift').map(e => e.shift)})",
+        json!({ "value": "AB", "shift": ["keyup"], "held": [true, true] }),
+    )
+    .await;
+}
+
+async fn assert_firefox_typing_tracks_chord_release(state: &mut DaemonState) {
+    for step in [
+        json!({ "id": "down", "action": "keydown", "key": "Shift" }),
+        json!({ "id": "chord", "action": "press", "key": "Shift+b" }),
+    ] {
+        assert_success(&execute_command(&step, state).await);
+    }
+    assert_evaluate(
+        state,
+        "reset-events",
+        "window.__keys = []; true",
+        json!(true),
+    )
+    .await;
+    assert_success(
+        &execute_command(
+            &json!({ "id": "type", "action": "type", "selector": "#keys", "text": "A", "keyEvents": true }),
+            state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        state,
+        "chord-release",
+        "__keys.filter(e => e.type === 'keydown' && e.key === 'A').map(e => e.shift)",
+        json!([true]),
+    )
+    .await;
+}
+
+/// Chrome's opt-in key events preserve Unicode text and let key handlers cancel it.
+#[tokio::test]
+#[ignore = "requires Chrome; run serially"]
+async fn e2e_chrome_type_key_events() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "setup",
+        r#"document.body.innerHTML = '<input id="keys"><input id="cancel">';
+        window.__keys = [];
+        for (const type of ['keydown', 'keypress', 'beforeinput', 'input', 'keyup']) {
+            document.querySelector('#keys').addEventListener(type, e => __keys.push({type, trusted: e.isTrusted, key: e.key, shift: e.shiftKey}));
+        }
+        document.querySelector('#cancel').addEventListener('keydown', e => e.preventDefault());
+        true"#,
+        json!(true),
+    )
+    .await;
+    for selector in ["#keys", "#cancel"] {
+        assert_success(
+            &execute_command(
+                &json!({ "id": "type", "action": "type", "selector": selector, "text": "Ab!2éЖ中\u{1D11E}", "keyEvents": true }),
+                &mut state,
+            )
+            .await,
+        );
+    }
+    assert_evaluate(
+        &mut state,
+        "verify",
+        r#"({
+            value: document.querySelector('#keys').value,
+            canceled: document.querySelector('#cancel').value,
+            down: __keys.filter(e => e.type === 'keydown' && e.key !== 'Shift').map(e => e.key).join(''),
+            up: __keys.filter(e => e.type === 'keyup' && e.key !== 'Shift').map(e => e.key).join(''),
+            shift: __keys.filter(e => e.type === 'keydown' && e.key !== 'Shift').slice(0, 4).map(e => e.shift),
+            trusted: __keys.length > 0 && __keys.every(e => e.trusted)
+        })"#,
+        json!({ "value": "Ab!2éЖ中\u{1D11E}", "canceled": "", "down": "Ab!2éЖ中\u{1D11E}", "up": "Ab!2éЖ中\u{1D11E}", "shift": [true, false, true, false], "trusted": true }),
+    )
+    .await;
+    assert_typing_keeps_held_shift(&mut state).await;
+    assert_success(
+        &execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await,
+    );
+}
+
+/// Opt-in keyboard typing reaches page handlers through Firefox's input pipeline.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_type_key_events() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &format!("{}forms.html", fixture.url)).await;
+    firefox_eval(
+        &mut state,
+        r#"document.body.insertAdjacentHTML('afterbegin', '<input id="keys"><input id="cancel-keys"><input id="cancel-input">');
+        window.__keys = [];
+        for (const type of ['keydown', 'keypress', 'beforeinput', 'input', 'keyup']) {
+            document.querySelector('#keys').addEventListener(type, e => __keys.push({type, trusted: e.isTrusted, key: e.key, data: e.data, shift: e.shiftKey}));
+        }
+        document.querySelector('#cancel-keys').addEventListener('keydown', e => e.preventDefault());
+        document.querySelector('#cancel-input').addEventListener('beforeinput', e => e.preventDefault());
+        true"#,
+    )
+    .await;
+    assert_success(
+        &firefox_act(
+            &mut state,
+            "type",
+            "#keys",
+            json!({ "text": "Ab!2", "keyEvents": true, "delay": 1 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(
+            &mut state,
+            r#"({
+                value: document.querySelector('#keys').value,
+                down: __keys.filter(e => e.type === 'keydown' && e.key !== 'Shift').map(e => e.key).join(''),
+                up: __keys.filter(e => e.type === 'keyup' && e.key !== 'Shift').map(e => e.key).join(''),
+                shift: __keys.filter(e => e.type === 'keydown' && e.key !== 'Shift').map(e => e.shift),
+                input: __keys.filter(e => e.type === 'input').map(e => e.data).join(''),
+                trusted: __keys.length > 0 && __keys.every(e => e.trusted)
+            })"#,
+        )
+        .await,
+        json!({ "value": "Ab!2", "down": "Ab!2", "up": "Ab!2", "input": "Ab!2", "shift": [true, false, true, false], "trusted": true }),
+    );
+    for selector in ["#cancel-keys", "#cancel-input"] {
+        assert_success(
+            &firefox_act(
+                &mut state,
+                "type",
+                selector,
+                json!({ "text": "blocked", "keyEvents": true }),
+            )
+            .await,
+        );
+        assert_eq!(
+            firefox_eval(
+                &mut state,
+                &format!("document.querySelector('{selector}').value"),
+            )
+            .await,
+            "",
+        );
+    }
+    firefox_eval(
+        &mut state,
+        "document.querySelector('#keys').focus(); document.querySelector('#keys').setSelectionRange(1, 3); true",
+    )
+    .await;
+    assert_success(
+        &firefox_act(
+            &mut state,
+            "type",
+            "#keys",
+            json!({ "text": "éЖ中\u{1D11E}", "keyEvents": true }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(&mut state, "document.querySelector('#keys').value").await,
+        "AéЖ中\u{1D11E}2",
+    );
+    assert_typing_keeps_held_shift(&mut state).await;
+    assert_firefox_typing_tracks_chord_release(&mut state).await;
+    firefox_close(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_type_key_events_in_frame() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &format!("{}forms.html", fixture.url)).await;
+    let frame = firefox_ref(&mut state, "Frame type").await;
+    assert_success(
+        &firefox_act(
+            &mut state,
+            "type",
+            &frame,
+            json!({ "text": "frame", "keyEvents": true }),
+        )
+        .await,
+    );
+    let target = resolve_target(&mut state, &frame).await.unwrap();
+    assert_eq!(firefox_value_of(&mut state, &target).await, "frame");
+    firefox_close(&mut state).await;
+}
+
 /// History and reload report the document they land on, like Chrome's handlers.
 #[tokio::test]
 #[ignore = "requires FIREFOX_BIN; run serially"]

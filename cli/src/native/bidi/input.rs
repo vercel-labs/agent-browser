@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use crate::native::actions::{plan_pointer_move, PointerMoveOptions, RawKey};
-use crate::native::interaction::{char_to_key_info, key_text, named_key_info};
+use crate::native::interaction::{char_to_key_info, key_text, named_key_info, unshifted_char};
 use crate::native::pointer::MouseButton;
 
 /// Target of a pointer action: a shared element id or a viewport position.
@@ -11,16 +11,48 @@ pub(crate) enum Origin {
     Viewport { x: f64, y: f64 },
 }
 
-/// Build the BiDi actions for typing `text` as key down/up pairs.
-pub(crate) fn key_text_actions(text: &str) -> Value {
+/// Build typing actions, including Shift for shifted US-layout characters.
+/// Reuse the keyboard source and release only a Shift this typing introduced.
+pub(crate) fn key_text_actions(text: &str, held_modifiers: i32) -> Value {
     let mut actions = Vec::new();
     for ch in text.chars() {
         let (key_name, _, _) = char_to_key_info(ch);
         let value = key_value(&key_name);
+        let shifted = unshifted_char(ch).is_some() && held_modifiers & 8 == 0;
+        if shifted {
+            actions.push(json!({ "type": "keyDown", "value": "\u{E008}" }));
+        }
         actions.push(json!({ "type": "keyDown", "value": value }));
         actions.push(json!({ "type": "keyUp", "value": value }));
+        if shifted {
+            actions.push(json!({ "type": "keyUp", "value": "\u{E008}" }));
+        }
     }
     key_source(actions)
+}
+
+/// Applies the shared keyboard source's modifier transitions in a completed chain.
+pub(super) fn key_modifiers_after(actions: &Value, mut held: i32) -> i32 {
+    for source in actions.as_array().into_iter().flatten() {
+        if source["type"] != "key" || source["id"] != "key" {
+            continue;
+        }
+        for action in source["actions"].as_array().into_iter().flatten() {
+            let bit = match action["value"].as_str() {
+                Some("\u{E008}" | "\u{E050}") => 8,
+                Some("\u{E009}" | "\u{E051}") => 2,
+                Some("\u{E00A}" | "\u{E052}") => 1,
+                Some("\u{E03D}" | "\u{E053}") => 4,
+                _ => continue,
+            };
+            match action["type"].as_str() {
+                Some("keyDown") => held |= bit,
+                Some("keyUp") => held &= !bit,
+                _ => {}
+            }
+        }
+    }
+    held
 }
 
 /// Build the BiDi actions for a named key or modifier chord.
@@ -556,7 +588,7 @@ mod tests {
 
     #[test]
     fn text_actions_pair_key_down_and_up_per_character() {
-        let actions = key_text_actions("ab");
+        let actions = key_text_actions("ab", 0);
 
         assert_eq!(
             steps(&actions),
@@ -567,6 +599,58 @@ mod tests {
                 json!({"type": "keyUp", "value": "b"}),
             ]
         );
+    }
+
+    #[test]
+    fn typing_adds_only_the_shift_it_needs() {
+        let actions = key_text_actions("A@", 0);
+        assert_eq!(actions[0]["id"], "key");
+        assert_eq!(
+            steps(&actions),
+            &[
+                json!({"type": "keyDown", "value": "\u{E008}"}),
+                json!({"type": "keyDown", "value": "A"}),
+                json!({"type": "keyUp", "value": "A"}),
+                json!({"type": "keyUp", "value": "\u{E008}"}),
+                json!({"type": "keyDown", "value": "\u{E008}"}),
+                json!({"type": "keyDown", "value": "@"}),
+                json!({"type": "keyUp", "value": "@"}),
+                json!({"type": "keyUp", "value": "\u{E008}"}),
+            ]
+        );
+        assert_eq!(
+            steps(&key_text_actions("A", 8)),
+            &[
+                json!({"type": "keyDown", "value": "A"}),
+                json!({"type": "keyUp", "value": "A"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn modifier_tracking_normalizes_webdriver_values_and_ignores_other_sources() {
+        for (left, right, bit) in [
+            ("\u{E008}", "\u{E050}", 8),
+            ("\u{E009}", "\u{E051}", 2),
+            ("\u{E00A}", "\u{E052}", 1),
+            ("\u{E03D}", "\u{E053}", 4),
+        ] {
+            let down = key_source(vec![json!({"type": "keyDown", "value": right})]);
+            assert_eq!(key_modifiers_after(&down, 0), bit);
+            let up = key_source(vec![json!({"type": "keyUp", "value": left})]);
+            assert_eq!(key_modifiers_after(&up, 15), 15 & !bit);
+        }
+        let actions = json!([
+            {"type": "key", "id": "dashboard-key", "actions": [
+                {"type": "keyUp", "value": "\u{E008}"}
+            ]},
+            {"type": "pointer", "id": "key", "actions": [
+                {"type": "keyUp", "value": "\u{E008}"}
+            ]}
+        ]);
+        assert_eq!(key_modifiers_after(&actions, 8), 8);
+        assert_eq!(key_modifiers_after(&key_text_actions("A@", 0), 0), 0);
+        assert_eq!(key_modifiers_after(&key_text_actions("A@", 8), 8), 8);
     }
 
     #[test]

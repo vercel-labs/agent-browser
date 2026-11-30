@@ -4529,13 +4529,18 @@
         "properties": {
           "clear": {
             "default": false,
-            "description": "Clear the field before typing.",
+            "description": "Clear the field before typing. Clearing may emit a synthetic input event even with keyEvents.",
             "type": "boolean"
           },
           "delayMs": {
-            "description": "Delay between keystrokes.",
+            "description": "Delay between keystrokes, including with keyEvents.",
             "minimum": 0,
             "type": "integer"
+          },
+          "keyEvents": {
+            "default": false,
+            "description": "Send browser key events in Chrome and Firefox, allowing page handlers to cancel or transform input. Omit or set false to keep literal text insertion.",
+            "type": "boolean"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",

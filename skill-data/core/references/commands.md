@@ -91,6 +91,7 @@ agent-browser dblclick @e1 --modifiers shift  # Double-click with Shift held
 agent-browser focus @e1           # Focus element
 agent-browser fill @e2 "text"     # Clear and fill (date/time/color/range set directly, color takes any CSS color; errors if readonly, disabled or not text)
 agent-browser type @e2 "text"     # Type without clearing (--clear on a readonly field is an error)
+agent-browser type @e2 --key-events --delay 20 "text"  # Printable key events (Chrome and Firefox)
 agent-browser press Enter         # Press key (alias: key)
 agent-browser press Control+a     # Key combination
 agent-browser keydown Shift       # Hold key down
@@ -115,7 +116,11 @@ Firefox cancels an HTTP auth challenge that the session has no credentials for, 
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 
-`type` focuses the element without clearing its current value. Printable characters are inserted as text; Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
+`type` focuses the element without clearing its current value. By default, printable characters are inserted as text for editor compatibility; Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
+
+On Chrome and Firefox, use `type <selector> --key-events <text>` when a page needs `keydown` and `keyup` handlers for printable characters. This sends each character through the browser's keyboard input pipeline, so handlers can cancel insertion with `preventDefault()` or transform the text. For uppercase ASCII letters and shifted US-layout punctuation such as `!` and `@`, `--key-events` adds Shift when needed and preserves modifiers you already hold.
+
+Combine `--key-events` with `--delay <ms>` to pause between characters. MCP `agent_browser_type` exposes the same option as `keyEvents: true`; `keyEvents` defaults to `false`. If you also pass `--clear`, the clearing step runs before typing and can emit a synthetic `input` event.
 
 On Firefox, `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks, refusal codes, and warnings as Chrome, and `select --by value|label` restricts matching. `check` and `uncheck` target the checkbox control itself rather than its label or wrapper, refuse covered checkboxes, and use a DOM click for hidden native checkboxes. `fill` and `type` return `dialogOpened: true` when interrupted by a page dialog.
 

@@ -9375,6 +9375,10 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .ok_or("Missing 'text' parameter")?;
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
+    let key_events = cmd
+        .get("keyEvents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut control = interaction::CdpControl::resolve(
         &mgr.client,
@@ -9384,7 +9388,21 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
     )
     .await?;
-    let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
+    let outcome = Box::pin(forms::type_text(
+        &mut control,
+        text,
+        clear,
+        forms::TypingOptions {
+            delay_ms: delay,
+            key_events,
+            modifiers: if key_events {
+                state.mouse_state.modifiers
+            } else {
+                0
+            },
+        },
+    ))
+    .await?;
     Ok(form_response(state, json!({ "typed": text }), outcome))
 }
 
@@ -10754,8 +10772,13 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'text' parameter")?;
-            interaction::type_text_into_active_context(&mgr.client, &session_id, text, None)
-                .await?;
+            interaction::type_text_into_active_context(
+                &mgr.client,
+                &session_id,
+                text,
+                forms::TypingOptions::default(),
+            )
+            .await?;
             return Ok(json!({ "typed": text }));
         }
         Some("insertText") => {

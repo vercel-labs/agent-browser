@@ -303,6 +303,14 @@ impl From<CallError> for String {
     }
 }
 
+/// How text is dispatched, including modifiers the caller already holds.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TypingOptions {
+    pub delay_ms: Option<u64>,
+    pub key_events: bool,
+    pub modifiers: i32,
+}
+
 /// The element a form action works on, as one engine reaches it. Everything a
 /// form action decides is written once in this module against these calls.
 pub(crate) trait FormControl {
@@ -319,8 +327,9 @@ pub(crate) trait FormControl {
     /// Inserts `text` into the focused element that was just emptied, as one
     /// edit.
     async fn insert_text(&mut self, text: &str) -> Result<(), CallError>;
-    /// Types `text` key by key at the focused element.
-    async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError>;
+    /// Types `text` at the focused element, optionally using keyboard events
+    /// for printable characters rather than literal text insertion.
+    async fn type_text(&mut self, text: &str, options: TypingOptions) -> Result<(), CallError>;
     /// Presses the bound element with the pointer and returns where, refusing
     /// an element another one covers.
     async fn click(&mut self) -> Result<(f64, f64), CallError>;
@@ -790,16 +799,16 @@ pub(crate) async fn type_text(
     control: &mut impl FormControl,
     text: &str,
     clear: bool,
-    delay_ms: Option<u64>,
+    options: TypingOptions,
 ) -> Result<FormOutcome, String> {
-    finish(type_steps(control, text, clear, delay_ms).await)
+    finish(type_steps(control, text, clear, options).await)
 }
 
 async fn type_steps(
     control: &mut impl FormControl,
     text: &str,
     clear: bool,
-    delay_ms: Option<u64>,
+    options: TypingOptions,
 ) -> Result<FormOutcome, CallError> {
     bind_control(control).await?;
 
@@ -832,7 +841,7 @@ async fn type_steps(
         ..before
     };
 
-    control.type_text(text, delay_ms).await?;
+    control.type_text(text, options).await?;
 
     let after = match read_after(probe(control)).await? {
         AfterRead::Value(after) => after,

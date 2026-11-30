@@ -8,7 +8,7 @@ use super::element::{
     document_gone, place_object_click_point, resolve_element_center, resolve_element_object_id,
     session_viewport_offset, target_frame_id, RefMap,
 };
-use super::forms::{CallError, FormControl};
+use super::forms::{self, CallError, FormControl};
 use super::pointer::{ClickSpec, Modifiers, MouseButton};
 
 /// Outcome of a click. `dialog_opened` is true if a JavaScript dialog opened
@@ -305,8 +305,12 @@ impl FormControl for CdpControl<'_> {
         Ok(())
     }
 
-    async fn type_text(&mut self, text: &str, delay_ms: Option<u64>) -> Result<(), CallError> {
-        type_text_into_active_context(self.client, self.page_session, text, delay_ms)
+    async fn type_text(
+        &mut self,
+        text: &str,
+        options: forms::TypingOptions,
+    ) -> Result<(), CallError> {
+        type_text_into_active_context(self.client, self.page_session, text, options)
             .await
             .map_err(cdp_error)
     }
@@ -343,18 +347,38 @@ impl FormControl for CdpControl<'_> {
     }
 }
 
+/// Types characters through text insertion, or through key down/up events
+/// when `key_events` is set so the page's keyboard handlers can process them.
+/// Shifted US-layout characters press Shift without releasing a held modifier.
 pub async fn type_text_into_active_context(
     client: &CdpClient,
     session_id: &str,
     text: &str,
-    delay_ms: Option<u64>,
+    options: forms::TypingOptions,
 ) -> Result<(), String> {
-    let delay = delay_ms.unwrap_or(0);
+    let delay = options.delay_ms.unwrap_or(0);
 
     for ch in text.chars() {
-        if matches!(ch, '\n' | '\r' | '\t') {
+        if options.key_events && ch.is_ascii() {
+            let base = unshifted_char(ch);
+            let (key, _, _) = char_to_key_info(base.unwrap_or(ch));
+            press_key_with_chord_and_held(
+                client,
+                session_id,
+                &key,
+                if base.is_some() { 8 } else { 0 },
+                options.modifiers,
+            )
+            .await?;
+        } else if options.key_events || matches!(ch, '\n' | '\r' | '\t') {
             let (key, code, key_code) = char_to_key_info(ch);
-            let text_str = key_text(&key);
+            let text_str = if options.key_events && options.modifiers & 7 != 0 {
+                None
+            } else if matches!(ch, '\n' | '\r' | '\t') {
+                key_text(&key)
+            } else {
+                Some(ch.to_string())
+            };
             client
                 .send_command_typed::<_, Value>(
                     "Input.dispatchKeyEvent",
@@ -365,7 +389,7 @@ pub async fn type_text_into_active_context(
                         text: text_str.clone(),
                         unmodified_text: text_str,
                         windows_virtual_key_code: Some(key_code),
-                        modifiers: None,
+                        modifiers: nonzero_modifiers(options.modifiers),
                         location: None,
                     },
                     Some(session_id),
@@ -382,7 +406,7 @@ pub async fn type_text_into_active_context(
                         text: None,
                         unmodified_text: None,
                         windows_virtual_key_code: Some(key_code),
-                        modifiers: None,
+                        modifiers: nonzero_modifiers(options.modifiers),
                         location: None,
                     },
                     Some(session_id),
@@ -1286,6 +1310,30 @@ pub(crate) fn is_non_printable_control_key(key_name: &str) -> bool {
     )
 }
 
+const SHIFTED_PAIRS: &[(char, char)] = &[
+    ('1', '!'),
+    ('2', '@'),
+    ('3', '#'),
+    ('4', '$'),
+    ('5', '%'),
+    ('6', '^'),
+    ('7', '&'),
+    ('8', '*'),
+    ('9', '('),
+    ('0', ')'),
+    ('`', '~'),
+    ('-', '_'),
+    ('=', '+'),
+    ('[', '{'),
+    (']', '}'),
+    ('\\', '|'),
+    (';', ':'),
+    ('\'', '"'),
+    (',', '<'),
+    ('.', '>'),
+    ('/', '?'),
+];
+
 pub(crate) fn shifted_char(key_name: &str) -> Option<char> {
     let mut chars = key_name.chars();
     let ch = chars.next()?;
@@ -1295,33 +1343,21 @@ pub(crate) fn shifted_char(key_name: &str) -> Option<char> {
     if ch.is_ascii_lowercase() {
         return Some(ch.to_ascii_uppercase());
     }
-    const PAIRS: &[(char, char)] = &[
-        ('1', '!'),
-        ('2', '@'),
-        ('3', '#'),
-        ('4', '$'),
-        ('5', '%'),
-        ('6', '^'),
-        ('7', '&'),
-        ('8', '*'),
-        ('9', '('),
-        ('0', ')'),
-        ('`', '~'),
-        ('-', '_'),
-        ('=', '+'),
-        ('[', '{'),
-        (']', '}'),
-        ('\\', '|'),
-        (';', ':'),
-        ('\'', '"'),
-        (',', '<'),
-        ('.', '>'),
-        ('/', '?'),
-    ];
-    PAIRS
+    SHIFTED_PAIRS
         .iter()
         .find(|(plain, _)| *plain == ch)
         .map(|(_, shifted)| *shifted)
+}
+
+/// The US-layout base key for a character that needs Shift.
+pub(crate) fn unshifted_char(ch: char) -> Option<char> {
+    if ch.is_ascii_uppercase() {
+        return Some(ch.to_ascii_lowercase());
+    }
+    SHIFTED_PAIRS
+        .iter()
+        .find(|(_, shifted)| *shifted == ch)
+        .map(|(plain, _)| *plain)
 }
 
 pub(crate) fn named_key_info(key: &str) -> (String, String, i32) {

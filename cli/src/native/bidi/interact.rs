@@ -265,10 +265,11 @@ pub(super) async fn perform_actions(
             context,
             ff.bidi.send(
                 "input.performActions",
-                json!({"context": context, "actions": actions}),
+                json!({"context": context, "actions": &actions}),
             ),
         )
         .await?;
+    ff.record_key_actions(context, &actions);
     Ok(reply.is_none())
 }
 
@@ -1508,13 +1509,15 @@ async fn send_release(
     if actions.is_empty() {
         return Ok(());
     }
+    let actions = Value::Array(actions);
     ff.bidi
         .send_raw(
             "input.performActions",
-            json!({ "context": context, "actions": actions }),
+            json!({ "context": context, "actions": &actions }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+    ff.record_key_actions(context, &actions);
+    Ok(())
 }
 
 /// Drops a hold and clears the single bit it kept pressed.
@@ -1614,6 +1617,122 @@ mod tests {
     };
     use crate::native::bidi::target::IN_DOCUMENT_JS;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn key_modifiers_follow_action_chains_and_input_context_lifetimes() {
+        use super::super::input::{key_chord_actions, key_event_actions, key_text_actions};
+
+        let (mut ff, _tx, _) = fake_session_with(|_| json!({})).await;
+        ff.contexts.record(&json!({
+            "context": "ctx-active",
+            "children": [{"context": "frame", "children": [{"context": "nested"}]}]
+        }));
+        ff.contexts.record(&json!({"context": "other"}));
+        for (context, key, mask) in [
+            ("ctx-active", "Shift", 8),
+            ("frame", "Control", 2),
+            ("nested", "Alt", 1),
+            ("other", "Meta", 4),
+        ] {
+            perform_actions(&ff, context, key_event_actions("keyDown", key))
+                .await
+                .unwrap();
+            assert_eq!(ff.key_modifiers(context), mask);
+        }
+        assert_eq!(ff.key_modifiers("unknown"), 0);
+        perform_actions(
+            &ff,
+            "ctx-active",
+            key_text_actions("A", ff.key_modifiers("ctx-active")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ff.key_modifiers("ctx-active"), 8);
+        perform_actions(&ff, "ctx-active", key_chord_actions("Shift+b"))
+            .await
+            .unwrap();
+        assert_eq!(ff.key_modifiers("ctx-active"), 0);
+        assert_eq!(ff.key_modifiers("frame"), 2);
+        assert_eq!(ff.key_modifiers("nested"), 1);
+
+        ff.forget_context("frame", &mut None);
+        assert_eq!(ff.key_modifiers("frame"), 0);
+        assert_eq!(ff.key_modifiers("nested"), 0);
+        assert_eq!(ff.key_modifiers("other"), 4);
+        perform_actions(&ff, "ctx-active", key_event_actions("keyDown", "Shift"))
+            .await
+            .unwrap();
+        ff.forget_context("ctx-active", &mut None);
+        assert_eq!(ff.key_modifiers("ctx-active"), 0);
+        assert_eq!(ff.key_modifiers("other"), 4);
+    }
+
+    #[tokio::test]
+    async fn rejected_key_actions_keep_the_last_confirmed_modifiers() {
+        use super::super::input::key_event_actions;
+
+        let (ff, _tx, _) = fake_session_with_replies(|request| {
+            if request["params"]["actions"][0]["actions"][0]["type"] == "keyUp" {
+                FakeReply::Error {
+                    error: "invalid argument",
+                    message: "rejected before dispatch",
+                }
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        perform_actions(&ff, "ctx-active", key_event_actions("keyDown", "Shift"))
+            .await
+            .unwrap();
+        assert!(
+            perform_actions(&ff, "ctx-active", key_event_actions("keyUp", "Shift"))
+                .await
+                .is_err()
+        );
+        assert_eq!(ff.key_modifiers("ctx-active"), 8);
+    }
+
+    #[tokio::test]
+    async fn prompt_paused_key_actions_record_the_state_after_the_chain_resumes() {
+        use super::super::input::{key_chord_actions, key_event_actions};
+
+        let events: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>> =
+            Arc::new(Mutex::new(None));
+        let sender = events.clone();
+        let (ff, tx, _) = fake_session_with_replies(move |request| {
+            if request["params"]["actions"][0]["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.len() > 1)
+            {
+                sender
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .send(json!({
+                        "type": "event",
+                        "method": "browsingContext.userPromptOpened",
+                        "params": {"context": "ctx-active", "type": "confirm"}
+                    }))
+                    .unwrap();
+                FakeReply::Silent
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        *events.lock().unwrap() = Some(tx);
+        perform_actions(&ff, "ctx-active", key_event_actions("keyDown", "Shift"))
+            .await
+            .unwrap();
+        assert!(
+            perform_actions(&ff, "ctx-active", key_chord_actions("Shift+b"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(ff.key_modifiers("ctx-active"), 0);
+    }
 
     #[tokio::test]
     async fn mousemove_honors_session_modes_overrides_and_explicit_timing() {
