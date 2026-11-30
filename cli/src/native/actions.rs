@@ -1985,6 +1985,13 @@ impl DaemonState {
                             target_info.title.clone(),
                             target_info.target_type.clone(),
                         );
+                        // With controls active the session keeps its CDP
+                        // session on the peer's tab to enforce the domain
+                        // filter. Retain it so a later promotion reuses it
+                        // instead of attaching twice.
+                        if controls_active {
+                            mgr.record_observed_control_session(&target_info.target_id, page_sid);
+                        }
                     } else {
                         mgr.register_discovered_page(
                             &target_info.target_id,
@@ -2490,6 +2497,9 @@ impl DaemonState {
                                 event.params.get("sessionId").and_then(|v| v.as_str())
                             {
                                 waiting_for_debugger_sessions.remove(sid);
+                                if let Some(ref mut browser) = self.browser {
+                                    browser.forget_observed_control_session(sid);
+                                }
                                 if let Some(frame_id) =
                                     self.iframe_sessions
                                         .iter()
@@ -4280,10 +4290,12 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
         if !auth_login_no_navigate {
             if let Some(ref mut mgr) = state.browser {
-                if mgr.page_count() == 0 {
+                if !mgr.has_controlled_page() {
                     // ensure_page itself skips creation for a pinned tab_gone
                     // session, so a closed sole tab stays tab_gone instead of
-                    // silently recovering onto a fresh blank page.
+                    // silently recovering onto a fresh blank page. An
+                    // observed-only list (another session's pinned tabs) does
+                    // not count as a page to act on.
                     let _ = mgr.ensure_page().await;
                 }
             }
@@ -20393,6 +20405,46 @@ mod tests {
         }
     }
 
+    /// Answers every command and records `(method, sessionId)`. Attach answers
+    /// with `attach_session`, so a duplicate attach shows up in the recording.
+    async fn recording_cdp_server(
+        attach_session: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&methods);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap_or_default().to_string();
+                recorded.lock().unwrap().push((
+                    method.clone(),
+                    command["sessionId"].as_str().map(str::to_string),
+                ));
+                let result = match method.as_str() {
+                    "Target.attachToTarget" => json!({ "sessionId": attach_session }),
+                    "Runtime.evaluate" => json!({
+                        "result": { "type": "string", "value": "https://pinned.test/" }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        (url, methods, server)
+    }
+
     /// Fake CDP endpoint for the session setup tests. `Target.attachToTarget`
     /// attaches `attach_sid`. Commands to `S-GONE` are answered with that
     /// session's detach, commands to `S-SILENT` are never answered,
@@ -21169,10 +21221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_tab_owned_by_another_session_is_not_reattached_on_info_change() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-
+    async fn peer_pinned_new_target_is_registered_as_observed() {
         let sock_dir = tempfile::tempdir().unwrap();
         let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
         env.set(
@@ -21180,12 +21229,12 @@ mod tests {
             sock_dir.path().to_str().unwrap(),
         );
         std::fs::write(
-            sock_dir.path().join("other-pinned.pid"),
+            sock_dir.path().join("peer.pid"),
             std::process::id().to_string(),
         )
         .unwrap();
         super::super::tab_binding::save(
-            "other-pinned",
+            "peer",
             &super::super::tab_binding::TabBinding {
                 target_id: "T-PINNED".to_string(),
                 url: "https://pinned.test/".to_string(),
@@ -21194,26 +21243,7 @@ mod tests {
         )
         .unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let methods_srv = std::sync::Arc::clone(&methods);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(Ok(Message::Text(text))) = ws.next().await {
-                let cmd: Value = serde_json::from_str(&text).unwrap();
-                let method = cmd["method"].as_str().unwrap_or("").to_string();
-                methods_srv.lock().unwrap().push(method.clone());
-                let reply = if method == "Target.attachToTarget" {
-                    json!({ "id": cmd["id"], "result": { "sessionId": "S-LEAK" } })
-                } else {
-                    json!({ "id": cmd["id"], "result": {} })
-                };
-                ws.send(Message::Text(reply.to_string())).await.unwrap();
-            }
-        });
-
+        let (url, methods, server) = recording_cdp_server("S-LEAK").await;
         let mut state = DaemonState::new();
         state.session_id = "host-a".to_string();
         let client = CdpClient::connect(&url).await.unwrap();
@@ -21223,21 +21253,16 @@ mod tests {
             new_targets: vec![TargetCreatedEvent {
                 target_info: setup_test_target("T-PINNED", "page"),
             }],
-            attached_page_sessions: vec![(
-                setup_test_target("T-PINNED", "page"),
-                "S-AUTO".to_string(),
-            )],
             ..DrainedEvents::default()
         };
         assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+
         let recorded = methods.lock().unwrap().clone();
         assert!(
-            !recorded.iter().any(|m| m == "Target.attachToTarget"),
-            "must not attach to another session's pinned tab: {recorded:?}"
-        );
-        assert!(
-            recorded.iter().any(|m| m == "Target.detachFromTarget"),
-            "auto-attached session on another session's pinned tab should detach: {recorded:?}"
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "a peer-pinned target must not be attached: {recorded:?}"
         );
         let browser = state.browser.as_ref().unwrap();
         let pages = browser.pages_list();
@@ -21252,9 +21277,76 @@ mod tests {
             "an observed page carries no CDP session"
         );
         assert!(browser.is_observed_page(&pages[0]));
-        let tabs = browser.tab_list();
-        assert_eq!(tabs[0]["active"], false);
+        assert_eq!(browser.tab_list()[0]["active"], false);
         assert_eq!(browser.bound_target_id(), None);
+        assert!(!browser.has_controlled_page());
+        server.abort();
+    }
+
+    /// `Target.attachedToTarget` for a peer-pinned tab registers it as observed
+    /// and detaches, because no network controls are active.
+    #[tokio::test]
+    async fn peer_pinned_attached_page_is_observed_and_detached() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://pinned.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-AUTO").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-a".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let drained = DrainedEvents {
+            attached_page_sessions: vec![(
+                setup_test_target("T-PINNED", "page"),
+                "S-AUTO".to_string(),
+            )],
+            ..DrainedEvents::default()
+        };
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "no attachToTarget may be issued for a peer-pinned tab: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, _)| method == "Target.detachFromTarget"),
+            "auto-attached session on another session's pinned tab should detach: {recorded:?}"
+        );
+        let browser = state.browser.as_ref().unwrap();
+        let pages = browser.pages_list();
+        assert_eq!(
+            pages.len(),
+            1,
+            "the peer-pinned target must stay visible in `tab list`"
+        );
+        assert_eq!(pages[0].target_id, "T-PINNED");
+        assert!(browser.is_observed_page(&pages[0]));
+        assert_eq!(browser.bound_target_id(), None);
+        assert!(browser.observed_control_sessions_is_empty());
         server.abort();
     }
 
@@ -21262,9 +21354,6 @@ mod tests {
     /// is alive; once it exits, the switch attaches to the tab and takes it.
     #[tokio::test]
     async fn tab_switch_locks_then_attaches_a_peer_pinned_tab() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-
         let sock_dir = tempfile::tempdir().unwrap();
         let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
         env.set(
@@ -21286,32 +21375,7 @@ mod tests {
         )
         .unwrap();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let methods =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
-        let recorded = std::sync::Arc::clone(&methods);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(Ok(Message::Text(text))) = ws.next().await {
-                let command: Value = serde_json::from_str(&text).unwrap();
-                let method = command["method"].as_str().unwrap_or_default().to_string();
-                recorded.lock().unwrap().push((
-                    method.clone(),
-                    command["sessionId"].as_str().map(str::to_string),
-                ));
-                let result = match method.as_str() {
-                    "Target.attachToTarget" => json!({ "sessionId": "S-TAKEOVER" }),
-                    "Runtime.evaluate" => json!({
-                        "result": { "type": "string", "value": "https://peer.test/" }
-                    }),
-                    _ => json!({}),
-                };
-                let reply = json!({ "id": command["id"], "result": result });
-                ws.send(Message::Text(reply.to_string())).await.unwrap();
-            }
-        });
+        let (url, methods, server) = recording_cdp_server("S-TAKEOVER").await;
 
         let mut state = DaemonState::new();
         state.session_id = "host-b".to_string();
@@ -21345,6 +21409,13 @@ mod tests {
             "T-OWN",
             "a refused switch must leave the session on its own tab"
         );
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "a locked switch must not attach to the peer tab: {recorded:?}"
+        );
 
         // The pin holder exits: the pin stops counting and the tab frees up.
         std::fs::remove_file(sock_dir.path().join("peer.pid")).unwrap();
@@ -21366,7 +21437,106 @@ mod tests {
         server.abort();
     }
 
-    /// Every child session the drain prepares is bounded, so one that never
+    /// With controls active the daemon keeps its CDP session on the peer's tab
+    /// to enforce the domain filter. A later promotion must reuse that session
+    /// instead of attaching a second time.
+    #[tokio::test]
+    async fn controls_enabled_peer_pinned_page_reuses_the_retained_session() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://example.com/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-DUPLICATE").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-d".to_string();
+        *state.domain_filter.write().await = Some(DomainFilter::new("example.com"));
+        let client = CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let drained = DrainedEvents {
+            attached_page_sessions: vec![(
+                setup_test_target("T-PINNED", "page"),
+                "S-AUTO".to_string(),
+            )],
+            ..DrainedEvents::default()
+        };
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+
+        {
+            let browser = state.browser.as_ref().unwrap();
+            assert_eq!(
+                browser.observed_control_session_for("T-PINNED"),
+                Some("S-AUTO"),
+                "the session enforcing controls must be retained"
+            );
+            assert!(browser.is_observed_page(&browser.pages_list()[0]));
+            let recorded = methods.lock().unwrap().clone();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(method, _)| method == "Target.attachToTarget"),
+                "no attach may be issued: {recorded:?}"
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(method, _)| method == "Target.detachFromTarget"),
+                "controls keep the session: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(method, session)| method == "Fetch.enable"
+                        && session.as_deref() == Some("S-AUTO")),
+                "controls must run on the retained session: {recorded:?}"
+            );
+        }
+
+        // The pin holder exits: the pin stops counting and the tab frees up.
+        std::fs::remove_file(sock_dir.path().join("peer.pid")).unwrap();
+        let peer_tab = {
+            let browser = state.browser.as_ref().unwrap();
+            browser.tab_list()[0]["tabId"].as_str().unwrap().to_string()
+        };
+
+        let switched = handle_tab_switch(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(switched["targetId"], "T-PINNED");
+        let browser = state.browser.as_ref().unwrap();
+        assert_eq!(browser.pages_list()[0].session_id, "S-AUTO");
+        assert_eq!(browser.active_target_id().unwrap(), "T-PINNED");
+        assert_eq!(
+            browser.observed_control_session_for("T-PINNED"),
+            None,
+            "the retained session is consumed by the promotion"
+        );
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "the retained control session must be reused: {recorded:?}"
+        );
+        server.abort();
+    }
     /// answers and never reports a detach holds the drain (and with it every
     /// queued command) for the setup bound, not the 30 s CDP timeout of each
     /// command it sends.
