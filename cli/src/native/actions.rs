@@ -92,6 +92,7 @@ pub struct PendingConfirmation {
 struct ActiveProviderSession {
     session: providers::ProviderSession,
     plugins: Vec<crate::plugins::PluginConfig>,
+    trust: crate::tls::TrustOptions,
 }
 
 /// Captured request/response metadata used to export HAR 1.2 files.
@@ -277,6 +278,10 @@ struct DrainedEvents {
     /// while HAR recording; bodies are fetched for these in
     /// `apply_drained_events` before Chrome evicts them (e.g. on navigation).
     har_finished_requests: Vec<(String, Option<String>)>,
+    /// Console/exception events emitted by an iframe session that was just
+    /// attached in this same drain (for example when `fetch_handler_task`
+    /// enabled Runtime before `active_iframe_sessions` was refreshed).
+    early_iframe_console_events: Vec<(String, String, Value)>,
 }
 
 fn is_active_iframe_network_event(
@@ -288,6 +293,17 @@ fn is_active_iframe_network_event(
     tracking_enabled
         && method.starts_with("Network.")
         && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
+}
+
+pub(super) fn is_active_iframe_console_event(
+    method: &str,
+    session_id: Option<&str>,
+    active_iframe_sessions: &HashSet<String>,
+) -> bool {
+    matches!(
+        method,
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+    ) && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
 }
 
 fn active_frame_scope_may_have_changed(drained: &DrainedEvents) -> bool {
@@ -436,7 +452,7 @@ fn validate_ca_cert_launch_mode(
     }
     if external_launch {
         return Err(
-            "CA trust is active for this session and requires a locally launched Chromium browser on Linux. Pass --no-ca-cert to clear it before using CDP, auto-connect, or a provider."
+            "CA trust is active for this session and requires a locally launched Chromium browser on Linux. Pass --no-ca-cert to clear it before using CDP or auto-connect."
                 .to_string(),
         );
     }
@@ -771,9 +787,12 @@ pub struct DaemonState {
     /// second attachment event when returning to an already-attached tab.
     /// Target.detachedFromTarget events remove stale sessions.
     pub iframe_sessions: HashMap<String, String>,
+    /// (session_id, frame_id) -> default execution context id from
+    /// `Runtime.executionContextCreated`.
+    pub frame_contexts: HashMap<(String, String), i64>,
     /// Dedicated iframe sessions reachable from the currently active page.
-    /// Network tracking uses this subset so background-tab iframe traffic is
-    /// not mixed into the active tab's request list or HAR capture.
+    /// Network tracking and console/exception capture use this subset so
+    /// background-tab iframe events are not mixed into the active tab.
     pub active_iframe_sessions: HashSet<String>,
     /// Origin-scoped extra HTTP headers set via `--headers` on navigate.
     /// Key is the origin (scheme + host + port), value is the headers map.
@@ -828,6 +847,8 @@ pub struct DaemonState {
     /// External browser this session attached to; target-less launches resolve to it.
     attached_target: Option<AttachedTarget>,
     effective_ca_cert: Option<EffectiveCaCert>,
+    /// Resolved TLS trust options for provider API, cleanup, and CDP connections.
+    pub trust: crate::tls::TrustOptions,
     /// Whether browser-level auto-attach has been enabled for the current
     /// browser so top-level popups pause before their first request.
     network_auto_attach_installed: bool,
@@ -1078,6 +1099,7 @@ impl DaemonState {
             request_tracking: false,
             active_frame_id: None,
             iframe_sessions: HashMap::new(),
+            frame_contexts: HashMap::new(),
             active_iframe_sessions: HashSet::new(),
             origin_headers: Arc::new(RwLock::new(HashMap::new())),
             blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1098,6 +1120,7 @@ impl DaemonState {
             cdp_headers: None,
             attached_target: None,
             effective_ca_cert: None,
+            trust: crate::tls::process_options(),
             network_auto_attach_installed: false,
             session_setup: SessionSetup::default(),
             touch_sessions: HashSet::new(),
@@ -1275,6 +1298,12 @@ impl DaemonState {
                             .get("waitingForDebugger")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let is_storage_session = target_info.as_ref().is_some_and(|target| {
+                            state::owns_storage_attachment(&target.target_id, waiting_for_debugger)
+                        });
+                        if is_storage_session {
+                            continue;
+                        }
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
@@ -1373,6 +1402,9 @@ impl DaemonState {
                             .unwrap_or("")
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
+                        if state::owns_storage_session(&sid) {
+                            continue;
+                        }
 
                         let paused = FetchPausedRequest {
                             request_id,
@@ -1602,6 +1634,7 @@ impl DaemonState {
         };
         let shared_count = Arc::new(AtomicU64::new(0));
         let shared_captured = Arc::new(AtomicU64::new(0));
+        let shared_late = Arc::new(AtomicU64::new(0));
         let shared_contact_sheet_count = Arc::new(AtomicU64::new(0));
         let shared_screenshot_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.recording_state.device_scale = initial_frame.device_scale;
@@ -1633,6 +1666,7 @@ impl DaemonState {
             self.recording_state.fps,
             shared_count.clone(),
             shared_captured.clone(),
+            shared_late.clone(),
             self.recording_state.cursor,
             self.recording_state.shared_cursor.clone(),
             self.recording_state.cursor_overlays.clone(),
@@ -1646,6 +1680,7 @@ impl DaemonState {
         self.recording_state.capture_task = Some(handle);
         self.recording_state.shared_frame_count = Some(shared_count);
         self.recording_state.shared_captured_count = Some(shared_captured);
+        self.recording_state.shared_late_frame_count = Some(shared_late);
         self.recording_state.shared_contact_sheet_count = Some(shared_contact_sheet_count);
         self.recording_state.shared_screenshot_capture = Some(shared_screenshot_capture);
         self.recording_state.cancel_tx = Some(cancel_tx);
@@ -1812,6 +1847,62 @@ impl DaemonState {
         false
     }
 
+    /// Drain pending CDP events while discarding `Runtime.consoleAPICalled` and
+    /// `Runtime.exceptionThrown` events replayed for `session_id` by a
+    /// `Runtime.disable` -> `Runtime.enable` cycle. All other events (targets,
+    /// network, page lifecycle, execution contexts, and console events from
+    /// other sessions) are dispatched normally in order.
+    async fn drain_discarding_replayed_runtime_events(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let drained = self.drain_cdp_events_filtered(Some(session_id));
+        self.apply_drained_events(drained).await
+    }
+
+    fn record_runtime_console_or_exception(&mut self, method: &str, params: &Value) {
+        match method {
+            "Runtime.consoleAPICalled" => {
+                let level = params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+                let raw_args: Vec<Value> = params
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let text = network::format_console_args(&raw_args);
+                if let Some(ref server) = self.stream_server {
+                    server.broadcast_console(level, &text, &raw_args);
+                }
+                self.event_tracker.add_console(level, &text, &raw_args);
+            }
+            "Runtime.exceptionThrown" => {
+                if let Ok(ex_event) = serde_json::from_value::<ExceptionThrownEvent>(params.clone())
+                {
+                    let details = &ex_event.exception_details;
+                    let text = details
+                        .exception
+                        .as_ref()
+                        .and_then(|e| e.description.as_deref())
+                        .unwrap_or(&details.text);
+                    self.event_tracker.add_error(
+                        text,
+                        None,
+                        details.line_number,
+                        details.column_number,
+                    );
+                    if let Some(ref server) = self.stream_server {
+                        server.broadcast_page_error(
+                            text,
+                            details.line_number,
+                            details.column_number,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn refresh_active_iframe_sessions(&mut self) {
         let Some(ref browser) = self.browser else {
             self.active_iframe_sessions.clear();
@@ -1835,6 +1926,11 @@ impl DaemonState {
     }
 
     async fn apply_drained_events(&mut self, drained: DrainedEvents) -> Result<(), String> {
+        let previous_active_session = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.active_session_id().ok())
+            .map(ToString::to_string);
         // Popups and externally closed pages can change the active top-level
         // target without changing iframe topology. Refresh after either kind
         // of event so network capture stays scoped to the active page.
@@ -1912,6 +2008,7 @@ impl DaemonState {
                     log_detached_during_setup("iframe", &error);
                     self.iframe_sessions.retain(|_, sid| sid != iframe_sid);
                     self.active_iframe_sessions.remove(iframe_sid);
+                    self.frame_contexts.retain(|(s, _), _| s != iframe_sid);
                 }
                 Err(error) if controls_active => {
                     return close_after_network_control_failure(self, error).await;
@@ -1979,15 +2076,31 @@ impl DaemonState {
                     // never activates a discovered target (that would steal
                     // the active tab and overwrite its binding); a legacy
                     // session follows it.
-                    mgr.register_discovered_page(
-                        &target_info.target_id,
-                        page_sid,
-                        page_url,
-                        target_info.title.clone(),
-                        target_info.target_type.clone(),
-                    );
+                    let pinned_by_other =
+                        tab_binding::pinned_owner(&target_info.target_id, &self.session_id)
+                            .is_some();
+                    if !pinned_by_other {
+                        mgr.register_discovered_page(
+                            &target_info.target_id,
+                            page_sid,
+                            page_url,
+                            target_info.title.clone(),
+                            target_info.target_type.clone(),
+                        );
+                    }
 
-                    mgr.resume_if_waiting_pub(page_sid).await
+                    let resumed = mgr.resume_if_waiting_pub(page_sid).await;
+                    if pinned_by_other && !controls_active {
+                        let _ = mgr
+                            .client
+                            .send_command(
+                                "Target.detachFromTarget",
+                                Some(json!({ "sessionId": page_sid })),
+                                None,
+                            )
+                            .await;
+                    }
+                    resumed
                 })
                 .await
             } else {
@@ -2069,10 +2182,14 @@ impl DaemonState {
         for sid in &drained.detached_iframe_sessions {
             self.iframe_sessions.retain(|_, v| v != sid);
             self.active_iframe_sessions.remove(sid);
+            self.frame_contexts.retain(|(s, _), _| s != sid);
         }
 
         // Attach and register new targets
         for te in &drained.new_targets {
+            if tab_binding::pinned_owner(&te.target_info.target_id, &self.session_id).is_some() {
+                continue;
+            }
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
@@ -2150,6 +2267,16 @@ impl DaemonState {
                     eprintln!("Warning: failed to prepare new page session: {}", error);
                 }
             }
+        }
+
+        let current_active_session = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.active_session_id().ok())
+            .map(ToString::to_string);
+        if current_active_session != previous_active_session {
+            self.active_frame_id = None;
+            self.active_iframe_sessions.clear();
         }
 
         // Update changed targets
@@ -2236,6 +2363,11 @@ impl DaemonState {
 
         if active_frame_scope_changed {
             self.refresh_active_iframe_sessions().await;
+            for (sid, method, params) in &drained.early_iframe_console_events {
+                if self.active_iframe_sessions.contains(sid) {
+                    self.record_runtime_console_or_exception(method, params);
+                }
+            }
             if self.recording_state.active && self.recording_state.cursor {
                 let capture = self
                     .recording_state
@@ -2266,6 +2398,13 @@ impl DaemonState {
     }
 
     fn drain_cdp_events(&mut self) -> DrainedEvents {
+        self.drain_cdp_events_filtered(None)
+    }
+
+    fn drain_cdp_events_filtered(
+        &mut self,
+        suppress_runtime_console_session: Option<&str>,
+    ) -> DrainedEvents {
         let rx = match self.event_rx.as_mut() {
             Some(rx) => rx,
             None => return DrainedEvents::default(),
@@ -2283,6 +2422,7 @@ impl DaemonState {
         let mut attached_other_sessions: Vec<String> = Vec::new();
         let mut detached_iframe_sessions: Vec<String> = Vec::new();
         let mut har_finished_requests: Vec<(String, Option<String>)> = Vec::new();
+        let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
 
         loop {
             match rx.try_recv() {
@@ -2362,8 +2502,10 @@ impl DaemonState {
                                 if let Some(session) = self.browser.as_ref().and_then(|browser| {
                                     browser.session_id_for_target(&te.target_id)
                                 }) {
-                                    self.webmcp.observations.remove(session);
-                                    self.touch_sessions.remove(session);
+                                    let session = session.to_string();
+                                    self.webmcp.observations.remove(&session);
+                                    self.touch_sessions.remove(&session);
+                                    self.frame_contexts.retain(|(s, _), _| s != &session);
                                 }
                                 new_targets
                                     .retain(|entry| entry.target_info.target_id != te.target_id);
@@ -2457,6 +2599,17 @@ impl DaemonState {
                         _ => {}
                     }
 
+                    if let Some(suppressed_sid) = suppress_runtime_console_session {
+                        if event.session_id.as_deref().unwrap_or_default() == suppressed_sid
+                            && matches!(
+                                event.method.as_str(),
+                                "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+                            )
+                        {
+                            continue;
+                        }
+                    }
+
                     let session_matches = session_matches(
                         self.browser
                             .as_ref()
@@ -2471,6 +2624,13 @@ impl DaemonState {
                             &event.method,
                             event.session_id.as_deref(),
                             self.har_recording || self.request_tracking,
+                            &self.active_iframe_sessions,
+                        );
+
+                    let iframe_console_event = !session_matches
+                        && is_active_iframe_console_event(
+                            &event.method,
+                            event.session_id.as_deref(),
                             &self.active_iframe_sessions,
                         );
 
@@ -2491,7 +2651,64 @@ impl DaemonState {
                                     || self.iframe_sessions.values().any(|known| known == sid)))
                     });
 
-                    if !session_matches && !iframe_network_event && !webmcp_event {
+                    match event.method.as_str() {
+                        "Runtime.executionContextCreated" => {
+                            let sid = event.session_id.as_deref().unwrap_or_default();
+                            if let Some((frame_id, id)) =
+                                super::browser::parse_default_execution_context(&event.params)
+                            {
+                                self.frame_contexts.insert((sid.to_string(), frame_id), id);
+                            }
+                        }
+                        "Runtime.executionContextDestroyed" => {
+                            let sid = event.session_id.as_deref().unwrap_or_default();
+                            if let Some(destroyed_id) = event
+                                .params
+                                .get("executionContextId")
+                                .and_then(Value::as_i64)
+                            {
+                                self.frame_contexts
+                                    .retain(|(s, _), id| !(s == sid && *id == destroyed_id));
+                            }
+                        }
+                        "Runtime.executionContextsCleared" => {
+                            let sid = event.session_id.as_deref().unwrap_or_default();
+                            self.frame_contexts.retain(|(s, _), _| s != sid);
+                        }
+                        "Page.frameDetached" => {
+                            if let Some(frame_id) =
+                                event.params.get("frameId").and_then(Value::as_str)
+                            {
+                                let sid = event.session_id.as_deref().unwrap_or_default();
+                                self.frame_contexts
+                                    .remove(&(sid.to_string(), frame_id.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if !session_matches
+                        && !iframe_network_event
+                        && !iframe_console_event
+                        && !webmcp_event
+                    {
+                        if matches!(
+                            event.method.as_str(),
+                            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+                        ) {
+                            if let Some(sid) = event.session_id.as_deref() {
+                                if attached_iframe_sessions
+                                    .iter()
+                                    .any(|(_, attached_sid)| attached_sid == sid)
+                                {
+                                    early_iframe_console_events.push((
+                                        sid.to_string(),
+                                        event.method.clone(),
+                                        event.params.clone(),
+                                    ));
+                                }
+                            }
+                        }
                         continue;
                     }
 
@@ -2513,6 +2730,7 @@ impl DaemonState {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
                                 if frame.get("parentId").is_none() {
                                     if session_matches {
+                                        self.active_frame_id = None;
                                         self.webmcp.clear_page_scope(session_id);
                                     } else {
                                         self.webmcp.clear_page_tools(session_id);
@@ -2844,6 +3062,7 @@ impl DaemonState {
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
                     eprintln!("[agent-browser] Warning: CDP event buffer overflowed, {} events dropped. Network requests may be missing from HAR output.", n);
+                    self.frame_contexts.clear();
                     continue;
                 }
                 Err(broadcast::error::TryRecvError::Closed) => {
@@ -2874,6 +3093,7 @@ impl DaemonState {
             attached_other_sessions,
             detached_iframe_sessions,
             har_finished_requests,
+            early_iframe_console_events,
         }
     }
 }
@@ -3075,7 +3295,8 @@ async fn attach_provider_cdp(
     state: &mut DaemonState,
     plugins: &[crate::plugins::PluginConfig],
 ) -> Result<BrowserManager, String> {
-    remember_active_provider_session(state, conn.session.clone(), plugins);
+    let trust = state.trust.clone();
+    remember_active_provider_session(state, conn.session.clone(), plugins, trust.clone());
     if provider_is_browser_use(provider)
         && !url::Url::parse(&conn.ws_url).is_ok_and(|url| {
             matches!(url.scheme(), "ws" | "wss" | "http" | "https") && url.host_str().is_some()
@@ -3085,11 +3306,11 @@ async fn attach_provider_cdp(
     }
     let attach = async {
         if conn.direct_page {
-            BrowserManager::connect_cdp_direct(&conn.ws_url).await
+            BrowserManager::connect_cdp_direct_with_tls(&conn.ws_url, &trust).await
         } else if ws_headers.is_some() {
-            BrowserManager::connect_cdp_with_headers(&conn.ws_url, ws_headers).await
+            BrowserManager::connect_cdp_with_headers_and_tls(&conn.ws_url, ws_headers, &trust).await
         } else {
-            BrowserManager::connect_cdp(&conn.ws_url).await
+            BrowserManager::connect_cdp_with_tls(&conn.ws_url, &trust).await
         }
     };
     if provider_is_browser_use(provider) {
@@ -3119,20 +3340,44 @@ fn remember_active_provider_session(
     state: &mut DaemonState,
     session: Option<providers::ProviderSession>,
     plugins: &[crate::plugins::PluginConfig],
+    trust: crate::tls::TrustOptions,
 ) {
     state.active_provider_connection = true;
     state.active_provider_session = session.map(|session| ActiveProviderSession {
         session,
         plugins: plugins.to_vec(),
+        trust,
     });
 }
 
 async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), String> {
-    if let Some(active) = state.active_provider_session.as_ref() {
-        providers::close_provider_session_with_plugins(&active.session, &active.plugins).await?;
+    if state
+        .active_provider_session
+        .as_ref()
+        .is_some_and(|active| active.session.provider == "browser-use")
+    {
+        if let Some(active) = state.active_provider_session.as_ref() {
+            providers::close_provider_session_with_plugins_and_trust(
+                &active.session,
+                &active.plugins,
+                &active.trust,
+            )
+            .await?;
+        }
+        state.active_provider_session = None;
+        state.active_provider_connection = false;
+        return Ok(());
     }
-    state.active_provider_session = None;
+    let active = state.active_provider_session.take();
     state.active_provider_connection = false;
+    if let Some(active) = active {
+        providers::close_provider_session_with_plugins_and_trust(
+            &active.session,
+            &active.plugins,
+            &active.trust,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -3150,8 +3395,10 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
+    state.active_frame_id = None;
     state.iframe_sessions.clear();
     state.active_iframe_sessions.clear();
+    state.frame_contexts.clear();
     state.webmcp.clear_all();
     state.screencasting = false;
     state.pending_dialog = None;
@@ -3597,6 +3844,7 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
     "plugins",
     "settings",
+    "tls",
     "pinTab",
     "restoreKey",
     "restoreSave",
@@ -3694,6 +3942,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    if cmd.get("tls").is_some() {
+        match crate::tls::from_command(cmd) {
+            Ok(trust) => state.trust = trust,
+            Err(e) => return error_response(&id, &e),
+        }
+    }
 
     let cmd_start = std::time::Instant::now();
 
@@ -4205,7 +4460,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     Box::pin(handle_launch_prepared(
                         cmd,
                         state,
-                        LaunchRequest::Planned(prepared.take()),
+                        LaunchRequest::Planned {
+                            prepared: prepared.take(),
+                            relaunched: lifecycle_relaunched_browser,
+                        },
                     ))
                     .await
                 }
@@ -5281,6 +5539,7 @@ pub(super) async fn adopt_replacement_tab(
 ) -> Result<(), String> {
     state.webmcp.clear_page_scope(old_session_id);
     state.webmcp.observations.remove(old_session_id);
+    state.frame_contexts.retain(|(s, _), _| s != old_session_id);
     state.ref_map.begin_snapshot();
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
@@ -5645,7 +5904,10 @@ async fn auto_launch_with_settings(
         return Box::pin(handle_launch_prepared(
             &launch,
             state,
-            LaunchRequest::Planned(prepared),
+            LaunchRequest::Planned {
+                prepared,
+                relaunched: false,
+            },
         ))
         .await;
     }
@@ -5752,11 +6014,17 @@ async fn launch_browser_from_settings(
         Connection::Provider(provider) => Some(provider.clone()),
         _ => None,
     };
-    validate_ca_cert_launch_mode(
-        &options,
-        engine.as_deref(),
-        !matches!(connection, Connection::Local),
-    )?;
+    if matches!(connection, Connection::Provider(_)) {
+        if options.ca_cert.is_some() && options.ignore_https_errors {
+            return Err("--ca-cert cannot be combined with --ignore-https-errors".to_string());
+        }
+    } else {
+        validate_ca_cert_launch_mode(
+            &options,
+            engine.as_deref(),
+            !matches!(connection, Connection::Local),
+        )?;
+    }
     let enable_features = state.settings.enable_features();
     let init_script_paths = state.settings.init_scripts();
     let contained = state.domain_filter.read().await.is_some();
@@ -5829,11 +6097,16 @@ async fn launch_browser_from_settings(
             cdp_headers_for(state, &cdp).or_else(|| cdp_headers_from_settings(&state.settings));
         let target = match prepared_cdp {
             Some(url) => AttachConnection::Cdp(url),
-            None => detect_attach_connection(&cdp, headers.clone()).await?,
+            None => detect_attach_connection(&cdp, headers.clone(), &state.trust).await?,
         };
         let mgr = match target {
             AttachConnection::Cdp(url) => {
-                BrowserManager::connect_cdp_with_headers(&url, headers.clone()).await?
+                BrowserManager::connect_cdp_with_headers_and_tls(
+                    &url,
+                    headers.clone(),
+                    &state.trust,
+                )
+                .await?
             }
             AttachConnection::Firefox(target) => {
                 return Box::pin(launch_firefox_prepared(
@@ -5939,12 +6212,22 @@ async fn launch_browser_from_settings(
             return result;
         }
         if !p.is_empty() {
-            let conn =
-                providers::connect_provider_with_plugins(&p, &plugins, &state.settings).await?;
+            let conn = providers::connect_provider_with_plugins_and_trust(
+                &p,
+                &plugins,
+                &state.settings,
+                &state.trust,
+            )
+            .await?;
             let provider_metadata = conn.metadata.clone();
             if conn.direct_page && contained {
                 if let Some(ref ps) = conn.session {
-                    let _ = providers::close_provider_session_with_plugins(ps, &plugins).await;
+                    let _ = providers::close_provider_session_with_plugins_and_trust(
+                        ps,
+                        &plugins,
+                        &state.trust,
+                    )
+                    .await;
                 }
                 return Err(direct_page_allowed_domains_error());
             }
@@ -6244,9 +6527,17 @@ async fn load_state_path_for_engine(
     if state.firefox.is_some() {
         return Some(bidi::storage::load_state_path(state, path).await);
     }
-    if let Some(mgr) = state.browser.as_ref() {
-        if let Ok(session_id) = mgr.active_session_id() {
-            return Some(state::load_state(&mgr.client, session_id, path).await);
+    if let Some(mgr) = state.browser.as_mut() {
+        if let Ok(session_id) = mgr.active_session_id().map(ToString::to_string) {
+            return Some(
+                match state::load_state_with_origins(&mgr.client, &session_id, path).await {
+                    Ok((skipped, restored)) => {
+                        mgr.record_visited_origins(restored);
+                        Ok(skipped)
+                    }
+                    Err(err) => Err(err),
+                },
+            );
         }
     }
     None
@@ -6497,12 +6788,18 @@ pub(crate) async fn auto_save_restore_state(
     };
     let active_session_id = mgr.active_session_id()?.to_string();
 
+    let target_scope = state::TargetOriginScope {
+        tracked_target_ids: mgr.tracked_target_ids(),
+        include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
+    };
+
     match state::save_auto_state_transactional(
         &mgr.client,
         &active_session_id,
         &session_name,
         &state.session_id,
         mgr.visited_origins(),
+        &target_scope,
     )
     .await
     {
@@ -6780,7 +7077,10 @@ enum AttachConnection {
 }
 
 enum LaunchRequest {
-    Planned(Option<AttachConnection>),
+    Planned {
+        prepared: Option<AttachConnection>,
+        relaunched: bool,
+    },
     #[cfg(test)]
     Unplanned,
 }
@@ -6788,12 +7088,14 @@ enum LaunchRequest {
 async fn detect_attach_connection(
     target: &str,
     headers: Option<Vec<(String, String)>>,
+    trust: &crate::tls::TrustOptions,
 ) -> Result<AttachConnection, String> {
     let parsed = bidi::attach::parse_attach_url(target);
     if let Ok(Some(target)) = &parsed {
         return Ok(AttachConnection::Firefox(target.clone()));
     }
-    let cdp_error = match BrowserManager::resolve_cdp_target(target, headers).await {
+    let cdp_error = match BrowserManager::resolve_cdp_target_with_tls(target, headers, trust).await
+    {
         Ok(url) => return Ok(AttachConnection::Cdp(url)),
         Err(error) => error,
     };
@@ -6869,7 +7171,7 @@ async fn prepare_transition(
             let target = if provisional.next.engine().as_deref() == Some("firefox") {
                 AttachConnection::Firefox(resolve_firefox_attach_target(target).await?)
             } else {
-                detect_attach_connection(target, headers).await?
+                detect_attach_connection(target, headers, &state.trust).await?
             };
             Some(target)
         }
@@ -6892,11 +7194,17 @@ async fn prepare_transition(
         .get(Key::CaCert)
         .and_then(Value::as_str)
         .map(String::from);
-    validate_ca_cert_launch_mode(
-        &options,
-        plan.next.engine().as_deref(),
-        !matches!(&connection, Connection::Local),
-    )?;
+    if matches!(&connection, Connection::Provider(_)) {
+        if options.ca_cert.is_some() && options.ignore_https_errors {
+            return Err("--ca-cert cannot be combined with --ignore-https-errors".to_string());
+        }
+    } else {
+        validate_ca_cert_launch_mode(
+            &options,
+            plan.next.engine().as_deref(),
+            !matches!(&connection, Connection::Local),
+        )?;
+    }
     let firefox = matches!(engine, Some(Engine::Firefox))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
     if firefox {
@@ -7876,8 +8184,11 @@ async fn handle_launch_inner_prepared(
         .or_else(|| state.settings.engine());
     let patch = launch_envelope_patch(cmd, engine.as_deref())?;
     let had_browser_before_launch = has_active_browser_session(state);
-    let (prepared, mut outcome) = match request {
-        LaunchRequest::Planned(prepared) => (prepared, SettingsOutcome::default()),
+    let (prepared, mut outcome, planned_relaunched) = match request {
+        LaunchRequest::Planned {
+            prepared,
+            relaunched,
+        } => (prepared, SettingsOutcome::default(), relaunched),
         #[cfg(test)]
         LaunchRequest::Unplanned => {
             check_capture_setting(&patch)?;
@@ -7886,10 +8197,12 @@ async fn handle_launch_inner_prepared(
                 &plugins_from_command_or_env(cmd),
             )?;
             let outcome = apply_settings_patch(state, &patch, SettingsPass::Launch).await?;
-            (None, outcome)
+            (None, outcome, false)
         }
     };
+    let had_browser_before_launch = had_browser_before_launch || planned_relaunched;
     let reusable = !outcome.relaunched_browser
+        && !planned_relaunched
         && match (state.browser.as_mut(), state.webdriver_backend.as_ref()) {
             (Some(mgr), _) => !mgr.has_process_exited() && mgr.is_connection_alive().await,
             (None, Some(webdriver)) => webdriver.is_connection_alive().await,
@@ -8303,7 +8616,7 @@ async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
     Ok(json!({ "html": html, "origin": url }))
 }
 
-async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
             let script = cmd
@@ -8315,23 +8628,120 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
             return Ok(json!({ "result": result, "origin": url }));
         }
     }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let script = cmd
         .get("script")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
 
-    let result = mgr.evaluate_remote_object(script).await?;
+    let frame_id = state
+        .active_frame_id
+        .clone()
+        .filter(|_| state.engine == "chrome");
+    let (result, origin) = match frame_id {
+        Some(frame_id) => {
+            let (session_id, host) = {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                let session_id = mgr.active_session_id()?.to_string();
+                let host = super::a11y::frame_host_info(
+                    &mgr.client,
+                    &session_id,
+                    &state.iframe_sessions,
+                    &frame_id,
+                )
+                .await?
+                .ok_or_else(|| "Could not locate the selected frame".to_string())?;
+                (session_id, host)
+            };
+            let result = if host.is_dedicated_session {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                mgr.evaluate_remote_object_in(script, &host.session_id)
+                    .await?
+            } else {
+                let known = state
+                    .frame_contexts
+                    .get(&(host.session_id.clone(), frame_id.clone()))
+                    .copied();
+                let fast = match known {
+                    Some(id) => {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        match mgr
+                            .eval_remote_object_in_context(&host.session_id, script, id)
+                            .await
+                        {
+                            Ok(obj) => Some(obj),
+                            Err(err) if err.contains("Cannot find context") => None,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    None => None,
+                };
+                match fast {
+                    Some(obj) => obj,
+                    None => {
+                        // Drain pending events before cycling Runtime so legitimate
+                        // prior console/error logs are kept, then discard only the
+                        // replayed console/exception burst emitted by Runtime.enable.
+                        let _ = state.drain_cdp_events_background().await;
+                        let fresh_id = {
+                            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                            mgr.frame_execution_context(&host.session_id, &frame_id)
+                                .await?
+                        };
+                        let _ = state
+                            .drain_discarding_replayed_runtime_events(&host.session_id)
+                            .await;
+                        state
+                            .frame_contexts
+                            .insert((host.session_id.clone(), frame_id.clone()), fresh_id);
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        mgr.eval_remote_object_in_context(&host.session_id, script, fresh_id)
+                            .await?
+                    }
+                }
+            };
+            // Refresh the frame URL after eval so in-frame pushState/navigations
+            // are reflected, and omit `origin` when empty so content boundaries
+            // fail closed to `origin=unknown`.
+            let post_url = {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                super::a11y::frame_host_info(
+                    &mgr.client,
+                    &session_id,
+                    &state.iframe_sessions,
+                    &frame_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|h| h.url)
+                .unwrap_or(host.url)
+            };
+            let origin = (!post_url.is_empty()).then_some(post_url);
+            (result, origin)
+        }
+        None => {
+            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+            let result = mgr.evaluate_remote_object(script).await?;
+            let url = mgr.get_url().await.unwrap_or_default();
+            (result, Some(url))
+        }
+    };
     let unserializable = result
         .unserializable_value
         .clone()
         .or_else(|| (result.object_type == "undefined").then(|| "undefined".to_string()));
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(eval_data(
-        result.value.unwrap_or(Value::Null),
-        url,
-        unserializable,
-    ))
+    let value = result.value.unwrap_or(Value::Null);
+    let data = match origin {
+        Some(url) => eval_data(value, url, unserializable),
+        None => {
+            let mut data = json!({ "result": value });
+            if let Some(token) = unserializable {
+                data["unserializable"] = json!(token);
+            }
+            data
+        }
+    };
+    Ok(data)
 }
 
 /// Builds the `evaluate` reply, carrying the JavaScript token for a value JSON cannot represent.
@@ -9365,15 +9775,23 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .unwrap_or("visible");
         // Honor an active `frame <sel>` selection, like element resolution does.
         match state.active_frame_id.as_deref() {
-            Some(frame_id) => match state.iframe_sessions.get(frame_id) {
-                Some(frame_session) => {
-                    wait_for_selector(&mgr.client, frame_session, selector, state_str, timeout_ms)
+            Some(frame_id) => {
+                let host_session = super::element::find_frame_host_session(
+                    &mgr.client,
+                    &session_id,
+                    frame_id,
+                    &state.iframe_sessions,
+                )
+                .await?;
+                if state.iframe_sessions.get(frame_id).map(String::as_str)
+                    == Some(host_session.as_str())
+                {
+                    wait_for_selector(&mgr.client, &host_session, selector, state_str, timeout_ms)
                         .await?
-                }
-                None => {
+                } else {
                     wait_for_selector_in_frame(
                         &mgr.client,
-                        &session_id,
+                        &host_session,
                         frame_id,
                         selector,
                         state_str,
@@ -9381,7 +9799,7 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
                     )
                     .await?
                 }
-            },
+            }
             None => {
                 wait_for_selector(&mgr.client, &session_id, selector, state_str, timeout_ms).await?
             }
@@ -9624,6 +10042,13 @@ pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
     }
 }
 
+fn is_transient_frame_nav_error(err: &str) -> bool {
+    err.contains("No frame for given id found")
+        || err.contains("Cannot find context with specified id")
+        || err.contains("Execution context was destroyed")
+        || err.contains("Inspected target navigated or closed")
+}
+
 async fn wait_for_selector(
     client: &super::cdp::client::CdpClient,
     session_id: &str,
@@ -9680,57 +10105,61 @@ async fn wait_for_function(
 /// even if the frame navigates (the getter re-resolves every poll).
 async fn wait_for_selector_in_frame(
     client: &super::cdp::client::CdpClient,
-    session_id: &str,
+    host_session: &str,
     frame_id: &str,
     selector: &str,
     state: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let owner_object_id =
-        super::element::frame_owner_object_id(client, session_id, frame_id).await?;
-    let sel = serde_json::to_string(selector).unwrap_or_default();
-    let check = match state {
-        "attached" => format!("!!doc.querySelector({sel})"),
-        "detached" => format!("!doc.querySelector({sel})"),
-        "hidden" => format!(
-            r#"(() => {{
-                const el = doc.querySelector({sel});
-                if (!el) return true;
-                const s = doc.defaultView.getComputedStyle(el);
-                return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
-            }})()"#,
-        ),
-        _ => format!(
-            r#"(() => {{
-                const el = doc.querySelector({sel});
-                if (!el) return false;
-                const r = el.getBoundingClientRect();
-                const s = doc.defaultView.getComputedStyle(el);
-                return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-            }})()"#,
-        ),
-    };
-    let function = format!(
-        "function() {{ const doc = this.contentDocument; if (!doc) return false; return {check}; }}",
-    );
+    let check = selector_state_expression(selector, state);
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let mut ctx_id: Option<i64> = None;
     loop {
+        let context_id = match ctx_id {
+            Some(id) => id,
+            None => {
+                match super::element::create_frame_isolated_world(client, host_session, frame_id)
+                    .await
+                {
+                    Ok(id) => {
+                        ctx_id = Some(id);
+                        id
+                    }
+                    Err(err) if is_transient_frame_nav_error(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(format!("Wait timed out after {}ms", timeout_ms));
+                        }
+                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
         let result = client
             .send_command(
-                "Runtime.callFunctionOn",
+                "Runtime.evaluate",
                 Some(json!({
-                    "objectId": owner_object_id,
-                    "functionDeclaration": function,
+                    "expression": check,
+                    "contextId": context_id,
                     "returnByValue": true,
+                    "awaitPromise": false,
                 })),
-                Some(session_id),
+                Some(host_session),
             )
-            .await?;
-        let satisfied = result
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .await;
+        let satisfied = match result {
+            Ok(val) => val
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            Err(err) if is_transient_frame_nav_error(&err) => {
+                ctx_id = None;
+                false
+            }
+            Err(err) => return Err(err),
+        };
         if satisfied {
             return Ok(());
         }
@@ -9976,6 +10405,11 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
     let session_id = mgr.active_session_id()?.to_string();
     let path = cmd.get("path").and_then(|v| v.as_str());
 
+    let target_scope = state::TargetOriginScope {
+        tracked_target_ids: mgr.tracked_target_ids(),
+        include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
+    };
+
     let saved_path = state::save_state(
         &mgr.client,
         &session_id,
@@ -9983,6 +10417,7 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
         state.session_name.as_deref(),
         &state.session_id,
         mgr.visited_origins(),
+        &target_scope,
     )
     .await?;
 
@@ -9990,15 +10425,20 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
 }
 
 async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let path = cmd
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'path' parameter")?;
 
     ensure_state_replay_supported_by_active_domain_filter(state, "state load").await?;
-    let skipped = state::load_state(&mgr.client, &session_id, path).await?;
+    let skipped = {
+        let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?.to_string();
+        let (skipped, restored) =
+            state::load_state_with_origins(&mgr.client, &session_id, path).await?;
+        mgr.record_visited_origins(restored);
+        skipped
+    };
     mark_explicit_storage_state_loaded(state, path);
     Ok(json!({ "loaded": true, "path": path, "skippedOrigins": skipped }))
 }
@@ -13039,6 +13479,32 @@ async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Valu
 // Frame handlers
 // ---------------------------------------------------------------------------
 
+fn iframe_frame_id(describe: &Value, not_iframe: &str) -> Result<String, String> {
+    let node = describe.get("node");
+    let node_name = node
+        .and_then(|n| n.get("nodeName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if node_name != "IFRAME" && node_name != "FRAME" {
+        return Err(not_iframe.to_string());
+    }
+    node.and_then(|n| n.get("contentDocument"))
+        .and_then(|cd| cd.get("frameId"))
+        .and_then(|v| v.as_str())
+        .or_else(|| node.and_then(|n| n.get("frameId")).and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| "Could not resolve frame ID for iframe element".to_string())
+}
+
+fn iframe_attribute<'a>(describe: &'a Value, name: &str) -> Option<&'a str> {
+    let attrs = describe.get("node")?.get("attributes")?.as_array()?;
+    attrs
+        .chunks(2)
+        .find(|pair| pair.first().and_then(|v| v.as_str()) == Some(name))
+        .and_then(|pair| pair.get(1))
+        .and_then(|v| v.as_str())
+}
+
 async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -13051,10 +13517,118 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         return Err("At least one of 'selector', 'name', or 'url' is required".to_string());
     }
 
-    let tree_result = mgr
-        .client
-        .send_command_no_params("Page.getFrameTree", Some(&session_id))
+    // If selector is a ref (@e1) or CSS/XPath selector, resolve directly without
+    // fetching Page.getFrameTree up front.
+    if let Some(sel) = selector {
+        if let Some(ref_id) = super::element::parse_ref(sel) {
+            let entry = state
+                .ref_map
+                .get(&ref_id)
+                .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+            super::element::ensure_ref_document_current(
+                &mgr.client,
+                &session_id,
+                &ref_id,
+                entry,
+                &state.iframe_sessions,
+            )
+            .await?;
+            let backend_node_id = entry
+                .backend_node_id
+                .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
+            let ref_session = match entry.frame_id.as_deref() {
+                Some(fid) => {
+                    super::element::find_frame_host_session(
+                        &mgr.client,
+                        &session_id,
+                        fid,
+                        &state.iframe_sessions,
+                    )
+                    .await?
+                }
+                None => session_id.clone(),
+            };
+
+            let describe: Value = mgr
+                .client
+                .send_command(
+                    "DOM.describeNode",
+                    Some(json!({ "backendNodeId": backend_node_id, "depth": 1 })),
+                    Some(&ref_session),
+                )
+                .await?;
+
+            let frame_id = iframe_frame_id(&describe, "Ref does not point to an iframe element")?;
+            super::element::find_frame_host_session(
+                &mgr.client,
+                &session_id,
+                &frame_id,
+                &state.iframe_sessions,
+            )
+            .await?;
+            let label = iframe_attribute(&describe, "name").unwrap_or(&ref_id);
+
+            state.active_frame_id = Some(frame_id);
+            return Ok(json!({ "frame": label }));
+        }
+
+        let found = super::element::query_selector_object_in_frame(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            sel,
+            &state.iframe_sessions,
+        )
         .await?;
+        let (object_id, elem_session) = match found {
+            Some(hit) => hit,
+            None if state.active_frame_id.is_some() => {
+                super::element::query_selector_object_in_frame(
+                    &mgr.client,
+                    &session_id,
+                    None,
+                    sel,
+                    &state.iframe_sessions,
+                )
+                .await?
+                .ok_or("Could not find frame for selector")?
+            }
+            None => return Err("Could not find frame for selector".to_string()),
+        };
+
+        let describe = mgr
+            .client
+            .send_command(
+                "DOM.describeNode",
+                Some(json!({ "objectId": object_id, "depth": 1 })),
+                Some(&elem_session),
+            )
+            .await;
+        let _ = mgr
+            .client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": object_id })),
+                Some(&elem_session),
+            )
+            .await;
+        let describe = describe?;
+        let frame_id = iframe_frame_id(&describe, "Could not find frame for selector")?;
+        super::element::find_frame_host_session(
+            &mgr.client,
+            &session_id,
+            &frame_id,
+            &state.iframe_sessions,
+        )
+        .await?;
+        let label = ["name", "id", "src"]
+            .iter()
+            .find_map(|attr| iframe_attribute(&describe, attr).filter(|v| !v.is_empty()))
+            .unwrap_or(sel)
+            .to_string();
+        state.active_frame_id = Some(frame_id);
+        return Ok(json!({ "frame": label }));
+    }
 
     fn find_frame(tree: &Value, name: Option<&str>, url: Option<&str>) -> Option<String> {
         let frame = tree.get("frame")?;
@@ -13083,106 +13657,27 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         None
     }
 
-    let frame_tree = &tree_result["frameTree"];
-
-    // If selector is a ref (@e1), resolve the iframe element from the ref map
-    if let Some(sel) = selector {
-        if let Some(ref_id) = super::element::parse_ref(sel) {
-            let entry = state
-                .ref_map
-                .get(&ref_id)
-                .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
-            super::element::ensure_ref_document_current(
-                &mgr.client,
-                &session_id,
-                &ref_id,
-                entry,
-                &state.iframe_sessions,
-            )
-            .await?;
-            let backend_node_id = entry
-                .backend_node_id
-                .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
-
-            // Use DOM.describeNode to resolve the child frame ID directly.
-            // This works reliably for all iframes, including those without
-            // name, id, or src attributes.
-            let describe: Value = mgr
-                .client
-                .send_command(
-                    "DOM.describeNode",
-                    Some(json!({ "backendNodeId": backend_node_id, "depth": 1 })),
-                    Some(&session_id),
-                )
-                .await?;
-
-            // Verify this is an iframe/frame element
-            let node_name = describe
-                .get("node")
-                .and_then(|n| n.get("nodeName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if node_name != "IFRAME" && node_name != "FRAME" {
-                return Err("Ref does not point to an iframe element".to_string());
+    let mut active_iframe_sids: Vec<String> =
+        a11y::active_iframe_session_ids(&mgr.client, &session_id, &state.iframe_sessions)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    active_iframe_sids.sort_unstable();
+    for sid in
+        std::iter::once(session_id.as_str()).chain(active_iframe_sids.iter().map(String::as_str))
+    {
+        if let Ok(tree_result) = mgr
+            .client
+            .send_command_no_params("Page.getFrameTree", Some(sid))
+            .await
+        {
+            if let Some(frame_id) = find_frame(&tree_result["frameTree"], name, url) {
+                let label = name.or(url).unwrap_or("frame");
+                state.active_frame_id = Some(frame_id);
+                return Ok(json!({ "frame": label }));
             }
-
-            // Try contentDocument.frameId first (standard for iframes)
-            let frame_id = describe
-                .get("node")
-                .and_then(|n| n.get("contentDocument"))
-                .and_then(|cd| cd.get("frameId"))
-                .and_then(|v| v.as_str())
-                // Fallback: the node itself may carry a frameId
-                .or_else(|| {
-                    describe
-                        .get("node")
-                        .and_then(|n| n.get("frameId"))
-                        .and_then(|v| v.as_str())
-                })
-                .ok_or("Could not resolve frame ID for iframe element")?;
-
-            let label = describe
-                .get("node")
-                .and_then(|n| n.get("attributes"))
-                .and_then(|a| a.as_array())
-                .and_then(|attrs| {
-                    attrs
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| v.as_str() == Some("name"))
-                        .and_then(|(i, _)| attrs.get(i + 1))
-                        .and_then(|v| v.as_str())
-                })
-                .unwrap_or(&ref_id);
-
-            state.active_frame_id = Some(frame_id.to_string());
-            return Ok(json!({ "frame": label }));
         }
-
-        // CSS selector path
-        let js = format!(
-            r#"(() => {{
-                const el = document.querySelector({});
-                if (!el) return null;
-                if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
-                    return el.name || el.id || el.src || null;
-                }}
-                return null;
-            }})()"#,
-            serde_json::to_string(sel).unwrap_or_default()
-        );
-        let result = mgr.evaluate(&js, None).await?;
-        let frame_name = result.as_str().ok_or("Could not find frame for selector")?;
-        if let Some(frame_id) = find_frame(frame_tree, Some(frame_name), None) {
-            state.active_frame_id = Some(frame_id);
-            return Ok(json!({ "frame": frame_name }));
-        }
-    }
-
-    if let Some(frame_id) = find_frame(frame_tree, name, url) {
-        let label = name.or(url).unwrap_or("frame");
-        state.active_frame_id = Some(frame_id);
-        return Ok(json!({ "frame": label }));
     }
 
     Err("Frame not found".to_string())
@@ -13454,6 +13949,29 @@ async fn handle_presentational_getbyrole(
         "(root) => {{ const el = ({locator})(root); if (!el) return false; el.setAttribute('data-agent-browser-located', 'true'); return true; }}"
     );
 
+    run_marked_locator_subaction(
+        cmd,
+        state,
+        &locate_body,
+        format!(
+            "No element found: {}",
+            build_role_selector(role, name, exact)
+        ),
+    )
+    .await
+}
+
+const CLEAR_LOCATED_MARKERS_JS: &str = "(root) => { root.querySelectorAll('[data-agent-browser-located]').forEach(el => el.removeAttribute('data-agent-browser-located')); }";
+
+async fn run_marked_locator_subaction(
+    cmd: &Value,
+    state: &mut DaemonState,
+    locate_body: &str,
+    not_found_err: String,
+) -> Result<Value, String> {
+    let wrapped_locate = format!(
+        "(root) => {{ root.querySelectorAll('[data-agent-browser-located]').forEach(el => el.removeAttribute('data-agent-browser-located')); return ({locate_body})(root); }}"
+    );
     let located = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let top_session = mgr.active_session_id()?.to_string();
@@ -13462,33 +13980,34 @@ async fn handle_presentational_getbyrole(
             state.active_frame_id.as_deref(),
             &top_session,
             &state.iframe_sessions,
-            &locate_body,
+            &wrapped_locate,
         )
         .await?
     };
 
     if !located.as_bool().unwrap_or(false) {
-        return Err(format!(
-            "No element found: {}",
-            build_role_selector(role, name, exact)
-        ));
+        return Err(not_found_err);
     }
 
     let selector = "[data-agent-browser-located='true']";
     let action_result = execute_subaction(cmd, state, selector).await;
 
-    // Clean up the marker in whichever document it was set in.
-    if let Some(mgr) = state.browser.as_ref() {
-        if let Ok(top_session) = mgr.active_session_id() {
-            let top_session = top_session.to_string();
-            let _ = eval_body_in_active_frame(
-                mgr,
-                state.active_frame_id.as_deref(),
-                &top_session,
-                &state.iframe_sessions,
-                "(root) => { root.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located'); }",
-            )
-            .await;
+    let dialog_opened = action_result
+        .as_ref()
+        .is_ok_and(|v| v.get("dialogOpened") == Some(&Value::Bool(true)));
+    if !dialog_opened {
+        if let Some(mgr) = state.browser.as_ref() {
+            if let Ok(top_session) = mgr.active_session_id() {
+                let top_session = top_session.to_string();
+                let _ = eval_body_in_active_frame(
+                    mgr,
+                    state.active_frame_id.as_deref(),
+                    &top_session,
+                    &state.iframe_sessions,
+                    CLEAR_LOCATED_MARKERS_JS,
+                )
+                .await;
+            }
         }
     }
 
@@ -13508,22 +14027,43 @@ async fn eval_body_in_active_frame(
     body: &str,
 ) -> Result<Value, String> {
     match frame_id {
-        Some(fid) if !iframe_sessions.contains_key(fid) => {
-            let owner =
-                super::element::frame_owner_object_id(&mgr.client, top_session, fid).await?;
-            let func = format!(
-                "function() {{ const d = this.contentDocument; if (!d) return null; return ({body})(d); }}"
-            );
+        Some(fid) => {
+            let host_session = super::element::find_frame_host_session(
+                &mgr.client,
+                top_session,
+                fid,
+                iframe_sessions,
+            )
+            .await?;
+            if iframe_sessions.get(fid).map(String::as_str) == Some(host_session.as_str()) {
+                let res: super::cdp::types::EvaluateResult = mgr
+                    .client
+                    .send_command_typed(
+                        "Runtime.evaluate",
+                        &super::cdp::types::EvaluateParams {
+                            expression: format!("({body})(document)"),
+                            return_by_value: Some(true),
+                            await_promise: Some(false),
+                        },
+                        Some(host_session.as_str()),
+                    )
+                    .await?;
+                return Ok(res.result.value.unwrap_or(Value::Null));
+            }
+            let ctx_id =
+                super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
+                    .await?;
             let res = mgr
                 .client
                 .send_command(
-                    "Runtime.callFunctionOn",
+                    "Runtime.evaluate",
                     Some(serde_json::json!({
-                        "objectId": owner,
-                        "functionDeclaration": func,
+                        "expression": format!("({body})(document)"),
+                        "contextId": ctx_id,
                         "returnByValue": true,
+                        "awaitPromise": false,
                     })),
-                    Some(top_session),
+                    Some(&host_session),
                 )
                 .await?;
             Ok(res
@@ -13532,11 +14072,7 @@ async fn eval_body_in_active_frame(
                 .cloned()
                 .unwrap_or(Value::Null))
         }
-        _ => {
-            let session = frame_id
-                .and_then(|f| iframe_sessions.get(f))
-                .map(|s| s.as_str())
-                .unwrap_or(top_session);
+        None => {
             let res: super::cdp::types::EvaluateResult = mgr
                 .client
                 .send_command_typed(
@@ -13546,7 +14082,7 @@ async fn eval_body_in_active_frame(
                         return_by_value: Some(true),
                         await_promise: Some(false),
                     },
-                    Some(session),
+                    Some(top_session),
                 )
                 .await?;
             Ok(res.result.value.unwrap_or(Value::Null))
@@ -13574,9 +14110,21 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     // Query the accessibility tree via CDP: the browser engine is the
     // authoritative source for implicit roles (e.g. <h2> -> "heading",
     // <a href> -> "link"), which a CSS selector cannot approximate.
+    let host_session = match state.active_frame_id.as_deref() {
+        Some(fid) => {
+            super::element::find_frame_host_session(
+                &mgr.client,
+                &session_id,
+                fid,
+                &state.iframe_sessions,
+            )
+            .await?
+        }
+        None => session_id.clone(),
+    };
     let (ax_params, effective_session_id) = super::element::resolve_ax_session(
         state.active_frame_id.as_deref(),
-        &session_id,
+        &host_session,
         &state.iframe_sessions,
     );
 
@@ -13751,8 +14299,6 @@ async fn handle_semantic_locator(
     strategy: &str,
     param_name: &str,
 ) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let value = cmd
         .get(param_name)
         .and_then(|v| v.as_str())
@@ -13771,10 +14317,7 @@ async fn handle_semantic_locator(
         )
     };
 
-    let query = match strategy {
-        // Like Playwright's getByLabel: match <label> associations AND
-        // aria-label / aria-labelledby. Icon buttons and custom controls
-        // are usually labelled via aria-label only.
+    let locate_body = match strategy {
         "label" => {
             let value_json = serde_json::to_string(value).unwrap_or_default();
             let matches_fn = if exact {
@@ -13783,113 +14326,89 @@ async fn handle_semantic_locator(
                 format!("(s) => !!s && s.includes({value_json})")
             };
             format!(
-                r#"(() => {{
+                r#"(root) => {{
                 const matches = {matches_fn};
-                const label = Array.from(document.querySelectorAll('label')).find(el => matches(el.textContent));
+                const label = Array.from(root.querySelectorAll('label')).find(el => matches(el.textContent));
                 if (label) {{
                     const forId = label.getAttribute('for');
-                    const target = forId ? document.getElementById(forId) : label.querySelector('input,select,textarea');
+                    const target = forId ? root.getElementById(forId) : label.querySelector('input,select,textarea');
                     if (target) {{ target.setAttribute('data-agent-browser-located', 'true'); return true; }}
                 }}
-                const aria = Array.from(document.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
+                const aria = Array.from(root.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
                 if (aria) {{ aria.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                const referenced = Array.from(document.querySelectorAll('[aria-labelledby]')).find(el => {{
+                const referenced = Array.from(root.querySelectorAll('[aria-labelledby]')).find(el => {{
                     const text = el.getAttribute('aria-labelledby').split(/\s+/)
-                        .map(id => {{ const r = document.getElementById(id); return r ? r.textContent : ''; }})
+                        .map(id => {{ const r = root.getElementById(id); return r ? r.textContent : ''; }})
                         .join(' ');
                     return matches(text);
                 }});
                 if (referenced) {{ referenced.setAttribute('data-agent-browser-located', 'true'); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             )
         }
         "placeholder" => format!(
-            r#"(() => {{
-                const el = document.querySelector('input[placeholder={val}], textarea[placeholder={val}]');
+            r#"(root) => {{
+                const target = {val};
+                const el = Array.from(root.querySelectorAll('input[placeholder], textarea[placeholder]'))
+                    .find(e => e.getAttribute('placeholder') === target);
                 if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "alttext" => format!(
-            r#"(() => {{
-                const el = document.querySelector('img[alt={val}], [alt={val}]');
+            r#"(root) => {{
+                const target = {val};
+                const el = Array.from(root.querySelectorAll('img[alt], [alt]'))
+                    .find(e => e.getAttribute('alt') === target);
                 if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "title" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[title={val}]');
+            r#"(root) => {{
+                const target = {val};
+                const el = Array.from(root.querySelectorAll('[title]'))
+                    .find(e => e.getAttribute('title') === target);
                 if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
         "testid" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[data-testid={val}]');
+            r#"(root) => {{
+                const target = {val};
+                const el = Array.from(root.querySelectorAll('[data-testid]'))
+                    .find(e => e.getAttribute('data-testid') === target);
                 if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
                 return false;
-            }})()"#,
+            }}"#,
             val = serde_json::to_string(value).unwrap_or_default(),
         ),
-        _ => {
-            // "text" strategy
-            format!(
-                r#"(() => {{
-                    const all = document.querySelectorAll('*');
-                    for (const el of all) {{
-                        if (el.children.length === 0 && {match_fn}) {{
-                            el.setAttribute('data-agent-browser-located', 'true');
-                            return true;
-                        }}
+        _ => format!(
+            r#"(root) => {{
+                const all = root.querySelectorAll('*');
+                for (const el of all) {{
+                    if (el.children.length === 0 && {match_fn}) {{
+                        el.setAttribute('data-agent-browser-located', 'true');
+                        return true;
                     }}
-                    return false;
-                }})()"#,
-                match_fn = match_fn,
-            )
-        }
+                }}
+                return false;
+            }}"#,
+            match_fn = match_fn,
+        ),
     };
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: query,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
-        )
-        .await?;
-
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Err(format!("No element found by {} '{}'", strategy, value));
-    }
-
-    let selector = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, selector).await;
-
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
-            )
-            .await;
-    }
-
-    action_result
+    run_marked_locator_subaction(
+        cmd,
+        state,
+        &locate_body,
+        format!("No element found by {} '{}'", strategy, value),
+    )
+    .await
 }
 
 async fn handle_getbytext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -14502,11 +15021,16 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
         (tab_id, attach.session_id)
     };
 
+    state.active_frame_id = None;
+    state.active_iframe_sessions.clear();
+    state.webmcp.clear_invocations();
+
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     apply_session_setup(state, &session_id).await?;
     install_network_controls_or_resume_prepared_session(state, has_proxy_creds, &session_id)
         .await?;
     state.drain_cdp_events_background().await?;
+    state.refresh_active_iframe_sessions().await;
 
     if let Some(viewport) = cmd.get("viewport") {
         let width = viewport
@@ -20852,6 +21376,81 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn pinned_tab_owned_by_another_session_is_not_reattached_on_info_change() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("other-pinned.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "other-pinned",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://pinned.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let methods_srv = std::sync::Arc::clone(&methods);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(method.clone());
+                let reply = if method == "Target.attachToTarget" {
+                    json!({ "id": cmd["id"], "result": { "sessionId": "S-LEAK" } })
+                } else {
+                    json!({ "id": cmd["id"], "result": {} })
+                };
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let mut state = DaemonState::new();
+        state.session_id = "host-a".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let drained = DrainedEvents {
+            new_targets: vec![TargetCreatedEvent {
+                target_info: setup_test_target("T-PINNED", "page"),
+            }],
+            attached_page_sessions: vec![(
+                setup_test_target("T-PINNED", "page"),
+                "S-AUTO".to_string(),
+            )],
+            ..DrainedEvents::default()
+        };
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|m| m == "Target.attachToTarget"),
+            "must not attach to another session's pinned tab: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|m| m == "Target.detachFromTarget"),
+            "auto-attached session on another session's pinned tab should detach: {recorded:?}"
+        );
+        assert!(state.browser.as_ref().unwrap().pages_list().is_empty());
+        server.abort();
+    }
+
     /// Every child session the drain prepares is bounded, so one that never
     /// answers and never reports a detach holds the drain (and with it every
     /// queued command) for the setup bound, not the 30 s CDP timeout of each
@@ -21433,6 +22032,7 @@ mod tests {
                 capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
                 ..crate::plugins::PluginConfig::default()
             }],
+            trust: crate::tls::TrustOptions::default(),
         });
 
         let resp = execute_command(
@@ -21496,6 +22096,7 @@ mod tests {
                 capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
                 ..crate::plugins::PluginConfig::default()
             }],
+            trust: crate::tls::TrustOptions::default(),
         });
 
         let resp = execute_command(
@@ -22919,6 +23520,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
                 ..crate::plugins::PluginConfig::default()
             }],
+            trust: crate::tls::TrustOptions::default(),
         });
 
         close_current_browser(&mut state).await.unwrap();
@@ -22937,7 +23539,212 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 session_id: "0e6ae5d0-93cf-4b9c-8c62-2c9c07b6c0f7".to_string(),
             },
             plugins: Vec::new(),
+            trust: crate::tls::TrustOptions::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn test_daemon_launch_provider_honors_command_tls_for_api_cdp_and_cleanup() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener as StdTcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = crate::tls::test_support::write_pem(
+            dir.path(),
+            "ca.pem",
+            crate::tls::test_support::LOCALHOST_CERT_DER,
+        );
+        let server_config = crate::tls::test_support::server_config(
+            crate::tls::test_support::LOCALHOST_CERT_DER,
+            crate::tls::test_support::LOCALHOST_KEY_DER,
+        );
+
+        let ws_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_config = server_config.clone();
+        let ws_server = std::thread::spawn(move || {
+            let Ok((stream, _)) = ws_listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(ws_config).unwrap();
+            let tls = rustls::StreamOwned::new(conn, stream);
+            let Ok(mut ws) = tokio_tungstenite::tungstenite::accept(tls) else {
+                return;
+            };
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Text(text) => {
+                        let req: Value = serde_json::from_str(&text).unwrap_or_default();
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let result = match method {
+                            "Target.getTargets" => json!({
+                                "targetInfos": [{
+                                    "targetId": "target-1",
+                                    "type": "page",
+                                    "title": "Test",
+                                    "url": "about:blank",
+                                    "attached": false
+                                }]
+                            }),
+                            "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+                            "Browser.getVersion" => json!({ "product": "Chrome/130.0.0.0" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": id, "result": result }).to_string();
+                        if ws.send(Message::Text(reply)).is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => {
+                        let _ = ws.close(None);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let api_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let delete_seen = Arc::new(AtomicBool::new(false));
+        let delete_seen_server = delete_seen.clone();
+        let api_config = server_config.clone();
+        let api_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = api_listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let conn = rustls::ServerConnection::new(api_config.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                let Ok(n) = tls.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /browsers ") {
+                    let body = json!({
+                        "session_id": "kernel-tls-1",
+                        "cdp_ws_url": format!("wss://127.0.0.1:{ws_port}")
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                } else if req.starts_with("DELETE /browsers/kernel-tls-1 ") {
+                    delete_seen_server.store(true, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = tls.write_all(resp.as_bytes());
+                }
+                let _ = tls.flush();
+            }
+        });
+
+        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{api_port}"));
+        guard.set("KERNEL_API_KEY", "test-key");
+
+        let mut state = DaemonState::new();
+        let launch_resp = execute_command(
+            &json!({
+                "id": "launch-1",
+                "action": "launch",
+                "tls": { "caCert": ca_path.to_string_lossy() },
+                "settings": { "provider": "kernel" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            launch_resp["success"], true,
+            "provider launch with custom CA should succeed: {launch_resp}"
+        );
+
+        let close_resp = execute_command(
+            &json!({
+                "id": "close-1",
+                "action": "close"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            close_resp["success"], true,
+            "provider close should succeed: {close_resp}"
+        );
+        assert!(
+            delete_seen.load(Ordering::SeqCst),
+            "Kernel cleanup DELETE should have reached the HTTPS server"
+        );
+
+        let _ = api_server.join();
+        let _ = ws_server.join();
+    }
+
+    #[tokio::test]
+    async fn test_kernel_cleanup_transport_error_clears_provider_state_and_reports_error() {
+        use std::net::TcpListener as StdTcpListener;
+        use std::time::Duration;
+
+        let server_config = crate::tls::test_support::server_config(
+            crate::tls::test_support::LOCALHOST_CERT_DER,
+            crate::tls::test_support::LOCALHOST_KEY_DER,
+        );
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let conn = rustls::ServerConnection::new(server_config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 64];
+                let _ = std::io::Read::read(&mut tls, &mut buf);
+            }
+        });
+
+        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{port}"));
+        guard.set("KERNEL_API_KEY", "test-key");
+
+        let mut state = DaemonState::new();
+        state.active_provider_connection = true;
+        state.active_provider_session = Some(ActiveProviderSession {
+            session: providers::ProviderSession {
+                provider: "kernel".to_string(),
+                session_id: "kernel-fail-1".to_string(),
+            },
+            plugins: Vec::new(),
+            trust: crate::tls::TrustOptions::default(),
+        });
+
+        let err = close_current_browser(&mut state)
+            .await
+            .expect_err("Kernel cleanup transport error should be reported");
+        assert!(
+            err.contains("Kernel cleanup request failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            state.active_provider_session.is_none(),
+            "active_provider_session must be cleared even when cleanup fails"
+        );
+        assert!(
+            !state.active_provider_connection,
+            "active_provider_connection must be false even when cleanup fails"
+        );
+
+        let _ = server.join();
     }
 
     #[tokio::test]
@@ -23222,7 +24029,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     fn test_provider_ownership_does_not_require_cleanup_metadata() {
         let mut state = DaemonState::new();
 
-        remember_active_provider_session(&mut state, None, &[]);
+        remember_active_provider_session(
+            &mut state,
+            None,
+            &[],
+            crate::tls::TrustOptions::default(),
+        );
 
         assert!(state.active_provider_connection);
         assert!(state.active_provider_session.is_none());
@@ -23785,7 +24597,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(state.browser.is_none());
         assert!(state.domain_filter.read().await.is_none());
         assert_eq!(state.session_id, "default");
-        assert!(!state.tracing_state.active);
+        assert!(state.tracing_state.active.is_none());
         assert!(!state.recording_state.active);
         assert_eq!(state.mouse_state.x, 0.0);
         assert_eq!(state.mouse_state.y, 0.0);
@@ -24558,7 +25370,9 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         ] {
             let target = format!("ws://127.0.0.1:9333{suffix}");
             let AttachConnection::Firefox(parsed) =
-                detect_attach_connection(&target, None).await.unwrap()
+                detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
+                    .await
+                    .unwrap()
             else {
                 panic!("expected a Firefox attach target");
             };
@@ -24607,7 +25421,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     async fn bare_websocket_root_uses_cdp_before_firefox_detection() {
         let (target, server) = bare_cdp_server().await;
 
-        let AttachConnection::Cdp(url) = detect_attach_connection(&target, None).await.unwrap()
+        let AttachConnection::Cdp(url) =
+            detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
+                .await
+                .unwrap()
         else {
             panic!("a local CDP server at a bare WebSocket root must win");
         };
@@ -24632,6 +25449,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let connection = detect_attach_connection(
             &format!("ws://127.0.0.1:{port}/session?devtools=nope"),
             None,
+            &crate::tls::TrustOptions::default(),
         )
         .await;
         let error = connection.expect_err("invalid Firefox target must fail");
@@ -27417,6 +28235,36 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert_eq!(mods, None);
     }
 
+    #[test]
+    fn test_iframe_frame_id_and_attribute() {
+        let in_process = json!({
+            "node": {
+                "nodeName": "IFRAME",
+                "attributes": ["id", "f1", "name", "middle", "src", "/child"],
+                "contentDocument": { "frameId": "F_IN" }
+            }
+        });
+        assert_eq!(iframe_frame_id(&in_process, "bad").unwrap(), "F_IN");
+        assert_eq!(iframe_attribute(&in_process, "name"), Some("middle"));
+        assert_eq!(iframe_attribute(&in_process, "id"), Some("f1"));
+        assert_eq!(iframe_attribute(&in_process, "missing"), None);
+
+        let oopif = json!({
+            "node": {
+                "nodeName": "IFRAME",
+                "frameId": "F_OUT",
+                "attributes": ["id", "cross"]
+            }
+        });
+        assert_eq!(iframe_frame_id(&oopif, "bad").unwrap(), "F_OUT");
+
+        let not_frame = json!({ "node": { "nodeName": "DIV", "frameId": "F_TOP" } });
+        assert_eq!(
+            iframe_frame_id(&not_frame, "not an iframe").unwrap_err(),
+            "not an iframe"
+        );
+    }
+
     #[tokio::test]
     async fn test_auto_dialog_enabled_by_default() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_NO_AUTO_DIALOG"]);
@@ -29655,6 +30503,279 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(sibling.domain_filter.read().await.is_none());
     }
 
+    #[test]
+    fn test_is_active_iframe_console_event_filters_methods_and_sessions() {
+        let active = HashSet::from(["iframe-active".to_string()]);
+        assert!(is_active_iframe_console_event(
+            "Runtime.consoleAPICalled",
+            Some("iframe-active"),
+            &active,
+        ));
+        assert!(is_active_iframe_console_event(
+            "Runtime.exceptionThrown",
+            Some("iframe-active"),
+            &active,
+        ));
+        assert!(!is_active_iframe_console_event(
+            "Runtime.consoleAPICalled",
+            Some("iframe-background"),
+            &active,
+        ));
+        assert!(!is_active_iframe_console_event(
+            "Runtime.consoleAPICalled",
+            None,
+            &active,
+        ));
+        assert!(!is_active_iframe_console_event(
+            "Network.requestWillBeSent",
+            Some("iframe-active"),
+            &active,
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_close_current_browser_clears_active_frame_and_contexts() {
+        let mut state = DaemonState::new();
+        state.active_frame_id = Some("frame-1".to_string());
+        state
+            .frame_contexts
+            .insert(("session-1".to_string(), "frame-1".to_string()), 42);
+
+        close_current_browser(&mut state).await.unwrap();
+
+        assert!(state.active_frame_id.is_none());
+        assert!(state.frame_contexts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_drain_cdp_events_prunes_frame_contexts_clears_active_frame_and_buffers_early_oopif_console(
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = crate::native::cdp::client::CdpClient::connect(&ws_url)
+            .await
+            .unwrap();
+        let mut mgr = crate::native::browser::BrowserManager::for_test(client, ws_url);
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
+        state.event_rx = Some(rx);
+        state.active_frame_id = Some("child-1".to_string());
+
+        let send = |session_id: Option<&str>, method: &str, params: Value| {
+            let _ = tx.send(crate::native::cdp::types::CdpEvent {
+                method: method.to_string(),
+                params,
+                session_id: session_id.map(ToString::to_string),
+            });
+        };
+
+        // Context created -> tracked, then executionContextDestroyed prunes it.
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 10, "auxData": { "frameId": "f1", "isDefault": true } } }),
+        );
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 11, "auxData": { "frameId": "f2", "isDefault": true } } }),
+        );
+        let _ = state.drain_cdp_events();
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f1".into())),
+            Some(&10)
+        );
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f2".into())),
+            Some(&11)
+        );
+
+        send(
+            Some("s1"),
+            "Runtime.executionContextDestroyed",
+            json!({ "executionContextId": 10 }),
+        );
+        let _ = state.drain_cdp_events();
+        assert!(!state
+            .frame_contexts
+            .contains_key(&("s1".into(), "f1".into())));
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f2".into())),
+            Some(&11)
+        );
+
+        // Page.frameDetached removes that frame's context.
+        send(Some("s1"), "Page.frameDetached", json!({ "frameId": "f2" }));
+        let _ = state.drain_cdp_events();
+        assert!(state.frame_contexts.is_empty());
+
+        // Runtime.executionContextsCleared wipes all contexts for that session.
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 12, "auxData": { "frameId": "f3", "isDefault": true } } }),
+        );
+        send(Some("s1"), "Runtime.executionContextsCleared", json!({}));
+        let _ = state.drain_cdp_events();
+        assert!(state.frame_contexts.is_empty());
+
+        // Top-level Page.frameNavigated on active session clears active_frame_id.
+        send(
+            Some("s1"),
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "top", "url": "https://example.com/" } }),
+        );
+        let _ = state.drain_cdp_events();
+        assert!(state.active_frame_id.is_none());
+
+        // Early console/exception events arriving right behind Target.attachedToTarget for an iframe are buffered.
+        send(
+            None,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "oopif-s1",
+                "targetInfo": { "targetId": "oopif-f1", "type": "iframe", "title": "", "url": "https://other.test/", "attached": true }
+            }),
+        );
+        send(
+            Some("oopif-s1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log", "args": [{ "type": "string", "value": "early-log" }] }),
+        );
+        let drained = state.drain_cdp_events();
+        assert_eq!(drained.early_iframe_console_events.len(), 1);
+        assert_eq!(drained.early_iframe_console_events[0].0, "oopif-s1");
+        assert_eq!(
+            drained.early_iframe_console_events[0].1,
+            "Runtime.consoleAPICalled"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_drain_cdp_events_filtered_preserves_unrelated_events_while_suppressing_replay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = crate::native::cdp::client::CdpClient::connect(&ws_url)
+            .await
+            .unwrap();
+        let mut mgr = crate::native::browser::BrowserManager::for_test(client, ws_url);
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        state.request_tracking = true;
+        state.active_iframe_sessions.insert("oopif-s1".to_string());
+        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
+        state.event_rx = Some(rx);
+
+        let send = |session_id: Option<&str>, method: &str, params: Value| {
+            let _ = tx.send(crate::native::cdp::types::CdpEvent {
+                method: method.to_string(),
+                params,
+                session_id: session_id.map(ToString::to_string),
+            });
+        };
+
+        // Interleave replayed console/exception events for `s1` with unrelated events:
+        // Target.attachedToTarget, Network.requestWillBeSent, Runtime.executionContextCreated,
+        // and console output from another active OOPIF session.
+        send(
+            Some("s1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log", "args": [{ "type": "string", "value": "replayed-s1-log" }] }),
+        );
+        send(
+            Some("s1"),
+            "Runtime.exceptionThrown",
+            json!({ "exceptionDetails": { "text": "replayed-s1-err", "lineNumber": 0, "columnNumber": 0 } }),
+        );
+        send(
+            None,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "oopif-s2",
+                "targetInfo": { "targetId": "oopif-f2", "type": "iframe", "title": "", "url": "https://other.test/", "attached": true }
+            }),
+        );
+        send(
+            Some("s1"),
+            "Network.requestWillBeSent",
+            json!({ "requestId": "r1", "request": { "method": "GET", "url": "https://example.com/api" } }),
+        );
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 55, "auxData": { "frameId": "f-same", "isDefault": true } } }),
+        );
+        send(
+            Some("oopif-s1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log", "args": [{ "type": "string", "value": "other-oopif-log" }] }),
+        );
+
+        let drained = state.drain_cdp_events_filtered(Some("s1"));
+
+        // Replayed s1 console/exception were suppressed; other-oopif console was kept.
+        let console = state.event_tracker.get_console_json();
+        let logs: Vec<String> = console["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["text"].as_str().map(ToString::to_string))
+            .collect();
+        assert_eq!(logs, vec!["other-oopif-log"]);
+        let errors = state.event_tracker.get_errors_json();
+        assert!(errors["errors"].as_array().unwrap().is_empty());
+
+        // Target attach, network request, and execution context were all preserved.
+        assert_eq!(
+            drained.attached_iframe_sessions,
+            vec![("oopif-f2".to_string(), "oopif-s2".to_string())]
+        );
+        assert_eq!(state.tracked_requests.len(), 1);
+        assert_eq!(
+            state.tracked_requests.entries()[0].url,
+            "https://example.com/api"
+        );
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f-same".into())),
+            Some(&55)
+        );
+        srv.abort();
+    }
+
     async fn bidi_only_server() -> (
         u16,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -29835,9 +30956,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_a_session_endpoint_is_parsed_while_a_port_is_detected_over_bidi() {
-        let parsed = detect_attach_connection("ws://127.0.0.1:9/session?devtools=6080", None)
-            .await
-            .unwrap();
+        let parsed = detect_attach_connection(
+            "ws://127.0.0.1:9/session?devtools=6080",
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
+        .unwrap();
         let AttachConnection::Firefox(target) = parsed else {
             panic!("a /session endpoint is Firefox without a probe");
         };
@@ -29845,9 +30970,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(target.devtools_explicit);
 
         let (port, handshakes, server) = bidi_only_server().await;
-        let detected = detect_attach_connection(&port.to_string(), None)
-            .await
-            .unwrap();
+        let detected = detect_attach_connection(
+            &port.to_string(),
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
+        .unwrap();
         let AttachConnection::Firefox(target) = detected else {
             panic!("a port that refuses CDP but answers the BiDi handshake is Firefox");
         };
