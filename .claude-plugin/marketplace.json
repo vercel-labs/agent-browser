@@ -9,11 +9,12 @@
   "plugins": [
     {
       "name": "agent-browser",
-      "description": "Automates browser interactions for web testing, form filling, screenshots, and data extraction",
+      "description": "Automates browser interactions for web testing, form filling, screenshots, and data extraction. Includes skills for the CLI loop and for contributing to the project.",
       "source": "./",
       "strict": false,
-      "skills": ["./skills/agent-browser"],
-      "category": "development"
+      "skills": ["./skills/agent-browser", "./skills/agent-browser-contribute"],
+      "category": "development",
+      "keywords": ["agent-browser", "browser", "automation", "cdp", "mcp", "agent-skills"]
     }
   ]
 }
