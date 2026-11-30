@@ -61,6 +61,45 @@ impl PreparedNssHome {
 }
 
 impl ChromeProcess {
+    /// Builds a handle around a child the test started itself, so tests can check
+    /// that a failed join kills and reaps a real process.
+    #[cfg(test)]
+    pub fn for_test(child: Child) -> Self {
+        Self {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            #[cfg(unix)]
+            pgid: None,
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        }
+    }
+
+    /// Kills the Chrome process tree and waits for it to exit, so it is reaped
+    /// before this returns. Returns an error only when the process cannot be
+    /// confirmed gone; an already-exited child counts as gone.
+    pub fn kill_and_wait(&mut self) -> Result<(), String> {
+        if self.has_exited() {
+            return Ok(());
+        }
+        let kill_error = self.child.kill().err();
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        match self.child.wait() {
+            Ok(_) => Ok(()),
+            Err(wait_error) => Err(match kill_error {
+                Some(kill_error) => format!("kill: {kill_error}; wait: {wait_error}"),
+                None => format!("wait: {wait_error}"),
+            }),
+        }
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         // On Unix, kill the entire process group to ensure Chrome helper

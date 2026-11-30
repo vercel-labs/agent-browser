@@ -32047,17 +32047,24 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
     .expect("poppy_join hung beyond deadline under binding flood");
     let join_elapsed = started.elapsed();
 
-    let follow_up_started = std::time::Instant::now();
-    let follow_up = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+    assert!(
+        state.browser.is_none(),
+        "the flooded failed join kills the browser"
+    );
+    assert!(state.poppy_guard.read().await.is_none());
+
+    // The daemon stays responsive: a fresh launch after the failed join works.
+    let relink_started = std::time::Instant::now();
+    let relink = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
         execute_command(
-            &json!({ "id": "3", "action": "evaluate", "script": "1 + 1" }),
+            &json!({ "id": "3", "action": "launch", "headless": true }),
             &mut state,
         ),
     )
     .await
-    .expect("subsequent command hung after flooded join");
-    let follow_up_elapsed = follow_up_started.elapsed();
+    .expect("relaunch hung after flooded join");
+    let relink_elapsed = relink_started.elapsed();
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     site.abort();
@@ -32067,11 +32074,10 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
         join_elapsed < std::time::Duration::from_secs(5),
         "join took too long under flood: {join_elapsed:?}"
     );
-    assert_success(&follow_up);
-    assert_eq!(get_data(&follow_up)["result"], 2, "{follow_up}");
+    assert_success(&relink);
     assert!(
-        follow_up_elapsed < std::time::Duration::from_secs(3),
-        "follow-up command took too long: {follow_up_elapsed:?}"
+        relink_elapsed < std::time::Duration::from_secs(5),
+        "relaunch took too long: {relink_elapsed:?}"
     );
 }
 
@@ -32150,31 +32156,38 @@ async fn e2e_poppy_join_closes_stalled_failed_page_fail_closed() {
     )
     .await;
 
-    // Wait past the 2.8s stall so an unclosed/unguarded page would fire its fetch.
+    // A page that stalls in beforeunload is killed with the browser, so it can
+    // never finish its unguarded fetch.
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
 
-    // The session must remain usable after replacing the stalled tab.
-    let follow_up = execute_command(
-        &json!({ "id": "3", "action": "evaluate", "script": "location.href" }),
-        &mut state,
-    )
-    .await;
-
-    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     site.abort();
     target.server.abort();
 
     assert_error_code(&resp, "user_denied");
+    assert!(
+        state.browser.is_none(),
+        "a failed join must close the browser, stalled page or not"
+    );
+    assert!(
+        state.poppy_guard.read().await.is_none(),
+        "the guard clears once the browser is confirmed closed"
+    );
     assert_eq!(target.connections.load(Ordering::SeqCst), 0, "{resp}");
     assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
-    assert_success(&follow_up);
-    assert_eq!(get_data(&follow_up)["result"], "about:blank", "{follow_up}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
-async fn e2e_poppy_join_unconfirmed_cleanup_closes_browser_and_clears_guard() {
+async fn e2e_poppy_join_failed_join_closes_the_browser_and_clears_the_guard() {
+    let _public = PublicAddressForTest::set("::1".parse().unwrap());
+    let (origin, site) = poppy_site(
+        "[::1]:0",
+        PoppyJoinPage::Html(POPPY_FORM.to_string()),
+        "/done".to_string(),
+    )
+    .await;
+
     let mut state = DaemonState::new();
     let launch = execute_command(
         &json!({ "id": "1", "action": "launch", "headless": true }),
@@ -32184,21 +32197,34 @@ async fn e2e_poppy_join_unconfirmed_cleanup_closes_browser_and_clears_guard() {
     assert_success(&launch);
     assert!(state.browser.is_some());
 
-    let err = super::poppy::close_browser_for_unconfirmed_join(
+    let resp = execute_command(
+        &json!({
+            "id": "2",
+            "action": "poppy_join",
+            "url": origin,
+            "authorizer": r#"echo '{"error":"user_denied"}'; exit 1"#,
+        }),
         &mut state,
-        Err("poppy:join_failed: Timed out".to_string()),
     )
-    .await
-    .unwrap_err();
+    .await;
 
-    assert!(state.browser.is_none(), "browser must be closed");
+    site.abort();
+
+    assert_error_code(&resp, "user_denied");
     assert!(
-        state.poppy_guard.read().await.is_none(),
-        "poppy_guard must be cleared after closing the browser"
+        state.browser.is_none(),
+        "a failed join must kill the owned browser"
     );
     assert!(
-        err.contains("closed the browser because a join page did not unload"),
-        "{err}"
+        state.poppy_guard.read().await.is_none(),
+        "the guard clears after the browser is confirmed closed"
+    );
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("closed the browser because a join page did not unload"),
+        "{resp}"
     );
 }
 
@@ -32340,43 +32366,24 @@ async fn e2e_poppy_join_blocks_and_cleans_service_worker_on_failed_join() {
     )
     .await;
 
-    // Wait so any surviving unguarded service worker can fire background fetches.
+    // Wait so a surviving unguarded service worker could fire background fetches.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    // Check that no service worker registration survived for the origin.
-    let nav = execute_command(
-        &json!({ "id": "3", "action": "navigate", "url": format!("{origin}/check") }),
-        &mut state,
-    )
-    .await;
-    assert_success(&nav);
-    let sw_count = execute_command(
-        &json!({
-            "id": "4",
-            "action": "evaluate",
-            "script": "navigator.serviceWorker.getRegistrations().then(r => r.length)",
-        }),
-        &mut state,
-    )
-    .await;
-
-    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     site.abort();
     target.server.abort();
 
     assert_error_code(&resp, "user_denied");
+    assert!(
+        state.browser.is_none(),
+        "the failed join kills the browser and its service workers"
+    );
+    assert!(state.poppy_guard.read().await.is_none());
     assert_eq!(
         target.connections.load(Ordering::SeqCst),
         0,
         "surviving service worker reached local target after failed join: {resp}"
     );
     assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
-    assert_success(&sw_count);
-    assert_eq!(
-        get_data(&sw_count)["result"],
-        0,
-        "service worker registration survived failed join: {sw_count}"
-    );
 }
 
 /// A local page for restore tests: cookies need an http origin.

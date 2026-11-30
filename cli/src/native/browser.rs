@@ -735,6 +735,21 @@ impl BrowserProcess {
         }
     }
 
+    /// Kills the process tree and waits for it to exit, confirming it is reaped.
+    pub fn kill_and_wait(&mut self) -> Result<(), String> {
+        match self {
+            BrowserProcess::Chrome(p) => p.kill_and_wait(),
+            BrowserProcess::Lightpanda(p) => {
+                p.kill();
+                Ok(())
+            }
+            BrowserProcess::Obscura(p) => {
+                p.kill();
+                Ok(())
+            }
+        }
+    }
+
     /// Non-blocking check whether the browser process has exited.
     pub fn has_exited(&mut self) -> bool {
         match self {
@@ -1504,36 +1519,6 @@ impl BrowserManager {
         Some(report)
     }
 
-    /// Replaces the active tab with a fresh `about:blank` tab and closes the
-    /// old target via `Target.closeTarget`, returning `(old_target_id, new_session_id)`.
-    pub async fn replace_active_tab_with_blank(&mut self) -> Result<(String, String), String> {
-        let old_target_id = self.active_target_id()?.to_string();
-        // Create the replacement before closing the old tab so closing the last
-        // tab never shuts down the browser.
-        let (new_target_id, new_session_id) = self.open_blank_target().await?;
-        let _ = self
-            .client
-            .send_command_typed::<_, Value>(
-                "Target.closeTarget",
-                &CloseTargetParams {
-                    target_id: old_target_id.clone(),
-                },
-                None,
-            )
-            .await;
-        let was_bound = self.bound_target_id.as_deref() == Some(old_target_id.as_str());
-        self.tab_keep.remove(&old_target_id);
-        let page = &mut self.pages[self.active_page_index];
-        page.url = "about:blank".to_string();
-        page.title.clear();
-        page.target_id = new_target_id;
-        page.session_id = new_session_id.clone();
-        if was_bound {
-            self.bind_active_target();
-        }
-        Ok((old_target_id, new_session_id))
-    }
-
     /// A command completed. Commands such as `tab list` never reach the
     /// renderer, so only a renderer that answers clears a suspected wedge.
     pub async fn clear_wedge_suspect_if_responsive(&mut self) {
@@ -2117,6 +2102,18 @@ impl BrowserManager {
         self.close_with_timeout(None).await
     }
 
+    /// Kills the launched browser process tree and waits for it to exit, so it is
+    /// reaped before this returns. Returns an error when the process cannot be
+    /// confirmed gone, so the caller can keep its guard in place.
+    pub(crate) async fn kill_and_reap(&mut self) -> Result<(), String> {
+        let Some(mut process) = self.browser_process.take() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || process.kill_and_wait())
+            .await
+            .map_err(|error| format!("could not join the browser kill task: {error}"))?
+    }
+
     async fn close_with_timeout(
         &mut self,
         browser_close_timeout: Option<Duration>,
@@ -2211,6 +2208,19 @@ impl BrowserManager {
             headless: true,
             product_checked: false,
         }
+    }
+
+    /// Test manager that owns a browser process, so tests can check that a
+    /// failed join kills and reaps it.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_process(
+        client: CdpClient,
+        ws_url: String,
+        process: BrowserProcess,
+    ) -> Self {
+        let mut manager = Self::for_test(client, ws_url);
+        manager.browser_process = Some(process);
+        manager
     }
 
     pub fn product_checked(&self) -> bool {
@@ -3253,6 +3263,12 @@ impl BrowserManager {
     /// (not an external `--cdp`, `--auto-connect`, provider, or direct-page connection).
     pub fn owns_browser(&self) -> bool {
         self.browser_process.is_some() && !self.direct_page
+    }
+
+    /// Whether this manager launched Chrome itself. Only Chrome has a process
+    /// tree the daemon can kill and confirm dead.
+    pub(crate) fn launches_chrome(&self) -> bool {
+        matches!(self.browser_process, Some(BrowserProcess::Chrome(_)))
     }
 
     pub fn is_pin_tab(&self) -> bool {

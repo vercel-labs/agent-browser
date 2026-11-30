@@ -181,9 +181,15 @@ fn assert_failure(output: &Output, code: &str) {
     assert_eq!(value["data"]["joined"], false, "{value}");
 }
 
-fn assert_blank(session: &Session) {
-    let url = stdout_json(&session.run(&["get", "url"]));
-    assert_eq!(url["data"]["url"], "about:blank", "{url}");
+/// A join that failed after it navigated must leave no browser behind: the
+/// command reports the confirmed close, and the guard is gone.
+fn assert_closed(output: &Output) {
+    let value = stdout_json(output);
+    let message = value["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("closed the browser because a join page did not unload"),
+        "the failed join must report a confirmed browser close: {value}"
+    );
 }
 
 fn assert_code_absent(company: &Company, output: &Output) {
@@ -263,7 +269,7 @@ fn e2e_poppy_join_passes_authorizer_errors_through() {
         let output = session.join(&company, &[("POPPY_TEST_TOKEN", token)]);
         assert_failure(&output, code);
         assert_code_absent(&company, &output);
-        assert_blank(&session);
+        assert_closed(&output);
     }
 }
 
@@ -276,7 +282,7 @@ fn e2e_poppy_join_reports_a_rejected_form() {
     assert_failure(&output, "join_failed");
     assert_eq!(company.submits(), 1, "the form was never submitted");
     assert_code_absent(&company, &output);
-    assert_blank(&session);
+    assert_closed(&output);
 }
 
 #[test]
@@ -311,7 +317,7 @@ fn e2e_poppy_join_fails_when_the_redirect_leaves_the_allowed_domains() {
         text(&output)
     );
     assert_code_absent(&company, &output);
-    assert_blank(&session);
+    assert_closed(&output);
 }
 
 #[test]
@@ -324,7 +330,7 @@ fn e2e_poppy_join_fails_when_the_redirect_target_does_not_load() {
     assert_eq!(company.redirects(), 1, "the site never redirected the join");
     assert!(text(&output).contains("did not load"), "{}", text(&output));
     assert_code_absent(&company, &output);
-    assert_blank(&session);
+    assert_closed(&output);
 }
 
 #[test]
@@ -480,5 +486,5 @@ fn e2e_poppy_join_reads_the_code_only_from_the_endpoint() {
         "{}",
         text(&output)
     );
-    assert_blank(&session);
+    assert_closed(&output);
 }

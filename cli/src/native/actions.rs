@@ -944,12 +944,23 @@ impl DaemonState {
     /// External `--cdp`, `--auto-connect`, provider, and direct-page
     /// connections cannot be terminated cleanly if a join page fails to unload.
     pub(super) fn require_owned_browser(&self) -> Result<(), String> {
+        // Only Chrome has a process tree the daemon can kill and confirm dead,
+        // which a failed join depends on.
+        let other_backend = self.firefox.is_some()
+            || self.webdriver_backend.is_some()
+            || self.local_driver.is_some()
+            || self.appium.is_some();
         if self.attached_target.is_some()
             || !matches!(self.settings.connection(), Connection::Local)
+            || other_backend
             || self.browser.as_ref().is_some_and(|mgr| !mgr.owns_browser())
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|mgr| !mgr.launches_chrome())
         {
             return Err(
-                "poppy join requires a browser launched by this session; start a dedicated session without --cdp or --auto-connect"
+                "poppy join requires a Chrome browser launched by this session; start a dedicated session without --cdp or --auto-connect"
                     .to_string(),
             );
         }
@@ -1307,20 +1318,22 @@ impl DaemonState {
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
-                        let joining_guard = match poppy_guard.read().await.as_ref() {
-                            Some(guard) if waiting_for_debugger => {
-                                let target_id = target_info
-                                    .as_ref()
-                                    .map(|t| t.target_id.clone())
-                                    .unwrap_or_default();
-                                let target_type = target_info
-                                    .as_ref()
-                                    .map(|t| t.target_type.clone())
-                                    .unwrap_or_default();
-                                guard.adopt(&sid, target_id, target_type);
-                                Some(guard.clone())
+                        // Decide under the guard lock, which drops before any CDP
+                        // I/O so a slow setup never blocks this Fetch loop.
+                        let adoption = {
+                            let slot = poppy_guard.read().await;
+                            slot.as_ref()
+                                .map(|guard| (guard.clone(), guard.adopt(&sid)))
+                        };
+                        let joining_guard = match adoption {
+                            None => None,
+                            Some((_guard, super::poppy::AdoptOutcome::TearingDown)) => {
+                                // The join is unloading and the browser is about to
+                                // be killed, so leave this target paused.
+                                continue;
                             }
-                            _ => None,
+                            Some((_guard, super::poppy::AdoptOutcome::Released)) => None,
+                            Some((guard, super::poppy::AdoptOutcome::Active)) => Some(guard),
                         };
                         setup_auto_attached_session(
                             &client,
@@ -3437,6 +3450,26 @@ pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
     state.ref_map.invalidate_all_documents();
 }
 
+/// Kills the launched browser process tree and returns only after it is
+/// confirmed dead and reaped, then clears the daemon's browser state. A failed
+/// `poppy join` uses this, because a browser that is still alive keeps its
+/// unguarded page running.
+pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> Result<(), String> {
+    if let Some(mgr) = state.browser.as_mut() {
+        mgr.kill_and_reap().await?;
+    }
+    // The process is gone, so nothing below can race a live page.
+    if let Err(error) = close_current_browser(state).await {
+        eprintln!("Failed to release the browser after a failed poppy join: {error}");
+    }
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+    Ok(())
+}
+
 /// Lifecycle shutdown paths use this instead of `close_current_browser`
 /// because Safari and iOS sessions live outside `state.browser`.
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
@@ -5273,6 +5306,9 @@ enum AutoAttachedSetup {
     Detached,
     /// Setup failed; the target stays paused so it cannot run uncontrolled.
     Failed,
+    /// The join is being torn down, so the target stays paused and is never
+    /// resumed.
+    Held,
 }
 
 /// Installs network controls on a session that browser-level auto-attach
@@ -5290,6 +5326,26 @@ async fn setup_auto_attached_session(
 ) -> AutoAttachedSetup {
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
     let controls_active = domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some();
+    // Take the join gate before reading the phase and hold it through the
+    // resume, so teardown either sees this setup finish or this setup sees the
+    // teardown. A target that loses that race is never resumed.
+    let mut gate = match poppy_guard {
+        Some(guard) => Some(guard.controls_gate().await),
+        None => None,
+    };
+    let join_controls = match poppy_guard {
+        Some(guard) => match guard.phase() {
+            super::poppy::GuardPhase::Active => true,
+            super::poppy::GuardPhase::TearingDown => return AutoAttachedSetup::Held,
+            // The join ended while this target was attaching: it is an ordinary
+            // one now, so only the normal controls apply.
+            super::poppy::GuardPhase::Released => {
+                gate = None;
+                false
+            }
+        },
+        None => false,
+    };
     let controls_result = match target_info {
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
@@ -5313,7 +5369,7 @@ async fn setup_auto_attached_session(
                     )
                     .await?;
                 }
-                if let Some(guard) = poppy_guard {
+                if let Some(guard) = poppy_guard.filter(|_| join_controls) {
                     guard
                         .install_session_guard(client, sid, target_is_worker_like(target))
                         .await?;
@@ -5336,7 +5392,7 @@ async fn setup_auto_attached_session(
         _ => Ok(()),
     };
 
-    match controls_result {
+    let outcome = match controls_result {
         Ok(()) => {
             let _ = client
                 .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(sid))
@@ -5354,7 +5410,9 @@ async fn setup_auto_attached_session(
             );
             AutoAttachedSetup::Failed
         }
-    }
+    };
+    drop(gate);
+    outcome
 }
 
 /// An auto-attached session that detached during setup took its target with
@@ -20599,6 +20657,136 @@ mod tests {
             attached: Some(true),
             browser_context_id: None,
         }
+    }
+
+    /// Fake CDP endpoint that records every command and answers none until the
+    /// returned flag is set, so a test can keep an auto-attach setup in flight.
+    async fn spawn_held_cdp_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_by_server = seen.clone();
+        let open_by_server = open.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                seen_by_server.lock().unwrap().push(format!(
+                    "{}@{}",
+                    command["method"].as_str().unwrap_or_default(),
+                    command["sessionId"].as_str().unwrap_or_default()
+                ));
+                while !open_by_server.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let reply = json!({ "id": command["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen, open)
+    }
+
+    #[tokio::test]
+    async fn a_setup_that_sees_teardown_holds_the_target_and_never_resumes() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+
+        let target = setup_test_target("T-LATE", "page");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-LATE",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.is_empty(),
+            "a held target is left paused with nothing sent to it: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_teardown_waits_for_an_in_flight_setup() {
+        let (url, seen, open) = spawn_held_cdp_server().await;
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+
+        let setup_guard = guard.clone();
+        let setup_client = client.clone();
+        let setup = tokio::spawn(async move {
+            let target = setup_test_target("T-LIVE", "page");
+            setup_auto_attached_session(
+                &setup_client,
+                "S-LIVE",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&setup_guard),
+            )
+            .await
+        });
+        // The setup holds the join gate while the endpoint stalls its replies.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let teardown_guard = guard.clone();
+        let teardown = tokio::spawn(async move { teardown_guard.begin_teardown().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !teardown.is_finished(),
+            "teardown must wait for the in-flight setup to finish"
+        );
+
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(setup.await.unwrap(), AutoAttachedSetup::Resumed);
+        teardown.await.unwrap();
+
+        assert_eq!(
+            guard.phase(),
+            super::super::poppy::GuardPhase::TearingDown,
+            "teardown wins once the setup is done"
+        );
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|what| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the setup resumed its target before teardown began");
     }
 
     /// Fake CDP endpoint for the session setup tests. `Target.attachToTarget`

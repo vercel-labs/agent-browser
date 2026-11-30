@@ -33,7 +33,9 @@ const POPPY_NET_BINDING: &str = "__agentBrowserPoppyNet";
 const GUARD_EVENT_CAPACITY: usize = 256;
 const MAX_BINDING_EVENTS: usize = 64;
 const MAX_BINDING_PAYLOAD_BYTES: usize = 4096;
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Long enough to outlast an in-flight auto-attach setup, which is itself
+/// bounded by `AUTO_ATTACHED_SETUP_TIMEOUT`.
+const JOIN_CONTROLS_TIMEOUT: Duration = Duration::from_secs(12);
 
 fn generate_release_token() -> String {
     let mut bytes = [0u8; 16];
@@ -277,7 +279,6 @@ fn fail(code: &str, message: impl std::fmt::Display) -> String {
 #[derive(Clone)]
 pub struct JoinGuard {
     sessions: Arc<Mutex<HashSet<String>>>,
-    targets: Arc<Mutex<HashMap<String, (String, String)>>>,
     guard_scripts: Arc<Mutex<Vec<(String, String)>>>,
     release_token: String,
     binding_events: Arc<AtomicUsize>,
@@ -287,18 +288,41 @@ pub struct JoinGuard {
     spaces: Arc<Mutex<AddressSpaces>>,
     recorded: Arc<tokio::sync::Notify>,
     code: Arc<Mutex<Option<String>>>,
+    phase: Arc<Mutex<GuardPhase>>,
+    /// Serializes installing join controls, removing them, and teardown, so no
+    /// setup can resume a target after teardown begins.
+    controls: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Where a join is in its lifecycle. Targets may only join while `Active`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardPhase {
+    Active,
+    TearingDown,
+    Released,
+}
+
+/// What happened to a target that attached while a join was tracked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdoptOutcome {
+    /// The join is running and now covers this target.
+    Active,
+    /// The join is being torn down; the target must stay paused.
+    TearingDown,
+    /// The join finished; the target is an ordinary one.
+    Released,
 }
 
 impl JoinGuard {
-    fn new(session_id: &str, target_id: &str, local: bool, deadline: Instant) -> Self {
-        let mut targets = HashMap::new();
-        targets.insert(
-            session_id.to_string(),
-            (target_id.to_string(), "page".to_string()),
-        );
+    /// Builds a guard for tests in sibling modules.
+    #[cfg(test)]
+    pub fn for_test(session_id: &str) -> Self {
+        Self::new(session_id, false, Instant::now() + Duration::from_secs(30))
+    }
+
+    fn new(session_id: &str, local: bool, deadline: Instant) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashSet::from([session_id.to_string()]))),
-            targets: Arc::new(Mutex::new(targets)),
             guard_scripts: Arc::default(),
             release_token: generate_release_token(),
             binding_events: Arc::new(AtomicUsize::new(0)),
@@ -308,7 +332,34 @@ impl JoinGuard {
             spaces: Arc::default(),
             recorded: Arc::default(),
             code: Arc::default(),
+            phase: Arc::new(Mutex::new(GuardPhase::Active)),
+            controls: Arc::default(),
         }
+    }
+
+    pub(super) fn phase(&self) -> GuardPhase {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks the join as tearing down. It holds the controls gate, so when it
+    /// returns no in-flight setup can still be installing or resuming a target.
+    pub(super) async fn begin_teardown(&self) {
+        let _gate = self.controls.clone().lock_owned().await;
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == GuardPhase::Active {
+            *phase = GuardPhase::TearingDown;
+        }
+    }
+
+    /// Marks the join over, so no session installs join controls after this.
+    pub(super) fn release(&self) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = GuardPhase::Released;
+    }
+
+    /// Returns the lock that installing and removing join controls share. Both
+    /// sides hold it across their awaits, and teardown takes it too.
+    pub(super) async fn controls_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.controls.clone().lock_owned().await
     }
 
     pub(super) async fn install_session_guard(
@@ -358,23 +409,31 @@ impl JoinGuard {
         Ok(())
     }
 
+    /// Removes the join's per-session controls. The caller holds the controls
+    /// gate. Returns every removal error so the caller can surface it; recorded
+    /// script ids are kept when a removal fails.
     async fn remove_session_guards(
         &self,
         client: &super::cdp::client::CdpClient,
         release_constructors: bool,
-    ) {
-        let scripts = {
-            let mut guard = self.guard_scripts.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        for (sid, identifier) in scripts {
-            let _ = client
+    ) -> Vec<String> {
+        let scripts = self
+            .guard_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut errors = Vec::new();
+        for (sid, identifier) in &scripts {
+            if let Err(error) = client
                 .send_command(
                     "Page.removeScriptToEvaluateOnNewDocument",
                     Some(json!({ "identifier": identifier })),
-                    Some(&sid),
+                    Some(sid),
                 )
-                .await;
+                .await
+            {
+                note_guard_removal_error(&mut errors, sid, &error);
+            }
         }
         let release_expr = if release_constructors {
             let token_json =
@@ -386,13 +445,16 @@ impl JoinGuard {
             None
         };
         for sid in self.all_sessions() {
-            let _ = client
+            if let Err(error) = client
                 .send_command(
                     "Network.setBlockedURLs",
                     Some(json!({ "urls": [] })),
                     Some(&sid),
                 )
-                .await;
+                .await
+            {
+                note_guard_removal_error(&mut errors, &sid, &error);
+            }
             let _ = client
                 .send_command(
                     "Network.setBypassServiceWorker",
@@ -400,13 +462,16 @@ impl JoinGuard {
                     Some(&sid),
                 )
                 .await;
-            let _ = client
+            if let Err(error) = client
                 .send_command(
                     "Runtime.removeBinding",
                     Some(json!({ "name": POPPY_NET_BINDING })),
                     Some(&sid),
                 )
-                .await;
+                .await
+            {
+                note_guard_removal_error(&mut errors, &sid, &error);
+            }
             if let Some(expr) = release_expr.as_deref() {
                 let _ = client
                     .send_command(
@@ -417,6 +482,13 @@ impl JoinGuard {
                     .await;
             }
         }
+        if errors.is_empty() {
+            self.guard_scripts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        errors
     }
 
     fn all_sessions(&self) -> HashSet<String> {
@@ -424,25 +496,6 @@ impl JoinGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    fn target_info(&self, session_id: &str) -> Option<(String, String)> {
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .cloned()
-    }
-
-    fn background_worker_targets(&self) -> Vec<String> {
-        self.targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|(_, ty)| matches!(ty.as_str(), "service_worker" | "shared_worker"))
-            .map(|(tid, _)| tid.clone())
-            .filter(|tid| !tid.is_empty())
-            .collect()
     }
 
     fn redact(&self, message: String) -> String {
@@ -519,16 +572,21 @@ impl JoinGuard {
             .contains(session_id)
     }
 
-    pub(super) fn adopt(&self, session_id: &str, target_id: String, target_type: String) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_string());
-        if !target_id.is_empty() {
-            self.targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(session_id.to_string(), (target_id, target_type));
+    /// Records a session the browser attached while the join runs. The phase is
+    /// read and the session recorded under one lock, so teardown either sees the
+    /// session or receives `TearingDown`.
+    pub(super) fn adopt(&self, session_id: &str) -> AdoptOutcome {
+        let phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
+            GuardPhase::Active => {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_id.to_string());
+                AdoptOutcome::Active
+            }
+            GuardPhase::TearingDown => AdoptOutcome::TearingDown,
+            GuardPhase::Released => AdoptOutcome::Released,
         }
     }
 
@@ -716,6 +774,67 @@ async fn discover(
     Ok(discovery)
 }
 
+/// Records a guard removal error unless the session was already gone; a
+/// detached session's controls went with it.
+fn note_guard_removal_error(errors: &mut Vec<String>, session_id: &str, error: &str) {
+    if !super::cdp::client::is_session_detached_error(error) {
+        errors.push(format!("{session_id}: {error}"));
+    }
+}
+
+/// Ends a failed join. The browser is killed and reaped first, and the guard is
+/// released and cleared only once that is confirmed. If the kill cannot be
+/// confirmed, the guard stays in `TearingDown` so nothing can run unguarded.
+async fn finish_failed_join_cleanup(
+    state: &mut DaemonState,
+    guard: &JoinGuard,
+    closed: Result<(), String>,
+    result: Result<Value, String>,
+) -> Result<Value, String> {
+    match closed {
+        Ok(()) => {
+            let mut slot = state.poppy_guard.write().await;
+            guard.release();
+            *slot = None;
+            drop(slot);
+            result
+                .map_err(|err| format!("{err}; closed the browser because a join page did not unload"))
+        }
+        Err(kill_error) => result.map_err(|err| {
+            format!(
+                "{err}; could not confirm the browser was closed, so the join guard stays in place: {kill_error}"
+            )
+        }),
+    }
+}
+
+/// Removes the join's network controls under the controls gate and re-syncs each
+/// session's ordinary interception, returning what it could not withdraw.
+async fn withdraw_join_controls(state: &DaemonState, guard: &JoinGuard) -> Result<(), String> {
+    let client = match state.browser.as_ref() {
+        Some(mgr) => mgr.client.clone(),
+        None => return Err("Browser not launched".to_string()),
+    };
+    let withdrawn = timeout(JOIN_CONTROLS_TIMEOUT, async {
+        let _gate = guard.controls_gate().await;
+        let mut errors = guard.remove_session_guards(&client, true).await;
+        for sid in guard.all_sessions() {
+            if let Err(error) = super::actions::sync_fetch_interception(state, &sid).await {
+                errors.push(format!("Fetch interception on {sid}: {error}"));
+            }
+        }
+        errors
+    })
+    .await;
+    match withdrawn {
+        Ok(errors) if errors.is_empty() => Ok(()),
+        Ok(errors) => Err(errors.join("; ")),
+        Err(_) => Err(format!(
+            "timed out after {JOIN_CONTROLS_TIMEOUT:?} removing the join's network controls"
+        )),
+    }
+}
+
 /// Discovery, then steps 1 to 3 of the browser join, with the authorizer between them.
 pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let field = |name: &str| {
@@ -737,18 +856,17 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
     // One deadline covers discovery, navigation, the authorizer and the submit.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let discovery = discover(cmd, state, deadline).await?;
-    let (session_id, target_id) = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        (
-            mgr.active_session_id()?.to_string(),
-            mgr.active_target_id()?.to_string(),
-        )
-    };
+    let session_id = state
+        .browser
+        .as_ref()
+        .ok_or("Browser not launched")?
+        .active_session_id()?
+        .to_string();
 
     super::actions::ensure_browser_auto_attach(state)
         .await
         .map_err(|e| fail("join_failed", e))?;
-    let guard = JoinGuard::new(&session_id, &target_id, discovery.local, deadline);
+    let guard = JoinGuard::new(&session_id, discovery.local, deadline);
     let client = state
         .browser
         .as_ref()
@@ -851,44 +969,23 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
     let result = result.map_err(|e| guard.redact(e));
     let join_succeeded = result.is_ok();
     let result = if join_succeeded {
+        // Release and clear first, so a queued setup sees `Released` instead of
+        // installing join controls and the re-sync below drops the join patterns.
+        guard.release();
         *state.poppy_guard.write().await = None;
-        let _ = timeout(CLEANUP_TIMEOUT, async {
-            guard.remove_session_guards(&client, true).await;
-            for sid in guard.all_sessions() {
-                let _ = super::actions::sync_fetch_interception(state, &sid).await;
-            }
-        })
-        .await;
+        if let Err(error) = withdraw_join_controls(state, &guard).await {
+            eprintln!(
+                "Joined the browser but could not remove the join's network controls: {error}"
+            );
+        }
         result
     } else {
-        let mut origins = HashSet::from([discovery.origin.clone()]);
-        if let Ok(parsed) = Url::parse(&discovery.endpoint) {
-            let endpoint_origin = parsed.origin().ascii_serialization();
-            if endpoint_origin != "null" {
-                origins.insert(endpoint_origin);
-            }
-        }
-        let outcome = leave_join_page(state, &guard, &session_id, &origins).await;
-        if outcome.all_cleared {
-            *state.poppy_guard.write().await = None;
-            if outcome.replaced_main {
-                let _ = timeout(
-                    CLEANUP_TIMEOUT,
-                    super::actions::adopt_replacement_tab(state, &session_id),
-                )
-                .await;
-            }
-            let _ = timeout(CLEANUP_TIMEOUT, async {
-                guard.remove_session_guards(&client, false).await;
-                for sid in guard.all_sessions() {
-                    let _ = super::actions::sync_fetch_interception(state, &sid).await;
-                }
-            })
-            .await;
-            result
-        } else {
-            close_browser_for_unconfirmed_join(state, result).await
-        }
+        // A failure after the guard was installed can leave a page or popup that
+        // ran without it, so the only safe end is a confirmed browser kill: the
+        // whole process tree dies before the guard is cleared.
+        guard.begin_teardown().await;
+        let closed = super::actions::close_browser_after_failed_join(state).await;
+        finish_failed_join_cleanup(state, &guard, closed, result).await
     };
     recorder.abort();
     result
@@ -1009,347 +1106,6 @@ async fn run_join(
     let url = url.replace(&code, "[redacted]");
     state.ref_map.invalidate_page(&session_id);
     Ok(json!({ "experimental": true, "joined": true, "signed_in": signed_in, "url": url }))
-}
-
-struct LeaveOutcome {
-    all_cleared: bool,
-    replaced_main: bool,
-}
-
-/// Closes the session's browser when a failed join target could not be
-/// confirmed navigated to `about:blank` or destroyed, then clears `poppy_guard`
-/// so no failed join page remains alive without a guard.
-pub(super) async fn close_browser_for_unconfirmed_join(
-    state: &mut DaemonState,
-    result: Result<Value, String>,
-) -> Result<Value, String> {
-    let _ = timeout(
-        CLEANUP_TIMEOUT,
-        super::actions::close_browser_for_cleanup(state),
-    )
-    .await;
-    *state.poppy_guard.write().await = None;
-    result.map_err(|err| format!("{err}; closed the browser because a join page did not unload"))
-}
-
-/// Returns the join tab (and any adopted page sessions) to `about:blank` after
-/// a failed join, waiting for each page to confirm replacement while the join
-/// guard is still active. Any target that does not confirm within
-/// `CLEANUP_TIMEOUT` is closed via `Target.closeTarget` (replacing the main tab
-/// with a fresh `about:blank` first), waiting for `Target.targetDestroyed`.
-/// Returns `all_cleared: false` if any target still cannot be confirmed, so the
-/// caller closes the browser instead of leaving a failed page unguarded.
-async fn leave_join_page(
-    state: &mut DaemonState,
-    guard: &JoinGuard,
-    session_id: &str,
-    join_origins: &HashSet<String>,
-) -> LeaveOutcome {
-    let all_sessions = guard.all_sessions();
-    let Some(client) = state
-        .browser
-        .as_ref()
-        .filter(|m| m.has_page_session(session_id))
-        .map(|m| m.client.clone())
-    else {
-        return LeaveOutcome {
-            all_cleared: true,
-            replaced_main: false,
-        };
-    };
-
-    // Identify page sessions that must each confirm replacement or destruction.
-    let mut pending_pages: HashSet<String> = HashSet::new();
-    let mut target_to_session: HashMap<String, String> = HashMap::new();
-    for sid in &all_sessions {
-        if let Some((tid, ty)) = guard.target_info(sid) {
-            if !tid.is_empty() {
-                target_to_session.insert(tid, sid.clone());
-            }
-            if ty == "page" || sid == session_id {
-                pending_pages.insert(sid.clone());
-            }
-        } else if sid == session_id {
-            pending_pages.insert(sid.clone());
-        }
-    }
-
-    let mut confirmed_pages: HashSet<String> = HashSet::new();
-    let mut saw_blank: HashSet<String> = HashSet::new();
-    let mut nav_events = client.subscribe_methods_bounded(
-        &[
-            "Page.frameNavigated",
-            "Page.loadEventFired",
-            "Target.targetDestroyed",
-            "Target.detachedFromTarget",
-        ],
-        GUARD_EVENT_CAPACITY,
-    );
-
-    let _ = timeout(CLEANUP_TIMEOUT, async {
-        for sid in &pending_pages {
-            match client
-                .send_command(
-                    "Page.navigate",
-                    Some(json!({ "url": "about:blank" })),
-                    Some(sid),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(err) if super::cdp::client::is_session_detached_error(&err) => {
-                    confirmed_pages.insert(sid.clone());
-                }
-                Err(_) => {}
-            }
-        }
-        while confirmed_pages.len() < pending_pages.len() {
-            let Some(event) = nav_events.recv().await else {
-                break;
-            };
-            match event.method.as_str() {
-                "Page.frameNavigated" => {
-                    if let Some(sid) = event.session_id.as_deref() {
-                        if pending_pages.contains(sid)
-                            && event.params.pointer("/frame/parentId").is_none()
-                            && event.params.pointer("/frame/url").and_then(Value::as_str)
-                                == Some("about:blank")
-                        {
-                            saw_blank.insert(sid.to_string());
-                        }
-                    }
-                }
-                "Page.loadEventFired" => {
-                    if let Some(sid) = event.session_id.as_deref() {
-                        if saw_blank.contains(sid) {
-                            confirmed_pages.insert(sid.to_string());
-                        }
-                    }
-                }
-                "Target.targetDestroyed" => {
-                    if let Some(tid) = event.params.get("targetId").and_then(Value::as_str) {
-                        if let Some(sid) = target_to_session.get(tid) {
-                            if pending_pages.contains(sid) {
-                                confirmed_pages.insert(sid.clone());
-                            }
-                        }
-                    }
-                }
-                "Target.detachedFromTarget" => {
-                    if let Some(sid) = event.params.get("sessionId").and_then(Value::as_str) {
-                        if pending_pages.contains(sid) {
-                            confirmed_pages.insert(sid.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    })
-    .await;
-    drop(nav_events);
-
-    let mut unconfirmed: Vec<String> = pending_pages
-        .difference(&confirmed_pages)
-        .cloned()
-        .collect();
-    let mut replaced_main = false;
-
-    if !unconfirmed.is_empty() {
-        let mut destroy_events = client.subscribe_methods_bounded(
-            &["Target.targetDestroyed", "Target.detachedFromTarget"],
-            GUARD_EVENT_CAPACITY,
-        );
-        let mut closing_targets: HashMap<String, String> = HashMap::new();
-        let mut closing_sessions: HashSet<String> = HashSet::new();
-
-        let _ = timeout(CLEANUP_TIMEOUT, async {
-            for sid in &unconfirmed {
-                if sid == session_id {
-                    if let Some(mgr) = state.browser.as_mut() {
-                        if let Ok((old_target_id, _new_sid)) =
-                            mgr.replace_active_tab_with_blank().await
-                        {
-                            replaced_main = true;
-                            closing_targets.insert(old_target_id, sid.clone());
-                            closing_sessions.insert(sid.clone());
-                        }
-                    }
-                } else if let Some((tid, _)) = guard.target_info(sid) {
-                    if !tid.is_empty() {
-                        let _ = client
-                            .send_command(
-                                "Target.closeTarget",
-                                Some(json!({ "targetId": tid })),
-                                None,
-                            )
-                            .await;
-                        closing_targets.insert(tid, sid.clone());
-                        closing_sessions.insert(sid.clone());
-                    }
-                }
-            }
-            while !closing_sessions.is_empty() {
-                let Some(event) = destroy_events.recv().await else {
-                    break;
-                };
-                match event.method.as_str() {
-                    "Target.targetDestroyed" => {
-                        if let Some(tid) = event.params.get("targetId").and_then(Value::as_str) {
-                            if let Some(sid) = closing_targets.remove(tid) {
-                                closing_sessions.remove(&sid);
-                                confirmed_pages.insert(sid);
-                            }
-                        }
-                    }
-                    "Target.detachedFromTarget" => {
-                        if let Some(sid) = event.params.get("sessionId").and_then(Value::as_str) {
-                            if closing_sessions.remove(sid) {
-                                confirmed_pages.insert(sid.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await;
-        drop(destroy_events);
-        unconfirmed = pending_pages
-            .difference(&confirmed_pages)
-            .cloned()
-            .collect();
-    }
-
-    state.ref_map.invalidate_page(session_id);
-
-    let workers_cleared = if unconfirmed.is_empty() {
-        cleanup_background_workers(&client, guard, session_id, join_origins).await
-    } else {
-        false
-    };
-
-    LeaveOutcome {
-        all_cleared: unconfirmed.is_empty() && workers_cleared,
-        replaced_main,
-    }
-}
-
-fn target_matches_join_worker(
-    info: &Value,
-    adopted_workers: &HashSet<String>,
-    join_origins: &HashSet<String>,
-) -> Option<(String, Option<String>)> {
-    let ty = info.get("type").and_then(Value::as_str)?;
-    if !matches!(ty, "service_worker" | "shared_worker") {
-        return None;
-    }
-    let tid = info.get("targetId").and_then(Value::as_str)?.to_string();
-    let url = info.get("url").and_then(Value::as_str).unwrap_or_default();
-    let origin = Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .filter(|o| o != "null");
-    let matches_origin = origin.as_deref().is_some_and(|o| join_origins.contains(o));
-    if adopted_workers.contains(&tid) || matches_origin {
-        Some((tid, origin))
-    } else {
-        None
-    }
-}
-
-/// Unregisters and terminates any `service_worker` or `shared_worker` adopted
-/// during the join or belonging to the join's origins, confirming that no such
-/// target remains alive within `CLEANUP_TIMEOUT`.
-async fn cleanup_background_workers(
-    client: &super::cdp::client::CdpClient,
-    guard: &JoinGuard,
-    session_id: &str,
-    join_origins: &HashSet<String>,
-) -> bool {
-    let adopted_workers: HashSet<String> = guard.background_worker_targets().into_iter().collect();
-    let probe_timeout = if adopted_workers.is_empty() {
-        Duration::from_millis(400)
-    } else {
-        CLEANUP_TIMEOUT
-    };
-    let targets = match timeout(
-        probe_timeout,
-        client.send_command_no_params("Target.getTargets", None),
-    )
-    .await
-    {
-        Ok(Ok(targets)) => targets,
-        _ => return adopted_workers.is_empty(),
-    };
-    let list = targets
-        .get("targetInfos")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut to_close: HashSet<String> = adopted_workers.clone();
-    let mut origins_to_clear: HashSet<String> = HashSet::new();
-    for info in &list {
-        if let Some((tid, origin)) =
-            target_matches_join_worker(info, &adopted_workers, join_origins)
-        {
-            to_close.insert(tid);
-            if let Some(o) = origin {
-                origins_to_clear.insert(o);
-            }
-        }
-    }
-    if to_close.is_empty() {
-        return true;
-    }
-    let result = timeout(CLEANUP_TIMEOUT, async {
-        origins_to_clear.extend(join_origins.iter().cloned());
-        for origin in &origins_to_clear {
-            let _ = client
-                .send_command(
-                    "Storage.clearDataForOrigin",
-                    Some(json!({
-                        "origin": origin,
-                        "storageTypes": "service_workers",
-                    })),
-                    None,
-                )
-                .await;
-        }
-        let _ = client
-            .send_command_no_params("ServiceWorker.enable", Some(session_id))
-            .await;
-        let _ = client
-            .send_command_no_params("ServiceWorker.stopAllWorkers", Some(session_id))
-            .await;
-        for tid in &to_close {
-            let _ = client
-                .send_command("Target.closeTarget", Some(json!({ "targetId": tid })), None)
-                .await;
-        }
-        loop {
-            let Ok(targets) = client
-                .send_command_no_params("Target.getTargets", None)
-                .await
-            else {
-                return false;
-            };
-            let still_alive = targets
-                .get("targetInfos")
-                .and_then(Value::as_array)
-                .is_some_and(|infos| {
-                    infos.iter().any(|info| {
-                        target_matches_join_worker(info, &to_close, join_origins).is_some()
-                    })
-                });
-            if !still_alive {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    result.unwrap_or(false)
 }
 
 fn shell_command(command: &str) -> Command {
@@ -1522,7 +1278,7 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_stops_at_first_block_and_bounds_binding_flood() {
-        let guard = JoinGuard::new("s1", "t1", false, in_ms(5_000));
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
         let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
         for i in 0..GUARD_EVENT_CAPACITY {
             tx.try_send(super::super::cdp::types::CdpEvent {
@@ -1546,7 +1302,7 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_blocks_excessive_and_oversized_binding_events() {
-        let guard = JoinGuard::new("s1", "t1", false, in_ms(5_000));
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
         let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
         for _ in 0..=MAX_BINDING_EVENTS {
             tx.try_send(super::super::cdp::types::CdpEvent {
@@ -1569,7 +1325,7 @@ mod tests {
             "{err}"
         );
 
-        let guard = JoinGuard::new("s1", "t1", false, in_ms(5_000));
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         tx.try_send(super::super::cdp::types::CdpEvent {
             method: "Runtime.bindingCalled".to_string(),
@@ -1584,28 +1340,113 @@ mod tests {
         assert!(err.contains("oversized network guard event"), "{err}");
     }
 
-    #[tokio::test]
-    async fn unconfirmed_cleanup_closes_browser_and_clears_guard() {
-        let mut state = DaemonState::new();
-        let guard = JoinGuard::new("s1", "t1", false, in_ms(5_000));
-        *state.poppy_guard.write().await = Some(guard);
+    /// Fake CDP endpoint that accepts one connection and answers every command.
+    async fn spawn_idle_cdp_server() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
 
-        let err = close_browser_for_unconfirmed_join(
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let reply = json!({ "id": command["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        url
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_confirmed_kill_clears_the_guard_after_a_failed_join() {
+        let url = spawn_idle_cdp_server().await;
+        let client = super::super::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut state = DaemonState::new();
+        state.browser = Some(
+            super::super::browser::BrowserManager::for_test_with_process(
+                client,
+                url,
+                super::super::browser::BrowserProcess::Chrome(
+                    super::super::cdp::chrome::ChromeProcess::for_test(child),
+                ),
+            ),
+        );
+        let guard = JoinGuard::for_test("s1");
+        *state.poppy_guard.write().await = Some(guard.clone());
+
+        guard.begin_teardown().await;
+        let closed = super::super::actions::close_browser_after_failed_join(&mut state).await;
+        let err = finish_failed_join_cleanup(
             &mut state,
-            Err(fail(
-                "authorizer_failed",
-                "The authorizer reported an error",
-            )),
+            &guard,
+            closed,
+            Err(fail("join_failed", "boom")),
         )
         .await
         .unwrap_err();
 
+        assert!(
+            !process_is_alive(pid),
+            "the browser must be dead and reaped"
+        );
         assert!(state.browser.is_none());
-        assert!(state.poppy_guard.read().await.is_none());
-        assert!(err.starts_with("poppy:authorizer_failed: "), "{err}");
+        assert!(
+            state.poppy_guard.read().await.is_none(),
+            "the guard clears once the kill is confirmed"
+        );
+        assert_eq!(guard.phase(), GuardPhase::Released);
         assert!(
             err.contains("closed the browser because a join page did not unload"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_kill_keeps_the_guard_in_teardown() {
+        let mut state = DaemonState::new();
+        let guard = JoinGuard::for_test("s1");
+        *state.poppy_guard.write().await = Some(guard.clone());
+        guard.begin_teardown().await;
+
+        let err = finish_failed_join_cleanup(
+            &mut state,
+            &guard,
+            Err("the process would not die".to_string()),
+            Err(fail("join_failed", "boom")),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(guard.phase(), GuardPhase::TearingDown);
+        assert!(
+            state.poppy_guard.read().await.is_some(),
+            "the guard stays while the process is not confirmed dead"
+        );
+        assert!(err.contains("the process would not die"), "{err}");
+    }
+
+    #[cfg(unix)]
+    fn process_is_alive(pid: u32) -> bool {
+        // Signal 0 only checks for the process; once it is killed and reaped the
+        // call fails.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
     }
 }
