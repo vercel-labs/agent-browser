@@ -599,10 +599,8 @@ fn macos_editing_commands(
     event_type: &str,
     modifiers: Option<i32>,
 ) -> Option<Vec<String>> {
-    (event_type == "keyDown"
-        && modifiers.is_some_and(|value| value & 4 != 0)
-        && key_name.eq_ignore_ascii_case("a"))
-    .then(|| vec!["selectAll".to_string()])
+    (event_type == "keyDown" && modifiers == Some(4) && key_name.eq_ignore_ascii_case("a"))
+        .then(|| vec!["selectAll".to_string()])
 }
 
 fn nonzero_modifiers(modifiers: i32) -> Option<i32> {
@@ -1703,6 +1701,17 @@ mod tests {
         assert_eq!(macos_editing_commands("a", "keyUp", Some(4)), None);
         assert_eq!(macos_editing_commands("a", "keyDown", Some(2)), None);
         assert_eq!(macos_editing_commands("c", "keyDown", Some(4)), None);
+    }
+
+    #[test]
+    fn test_macos_editing_commands_ignore_additional_modifiers() {
+        for (key, modifiers) in [("a", 4 | 1), ("a", 4 | 2), ("A", 4 | 8)] {
+            assert_eq!(
+                macos_editing_commands(key, "keyDown", Some(modifiers)),
+                None,
+                "key {key} with modifiers {modifiers}"
+            );
+        }
     }
 
     #[test]

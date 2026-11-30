@@ -7337,6 +7337,18 @@ async fn e2e_press_meta_a_selects_all_on_macos() {
     .await;
     assert_success(&resp);
 
+    let selection = "(() => { const input = document.getElementById('input'); return [input.selectionStart, input.selectionEnd]; })()";
+    for key in ["Meta+Shift+a", "Meta+Alt+a"] {
+        let resp = execute_command(
+            &json!({ "id": key, "action": "press", "key": key }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+
+        assert_evaluate(&mut state, key, selection, json!([0, 0])).await;
+    }
+
     let resp = execute_command(
         &json!({ "id": "4", "action": "press", "key": "Meta+a" }),
         &mut state,
@@ -7344,13 +7356,7 @@ async fn e2e_press_meta_a_selects_all_on_macos() {
     .await;
     assert_success(&resp);
 
-    assert_evaluate(
-        &mut state,
-        "5",
-        "(() => { const input = document.getElementById('input'); return [input.selectionStart, input.selectionEnd]; })()",
-        json!([0, 8]),
-    )
-    .await;
+    assert_evaluate(&mut state, "5", selection, json!([0, 8])).await;
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
