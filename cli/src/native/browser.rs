@@ -1674,10 +1674,19 @@ impl BrowserManager {
 
     pub fn active_session_id(&self) -> Result<&str, String> {
         self.check_bound()?;
-        self.pages
+        let page = self
+            .pages
             .get(self.active_page_index)
-            .map(|p| p.session_id.as_str())
-            .ok_or_else(|| "No active page".to_string())
+            .ok_or_else(|| "No active page".to_string())?;
+        // An observed page belongs to another session; sending its commands to
+        // the browser connection instead would act on the wrong target.
+        if self.is_observed_page(page) {
+            return Err(
+                "No active page: the active tab is pinned by another session (--pin-tab)"
+                    .to_string(),
+            );
+        }
+        Ok(page.session_id.as_str())
     }
 
     // -----------------------------------------------------------------------
@@ -2210,7 +2219,7 @@ impl BrowserManager {
     }
 
     pub fn has_page_session(&self, session_id: &str) -> bool {
-        self.pages.iter().any(|page| page.session_id == session_id)
+        !session_id.is_empty() && self.pages.iter().any(|page| page.session_id == session_id)
     }
 
     pub fn session_id_for_target(&self, target_id: &str) -> Option<&str> {
@@ -2218,6 +2227,7 @@ impl BrowserManager {
             .iter()
             .find(|page| page.target_id == target_id)
             .map(|page| page.session_id.as_str())
+            .filter(|session_id| !session_id.is_empty())
     }
 
     /// Returns true if this manager was connected via CDP (as opposed to local launch).
@@ -2320,7 +2330,9 @@ impl BrowserManager {
                     "title": p.title,
                     "url": p.url,
                     "type": p.target_type,
-                    "active": i == self.active_page_index && !self.bound_target_is_gone(),
+                    "active": i == self.active_page_index
+                        && !self.bound_target_is_gone()
+                        && !self.is_observed_page(p),
                     "keep": self.tab_keep_of(&p.target_id).as_str(),
                 })
             })
@@ -2360,7 +2372,7 @@ impl BrowserManager {
         let page = self.pages.get(index).ok_or("No active page")?;
         let tab = format_tab_id(page.tab_id);
         let result = json!({ "tabId": tab, "label": page.label, "keep": keep.as_str() });
-        let (target_id, session_id) = (page.target_id.clone(), page.session_id.clone());
+        let target_id = self.pages[index].target_id.clone();
         let current = self.tab_keep_of(&target_id);
         if keep == current {
             return Ok(result);
@@ -2371,6 +2383,12 @@ impl BrowserManager {
                     .to_string(),
             );
         }
+        // Another session's pinned tab is only observed here until the pin is
+        // released; attach before sending it page commands.
+        if self.is_observed_page(&self.pages[index]) {
+            self.attach_observed_page(index).await?;
+        }
+        let session_id = self.pages[index].session_id.clone();
 
         self.apply_keep(&session_id, current, false).await?;
         let entered = async {
@@ -2653,6 +2671,18 @@ impl BrowserManager {
             ));
         }
 
+        // A page another session pinned is only observed here until that
+        // session releases it: attach now so the switch owns a CDP session.
+        if self.is_observed_page(&self.pages[index]) {
+            self.attach_observed_page(index).await.map_err(|e| {
+                format!(
+                    "Cannot switch to tab {}: {}",
+                    format_tab_id(self.pages[index].tab_id),
+                    e
+                )
+            })?;
+        }
+
         let session_id = self.pages[index].session_id.clone();
         let target_id = self.pages[index].target_id.clone();
         // A discarded tab has no renderer to answer Page.enable, so revive it
@@ -2766,22 +2796,33 @@ impl BrowserManager {
         // commands return `tab_gone` until an explicit re-bind), so don't touch
         // the neighboring tab that inherited the active slot.
         if !self.bound_target_is_gone() {
-            // The close has already committed. The tab that becomes active may
-            // itself be discarded, which would hang enable_domains; revive it
-            // first. A successor that cannot revive must not turn the completed
-            // close into a reported failure, so its error is not propagated.
-            let session_id = self.pages[self.active_page_index].session_id.clone();
-            let target_id = self.pages[self.active_page_index].target_id.clone();
-            if let Ok(state) = self
-                .ensure_renderer_alive(&session_id, &target_id, dialog_session)
-                .await
-            {
-                // Best-effort: enabling domains on the successor must not turn
-                // the completed close into a reported failure either.
-                let _ = self.enable_domains(&session_id).await;
-                // Surface a reload of the newly active tab, mirroring tab switch.
-                if matches!(state, RendererState::Revived) {
-                    result["activeTabRevived"] = json!(true);
+            let successor = self.active_page_index;
+            // A fallback tab another session pinned has no CDP session here;
+            // attach lazily so the completed close still leaves a usable
+            // active tab. A refused attach is not reported: the close already
+            // committed.
+            if self.is_observed_page(&self.pages[successor]) {
+                let _ = self.attach_observed_page(successor).await;
+            }
+            if !self.is_observed_page(&self.pages[successor]) {
+                // The close has already committed. The tab that becomes active
+                // may itself be discarded, which would hang enable_domains;
+                // revive it first. A successor that cannot revive must not turn
+                // the completed close into a reported failure, so its error is
+                // not propagated.
+                let session_id = self.pages[successor].session_id.clone();
+                let target_id = self.pages[successor].target_id.clone();
+                if let Ok(state) = self
+                    .ensure_renderer_alive(&session_id, &target_id, dialog_session)
+                    .await
+                {
+                    // Best-effort: enabling domains on the successor must not
+                    // turn the completed close into a reported failure either.
+                    let _ = self.enable_domains(&session_id).await;
+                    // Surface a reload of the newly active tab, mirroring tab switch.
+                    if matches!(state, RendererState::Revived) {
+                        result["activeTabRevived"] = json!(true);
+                    }
                 }
             }
         }
@@ -3121,9 +3162,13 @@ impl BrowserManager {
         if self.bound_target_is_gone() {
             return None;
         }
-        self.pages
-            .get(self.active_page_index)
-            .map(|p| (p.target_id.clone(), p.url.clone()))
+        let page = self.pages.get(self.active_page_index)?;
+        // Never persist a tab this session only observes: it belongs to
+        // another session and must not become this session's binding.
+        if self.is_observed_page(page) {
+            return None;
+        }
+        Some((page.target_id.clone(), page.url.clone()))
     }
 
     pub fn update_page_target_info(&mut self, target: &TargetInfo) -> bool {
@@ -3189,6 +3234,74 @@ impl BrowserManager {
         true
     }
 
+    /// Register a target another live session pinned with `--pin-tab` so this
+    /// session can see it in `tab list` without controlling it. An observed
+    /// page carries no CDP session (it is never attached), never becomes
+    /// active, and never touches the pin binding or the `tab_gone` state.
+    /// Returns `true` when the page is new.
+    pub fn register_observed_page(
+        &mut self,
+        target_id: &str,
+        url: String,
+        title: String,
+        target_type: String,
+    ) -> bool {
+        if let Some(p) = self.pages.iter_mut().find(|p| p.target_id == target_id) {
+            p.url = url;
+            p.title = title;
+            p.target_type = target_type;
+            return false;
+        }
+        let tab_id = self.assign_tab_id();
+        self.pages.push(PageInfo {
+            tab_id,
+            label: None,
+            target_id: target_id.to_string(),
+            session_id: String::new(),
+            url,
+            title,
+            target_type,
+        });
+        true
+    }
+
+    /// A page this session only observes: another live session pinned it, so it
+    /// has no CDP session and no command may be sent to it. A direct page
+    /// connection legitimately has no session id.
+    pub fn is_observed_page(&self, page: &PageInfo) -> bool {
+        !self.direct_page && page.session_id.is_empty()
+    }
+
+    /// The pages this session controls through a CDP session. Observed pages
+    /// pinned by another live session are excluded; a direct page connection
+    /// keeps its pages, which use the connection itself as their session.
+    pub fn controlled_pages(&self) -> Vec<PageInfo> {
+        self.pages
+            .iter()
+            .filter(|page| !self.is_observed_page(page))
+            .cloned()
+            .collect()
+    }
+
+    /// Attach a page this session only observed until now (the pin holder
+    /// released it) and store the returned CDP session on it.
+    async fn attach_observed_page(&mut self, index: usize) -> Result<(), String> {
+        let target_id = self.pages[index].target_id.clone();
+        let attach: AttachToTargetResult = self
+            .client
+            .send_command_typed(
+                "Target.attachToTarget",
+                &AttachToTargetParams {
+                    target_id,
+                    flatten: true,
+                },
+                None,
+            )
+            .await?;
+        self.pages[index].session_id = attach.session_id;
+        Ok(())
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
@@ -3228,7 +3341,10 @@ impl BrowserManager {
     }
 
     pub fn tracked_target_ids(&self) -> HashSet<String> {
-        self.pages.iter().map(|p| p.target_id.clone()).collect()
+        self.controlled_pages()
+            .iter()
+            .map(|p| p.target_id.clone())
+            .collect()
     }
 
     pub fn record_visited_origins(&mut self, origins: impl IntoIterator<Item = String>) {
@@ -5547,6 +5663,234 @@ mod tests {
             Some(TARGET_A),
             "binding must be unaffected by a metadata-only update"
         );
+    }
+
+    /// Minimal CDP server that answers every command and records
+    /// `(method, sessionId)` for the assertions below.
+    async fn recording_cdp_server(
+        evaluate_value: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&methods);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap_or_default().to_string();
+                let session_id = command["sessionId"].as_str().map(str::to_string);
+                recorded.lock().unwrap().push((method.clone(), session_id));
+                let result = match method.as_str() {
+                    "Target.attachToTarget" => json!({ "sessionId": "S-OBSERVED-ATTACH" }),
+                    "Runtime.evaluate" => json!({
+                        "result": { "type": "string", "value": evaluate_value }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        (url, methods, server)
+    }
+
+    /// A target another live session pinned is registered so it shows in `tab
+    /// list`, but it never becomes active and never touches the binding.
+    /// Force-red: register it through `add_page` and the pinned tab is stolen.
+    #[tokio::test]
+    async fn test_register_observed_page_is_visible_and_inert() {
+        let mut mgr = test_manager(vec![page(1, TARGET_A, "https://mine.example")]).await;
+        mgr.set_pin_tab(true);
+        assert!(mgr.restore_target_binding(TARGET_A, "https://mine.example"));
+
+        let newly_added = mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            "Peer".to_string(),
+            "page".to_string(),
+        );
+
+        assert!(newly_added, "an untracked observed target must be added");
+        let tabs = mgr.tab_list();
+        assert_eq!(tabs.len(), 2, "the observed tab must show in `tab list`");
+        let observed = tabs
+            .iter()
+            .find(|tab| tab["targetId"] == TARGET_B)
+            .expect("observed tab must be listed");
+        assert_eq!(observed["active"], false);
+        assert_eq!(observed["url"], "https://peer.example");
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_A);
+        assert_eq!(mgr.bound_target_id(), Some(TARGET_A));
+
+        let observed_page = mgr
+            .pages_list()
+            .into_iter()
+            .find(|p| p.target_id == TARGET_B)
+            .unwrap();
+        assert!(
+            observed_page.session_id.is_empty(),
+            "an observed page carries no CDP session"
+        );
+        assert!(mgr.is_observed_page(&observed_page));
+        assert!(
+            !mgr.tracked_target_ids().contains(TARGET_B),
+            "observed pages must stay out of the save_state scope"
+        );
+        assert!(
+            !mgr.controlled_pages()
+                .iter()
+                .any(|p| p.target_id == TARGET_B),
+            "observed pages have no CDP session to control"
+        );
+        assert_eq!(mgr.controlled_pages().len(), 1);
+    }
+
+    /// Re-seeing an observed target refreshes its metadata in place instead of
+    /// pushing a duplicate or giving it a session.
+    #[tokio::test]
+    async fn test_register_observed_page_refreshes_metadata_only() {
+        let mut mgr = test_manager(vec![page(1, TARGET_A, "https://mine.example")]).await;
+        mgr.set_pin_tab(true);
+        assert!(mgr.restore_target_binding(TARGET_A, "https://mine.example"));
+        assert!(mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        let newly_added = mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example/next".to_string(),
+            "Next".to_string(),
+            "page".to_string(),
+        );
+
+        assert!(!newly_added, "an observed target must not be re-added");
+        assert_eq!(mgr.tab_list().len(), 2, "no duplicate page should appear");
+        let observed_page = mgr
+            .pages_list()
+            .into_iter()
+            .find(|p| p.target_id == TARGET_B)
+            .unwrap();
+        assert_eq!(observed_page.url, "https://peer.example/next");
+        assert_eq!(observed_page.title, "Next");
+        assert!(observed_page.session_id.is_empty());
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_A);
+        assert_eq!(mgr.bound_target_id(), Some(TARGET_A));
+    }
+
+    /// While the bound tab is gone, a peer-pinned tab must stay observed: it
+    /// must not clear `tab_gone` or re-bind the session.
+    #[tokio::test]
+    async fn test_observed_page_does_not_clear_tab_gone() {
+        let mut mgr = test_manager(vec![page(1, TARGET_A, "https://mine.example")]).await;
+        mgr.set_pin_tab(true);
+        assert!(mgr.restore_target_binding(TARGET_A, "https://mine.example"));
+        mgr.remove_page_by_target_id(TARGET_A);
+        assert!(mgr.bound_target_is_gone());
+
+        assert!(mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        assert!(
+            mgr.bound_target_is_gone(),
+            "an observed page must not clear tab_gone"
+        );
+        assert!(mgr.active_target_id().is_err());
+        assert_eq!(mgr.bound_target_id(), None);
+        assert_eq!(mgr.tab_list().len(), 1);
+    }
+
+    /// Once the pin holder releases the tab, an explicit switch attaches to it
+    /// lazily and takes control instead of failing on an empty session.
+    #[tokio::test]
+    async fn test_tab_switch_attaches_observed_page_lazily() {
+        let (url, methods, server) = recording_cdp_server("https://peer.example/").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![page(1, TARGET_A, "https://mine.example")],
+        );
+        mgr.set_pin_tab(true);
+        assert!(mgr.restore_target_binding(TARGET_A, "https://mine.example"));
+        assert!(mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        let switched = mgr.tab_switch(1, None).await.unwrap();
+
+        assert_eq!(switched["targetId"], TARGET_B);
+        assert_eq!(mgr.pages_list()[1].session_id, "S-OBSERVED-ATTACH");
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_B);
+        assert_eq!(mgr.bound_target_id(), Some(TARGET_B));
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, session)| method == "Target.attachToTarget" && session.is_none()),
+            "the switch must attach to the observed target: {recorded:?}"
+        );
+        server.abort();
+    }
+
+    /// An observed tab closes through the browser-level `Target.closeTarget`,
+    /// which needs no session on this connection.
+    #[tokio::test]
+    async fn test_tab_close_closes_observed_page_by_target() {
+        let (url, methods, server) = recording_cdp_server("https://mine.example/").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![page(1, TARGET_A, "https://mine.example")],
+        );
+        mgr.set_pin_tab(true);
+        assert!(mgr.restore_target_binding(TARGET_A, "https://mine.example"));
+        assert!(mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        let closed = mgr.tab_close(Some(1), None).await.unwrap();
+
+        assert_eq!(closed["targetId"], TARGET_B);
+        assert_eq!(closed["closed"], true);
+        assert_eq!(mgr.tab_list().len(), 1);
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_A);
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, session)| method == "Target.closeTarget" && session.is_none()),
+            "close must be a browser-level command: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "closing an observed page must not attach to it: {recorded:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]
