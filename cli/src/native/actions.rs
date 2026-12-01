@@ -50,6 +50,7 @@ use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
+use super::webauthn;
 use super::webdriver::appium::AppiumManager;
 use super::webdriver::backend::{WebDriverBackend, WEBDRIVER_UNSUPPORTED_ACTIONS};
 use super::webdriver::driver::{DriverProcess, LocalDriver};
@@ -823,7 +824,7 @@ pub struct DaemonState {
     pub undelivered_wedge: Option<(String, WedgeReport)>,
     /// Warning set by a handler for the response of the current command.
     /// Drained once when the response is assembled; never read from `data`.
-    pending_action_warning: Option<String>,
+    pub(crate) pending_action_warning: Option<String>,
     /// A mouse button left logically down because a dialog opened between
     /// mousePressed and mouseReleased; released when the dialog is resolved.
     pub pending_pointer_release: Option<super::interaction::PendingRelease>,
@@ -856,6 +857,8 @@ pub struct DaemonState {
     /// Session-scoped setup applied to the active page, re-applied to tabs the
     /// daemon creates. See [`SessionSetup`].
     pub session_setup: SessionSetup,
+    /// Passkey setup (`passkey` commands), re-applied to tabs like `session_setup`.
+    pub passkeys: Option<super::webauthn::PasskeyState>,
     /// Target sessions that touch emulation was enabled on. Disabling it is
     /// only sent to these: on any other target it also resets the hover and
     /// pointer types the browser was launched with.
@@ -1089,6 +1092,7 @@ impl DaemonState {
             trust: crate::tls::process_options(),
             network_auto_attach_installed: false,
             session_setup: SessionSetup::default(),
+            passkeys: None,
             touch_sessions: HashSet::new(),
             plugin_init_scripts: Vec::new(),
             active_provider_session: None,
@@ -1929,6 +1933,8 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let mut passkey_warning = None;
+            let passkeys = &mut self.passkeys;
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 bounded_auto_attached_setup("session", page_sid, async {
                     mgr.prepare_domains_pub(page_sid).await?;
@@ -1983,6 +1989,10 @@ impl DaemonState {
                             target_info.title.clone(),
                             target_info.target_type.clone(),
                         );
+                        // A popup that calls WebAuthn on load must find its
+                        // authenticator before the script runs.
+                        passkey_warning =
+                            webauthn::apply_to_tab(passkeys, &mgr.client, page_sid).await;
                     }
 
                     let resumed = mgr.resume_if_waiting_pub(page_sid).await;
@@ -2002,6 +2012,9 @@ impl DaemonState {
             } else {
                 Ok(())
             };
+            if let Some(warning) = passkey_warning {
+                self.push_action_warning(&warning);
+            }
             match setup_result {
                 Ok(()) => {}
                 // A popup that closed right away; its target is gone.
@@ -2403,6 +2416,10 @@ impl DaemonState {
                                     self.webmcp.observations.remove(&session);
                                     self.touch_sessions.remove(&session);
                                     self.frame_contexts.retain(|(s, _), _| s != &session);
+                                    // The tab's virtual authenticator went with it.
+                                    if let Some(passkeys) = self.passkeys.as_mut() {
+                                        passkeys.authenticators.remove(&session);
+                                    }
                                 }
                                 new_targets
                                     .retain(|entry| entry.target_info.target_id != te.target_id);
@@ -3894,7 +3911,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     if let Some(ref server) = state.stream_server {
         let mut broadcast_cmd;
         let has_internal_fields = ENVELOPE_KEYS.iter().any(|k| cmd.get(k).is_some());
-        let cmd_for_broadcast = if has_internal_fields {
+        // Passkey params can hold private keys, so the dashboard gets none of them.
+        let cmd_for_broadcast = if webauthn::is_passkey_action(action) {
+            broadcast_cmd = json!({});
+            &broadcast_cmd
+        } else if has_internal_fields {
             broadcast_cmd = cmd.clone();
             if let Some(obj) = broadcast_cmd.as_object_mut() {
                 obj.retain(|k, _| !ENVELOPE_KEYS.contains(&k.as_str()));
@@ -4451,6 +4472,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "recording_stop" => handle_recording_stop(state).await,
         "recording_restart" => handle_recording_restart(cmd, state).await,
         "pdf" => handle_pdf(cmd, state).await,
+        _ if webauthn::is_passkey_action(action) => webauthn::execute(action, cmd, state).await,
         "tab_list" => handle_tab_list(state).await,
         "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
         "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
@@ -4715,7 +4737,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .get("status")
             .and_then(|v| v.as_str())
             .is_some_and(|s| s == "success");
-        let data = resp.get("data").cloned().unwrap_or(Value::Null);
+        let data =
+            webauthn::broadcast_data(action, resp.get("data").cloned().unwrap_or(Value::Null));
         server.broadcast_result(&id, action, success, &data, duration_ms);
 
         if let Some(ref mgr) = state.browser {
@@ -5535,6 +5558,7 @@ async fn browser_use_setup_timeout(state: &mut DaemonState) -> String {
 /// True when [`apply_session_setup`] has anything to replay onto a new tab.
 async fn session_setup_pending(state: &DaemonState) -> bool {
     !state.session_setup.is_empty()
+        || state.passkeys.is_some()
         || !state.routes.read().await.is_empty()
         || !state.origin_headers.read().await.is_empty()
 }
@@ -5711,6 +5735,8 @@ async fn apply_session_setup_reporting(
             .send_command("Fetch.enable", Some(params), Some(session_id))
             .await?;
     }
+
+    webauthn::apply_to_session(state, session_id).await;
 
     Ok(failed)
 }
@@ -8658,6 +8684,7 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         map.clear();
     }
     state.session_setup = SessionSetup::default();
+    state.passkeys = None;
     state.touch_sessions.clear();
 
     if let Some(server) = state.inspect_server.take() {
@@ -11261,6 +11288,14 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     install_network_controls_or_close(state, has_proxy_creds).await?;
     state.refresh_active_iframe_sessions().await;
+
+    if let Some(session) = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_session_id().ok().map(str::to_string))
+    {
+        webauthn::apply_to_session(state, &session).await;
+    }
 
     // A dialog-blocked tab's renderer is paused and cannot answer an eval, so
     // skip the viewport sync; it would otherwise stall on the CDP timeout. The

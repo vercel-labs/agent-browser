@@ -32296,3 +32296,744 @@ async fn e2e_profiler_stop_does_not_consume_active_trace() {
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
 }
+
+// ---------------------------------------------------------------------------
+// Passkeys (Chrome WebAuthn virtual authenticator)
+// ---------------------------------------------------------------------------
+
+/// Throwaway P-256 key generated for these tests only. PKCS#8 is base64url as a
+/// Bitwarden vault stores it. The SubjectPublicKeyInfo is standard base64 for WebCrypto.
+const PASSKEY_TEST_PKCS8_B64URL: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg92O8vr9tzvzXE0ulDW8MMxi_i9n6L95Hn2PQ5oxsTmKhRANCAASl6pZROMFXi-5S97ALzcCyOMGuuIm1KbEIqbzz8qznXYBFDhbdVx_-mmuP-jjxhrT-BSdbXhFcN3pRFvhcSbWc";
+const PASSKEY_TEST_SPKI_B64: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpeqWUTjBV4vuUvewC83AsjjBrriJtSmxCKm88/Ks512ARQ4W3Vcf/pprj/o48Ya0/gUnW14RXDd6URb4XEm1nA==";
+const PASSKEY_TEST_UUID: &str = "6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6d";
+const PASSKEY_TEST_USER_HANDLE_B64URL: &str = "dGVzdC11c2VyLTE";
+const PASSKEY_FIXTURE_HTML: &str =
+    "<!doctype html><title>passkey fixture</title><body>passkey fixture</body>";
+
+/// Serves `body` for every request on a loopback port. `localhost` is a secure
+/// context, so WebAuthn and WebCrypto run on this origin.
+async fn serve_passkey_page(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://localhost:{port}/"), handle)
+}
+
+/// A second credential id for the same test key, so two passkeys can coexist on
+/// one tab and be told apart by `allowCredentials`.
+const PASSKEY_TEST_UUID_2: &str = "6f1d4c2a-9b3e-4f5a-8c7d-1e2f3a4b5c6e";
+
+fn passkey_bitwarden_item() -> Value {
+    passkey_bitwarden_item_for(PASSKEY_TEST_UUID)
+}
+
+fn passkey_bitwarden_item_for(uuid: &str) -> Value {
+    json!({
+        "id": "passkey-test-item",
+        "login": { "fido2Credentials": [{
+            "credentialId": uuid,
+            "keyType": "public-key",
+            "keyAlgorithm": "ECDSA",
+            "keyCurve": "P-256",
+            "keyValue": PASSKEY_TEST_PKCS8_B64URL,
+            "rpId": "localhost",
+            "userHandle": PASSKEY_TEST_USER_HANDLE_B64URL,
+            "userName": "alice",
+            "userDisplayName": "Alice",
+            "counter": "0",
+            "discoverable": "true",
+        }] }
+    })
+}
+
+/// Runs a get that only accepts the credential with this UUID, and resolves to
+/// the raw id it returned as JSON. A failed get rejects the script.
+fn passkey_raw_id_script_for(uuid: &str) -> String {
+    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+    let bytes: Vec<String> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap().to_string())
+        .collect();
+    format!(
+        r#"(async () => {{
+  const hex = (buf) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const cred = await navigator.credentials.get({{ publicKey: {{
+    challenge: new Uint8Array(32).fill(7),
+    rpId: 'localhost',
+    allowCredentials: [{{ type: 'public-key', id: new Uint8Array([{}]) }}],
+    userVerification: 'required',
+  }} }});
+  return JSON.stringify({{ rawId: hex(cred.rawId) }});
+}})()"#,
+        bytes.join(", ")
+    )
+}
+
+/// A page that signs in on load when it was opened by another page, and reports
+/// the result back on `window.opener`. Opened on its own it does nothing.
+const PASSKEY_POPUP_FIXTURE_HTML: &str = r#"<!doctype html><title>passkey popup fixture</title><body>passkey popup fixture
+<script>
+window.addEventListener('message', (event) => { window.passkeyPopupResult = event.data; });
+(async () => {
+  if (!window.opener) return;
+  // Stands in for the challenge fetch a real site makes first. CDP cannot pause
+  // a popup a page opens, so its first script runs before the authenticator is
+  // attached, and a get sent in those first milliseconds waits for a real device.
+  await new Promise((r) => setTimeout(r, 500));
+  try {
+    const cred = await navigator.credentials.get({ publicKey: {
+      challenge: new Uint8Array(32).fill(7), rpId: 'localhost', allowCredentials: [], userVerification: 'required',
+    } });
+    window.opener.postMessage(Array.from(new Uint8Array(cred.rawId)).map((b) => b.toString(16).padStart(2, '0')).join(''), '*');
+  } catch (error) {
+    window.opener.postMessage(String(error), '*');
+  }
+})();
+</script></body>"#;
+
+/// Runs a discoverable-credential assertion and checks it the way a relying
+/// party would: the signature over authenticatorData || SHA-256(clientDataJSON)
+/// verifies against the test public key, and the UP and UV flags are set. The
+/// script resolves to a JSON string.
+fn passkey_assertion_script() -> String {
+    const SCRIPT: &str = r#"(async () => {
+  const hex = (buf) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const toB64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const derToRaw = (der) => {
+    let i = 2;
+    const readInt = () => { const len = der[i + 1]; const value = der.slice(i + 2, i + 2 + len); i += 2 + len; return value; };
+    const fit = (x) => { let s = x; while (s.length > 32 && s[0] === 0) s = s.slice(1); const out = new Uint8Array(32); out.set(s, 32 - s.length); return out; };
+    const r = readInt();
+    const s = readInt();
+    const raw = new Uint8Array(64);
+    raw.set(fit(r), 0);
+    raw.set(fit(s), 32);
+    return raw;
+  };
+  const cred = await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32).fill(7), rpId: 'localhost', allowCredentials: [], userVerification: 'required' } });
+  const authData = new Uint8Array(cred.response.authenticatorData);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', cred.response.clientDataJSON));
+  const signed = new Uint8Array(authData.length + digest.length);
+  signed.set(authData, 0);
+  signed.set(digest, authData.length);
+  const spki = Uint8Array.from(atob('__SPKI__'), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('spki', spki, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, derToRaw(new Uint8Array(cred.response.signature)), signed);
+  return JSON.stringify({ rawId: hex(cred.rawId), userHandle: toB64url(cred.response.userHandle), upFlag: (authData[32] & 0x01) !== 0, uvFlag: (authData[32] & 0x04) !== 0, valid });
+})()"#;
+    SCRIPT.replace("__SPKI__", PASSKEY_TEST_SPKI_B64)
+}
+
+/// Runs a get and returns only the raw credential id, for checks where the test
+/// does not hold the registered key.
+const PASSKEY_RAW_ID_SCRIPT: &str = r#"(async () => {
+  const hex = (buf) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const cred = await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32).fill(7), rpId: 'localhost', allowCredentials: [], userVerification: 'required' } });
+  return JSON.stringify({ rawId: hex(cred.rawId) });
+})()"#;
+
+/// Registers a resident passkey the way a site does and returns its raw id.
+const PASSKEY_REGISTER_SCRIPT: &str = r#"(async () => {
+  const hex = (buf) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const cred = await navigator.credentials.create({ publicKey: {
+    challenge: new Uint8Array(32).fill(9),
+    rp: { id: 'localhost', name: 'localhost' },
+    user: { id: new Uint8Array([1, 2, 3, 4]), name: 'carol', displayName: 'Carol' },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+  } });
+  return JSON.stringify({ rawId: hex(cred.rawId) });
+})()"#;
+
+fn passkey_script_result(resp: &Value) -> Value {
+    let text = get_data(resp)["result"]
+        .as_str()
+        .expect("passkey script returns a JSON string");
+    serde_json::from_str(text).expect("passkey script returns valid JSON")
+}
+
+fn assert_passkey_assertion(result: &Value, raw_id_hex: &str) {
+    assert_eq!(result["rawId"], raw_id_hex);
+    assert_eq!(result["userHandle"], PASSKEY_TEST_USER_HANDLE_B64URL);
+    assert_eq!(
+        result["valid"], true,
+        "signature must verify with the imported key"
+    );
+    assert_eq!(result["upFlag"], true, "user presence flag");
+    assert_eq!(result["uvFlag"], true, "user verification flag");
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_bitwarden_import_signs_a_get_assertion() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault-item.json");
+    std::fs::write(&vault, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let imported = execute_command(
+        &cli_command("3", &["passkey", "import", vault.to_str().unwrap()]),
+        &mut state,
+    )
+    .await;
+    assert_success(&imported);
+    assert_eq!(get_data(&imported)["imported"][0]["rpId"], "localhost");
+    assert!(
+        !imported.to_string().contains(PASSKEY_TEST_PKCS8_B64URL),
+        "the import reply must not carry the private key"
+    );
+
+    let asserted = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": passkey_assertion_script() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&asserted);
+    assert_passkey_assertion(
+        &passkey_script_result(&asserted),
+        &PASSKEY_TEST_UUID.replace('-', ""),
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_registration_exports_and_imports_into_a_new_session() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let dir = tempfile::tempdir().unwrap();
+    let exported = dir.path().join("exported-passkeys.json");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(&execute_command(&cli_command("3", &["passkey", "enable"]), &mut state).await);
+    let created = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": PASSKEY_REGISTER_SCRIPT }),
+        &mut state,
+    )
+    .await;
+    assert_success(&created);
+    let created_raw_id = passkey_script_result(&created)["rawId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The daemon writes the file itself. The reply names only the path and count.
+    let export_cmd = cli_command("5", &["passkey", "export", exported.to_str().unwrap()]);
+    let export_resp = execute_command(&export_cmd, &mut state).await;
+    assert_success(&export_resp);
+    assert_eq!(get_data(&export_resp)["count"], 1);
+    assert!(
+        !export_resp.to_string().contains("privateKey"),
+        "the export reply must not carry keys"
+    );
+    assert!(std::fs::read_to_string(&exported)
+        .unwrap()
+        .contains("privateKey"));
+
+    assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "7", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "8", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("9", &["passkey", "import", exported.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+    let asserted = execute_command(
+        &json!({ "id": "10", "action": "evaluate", "script": PASSKEY_RAW_ID_SCRIPT }),
+        &mut state,
+    )
+    .await;
+    assert_success(&asserted);
+    assert_eq!(
+        passkey_script_result(&asserted)["rawId"],
+        created_raw_id.as_str()
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_new_tab_gets_the_authenticator_and_imported_credential() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    let vault = tempfile::tempdir().unwrap();
+    let file = vault.path().join("vault-item.json");
+    std::fs::write(&file, passkey_bitwarden_item().to_string()).unwrap();
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", file.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    let tab = execute_command(
+        &json!({ "id": "4", "action": "tab_new", "url": origin }),
+        &mut state,
+    )
+    .await;
+    assert_success(&tab);
+
+    let listed = execute_command(&cli_command("5", &["passkey", "list"]), &mut state).await;
+    assert_success(&listed);
+    assert_eq!(get_data(&listed)["count"], 1);
+
+    let asserted = execute_command(
+        &json!({ "id": "6", "action": "evaluate", "script": passkey_assertion_script() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&asserted);
+    assert_passkey_assertion(
+        &passkey_script_result(&asserted),
+        &PASSKEY_TEST_UUID.replace('-', ""),
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_export_is_written_by_the_daemon_and_refuses_stdout_and_symlinks() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault-item.json");
+    std::fs::write(&vault, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", vault.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A file: the daemon writes it privately, and the reply names only path and count.
+    let exported = dir.path().join("exported.json");
+    let file_resp = execute_command(
+        &cli_command("4", &["passkey", "export", exported.to_str().unwrap()]),
+        &mut state,
+    )
+    .await;
+    assert_success(&file_resp);
+    assert_eq!(get_data(&file_resp)["count"], 1);
+    assert!(!file_resp.to_string().contains("privateKey"), "{file_resp}");
+    assert!(std::fs::read_to_string(&exported)
+        .unwrap()
+        .contains("privateKey"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&exported).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Batch and MCP send `-` without the direct flag, so the daemon refuses and
+    // returns no keys.
+    let refused = execute_command(&cli_command("5", &["passkey", "export", "-"]), &mut state).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("only available as a direct command"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("privateKey"), "{refused}");
+
+    // The direct CLI sets the flag and gets the keys back to print.
+    let mut direct = cli_command("6", &["passkey", "export", "-"]);
+    direct["exportToStdout"] = json!(true);
+    let printed = execute_command(&direct, &mut state).await;
+    assert_success(&printed);
+    let text = super::webauthn::stdout_export_text(printed.get("data")).unwrap();
+    assert!(text.contains("privateKey"));
+
+    // A symlink at the target is refused, and the file it points to is left alone.
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let linked = execute_command(
+            &cli_command("7", &["passkey", "export", link.to_str().unwrap()]),
+            &mut state,
+        )
+        .await;
+        assert_eq!(linked["success"], false, "{linked}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_import_reaches_every_open_tab() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let vault = tempfile::tempdir().unwrap();
+    let first = vault.path().join("first.json");
+    let second = vault.path().join("second.json");
+    std::fs::write(
+        &first,
+        passkey_bitwarden_item_for(PASSKEY_TEST_UUID).to_string(),
+    )
+    .unwrap();
+    // A different user handle: Chrome refuses a second discoverable credential
+    // with the same relying party and user handle.
+    let mut second_item = passkey_bitwarden_item_for(PASSKEY_TEST_UUID_2);
+    second_item["login"]["fido2Credentials"][0]["userHandle"] = json!("dGVzdC11c2VyLTI");
+    std::fs::write(&second, second_item.to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", first.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "tab_new", "url": origin }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+    let second_tab = get_data(&opened)["tabId"].as_str().unwrap().to_string();
+    // Imported on the second tab, so the first tab must receive it too.
+    assert_success(
+        &execute_command(
+            &cli_command("5", &["passkey", "import", second.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    for tab in ["t1", second_tab.as_str()] {
+        assert_success(
+            &execute_command(
+                &json!({ "id": format!("switch-{tab}"), "action": "tab_switch", "tabId": tab }),
+                &mut state,
+            )
+            .await,
+        );
+        for uuid in [PASSKEY_TEST_UUID, PASSKEY_TEST_UUID_2] {
+            let asserted = execute_command(
+                &json!({ "id": format!("{tab}-{uuid}"), "action": "evaluate", "script": passkey_raw_id_script_for(uuid) }),
+                &mut state,
+            )
+            .await;
+            assert_success(&asserted);
+            assert_eq!(
+                passkey_script_result(&asserted)["rawId"],
+                uuid.replace('-', "").as_str(),
+                "tab {tab} must sign in with {uuid}"
+            );
+        }
+    }
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_popup_opened_by_a_page_signs_in_on_load() {
+    let (origin, server) = serve_passkey_page(PASSKEY_POPUP_FIXTURE_HTML).await;
+    let vault = tempfile::tempdir().unwrap();
+    let file = vault.path().join("vault-item.json");
+    std::fs::write(&file, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    // The opener is another site, as with a sign-in popup from an identity
+    // provider. The popup runs in its own renderer.
+    let opener = origin.replace("localhost", "127.0.0.1");
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": opener }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", file.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The page opens a popup that calls WebAuthn as soon as it loads.
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": format!("window.open('{origin}') !== null") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+
+    // Keep the opener in front while the popup signs in and posts its result.
+    let mut outcome = String::new();
+    for attempt in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_success(
+            &execute_command(
+                &json!({ "id": format!("switch-{attempt}"), "action": "tab_switch", "tabId": "t1" }),
+                &mut state,
+            )
+            .await,
+        );
+        let read = execute_command(
+            &json!({
+                "id": format!("read-{attempt}"),
+                "action": "evaluate",
+                "script": "window.passkeyPopupResult || ''",
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&read);
+        outcome = get_data(&read)["result"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if !outcome.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        outcome,
+        PASSKEY_TEST_UUID.replace('-', ""),
+        "the popup's get must succeed with the imported passkey"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// Reports focus and visibility of the page.
+const PASSKEY_FOCUS_STATE_SCRIPT: &str =
+    "JSON.stringify({ focus: document.hasFocus(), visibility: document.visibilityState })";
+
+/// Registers a passkey and resolves to `ok`, or to the error text.
+const PASSKEY_CREATE_OUTCOME_SCRIPT: &str = r#"(async () => {
+  try {
+    await navigator.credentials.create({ publicKey: {
+      challenge: new Uint8Array(32), rp: { id: 'localhost', name: 'fixture' },
+      user: { id: new Uint8Array([9]), name: 'bob', displayName: 'bob' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    } });
+    return 'ok';
+  } catch (error) {
+    return String(error);
+  }
+})()"#;
+
+/// A page channel triggers WebAuthn without activating the hidden tab. Only
+/// upstream tab commands are needed to create and focus the other tab.
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_background_tab_signs_in_without_becoming_front_tab() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let vault = tempfile::tempdir().unwrap();
+    let file = vault.path().join("vault-item.json");
+    std::fs::write(&file, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", file.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+    let raw_id = PASSKEY_TEST_UUID.replace('-', "");
+
+    let listener = format!(
+        r#"window.passkeyChannel = new BroadcastChannel('passkey-background');
+        window.passkeyChannel.onmessage = async () => {{
+          const before = {focus};
+          const assertion = JSON.parse(await {assertion});
+          const registration = await {registration};
+          window.passkeyChannel.postMessage(JSON.stringify({{ before, assertion, registration, after: {focus} }}));
+        }}; true"#,
+        focus = PASSKEY_FOCUS_STATE_SCRIPT,
+        assertion = passkey_assertion_script(),
+        registration = PASSKEY_CREATE_OUTCOME_SCRIPT,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "listen", "action": "evaluate", "script": listener }),
+            &mut state,
+        )
+        .await,
+    );
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "tab_new", "url": origin }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+    let front_tab = get_data(&opened)["tabId"].as_str().unwrap().to_string();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "5", "action": "tab_switch", "tabId": front_tab }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let script = r#"new Promise((resolve, reject) => {
+      const channel = new BroadcastChannel('passkey-background');
+      const timer = setTimeout(() => { channel.close(); reject(new Error('background passkey timed out')); }, 10000);
+      channel.onmessage = event => { clearTimeout(timer); channel.close(); resolve(event.data); };
+      channel.postMessage('sign in');
+    })"#;
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        execute_command(
+            &json!({ "id": "background", "action": "evaluate", "script": script }),
+            &mut state,
+        ),
+    )
+    .await
+    .expect("background passkey evaluation hung");
+    assert_success(&reply);
+    let result = passkey_script_result(&reply);
+    for phase in ["before", "after"] {
+        assert_eq!(result[phase], r#"{"focus":false,"visibility":"hidden"}"#);
+    }
+    assert_passkey_assertion(&result["assertion"], &raw_id);
+    let refused = result["registration"].as_str().unwrap();
+    assert!(
+        refused.contains("NotAllowedError") && refused.contains("focus"),
+        "Chrome refuses a registration from a hidden tab: {refused}"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
