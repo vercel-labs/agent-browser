@@ -104,8 +104,13 @@ pub async fn evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .get("script")
         .and_then(Value::as_str)
         .ok_or("Missing 'script' parameter")?;
+    let timeout = cmd
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis);
     let ff = session(state)?;
-    let (result, unserializable) = ff.eval_result(script, false).await?;
+    let (result, unserializable) = ff.eval_result(script, false, timeout).await?;
     let origin = ff.url().await.unwrap_or_default();
     Ok(eval_data(result, origin, unserializable))
 }
@@ -550,5 +555,27 @@ mod tests {
             content(&mut state).await.unwrap(),
             json!({ "html": "", "origin": "" })
         );
+    }
+
+    #[tokio::test]
+    async fn evaluate_honors_per_command_timeout() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _) = fake_session_with_replies(|request| {
+            if request["method"] == "script.evaluate" {
+                FakeReply::Silent
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        state.firefox = Some(ff);
+
+        let err = evaluate(
+            &json!({"script": "new Promise(() => {})", "timeout": 50}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "BiDi command script.evaluate timed out");
     }
 }

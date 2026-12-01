@@ -8484,6 +8484,11 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .get("script")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
+    let timeout = cmd
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .map(std::time::Duration::from_millis);
 
     let frame_id = state
         .active_frame_id
@@ -8506,7 +8511,7 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             };
             let result = if host.is_dedicated_session {
                 let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-                mgr.evaluate_remote_object_in(script, &host.session_id)
+                mgr.evaluate_remote_object_in_with_timeout(script, &host.session_id, timeout)
                     .await?
             } else {
                 let known = state
@@ -8517,7 +8522,7 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                     Some(id) => {
                         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
                         match mgr
-                            .eval_remote_object_in_context(&host.session_id, script, id)
+                            .eval_remote_object_in_context(&host.session_id, script, id, timeout)
                             .await
                         {
                             Ok(obj) => Some(obj),
@@ -8546,8 +8551,13 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                             .frame_contexts
                             .insert((host.session_id.clone(), frame_id.clone()), fresh_id);
                         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-                        mgr.eval_remote_object_in_context(&host.session_id, script, fresh_id)
-                            .await?
+                        mgr.eval_remote_object_in_context(
+                            &host.session_id,
+                            script,
+                            fresh_id,
+                            timeout,
+                        )
+                        .await?
                     }
                 }
             };
@@ -8573,7 +8583,9 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         }
         None => {
             let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-            let result = mgr.evaluate_remote_object(script).await?;
+            let result = mgr
+                .evaluate_remote_object_with_timeout(script, timeout)
+                .await?;
             let url = mgr.get_url().await.unwrap_or_default();
             (result, Some(url))
         }
@@ -18792,6 +18804,62 @@ mod tests {
         let (env, mut state) = isolated_state();
         state.browser = Some(browser);
         (env, state)
+    }
+
+    #[tokio::test]
+    async fn evaluate_honors_per_command_timeout() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                if cmd["method"].as_str() == Some("Runtime.evaluate")
+                    && cmd["params"]["expression"].as_str() == Some("new Promise(() => {})")
+                {
+                    continue;
+                }
+                let response = match cmd["method"].as_str() {
+                    Some("Runtime.evaluate") => {
+                        json!({"id": &cmd["id"], "result": {"result": {"type": "number", "value": 1}}})
+                    }
+                    _ => json!({"id": &cmd["id"], "result": {}}),
+                };
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let (_env, mut state) = isolated_state();
+        state.browser = Some(browser);
+
+        let resp = super::execute_command(
+            &json!({
+                "id": "eval-timeout",
+                "action": "evaluate",
+                "script": "new Promise(() => {})",
+                "timeout": 50
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false);
+        assert_eq!(resp["error"], "CDP command timed out: Runtime.evaluate");
     }
 
     #[tokio::test]

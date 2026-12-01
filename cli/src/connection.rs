@@ -1295,6 +1295,10 @@ enum SendError {
     /// At least part of the request was written, then the write, the read, or
     /// response parsing failed. The daemon may already have executed it.
     OutcomeUnknown(String),
+    /// The request was written, then waiting for the daemon response hit the
+    /// socket read deadline. Never retried, even for read-only commands, to
+    /// avoid multiplying a full read timeout across retries.
+    ReadTimeout(String),
 }
 
 /// Actions that only read state, so re-sending one after a lost response
@@ -1350,7 +1354,7 @@ fn send_with_retry(
 
         let e = match send_once() {
             Ok(response) => return Ok(response),
-            Err(SendError::OutcomeUnknown(e)) if !read_only => {
+            Err(SendError::OutcomeUnknown(e) | SendError::ReadTimeout(e)) if !read_only => {
                 return Ok(Response {
                     success: false,
                     error: Some(format!(
@@ -1362,6 +1366,7 @@ fn send_with_retry(
                     ..Default::default()
                 });
             }
+            Err(SendError::ReadTimeout(e)) => return Err(e),
             Err(SendError::OutcomeUnknown(e)) | Err(SendError::NotSent(e)) => e,
         };
         if !is_transient_error(&e) {
@@ -1444,16 +1449,29 @@ fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> 
 
     let stream = connect(session).map_err(SendError::NotSent)?;
 
-    stream.set_read_timeout(Some(read_timeout_for(cmd))).ok();
+    let read_timeout = read_timeout_for(cmd);
+    stream.set_read_timeout(Some(read_timeout)).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
-    exchange(stream, json_str.as_bytes())
+    exchange(stream, json_str.as_bytes(), read_timeout)
+}
+
+fn format_timeout(dur: Duration) -> String {
+    if dur.as_secs() > 0 && dur.subsec_nanos() == 0 {
+        format!("{}s", dur.as_secs())
+    } else {
+        format!("{}ms", dur.as_millis())
+    }
 }
 
 /// Write one request line and read one response line. Unlike write_all, the
 /// write loop tracks whether any byte was accepted, which decides whether a
 /// failure is safe to retry.
-fn exchange<S: Read + Write>(mut stream: S, request: &[u8]) -> Result<Response, SendError> {
+fn exchange<S: Read + Write>(
+    mut stream: S,
+    request: &[u8],
+    read_timeout: Duration,
+) -> Result<Response, SendError> {
     let mut written = 0;
     while written < request.len() {
         let err = match stream.write(&request[written..]) {
@@ -1475,9 +1493,20 @@ fn exchange<S: Read + Write>(mut stream: S, request: &[u8]) -> Result<Response, 
 
     let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .map_err(|e| SendError::OutcomeUnknown(format!("Failed to read: {}", e)))?;
+    reader.read_line(&mut response_line).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            SendError::ReadTimeout(format!(
+                "Timed out after {} waiting for daemon response ({})",
+                format_timeout(read_timeout),
+                e
+            ))
+        } else {
+            SendError::OutcomeUnknown(format!("Failed to read: {}", e))
+        }
+    })?;
 
     serde_json::from_str(&response_line)
         .map_err(|e| SendError::OutcomeUnknown(format!("Invalid response: {}", e)))
@@ -1553,6 +1582,7 @@ mod tests {
     struct MockStream {
         accept: usize,
         write_err: std::io::ErrorKind,
+        read_err: Option<std::io::ErrorKind>,
         written: usize,
         response: std::io::Cursor<Vec<u8>>,
     }
@@ -1562,6 +1592,7 @@ mod tests {
             Self {
                 accept: usize::MAX,
                 write_err: std::io::ErrorKind::BrokenPipe,
+                read_err: None,
                 written: 0,
                 response: std::io::Cursor::new(response.as_bytes().to_vec()),
             }
@@ -1570,6 +1601,9 @@ mod tests {
 
     impl Read for MockStream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(kind) = self.read_err {
+                return Err(kind.into());
+            }
             self.response.read(buf)
         }
     }
@@ -1591,25 +1625,134 @@ mod tests {
 
     #[test]
     fn exchange_classifies_failures_by_whether_bytes_were_written() {
-        let eof = exchange(MockStream::new(""), b"{}\n");
+        let timeout = Duration::from_secs(30);
+
+        let eof = exchange(MockStream::new(""), b"{}\n", timeout);
         assert!(matches!(eof, Err(SendError::OutcomeUnknown(_))));
 
-        let garbage = exchange(MockStream::new("garbage\n"), b"{}\n");
+        let garbage = exchange(MockStream::new("garbage\n"), b"{}\n", timeout);
         assert!(matches!(garbage, Err(SendError::OutcomeUnknown(_))));
 
         let mut partial = MockStream::new("");
         partial.accept = 1;
-        let partial = exchange(partial, b"{}\n");
+        let partial = exchange(partial, b"{}\n", timeout);
         assert!(matches!(partial, Err(SendError::OutcomeUnknown(_))));
 
         let mut blocked = MockStream::new("");
         blocked.accept = 0;
         blocked.write_err = std::io::ErrorKind::WouldBlock;
-        let blocked = exchange(blocked, b"{}\n");
+        let blocked = exchange(blocked, b"{}\n", timeout);
         assert!(matches!(blocked, Err(SendError::NotSent(_))));
 
-        let ok = exchange(MockStream::new("{\"success\":true}\n"), b"{}\n");
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+            let mut read_timed_out = MockStream::new("");
+            read_timed_out.read_err = Some(kind);
+            match exchange(read_timed_out, b"{}\n", timeout) {
+                Err(SendError::ReadTimeout(msg)) => {
+                    assert!(
+                        msg.starts_with("Timed out after 30s waiting for daemon response ("),
+                        "unexpected timeout message: {msg}"
+                    );
+                }
+                Err(other) => panic!("expected ReadTimeout for {kind:?}, got {other:?}"),
+                Ok(_) => panic!("expected ReadTimeout for {kind:?}, got Ok"),
+            }
+        }
+
+        let ok = exchange(MockStream::new("{\"success\":true}\n"), b"{}\n", timeout);
         assert!(ok.unwrap().success);
+    }
+
+    /// Blocking UnixStream `SO_RCVTIMEO` surfaces as `WouldBlock` (EAGAIN) on
+    /// macOS and Linux. Verify it is reported as a daemon response timeout,
+    /// sent once with `outcome_unknown` for mutating commands, and not retried
+    /// 5x for read-only commands.
+    #[test]
+    #[cfg(unix)]
+    fn blocking_unix_read_timeout_reports_deadline_and_never_retries() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("read-timeout.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = requests.clone();
+        let stop_flag = stop.clone();
+        let daemon = thread::spawn(move || {
+            let mut held_streams = Vec::new();
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut line = String::new();
+                        let _ = BufReader::new(&stream).read_line(&mut line);
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        held_streams.push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_streams);
+        });
+
+        let read_timeout = Duration::from_millis(150);
+        let send_over_socket = |payload: &[u8]| -> Result<Response, SendError> {
+            let stream = UnixStream::connect(&socket_path)
+                .map_err(|e| SendError::NotSent(format!("Failed to connect: {e}")))?;
+            stream.set_read_timeout(Some(read_timeout)).unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            exchange(stream, payload, read_timeout)
+        };
+
+        let eval_resp = send_with_retry(false, || {
+            send_over_socket(b"{\"id\":\"1\",\"action\":\"evaluate\",\"script\":\"1\"}\n")
+        })
+        .expect("mutating read timeout returns outcome_unknown response");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "mutating command must be sent exactly once"
+        );
+        assert!(!eval_resp.success);
+        assert_eq!(eval_resp.code.as_deref(), Some("outcome_unknown"));
+        let eval_err = eval_resp.error.as_deref().unwrap_or("");
+        assert!(
+            eval_err.contains("Timed out after 150ms waiting for daemon response"),
+            "unexpected eval error: {eval_err}"
+        );
+        assert!(
+            eval_err.contains("it may or may not have run, so it was not retried"),
+            "missing no-retry explanation: {eval_err}"
+        );
+
+        requests.store(0, Ordering::SeqCst);
+        let read_only_err = send_with_retry(true, || {
+            send_over_socket(b"{\"id\":\"2\",\"action\":\"url\"}\n")
+        })
+        .err()
+        .expect("read-only read timeout should fail without retrying");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "read-only command must not retry 5x on SO_RCVTIMEO"
+        );
+        assert!(
+            read_only_err.contains("Timed out after 150ms waiting for daemon response"),
+            "unexpected read-only error: {read_only_err}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        daemon.join().unwrap();
     }
 
     fn ok_response() -> Response {
@@ -1698,6 +1841,26 @@ mod tests {
         assert_eq!(
             read_timeout_for(&json!({"action":"mousemove", "duration": 35_000})),
             Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn evaluate_read_timeout_honors_command_timeout_with_margin_and_floor() {
+        assert_eq!(
+            read_timeout_for(&json!({"action": "evaluate", "script": "1"})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            read_timeout_for(&json!({"action": "evaluate", "script": "1", "timeout": 5_000})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            read_timeout_for(&json!({"action": "evaluate", "script": "1", "timeout": 45_000})),
+            Duration::from_secs(55)
+        );
+        assert_eq!(
+            read_timeout_for(&json!({"action": "evaluate", "script": "1", "timeout": 45_500})),
+            Duration::from_millis(55_500)
         );
     }
 

@@ -1023,21 +1023,21 @@ impl FirefoxSession {
 
     /// Evaluates `expression` in the active context and returns the decoded value.
     pub async fn eval(&self, expression: &str) -> Result<Value, String> {
-        self.eval_in_context(expression, self.contexts.active(), false)
+        self.eval_in_context(expression, self.contexts.active(), false, None)
             .await
             .map(|result| result.0)
     }
 
     /// Evaluates `expression` in the active top-level tab and returns the decoded value.
     pub async fn eval_top(&self, expression: &str) -> Result<Value, String> {
-        self.eval_in_context(expression, self.contexts.active_tab(), false)
+        self.eval_in_context(expression, self.contexts.active_tab(), false, None)
             .await
             .map(|result| result.0)
     }
 
     /// Like `eval`, but a script exception yields `null` so callers can keep polling.
     pub async fn eval_lenient(&self, expression: &str) -> Result<Value, String> {
-        self.eval_in_context(expression, self.contexts.active(), true)
+        self.eval_in_context(expression, self.contexts.active(), true, None)
             .await
             .map(|result| result.0)
     }
@@ -1047,8 +1047,9 @@ impl FirefoxSession {
         &self,
         expression: &str,
         lenient: bool,
+        timeout: Option<Duration>,
     ) -> Result<(Value, Option<String>), String> {
-        self.eval_in_context(expression, self.contexts.active(), lenient)
+        self.eval_in_context(expression, self.contexts.active(), lenient, timeout)
             .await
     }
 
@@ -1057,19 +1058,22 @@ impl FirefoxSession {
         expression: &str,
         context: &str,
         lenient: bool,
+        timeout: Option<Duration>,
     ) -> Result<(Value, Option<String>), String> {
-        let r = self
-            .bidi
-            .send(
-                "script.evaluate",
-                json!({
-                    "expression": expression,
-                    "target": {"context": context},
-                    "awaitPromise": true,
-                    "resultOwnership": "none",
-                }),
-            )
-            .await?;
+        let params = json!({
+            "expression": expression,
+            "target": {"context": context},
+            "awaitPromise": true,
+            "resultOwnership": "none",
+        });
+        let r = match timeout {
+            Some(dur) => {
+                self.bidi
+                    .send_timeout("script.evaluate", params, dur)
+                    .await?
+            }
+            None => self.bidi.send("script.evaluate", params).await?,
+        };
         if r["type"] == "exception" {
             if lenient {
                 return Ok((Value::Null, None));

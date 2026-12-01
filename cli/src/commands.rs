@@ -1562,18 +1562,8 @@ fn parse_command_inner(
 
         // === Eval ===
         "eval" => {
-            // Check for flags: -b/--base64 or --stdin
-            let (is_base64, is_stdin, script_parts): (bool, bool, &[&str]) =
-                if rest.first() == Some(&"-b") || rest.first() == Some(&"--base64") {
-                    (true, false, &rest[1..])
-                } else if rest.first() == Some(&"--stdin") {
-                    (false, true, &rest[1..])
-                } else {
-                    (false, false, rest.as_slice())
-                };
-
-            let script = if is_stdin {
-                // Read script from stdin
+            let opts = parse_eval_options(&rest)?;
+            let raw_script = if opts.stdin {
                 let stdin = io::stdin();
                 let lines: Vec<String> = stdin
                     .lock()
@@ -1582,24 +1572,9 @@ fn parse_command_inner(
                     .collect();
                 lines.join("\n")
             } else {
-                let raw_script = script_parts.join(" ");
-                if is_base64 {
-                    let decoded =
-                        STANDARD
-                            .decode(&raw_script)
-                            .map_err(|_| ParseError::InvalidValue {
-                                message: "Invalid base64 encoding".to_string(),
-                                usage: "eval -b <base64-encoded-script>",
-                            })?;
-                    String::from_utf8(decoded).map_err(|_| ParseError::InvalidValue {
-                        message: "Base64 decoded to invalid UTF-8".to_string(),
-                        usage: "eval -b <base64-encoded-script>",
-                    })?
-                } else {
-                    raw_script
-                }
+                opts.script_parts.join(" ")
             };
-            Ok(json!({ "id": id, "action": "evaluate", "script": script }))
+            build_evaluate_command(&id, &opts, raw_script)
         }
 
         // === Close ===
@@ -4950,6 +4925,101 @@ pub fn shell_words_split(s: &str) -> Vec<String> {
     args
 }
 
+const EVAL_USAGE: &str = "eval [--timeout <ms>] [-b|--base64|--stdin] <script>";
+
+struct EvalOptions<'a> {
+    base64: bool,
+    stdin: bool,
+    timeout_ms: Option<u64>,
+    script_parts: &'a [&'a str],
+}
+
+fn parse_eval_timeout(raw: &str) -> Result<u64, ParseError> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&ms| ms > 0)
+        .ok_or_else(|| ParseError::InvalidValue {
+            message: format!(
+                "Invalid --timeout '{}': expected a positive integer in ms",
+                raw
+            ),
+            usage: EVAL_USAGE,
+        })
+}
+
+fn parse_eval_options<'a>(rest: &'a [&'a str]) -> Result<EvalOptions<'a>, ParseError> {
+    let mut base64 = false;
+    let mut stdin = false;
+    let mut timeout_ms = None;
+    let mut index = 0;
+
+    while index < rest.len() {
+        match rest[index] {
+            "-b" | "--base64" => {
+                base64 = true;
+                index += 1;
+            }
+            "--stdin" => {
+                stdin = true;
+                index += 1;
+            }
+            "--timeout" => {
+                let raw = rest
+                    .get(index + 1)
+                    .ok_or_else(|| ParseError::MissingArguments {
+                        context: "eval --timeout".to_string(),
+                        usage: EVAL_USAGE,
+                    })?;
+                timeout_ms = Some(parse_eval_timeout(raw)?);
+                index += 2;
+            }
+            arg if arg.starts_with("--timeout=") => {
+                timeout_ms = Some(parse_eval_timeout(&arg["--timeout=".len()..])?);
+                index += 1;
+            }
+            "--" => {
+                index += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    Ok(EvalOptions {
+        base64,
+        stdin,
+        timeout_ms,
+        script_parts: &rest[index..],
+    })
+}
+
+fn build_evaluate_command(
+    id: &str,
+    opts: &EvalOptions<'_>,
+    raw_script: String,
+) -> Result<Value, ParseError> {
+    let script = if opts.base64 {
+        let decoded = STANDARD
+            .decode(&raw_script)
+            .map_err(|_| ParseError::InvalidValue {
+                message: "Invalid base64 encoding".to_string(),
+                usage: "eval -b <base64-encoded-script>",
+            })?;
+        String::from_utf8(decoded).map_err(|_| ParseError::InvalidValue {
+            message: "Base64 decoded to invalid UTF-8".to_string(),
+            usage: "eval -b <base64-encoded-script>",
+        })?
+    } else {
+        raw_script
+    };
+
+    let mut cmd = json!({ "id": id, "action": "evaluate", "script": script });
+    if let Some(ms) = opts.timeout_ms {
+        cmd["timeout"] = json!(ms);
+    }
+    Ok(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7823,6 +7893,91 @@ mod tests {
         let err = result.unwrap_err();
         assert!(matches!(err, ParseError::InvalidValue { .. }));
         assert!(err.format().contains("Invalid base64"));
+    }
+
+    #[test]
+    fn test_eval_timeout_valid_and_combined_flags() {
+        let cmd = parse_command(
+            &args("eval --timeout 45000 document.title"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "evaluate");
+        assert_eq!(cmd["script"], "document.title");
+        assert_eq!(cmd["timeout"], 45_000);
+
+        let cmd_eq = parse_command(
+            &args("eval --timeout=60000 document.title"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd_eq["timeout"], 60_000);
+        assert_eq!(cmd_eq["script"], "document.title");
+
+        let cmd_b_before = parse_command(
+            &args("eval -b --timeout 45000 ZG9jdW1lbnQudGl0bGU="),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd_b_before["script"], "document.title");
+        assert_eq!(cmd_b_before["timeout"], 45_000);
+
+        let cmd_b_after = parse_command(
+            &args("eval --timeout 45000 --base64 ZG9jdW1lbnQudGl0bGU="),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd_b_after["script"], "document.title");
+        assert_eq!(cmd_b_after["timeout"], 45_000);
+
+        let stdin_first = parse_eval_options(&["--stdin", "--timeout", "45000"]).unwrap();
+        assert!(stdin_first.stdin);
+        assert_eq!(stdin_first.timeout_ms, Some(45_000));
+        let stdin_cmd =
+            build_evaluate_command("1", &stdin_first, "document.title".to_string()).unwrap();
+        assert_eq!(stdin_cmd["action"], "evaluate");
+        assert_eq!(stdin_cmd["script"], "document.title");
+        assert_eq!(stdin_cmd["timeout"], 45_000);
+
+        let timeout_first = parse_eval_options(&["--timeout", "45000", "--stdin"]).unwrap();
+        assert!(timeout_first.stdin);
+        assert_eq!(timeout_first.timeout_ms, Some(45_000));
+    }
+
+    #[test]
+    fn test_eval_double_dash_keeps_leading_dash_script_literal() {
+        let cmd = parse_command(&args("eval -- -1 + 2"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "evaluate");
+        assert_eq!(cmd["script"], "-1 + 2");
+        assert!(cmd.get("timeout").is_none());
+
+        let cmd_with_timeout =
+            parse_command(&args("eval --timeout 5000 -- --timeout"), &default_flags()).unwrap();
+        assert_eq!(cmd_with_timeout["script"], "--timeout");
+        assert_eq!(cmd_with_timeout["timeout"], 5_000);
+    }
+
+    #[test]
+    fn test_eval_timeout_rejects_invalid_and_missing_values() {
+        for input in [
+            "eval --timeout 0 document.title",
+            "eval --timeout -10 document.title",
+            "eval --timeout abc document.title",
+            "eval --timeout=0 document.title",
+            "eval --timeout= document.title",
+        ] {
+            let err = parse_command(&args(input), &default_flags()).unwrap_err();
+            assert!(
+                matches!(err, ParseError::InvalidValue { .. }),
+                "expected InvalidValue for `{input}`, got {err:?}"
+            );
+        }
+
+        let err = parse_command(&args("eval --timeout"), &default_flags()).unwrap_err();
+        assert!(
+            matches!(err, ParseError::MissingArguments { .. }),
+            "expected MissingArguments, got {err:?}"
+        );
     }
 
     #[test]
