@@ -3401,17 +3401,14 @@ async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), St
     Ok(())
 }
 
-pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+/// Clears everything the daemon remembers about the browser it just let go, so a
+/// replacement browser starts from a clean slate: its own auto-attach, WebMCP
+/// state, stream client, and input state.
+pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     if let Some(task) = state.dialog_handler_task.take() {
         task.abort();
         let _ = task.await;
     }
-    if let Some(ff) = state.firefox.take() {
-        state.firefox_poller = None;
-        state.pending_dialog = None;
-        ff.close().await;
-    }
-    let browser = state.browser.take();
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
@@ -3423,7 +3420,18 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     state.screencasting = false;
     state.pending_dialog = None;
     state.reset_input_state();
+    state.restore_identity_unresolved = false;
     state.update_stream_client().await;
+}
+
+pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    if let Some(ff) = state.firefox.take() {
+        state.firefox_poller = None;
+        state.pending_dialog = None;
+        ff.close().await;
+    }
+    let browser = state.browser.take();
+    reset_browser_scoped_state(state).await;
 
     let close_error = if let Some(mut mgr) = browser {
         mgr.close().await.err()
@@ -3442,7 +3450,6 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     if let Some(err) = close_error {
         return Err(err);
     }
-    state.restore_identity_unresolved = false;
     Ok(())
 }
 
@@ -3543,6 +3550,9 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
             }
             *slot = None;
             drop(slot);
+            // The replacement browser must install its own auto-attach and start
+            // with clean browser-scoped state.
+            reset_browser_scoped_state(state).await;
             Ok(())
         }
         (process, Err(error)) => {
@@ -5437,6 +5447,16 @@ async fn setup_auto_attached_session(
         },
         None => false,
     };
+    // A dedicated or shared worker cannot be held to the join's request rules the
+    // way a service worker can, so while a join is running it stays paused and
+    // never issues a request.
+    if join_controls
+        && target_info.is_some_and(|target| {
+            target_is_worker_like(target) && !target_supports_worker_fetch_controls(target)
+        })
+    {
+        return AutoAttachedSetup::Held;
+    }
     let controls_result = match target_info {
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
@@ -20849,6 +20869,11 @@ mod tests {
             super::super::cdp::chrome::ChromeProcess::for_test(child),
         ));
         state.poppy_quarantine_error = Some("the process would not die".to_string());
+        // Browser-scoped state left over from the quarantined browser must not
+        // survive into the replacement.
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
 
         let resp = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
 
@@ -20859,7 +20884,49 @@ mod tests {
             state.poppy_guard.read().await.is_none(),
             "a confirmed kill lifts the quarantine"
         );
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
         assert_eq!(resp["success"], json!(true), "{resp}");
+    }
+
+    /// A confirmed quarantine recovery must clear every browser-scoped field, so
+    /// the replacement browser installs fresh auto-attach and starts clean.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarantine_recovery_resets_browser_scoped_state() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        assert!(resolve_poppy_quarantine(&mut state).await.is_ok());
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert!(state.poppy_guard.read().await.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
     }
 
     /// Without a retained handle the kill can never be confirmed, so close keeps
@@ -20887,6 +20954,68 @@ mod tests {
             state.poppy_guard.read().await.is_some(),
             "close must not clear the guard while death is unconfirmed"
         );
+    }
+
+    /// A dedicated or shared worker that attaches during a join cannot be held to
+    /// the join's request rules, so it stays paused. A service worker can, so it
+    /// still resumes.
+    #[tokio::test]
+    async fn a_worker_during_a_join_stays_paused_and_never_runs() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            let target = setup_test_target("T-WORKER", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-WORKER",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            let seen = seen.lock().unwrap().clone();
+            assert!(
+                seen.is_empty(),
+                "{target_type}: a paused worker is never prepared or resumed: {seen:?}"
+            );
+        }
+
+        // A service worker answers Fetch, so the join can keep it running.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(what, _)| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a service worker is resumed");
     }
 
     #[tokio::test]

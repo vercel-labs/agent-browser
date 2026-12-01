@@ -31692,6 +31692,33 @@ async fn e2e_poppy_join_holds_popups_to_the_address_rules() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
+async fn e2e_poppy_join_blocks_dedicated_workers() {
+    let _public = PublicAddressForTest::set("::1".parse().unwrap());
+    let target = poppy_forbidden_target().await;
+    // The page tries to start a dedicated worker from the forbidden origin. The
+    // constructor must throw before the worker script is ever fetched, and the
+    // blocked URL must fail the join.
+    let page = format!(
+        "{POPPY_FORM}<script>try {{ new Worker('{}/w.js'); }} catch (_) {{}}</script>",
+        target.origin
+    );
+    let (origin, site) =
+        poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
+    let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
+    site.abort();
+    target.server.abort();
+    assert_eq!(
+        target.connections.load(Ordering::SeqCst),
+        0,
+        "no worker reached the forbidden origin: {resp}"
+    );
+    assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
+    assert_error_code(&resp, "request_blocked");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
 async fn e2e_poppy_join_blocked_request_errors_never_carry_the_code() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
     let target = poppy_forbidden_target().await;

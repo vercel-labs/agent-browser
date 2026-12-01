@@ -59,15 +59,14 @@ fn poppy_join_guard_script(release_token: &str) -> String {
     format!(
         r#"(() => {{
     const _releaseToken = {token_json};
-    function _agentBrowserInstallPoppyGuard(_baseOverride, _isWorker) {{
+    function _agentBrowserInstallPoppyGuard() {{
         const _global = globalThis;
         if (_global.__agentBrowserPoppyGuardInstalled) return;
         _global.__agentBrowserPoppyGuardInstalled = true;
-        const _baseHref = _baseOverride || (_global.location && _global.location.href ? _global.location.href : 'about:blank');
+        const _baseHref = _global.location && _global.location.href ? _global.location.href : 'about:blank';
         const _restorers = [];
         let _notified = 0;
         function _remember(name, orig) {{
-            if (_isWorker) return;
             const desc = Object.getOwnPropertyDescriptor(_global, name);
             _restorers.push(() => {{
                 if (desc) {{
@@ -151,15 +150,13 @@ fn poppy_join_guard_script(release_token: &str) -> String {
         if (_global.navigator && typeof _global.navigator.sendBeacon === 'function') {{
             const nav = _global.navigator;
             const beaconDesc = Object.getOwnPropertyDescriptor(nav, 'sendBeacon');
-            if (!_isWorker) {{
-                _restorers.push(() => {{
-                    if (beaconDesc) {{
-                        Object.defineProperty(nav, 'sendBeacon', beaconDesc);
-                    }} else {{
-                        delete nav.sendBeacon;
-                    }}
-                }});
-            }}
+            _restorers.push(() => {{
+                if (beaconDesc) {{
+                    Object.defineProperty(nav, 'sendBeacon', beaconDesc);
+                }} else {{
+                    delete nav.sendBeacon;
+                }}
+            }});
             nav.sendBeacon = function(url) {{
                 _notify('Beacon', _resolveUrl(url, false));
                 return false;
@@ -168,13 +165,11 @@ fn poppy_join_guard_script(release_token: &str) -> String {
         if (_global.ServiceWorkerContainer && _global.ServiceWorkerContainer.prototype && typeof _global.ServiceWorkerContainer.prototype.register === 'function') {{
             const swProto = _global.ServiceWorkerContainer.prototype;
             const swDesc = Object.getOwnPropertyDescriptor(swProto, 'register');
-            if (!_isWorker) {{
-                _restorers.push(() => {{
-                    if (swDesc) {{
-                        Object.defineProperty(swProto, 'register', swDesc);
-                    }}
-                }});
-            }}
+            _restorers.push(() => {{
+                if (swDesc) {{
+                    Object.defineProperty(swProto, 'register', swDesc);
+                }}
+            }});
             swProto.register = function(scriptURL) {{
                 _notify('ServiceWorker', _resolveUrl(scriptURL, false));
                 return Promise.reject(_securityError('ServiceWorker registration blocked during join'));
@@ -207,44 +202,25 @@ fn poppy_join_guard_script(release_token: &str) -> String {
         _blockCtor('RTCPeerConnection', null);
         _blockCtor('webkitRTCPeerConnection', null);
         _blockCtor('SharedWorker', 'SharedWorker');
-        const OrigWorker = _global.Worker;
-        if (typeof OrigWorker === 'function') {{
-            _remember('Worker', OrigWorker);
-            _global.Worker = function(scriptURL, options) {{
-                if (!_global.Blob || !_global.URL || typeof _global.URL.createObjectURL !== 'function') {{
-                    throw _securityError('Worker blocked during join');
-                }}
-                const absolute = _resolveUrl(scriptURL, false);
-                const isModule = options && typeof options === 'object' && options.type === 'module';
-                const installSource = '(' + _agentBrowserInstallPoppyGuard.toString() + ')(' + JSON.stringify(absolute) + ', true);\n';
-                const source = installSource + (isModule
-                    ? 'await import(' + JSON.stringify(absolute) + ');\n'
-                    : 'importScripts(' + JSON.stringify(absolute) + ');\n');
-                const wrapped = _global.URL.createObjectURL(new Blob([source], {{ type: 'application/javascript' }}));
-                return new OrigWorker(wrapped, options);
-            }};
-            _global.Worker.prototype = OrigWorker.prototype;
-        }}
-        if (!_isWorker) {{
-            try {{
-                Object.defineProperty(_global, '__agentBrowserPoppyRelease', {{
-                    value: function(token) {{
-                        if (token !== _releaseToken) return false;
-                        while (_restorers.length > 0) {{
-                            try {{ _restorers.pop()(); }} catch (_) {{}}
-                        }}
-                        try {{ delete _global.__agentBrowserPoppyGuardInstalled; }} catch (_) {{ _global.__agentBrowserPoppyGuardInstalled = false; }}
-                        try {{ delete _global.__agentBrowserPoppyRelease; }} catch (_) {{}}
-                        return true;
-                    }},
-                    writable: false,
-                    configurable: true,
-                    enumerable: false
-                }});
-            }} catch (_) {{}}
-        }}
+        _blockCtor('Worker', 'Worker');
+        try {{
+            Object.defineProperty(_global, '__agentBrowserPoppyRelease', {{
+                value: function(token) {{
+                    if (token !== _releaseToken) return false;
+                    while (_restorers.length > 0) {{
+                        try {{ _restorers.pop()(); }} catch (_) {{}}
+                    }}
+                    try {{ delete _global.__agentBrowserPoppyGuardInstalled; }} catch (_) {{ _global.__agentBrowserPoppyGuardInstalled = false; }}
+                    try {{ delete _global.__agentBrowserPoppyRelease; }} catch (_) {{}}
+                    return true;
+                }},
+                writable: false,
+                configurable: true,
+                enumerable: false
+            }});
+        }} catch (_) {{}}
     }}
-    _agentBrowserInstallPoppyGuard(undefined, false);
+    _agentBrowserInstallPoppyGuard();
 }})()"#,
         token_json = token_json,
         max_events = MAX_BINDING_EVENTS,
