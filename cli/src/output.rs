@@ -4955,7 +4955,7 @@ Personal Agent Protocol (experimental):
                              the page sees it. Errors show only the scheme and host of a
                              refused URL, never the code. Requires a Chrome browser
                              launched by this session (no --cdp or --auto-connect). Once
-                             the join starts, any failure closes the browser
+                             the join guard is installed, any failure closes the browser
 
 Saved flows (experimental, open the session with --capture flow):
   flow steps [--json]        Steps recorded so far: number, command, URL, requests, ok or failed

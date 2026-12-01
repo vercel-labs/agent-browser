@@ -1119,7 +1119,9 @@ fn try_launch_chrome_with_seed(
         // setpgid is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }

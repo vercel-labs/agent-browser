@@ -3467,22 +3467,16 @@ pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> 
         None => Ok(()),
     };
     if let Err(kill_error) = killed {
-        // Keep the un-reaped process owned so a later command can retry, and cut
-        // every CDP message path so nothing it still runs can be driven. The
-        // caller keeps `poppy_guard` in teardown.
+        // Keep the un-reaped process owned so a later command can retry, and
+        // keep the Fetch handler + CDP connection alive under `TearingDown` so
+        // any surviving page/popup stays intercepted until death is confirmed.
         let process = state
             .browser
             .as_mut()
             .and_then(|mgr| mgr.take_browser_process());
         state.quarantined_poppy_process = process;
-        if let Some(mgr) = state.browser.as_mut() {
-            let _ = mgr.client.close().await;
-        }
         state.poppy_quarantine_error = Some(kill_error.clone());
         state.browser = None;
-        if let Some(task) = state.fetch_handler_task.take() {
-            task.abort();
-        }
         state.attached_target = None;
         state.ref_map.invalidate_all_documents();
         return Err(kill_error);
@@ -3539,6 +3533,9 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
     };
     match attempt {
         (_process, Ok(())) => {
+            if let Some(task) = state.fetch_handler_task.take() {
+                task.abort();
+            }
             state.poppy_quarantine_error = None;
             let mut slot = state.poppy_guard.write().await;
             if let Some(guard) = slot.as_ref() {
