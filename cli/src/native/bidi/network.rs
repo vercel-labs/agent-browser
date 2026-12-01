@@ -11,6 +11,7 @@ use super::session::{DataCollectorMode, DataCollectorState, FirefoxSession};
 use super::target::resolve_target;
 use crate::native::actions::{self as chrome, DaemonState, HarContentMode, HarEntry, RouteEntry};
 use crate::native::downloads::{DownloadLedger, DownloadState};
+use crate::native::http_auth as h;
 use crate::native::network::{
     clip, clip_bidi_header_object, clip_bidi_headers, decode_bidi_body_bounded, DomainFilter,
     MAX_REQUEST_BODY_BYTES, MAX_REQUEST_LABEL_BYTES, MAX_REQUEST_URL_BYTES,
@@ -146,6 +147,15 @@ pub struct NetContext {
     /// finished before the command arrived.
     pub downloads: Arc<Mutex<DownloadLedger>>,
     pub blank_contexts: Arc<RwLock<HashSet<String>>>,
+    /// The daemon's `set credentials` store, answered to server challenges by origin.
+    pub http_credentials: Arc<RwLock<h::HttpAuthStore>>,
+    /// The latest document challenge per browsing context, which explains a 401 page.
+    pub http_challenges: h::ChallengeLog,
+    /// Requests answered with server credentials; a second challenge means they were refused.
+    pub server_auth_answered: Arc<Mutex<h::AnsweredRequests>>,
+    /// The session drives a browser someone else runs. Challenges with no matching credential
+    /// keep Firefox's own prompt there instead of being cancelled.
+    pub attached: bool,
 }
 
 impl NetContext {
@@ -156,6 +166,8 @@ impl NetContext {
             domain_filter: state.domain_filter.clone(),
             origin_headers: state.origin_headers.clone(),
             proxy_credentials: state.proxy_credentials.clone(),
+            http_credentials: state.http_credentials.clone(),
+            http_challenges: state.http_challenges.clone(),
             headers: Arc::new(RwLock::new(headers)),
             ..Self::default()
         }
@@ -329,6 +341,7 @@ pub fn spawn_dispatcher(
                             if let Some(id) = event["params"]["request"]["request"].as_str() {
                                 net.proxy_auth_requests.write().await.remove(id);
                             }
+                            forget_passed_challenge(&net, &event);
                         }
                         None if events.completed.has_lost_events() => {
                             events.completed = bidi.subscribe_matching(request_completed);
@@ -494,9 +507,9 @@ async fn before_request(
     Ok(())
 }
 
-/// Answers an auth challenge: a proxy one with the configured credentials, up to the retry
-/// limit; an origin one always by cancelling it, as the only credentials the session can send
-/// are the ones it already put on the request.
+/// Answers an auth challenge: a proxy one with the configured proxy credentials, up to the retry
+/// limit; a server one with the `set credentials` entry for the challenged request's origin.
+/// Server credentials never answer a proxy, and proxy credentials never answer a server.
 async fn auth_required(
     bidi: &BidiClient,
     net: &NetContext,
@@ -504,22 +517,123 @@ async fn auth_required(
     event: &Value,
 ) -> Result<(), String> {
     let status = event["response"]["status"].as_i64().unwrap_or(0);
-    let credentials = if status == 407 {
-        net.proxy_credentials.read().await.clone()
+    let params = if status == 407 {
+        let credentials = net.proxy_credentials.read().await.clone();
+        let may_retry = if credentials.is_some() {
+            let mut tries = net.proxy_auth_requests.write().await;
+            let n = tries.entry(id.to_string()).or_insert(0);
+            *n += 1;
+            *n <= 2
+        } else {
+            false
+        };
+        auth_response(id, status, credentials, may_retry)
     } else {
-        None
+        server_auth_response(net, id, event).await
     };
-    let may_retry = if credentials.is_some() {
-        let mut tries = net.proxy_auth_requests.write().await;
-        let n = tries.entry(id.to_string()).or_insert(0);
-        *n += 1;
-        *n <= 2
-    } else {
-        false
-    };
-    let params = auth_response(id, status, credentials, may_retry);
     bidi.send("network.continueWithAuth", params).await?;
     Ok(())
+}
+
+/// The scheme and realm Firefox reports for a challenge, preferring the strongest scheme.
+fn reported_challenge(response: &Value) -> Option<h::AuthChallenge> {
+    let listed: Vec<h::AuthChallenge> = response["authChallenges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(h::AuthChallenge {
+                scheme: c["scheme"].as_str()?.to_string(),
+                realm: c["realm"].as_str().map(str::to_string),
+            })
+        })
+        .collect();
+    let parsed = if listed.is_empty() {
+        header_list(&response["headers"])
+            .into_iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+            .flat_map(|(_, value)| h::parse_www_authenticate(&value))
+            .collect()
+    } else {
+        listed
+    };
+    h::preferred_challenge(&parsed).cloned()
+}
+
+/// Answers a server challenge with the credential stored for the exact origin of the challenged
+/// request (or the any-origin one). A second challenge for an answered request is cancelled as
+/// a refusal. The top-level document's challenge is recorded to explain the page.
+async fn server_auth_response(net: &NetContext, id: &str, event: &Value) -> Value {
+    let url = event["request"]["url"].as_str().unwrap_or("");
+    let origin = h::origin_of_url(url);
+    let refused = net.server_auth_answered.lock().await.contains(id);
+    let chosen = if refused {
+        None
+    } else {
+        let store = net.http_credentials.read().await;
+        h::select_credential(&store.credentials, origin.as_deref()).cloned()
+    };
+    let challenge = reported_challenge(&event["response"]);
+    if chosen.is_some() {
+        net.server_auth_answered.lock().await.insert(id);
+        // Firefox caches Basic and Digest answers per origin and replays them, so
+        // `--clear` and a changed credential can warn about them.
+        if let Some(origin) = origin.as_deref() {
+            net.http_credentials.write().await.note_basic_answer(origin);
+        }
+    }
+    if let (Some("document"), Some(context)) = (
+        event["request"]["destination"].as_str(),
+        event["context"].as_str(),
+    ) {
+        net.http_challenges.record(
+            context,
+            h::ServerChallenge {
+                origin,
+                scheme: challenge.as_ref().map(|c| c.scheme.clone()),
+                realm: challenge.and_then(|c| c.realm),
+                url: url.to_string(),
+                answered: chosen.is_some() || refused,
+                rejected: refused,
+            },
+        );
+    }
+    match chosen {
+        Some(credential) => json!({
+            "request": id,
+            "action": "provideCredentials",
+            "credentials": {
+                "type": "password",
+                "username": credential.username,
+                "password": credential.password,
+            },
+        }),
+        None if net.attached && !refused => json!({"request": id, "action": "default"}),
+        None => json!({"request": id, "action": "cancel"}),
+    }
+}
+
+/// A document that loaded with anything but a 401 got past its challenge, so the recorded
+/// challenge no longer explains the page.
+fn forget_passed_challenge(net: &NetContext, event: &Value) {
+    let params = &event["params"];
+    let Some(context) = params["context"].as_str() else {
+        return;
+    };
+    if event["method"] != "network.responseCompleted" {
+        return;
+    }
+    if params["response"]["status"].as_i64() == Some(401) {
+        return;
+    }
+    let url = params["request"]["url"].as_str().unwrap_or("");
+    if net
+        .http_challenges
+        .get(context)
+        .is_some_and(|challenge| challenge.url == url)
+    {
+        net.http_challenges.clear(context);
+    }
 }
 
 fn auth_response(
@@ -908,22 +1022,79 @@ pub async fn headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     set_headers(state, headers).await
 }
 
-/// `credentials`: sends HTTP basic auth with every request, as Chrome does.
+/// `credentials`: answers server challenges like Chrome. `--origin` answers Basic and Digest only
+/// for that exact origin through `network.continueWithAuth`. Without `--origin`, the credential
+/// answers any origin and is also sent as a global `Authorization: Basic` header, as before.
 pub async fn credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let origin = match cmd.get("origin").and_then(Value::as_str) {
+        Some(raw) => Some(h::normalize_origin(raw)?),
+        None => None,
+    };
+    session(state)?;
+    if cmd.get("clear").and_then(Value::as_bool) == Some(true) {
+        // Firefox replays its cached answer and BiDi cannot clear that
+        // cache, so each origin it may still answer is named in a warning.
+        let cached = match origin.as_deref() {
+            Some(origin) => {
+                let cached = state.http_credentials.write().await.clear_origin(origin);
+                if cached {
+                    vec![origin.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                let cached = state.http_credentials.write().await.clear_all();
+                if let Some(legacy) = state.legacy_basic_header.take() {
+                    let mut headers = session(state)?.net.headers.read().await.clone();
+                    if headers.get("Authorization") == Some(&legacy) {
+                        headers.remove("Authorization");
+                        set_headers(state, headers).await?;
+                    }
+                }
+                cached
+            }
+        };
+        for origin in cached {
+            state.push_action_warning(&h::cached_auth_warning("Firefox", &origin, true));
+        }
+        return Ok(json!({ "set": true, "clear": true, "origin": origin }));
+    }
     let field = |key: &str| {
         cmd.get(key)
             .and_then(Value::as_str)
             .ok_or(format!("Missing '{key}' parameter"))
     };
-    let encoded = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        format!("{}:{}", field("username")?, field("password")?),
-    );
-    set_headers(
-        state,
-        HashMap::from([("Authorization".to_string(), format!("Basic {encoded}"))]),
-    )
-    .await
+    let credential = h::HttpCredential {
+        origin: origin.clone(),
+        username: field("username")?.to_string(),
+        password: field("password")?.to_string(),
+    };
+    let ff = session(state)?;
+    if !ff.auth_intercepting {
+        ff.bidi
+            .send("network.addIntercept", json!({"phases": ["authRequired"]}))
+            .await?;
+        ff.auth_intercepting = true;
+    }
+    if origin.is_none() {
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("{}:{}", credential.username, credential.password),
+        );
+        let header = format!("Basic {encoded}");
+        set_headers(
+            state,
+            HashMap::from([("Authorization".to_string(), header.clone())]),
+        )
+        .await?;
+        state.legacy_basic_header = Some(header);
+    }
+    let stale = state.http_credentials.write().await.set(credential);
+    if let Some(stale) = stale {
+        state.push_action_warning(&h::cached_auth_warning("Firefox", &stale, false));
+    }
+    Ok(json!({ "set": true, "origin": origin }))
 }
 
 /// `request_detail`: the tracked request plus its response body when one was collected.
@@ -1473,6 +1644,113 @@ mod tests {
             auth_response("request", 401, None, false)["action"],
             "cancel"
         );
+    }
+
+    fn server_challenge(id: &str, url: &str, destination: &str) -> Value {
+        json!({
+            "context": "ctx",
+            "request": {"request": id, "url": url, "destination": destination},
+            "response": {
+                "status": 401,
+                "authChallenges": [{"scheme": "Basic", "realm": "lab"}],
+            },
+        })
+    }
+
+    async fn net_with(origin: Option<&str>) -> NetContext {
+        let net = NetContext::default();
+        net.http_credentials.write().await.set(h::HttpCredential {
+            origin: origin.map(str::to_string),
+            username: "alice".into(),
+            password: "s3cret".into(),
+        });
+        net
+    }
+
+    #[tokio::test]
+    async fn server_credentials_answer_only_their_exact_origin() {
+        let net = net_with(Some("http://127.0.0.1:18431")).await;
+        let hit = server_challenge("r1", "http://127.0.0.1:18431/basic", "document");
+        let response = server_auth_response(&net, "r1", &hit).await;
+        assert_eq!(response["action"], "provideCredentials");
+        assert_eq!(response["credentials"]["username"], "alice");
+        for url in [
+            "http://127.0.0.1:18432/basic",
+            "https://127.0.0.1:18431/basic",
+            "http://localhost:18431/basic",
+        ] {
+            let miss = server_challenge("r2", url, "document");
+            let response = server_auth_response(&net, "r2", &miss).await;
+            assert_eq!(response["action"], "cancel", "{url}");
+            assert!(response.get("credentials").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_challenge_for_an_answered_request_is_a_refusal() {
+        let net = net_with(Some("http://a.test")).await;
+        let event = server_challenge("r1", "http://a.test/basic", "document");
+        server_auth_response(&net, "r1", &event).await;
+        let again = server_auth_response(&net, "r1", &event).await;
+        assert_eq!(again["action"], "cancel");
+        let logged = net.http_challenges.get("ctx").unwrap();
+        assert!(logged.rejected);
+        assert_eq!(logged.scheme.as_deref(), Some("Basic"));
+        assert_eq!(logged.realm.as_deref(), Some("lab"));
+    }
+
+    #[tokio::test]
+    async fn subresource_challenges_are_answered_but_not_logged() {
+        let net = net_with(Some("http://a.test")).await;
+        let event = server_challenge("r1", "http://a.test/img.png", "image");
+        let response = server_auth_response(&net, "r1", &event).await;
+        assert_eq!(response["action"], "provideCredentials");
+        assert!(net.http_challenges.get("ctx").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_attached_browser_keeps_its_prompt_for_unmatched_challenges() {
+        let mut net = net_with(Some("http://a.test")).await;
+        net.attached = true;
+        let event = server_challenge("r1", "http://b.test/", "document");
+        let response = server_auth_response(&net, "r1", &event).await;
+        assert_eq!(response["action"], "default");
+    }
+
+    #[test]
+    fn the_challenge_falls_back_to_the_www_authenticate_header() {
+        let response = json!({"headers": [{
+            "name": "WWW-Authenticate",
+            "value": {"type": "string", "value": "Basic realm=\"one\", Digest realm=\"two\", nonce=\"n\""},
+        }]});
+        let challenge = reported_challenge(&response).unwrap();
+        assert_eq!(challenge.scheme, "Digest");
+        assert_eq!(challenge.realm.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_passed_document_forgets_its_challenge_but_a_401_keeps_it() {
+        let net = NetContext::default();
+        let challenge = h::ServerChallenge {
+            origin: Some("http://a.test".into()),
+            scheme: Some("Basic".into()),
+            realm: None,
+            url: "http://a.test/basic".into(),
+            answered: true,
+            rejected: false,
+        };
+        net.http_challenges.record("ctx", challenge);
+        let completed = |status: i64| {
+            json!({"method": "network.responseCompleted", "params": {
+                "context": "ctx",
+                "request": {"url": "http://a.test/basic"},
+                "response": {"status": status},
+            }})
+        };
+        forget_passed_challenge(&net, &completed(401));
+        assert!(net.http_challenges.get("ctx").is_some());
+        forget_passed_challenge(&net, &completed(200));
+        assert!(net.http_challenges.get("ctx").is_none());
     }
 
     #[test]

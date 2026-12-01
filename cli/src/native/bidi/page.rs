@@ -9,7 +9,7 @@ use super::navigation::{self, Load, Wait};
 use super::network;
 use super::session::FirefoxSession;
 use crate::native::actions::{
-    eval_data, route_url_matches, selector_state_expression, DaemonState,
+    auth_navigation_warning, eval_data, route_url_matches, selector_state_expression, DaemonState,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -27,6 +27,8 @@ pub async fn navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .unwrap_or(state.default_timeout_ms);
     let wait = Wait::from_wait_until(cmd.get("waitUntil").and_then(Value::as_str), timeout_ms);
     network::set_origin_headers(cmd, url, state).await?;
+    let context = session(state)?.active_tab().to_string();
+    state.http_challenges.clear(&context);
     let landing = navigation::load(state, Load::Url { url, wait }).await?;
     if landing.prompt {
         return Ok(json!({
@@ -42,11 +44,24 @@ pub async fn navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .eval("document.title")
         .await
         .unwrap_or(Value::Null);
-    Ok(json!({
+    let mut result = json!({
         "url": landing.url,
         "title": title,
         "targetId": landing.context,
-    }))
+    });
+    // Firefox loads the 401 body of a cancelled or refused challenge, so the page is explained
+    // with a warning and the code in the data, as on Chrome.
+    if let Some((warning, details)) =
+        auth_navigation_warning(state, Some(&landing.context), &landing.url)
+    {
+        state.push_action_warning(&warning);
+        if let (Some(target), Some(fields)) = (result.as_object_mut(), details.as_object()) {
+            for (key, value) in fields {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// The `{url}` answer a load reports, flagging a prompt that stopped it the way `navigate` does.

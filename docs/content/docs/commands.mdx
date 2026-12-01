@@ -248,6 +248,35 @@ agent-browser set media [dark|light]  # Emulate color scheme (persists for sessi
 
 Firefox does not support mobile viewport mode, `set device`, or `reduced-motion` media emulation. Use `set viewport` plus the `--user-agent` launch flag (or `AGENT_BROWSER_USER_AGENT`) instead of `set device`.
 
+`set credentials` without `--origin` keeps the original behavior: the username and password are sent as a Basic `Authorization` header on every request the session makes, to every origin. To limit them to one site, and to answer Digest and NTLM challenges, pass `--origin`:
+
+```bash
+printf '%s' "$PASS" | agent-browser set credentials --password-stdin --origin https://intranet.example alice
+agent-browser set credentials --origin https://intranet.example alice s3cret   # the argv form also works
+agent-browser set credentials --clear --origin https://intranet.example   # remove one origin's credentials
+agent-browser set credentials --clear                                     # remove all of them
+```
+
+A scoped credential answers only challenges from its origin, so a request to another origin never carries it. Only the origin (scheme, host, and port) of the URL you pass is used, and only `http` and `https` URLs are accepted. A later `set credentials` for the same origin replaces the earlier one. `--password-stdin` keeps the password out of the process list and shell history, and it is a parse error inside `batch`. The response never echoes the password. `--clear` stops the daemon from supplying the credentials and from answering new challenges.
+
+Chrome and Firefox cache a Basic answer for its origin. After `--clear`, Chrome's requests to that origin carry an empty `Authorization` header so the cached answer is not sent; a strict server may answer that request with 400 instead of 401. Firefox cannot be stopped that way, so `--clear` warns that it keeps sending the cached answer. Both browsers also keep sending the previous answer after a new credential for the same origin, including one set after `--clear`, while the server accepts it, and the command warns. Close the session to drop the cache.
+
+What each engine supports:
+
+<table>
+  <thead>
+    <tr><th>Engine</th><th>Basic</th><th>Digest</th><th>NTLM</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Chrome</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+    <tr><td>Firefox</td><td>Yes</td><td>Yes</td><td>Not verified</td></tr>
+    <tr><td>Lightpanda</td><td>Yes</td><td>No</td><td>No</td></tr>
+    <tr><td>Obscura</td><td>Sent as a header to that origin</td><td>No</td><td>No</td></tr>
+  </tbody>
+</table>
+
+A challenge the engine cannot answer is reported with code `http_auth_unsupported`.
+
 Viewport scales and geolocation coordinates must be finite numbers.
 
 Use `--color-scheme` for persistent dark/light mode across all commands:

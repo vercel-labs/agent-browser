@@ -2044,7 +2044,7 @@ fn parse_command_inner(
         "mouse" => parse_mouse(&rest, &id),
 
         // === Set (browser settings) ===
-        "set" => parse_set(&rest, &id),
+        "set" => parse_set(&rest, &id, batch_item),
 
         // === Network ===
         "network" => parse_network(&rest, &id, batch_item),
@@ -4460,7 +4460,7 @@ fn parse_finite_f64(raw: &str, what: &str, usage: &'static str) -> Result<f64, P
         })
 }
 
-fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
+fn parse_set(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
     const VALID: &[&str] = &[
         "viewport",
         "device",
@@ -4554,17 +4554,7 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 })?;
             Ok(json!({ "id": id, "action": "headers", "headers": headers }))
         }
-        Some("credentials") | Some("auth") => {
-            let user = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
-                context: "set credentials".to_string(),
-                usage: "set credentials <username> <password>",
-            })?;
-            let pass = rest.get(2).ok_or_else(|| ParseError::MissingArguments {
-                context: "set credentials".to_string(),
-                usage: "set credentials <username> <password>",
-            })?;
-            Ok(json!({ "id": id, "action": "credentials", "username": user, "password": pass }))
-        }
+        Some("credentials") | Some("auth") => parse_set_credentials(&rest[1..], id, batch_item),
         Some("media") => {
             let color = if rest.contains(&"dark") {
                 "dark"
@@ -4591,6 +4581,104 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             usage: "set <viewport|device|geo|offline|headers|credentials|media> [args...]",
         }),
     }
+}
+
+const SET_CREDENTIALS_USAGE: &str = "set credentials <username> <password> [--origin <url>] | set credentials --password-stdin <username> [--origin <url>] | set credentials --clear [--origin <url>]";
+
+/// Parses `set credentials`. Flags may appear in any order before the
+/// operands. A lone `--` ends the flags, so a username or password that starts
+/// with a dash is read as data.
+fn parse_set_credentials(args: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
+    let mut origin: Option<&str> = None;
+    let mut clear = false;
+    let mut password_stdin = false;
+    let mut operands: Vec<&str> = Vec::new();
+    let mut literal = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index];
+        index += 1;
+        if literal {
+            operands.push(arg);
+            continue;
+        }
+        match arg {
+            "--" => literal = true,
+            "--origin" => {
+                let value =
+                    args.get(index)
+                        .copied()
+                        .ok_or_else(|| ParseError::MissingArguments {
+                            context: "set credentials --origin".to_string(),
+                            usage: SET_CREDENTIALS_USAGE,
+                        })?;
+                index += 1;
+                origin = Some(value);
+            }
+            "--clear" => clear = true,
+            "--password-stdin" if batch_item => {
+                return Err(ParseError::InvalidValue {
+                    message: "--password-stdin is not available inside batch".to_string(),
+                    usage: SET_CREDENTIALS_USAGE,
+                });
+            }
+            "--password-stdin" => password_stdin = true,
+            other if other.starts_with("--") => {
+                return Err(ParseError::InvalidValue {
+                    message: format!("unknown flag '{}' for set credentials", other),
+                    usage: SET_CREDENTIALS_USAGE,
+                });
+            }
+            other => operands.push(other),
+        }
+    }
+
+    let mut cmd = json!({ "id": id, "action": "credentials" });
+    if let Some(raw) = origin {
+        crate::native::http_auth::normalize_origin(raw).map_err(|message| {
+            ParseError::InvalidValue {
+                message,
+                usage: SET_CREDENTIALS_USAGE,
+            }
+        })?;
+        cmd["origin"] = json!(raw);
+    }
+    if clear {
+        if !operands.is_empty() || password_stdin {
+            return Err(ParseError::InvalidValue {
+                message: "set credentials --clear takes no username or password".to_string(),
+                usage: SET_CREDENTIALS_USAGE,
+            });
+        }
+        cmd["clear"] = json!(true);
+        return Ok(cmd);
+    }
+
+    let missing = || ParseError::MissingArguments {
+        context: "set credentials".to_string(),
+        usage: SET_CREDENTIALS_USAGE,
+    };
+    let user = *operands.first().ok_or_else(missing)?;
+    cmd["username"] = json!(user);
+    if password_stdin {
+        if operands.len() != 1 {
+            return Err(ParseError::InvalidValue {
+                message: "set credentials --password-stdin takes only a username; the password is read from stdin".to_string(),
+                usage: SET_CREDENTIALS_USAGE,
+            });
+        }
+        cmd["passwordStdin"] = json!(true);
+        return Ok(cmd);
+    }
+    let pass = *operands.get(1).ok_or_else(missing)?;
+    if operands.len() > 2 {
+        return Err(ParseError::InvalidValue {
+            message: "set credentials takes one username and one password; quote values with spaces, or use --password-stdin".to_string(),
+            usage: SET_CREDENTIALS_USAGE,
+        });
+    }
+    cmd["password"] = json!(pass);
+    Ok(cmd)
 }
 
 /// Parse network interception, request inspection, and HAR recording commands.
@@ -6023,6 +6111,131 @@ mod tests {
         let cmd = parse_command(&args("open chrome://extensions"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "navigate");
         assert_eq!(cmd["url"], "chrome://extensions");
+    }
+
+    // === Set Credentials Tests ===
+
+    #[test]
+    fn test_set_credentials_without_origin_keeps_the_legacy_shape() {
+        let cmd = parse_command(&args("set credentials alice s3cret"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "credentials");
+        assert_eq!(cmd["username"], "alice");
+        assert_eq!(cmd["password"], "s3cret");
+        assert!(cmd.get("origin").is_none());
+        assert!(cmd.get("clear").is_none());
+    }
+
+    #[test]
+    fn test_set_credentials_with_origin_accepts_flags_before_operands() {
+        let cmd = parse_command(
+            &args("set credentials --origin http://127.0.0.1:18431/some/path alice s3cret"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["origin"], "http://127.0.0.1:18431/some/path");
+        assert_eq!(cmd["username"], "alice");
+        assert_eq!(cmd["password"], "s3cret");
+    }
+
+    #[test]
+    fn test_set_credentials_password_stdin_sends_no_password() {
+        let cmd = parse_command(
+            &args("set credentials --password-stdin --origin https://intranet.example alice"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["passwordStdin"], true);
+        assert_eq!(cmd["username"], "alice");
+        assert!(cmd.get("password").is_none());
+    }
+
+    #[test]
+    fn test_set_credentials_password_stdin_is_a_parse_error_inside_batch() {
+        let err = parse_batch_command(
+            &args("set credentials --password-stdin alice"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        let text = err.format();
+        assert!(
+            text.contains("--password-stdin is not available inside batch"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_set_credentials_password_stdin_rejects_a_password_operand() {
+        let err = parse_command(
+            &args("set credentials --password-stdin alice s3cret"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn test_set_credentials_clear_with_and_without_origin() {
+        let scoped = parse_command(
+            &args("set credentials --clear --origin https://a.example"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(scoped["clear"], true);
+        assert_eq!(scoped["origin"], "https://a.example");
+        assert!(scoped.get("username").is_none());
+
+        let all = parse_command(&args("set credentials --clear"), &default_flags()).unwrap();
+        assert_eq!(all["clear"], true);
+        assert!(all.get("origin").is_none());
+    }
+
+    #[test]
+    fn test_set_credentials_clear_rejects_a_username() {
+        assert!(parse_command(&args("set credentials --clear alice"), &default_flags()).is_err());
+    }
+
+    #[test]
+    fn test_set_credentials_rejects_non_http_origins() {
+        for raw in [
+            "ftp://a.example",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            let line = format!("set credentials --origin {raw} alice s3cret");
+            let err = parse_command(&args(&line), &default_flags()).unwrap_err();
+            assert!(matches!(err, ParseError::InvalidValue { .. }), "{raw}");
+        }
+    }
+
+    #[test]
+    fn test_set_credentials_missing_origin_value_and_unknown_flag() {
+        let err = parse_command(&args("set credentials --origin"), &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::MissingArguments { .. }));
+        let err = parse_command(
+            &args("set credentials --bogus alice s3cret"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn test_set_credentials_end_of_options_marker_reads_a_dash_username() {
+        let cmd = parse_command(
+            &args("set credentials --origin https://a.example -- --admin s3cret"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["username"], "--admin");
+        assert_eq!(cmd["password"], "s3cret");
+    }
+
+    #[test]
+    fn test_set_credentials_rejects_extra_operands() {
+        let err =
+            parse_command(&args("set credentials alice pass word"), &default_flags()).unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
     }
 
     // === Set Headers Tests ===

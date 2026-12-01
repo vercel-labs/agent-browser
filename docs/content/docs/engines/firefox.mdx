@@ -63,7 +63,7 @@ On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that requ
 
 With `--no-auto-dialog`, if the first click of `dblclick` opens a JavaScript dialog, Firefox delivers the second click after the dialog closes. Firefox resets its click count between `input.performActions` requests, so both presses share one WebDriver BiDi action chain and cannot be canceled mid-chain.
 
-Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page.
+Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. The navigation succeeds with a warning and the `http_auth_required` code. `set credentials --origin` answers Basic and Digest challenges from that origin only, and a refused credential is reported with `http_auth_rejected`. Firefox caches a Basic answer for its origin and keeps sending it after `set credentials --clear` or a new credential for that origin, while the server accepts it. WebDriver BiDi cannot clear that cache, so the command warns; close the browser to drop it.
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 

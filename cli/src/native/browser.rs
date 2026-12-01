@@ -454,6 +454,9 @@ pub fn to_ai_friendly_error(error: &str) -> String {
     if error.starts_with(TAB_GONE_PREFIX) || error.starts_with(PAGE_WEDGED_PREFIX) {
         return error.to_string();
     }
+    if super::http_auth::error_code(error).is_some() {
+        return error.to_string();
+    }
     if super::forms::form_error_code(error).is_some() {
         return error.to_string();
     }
@@ -781,6 +784,10 @@ pub struct BrowserManager {
     /// strike on the same target replaces it; a working command clears it,
     /// so a long but finite script does not cost the tab.
     wedge_suspect: Option<String>,
+    /// Server challenge of the last navigation that failed with an HTTP auth
+    /// or client certificate error, read from the Network events Chrome sends
+    /// before the failure. Reset at the start of each navigation.
+    pub(crate) last_auth_failure: Option<super::http_auth::ServerChallenge>,
     /// Whether the daemon-spawned browser actually runs headless after
     /// launch rules such as extension-forced headed mode. Meaningless for
     /// attached browsers (browser_process is None).
@@ -789,6 +796,15 @@ pub struct BrowserManager {
     /// product. A reconnect builds a new manager, so even a reused CDP URL
     /// is checked again.
     product_checked: bool,
+}
+
+/// Case-insensitive lookup of one header in a CDP `headers` object.
+pub(crate) fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
+    headers?
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.as_str().map(String::from))
 }
 
 /// Stable machine-readable prefix for "the bound tab no longer exists"
@@ -993,6 +1009,7 @@ impl BrowserManager {
                 bound_target_id: None,
                 bound_target_gone: None,
                 wedge_suspect: None,
+                last_auth_failure: None,
                 headless,
                 product_checked: false,
             };
@@ -1170,6 +1187,7 @@ impl BrowserManager {
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
+            last_auth_failure: None,
             headless: true,
             product_checked: false,
         };
@@ -1780,8 +1798,9 @@ impl BrowserManager {
     pub async fn navigate(&mut self, url: &str, wait_until: WaitUntil) -> Result<Value, String> {
         let session_id = self.active_session_id()?.to_string();
         let mut lifecycle_rx = self.client.subscribe();
+        self.last_auth_failure = None;
 
-        let nav_result: PageNavigateResult = self
+        let nav_result: PageNavigateResult = match self
             .client
             .send_command_typed(
                 "Page.navigate",
@@ -1791,9 +1810,31 @@ impl BrowserManager {
                 },
                 Some(&session_id),
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // Obscura fails a 401 with an empty body as a protocol error.
+                if error.contains(super::http_auth::EMPTY_401_FAILURE) {
+                    self.last_auth_failure = self
+                        .observe_document_challenge(&session_id, None, url, &mut lifecycle_rx)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
 
         if let Some(ref error_text) = nav_result.error_text {
+            if super::http_auth::is_auth_net_error(error_text) {
+                self.last_auth_failure = self
+                    .observe_document_challenge(
+                        &session_id,
+                        nav_result.loader_id.as_deref(),
+                        url,
+                        &mut lifecycle_rx,
+                    )
+                    .await;
+            }
             return Err(format!("Navigation failed: {}", error_text));
         }
 
@@ -1828,6 +1869,68 @@ impl BrowserManager {
             .get(self.active_page_index)
             .map(|p| p.target_id.clone());
         Ok(json!({ "url": page_url, "title": title, "targetId": target_id }))
+    }
+
+    /// Reads the 401 response of the failed document request from the Network
+    /// events that Chrome or Obscura emit around the navigation error. The events
+    /// are buffered on the subscription, so a short bounded wait is enough.
+    /// Returns `None` when the engine did not report a challenge for this document.
+    async fn observe_document_challenge(
+        &self,
+        session_id: &str,
+        loader_id: Option<&str>,
+        url: &str,
+        rx: &mut broadcast::Receiver<CdpEvent>,
+    ) -> Option<super::http_auth::ServerChallenge> {
+        // Generous: the events are buffered, but a busy host can deliver them late.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(event)) => event,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+            };
+            if event.session_id.as_deref() != Some(session_id) {
+                continue;
+            }
+            let params = &event.params;
+            let request_id = params.get("requestId").and_then(Value::as_str);
+            if loader_id.is_some_and(|id| request_id != Some(id)) {
+                continue;
+            }
+            // Chrome reports the raw 401 in the extra info; Obscura only in the response.
+            let (status, headers) = match event.method.as_str() {
+                "Network.responseReceivedExtraInfo" => {
+                    (params.get("statusCode"), params.get("headers"))
+                }
+                "Network.responseReceived" => {
+                    let response = params.get("response");
+                    (
+                        response.and_then(|r| r.get("status")),
+                        response.and_then(|r| r.get("headers")),
+                    )
+                }
+                "Network.loadingFailed" if request_id.is_some() => return None,
+                _ => continue,
+            };
+            if status.and_then(Value::as_u64) != Some(401) {
+                continue;
+            }
+            let challenge = header_value(headers, "WWW-Authenticate").and_then(|header| {
+                super::http_auth::preferred_challenge(&super::http_auth::parse_www_authenticate(
+                    &header,
+                ))
+                .cloned()
+            });
+            return Some(super::http_auth::ServerChallenge {
+                origin: super::http_auth::origin_of_url(url),
+                scheme: challenge.as_ref().map(|c| c.scheme.clone()),
+                realm: challenge.and_then(|c| c.realm),
+                url: url.to_string(),
+                answered: false,
+                rejected: false,
+            });
+        }
     }
 
     async fn wait_for_lifecycle(
@@ -2178,6 +2281,7 @@ impl BrowserManager {
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
+            last_auth_failure: None,
             headless: true,
             product_checked: false,
         }
@@ -3413,6 +3517,7 @@ async fn initialize_lightpanda_manager(
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
+            last_auth_failure: None,
             headless: true,
             product_checked: false,
         };
@@ -3525,6 +3630,7 @@ async fn initialize_obscura_manager(
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
+            last_auth_failure: None,
             headless: true,
             product_checked: false,
         };
@@ -4673,6 +4779,7 @@ mod tests {
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
+            last_auth_failure: None,
             headless: true,
             product_checked: false,
         }
@@ -4736,6 +4843,7 @@ mod tests {
             bound_target_id: None,
             bound_target_gone: None,
             wedge_suspect: None,
+            last_auth_failure: None,
             headless: true,
             product_checked: false,
         };

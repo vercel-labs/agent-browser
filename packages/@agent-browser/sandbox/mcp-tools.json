@@ -329,6 +329,31 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Remove HTTP credentials set with set credentials. With origin, removes that origin's credentials; without it, removes all of them and the Basic header set without an origin. Firefox keeps sending a Basic answer it cached for that origin until the session closes, and the result warns.",
+      "inputSchema": {
+        "properties": {
+          "origin": {
+            "description": "http or https URL; only its origin is used.",
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "agent_browser_clear_credentials",
+      "profiles": [
+        "network"
+      ],
+      "title": "Clear credentials"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys.",
       "inputSchema": {
         "properties": {
@@ -3488,9 +3513,13 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Set HTTP credentials for the current tab and tabs opened later.",
+      "description": "Set HTTP credentials for the current tab and tabs opened later. Without origin, the credentials are also sent as a Basic header on every request. With origin, they answer Basic, Digest, and NTLM challenges only from that origin (Lightpanda answers Basic only; Obscura sends Basic as a header to that origin only).",
       "inputSchema": {
         "properties": {
+          "origin": {
+            "description": "http or https URL; only its origin is used.",
+            "type": "string"
+          },
           "password": {
             "type": "string"
           },

@@ -83,6 +83,7 @@ const TOOL_SET_GEO: &str = "agent_browser_set_geo";
 const TOOL_SET_OFFLINE: &str = "agent_browser_set_offline";
 const TOOL_SET_HEADERS: &str = "agent_browser_set_headers";
 const TOOL_SET_CREDENTIALS: &str = "agent_browser_set_credentials";
+const TOOL_CLEAR_CREDENTIALS: &str = "agent_browser_clear_credentials";
 const TOOL_SET_MEDIA: &str = "agent_browser_set_media";
 const TOOL_NETWORK_ROUTE: &str = "agent_browser_network_route";
 const TOOL_NETWORK_UNROUTE: &str = "agent_browser_network_unroute";
@@ -390,6 +391,7 @@ const WEBMCP_PROFILE_TOOLS: &[&str] = &[
 const NETWORK_PROFILE_TOOLS: &[&str] = &[
     TOOL_SET_HEADERS,
     TOOL_SET_CREDENTIALS,
+    TOOL_CLEAR_CREDENTIALS,
     TOOL_SET_OFFLINE,
     TOOL_NETWORK_ROUTE,
     TOOL_NETWORK_UNROUTE,
@@ -1339,9 +1341,20 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_SET_CREDENTIALS,
             "Set credentials",
-            "Set HTTP credentials for the current tab and tabs opened later.",
-            json!({ "username": { "type": "string" }, "password": { "type": "string" } }),
+            "Set HTTP credentials for the current tab and tabs opened later. Without origin, the credentials are also sent as a Basic header on every request. With origin, they answer Basic, Digest, and NTLM challenges only from that origin (Lightpanda answers Basic only; Obscura sends Basic as a header to that origin only).",
+            json!({
+                "username": { "type": "string" },
+                "password": { "type": "string" },
+                "origin": { "type": "string", "description": "http or https URL; only its origin is used." }
+            }),
             &["username", "password"],
+        ),
+        tool(
+            TOOL_CLEAR_CREDENTIALS,
+            "Clear credentials",
+            "Remove HTTP credentials set with set credentials. With origin, removes that origin's credentials; without it, removes all of them and the Basic header set without an origin. Firefox keeps sending a Basic answer it cached for that origin until the session closes, and the result warns.",
+            json!({ "origin": { "type": "string", "description": "http or https URL; only its origin is used." } }),
+            &[],
         ),
         tool(
             TOOL_SET_MEDIA,
@@ -2596,6 +2609,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_SET_OFFLINE => call_set_bool(arguments, "offline", "enabled"),
         TOOL_SET_HEADERS => call_set_headers(arguments),
         TOOL_SET_CREDENTIALS => call_set_credentials(arguments),
+        TOOL_CLEAR_CREDENTIALS => call_clear_credentials(arguments),
         TOOL_SET_MEDIA => call_set_media(arguments),
         TOOL_NETWORK_ROUTE => call_network_route(arguments),
         TOOL_NETWORK_UNROUTE => call_network_unroute(arguments),
@@ -3904,18 +3918,46 @@ fn call_set_headers(arguments: &Value) -> Result<Value, ProtocolError> {
 }
 
 fn call_set_credentials(arguments: &Value) -> Result<Value, ProtocolError> {
+    let call = set_credentials_args(arguments)?;
+    call_cli_tool_at(arguments, call.args, call.literal_start, call.stdin)
+}
+
+fn call_clear_credentials(arguments: &Value) -> Result<Value, ProtocolError> {
+    let mut args = vec!["set".to_string(), "credentials".to_string()];
+    if let Some(origin) = optional_string(arguments, "origin")? {
+        args.push("--origin".to_string());
+        args.push(origin);
+    }
+    args.push("--clear".to_string());
+    call_cli_tool(arguments, args, None)
+}
+
+struct SetCredentialsCall {
+    args: Vec<String>,
+    literal_start: Option<usize>,
+    stdin: Option<String>,
+}
+
+/// Builds `set credentials`. The password goes on stdin, as `auth save` does,
+/// so it never appears in argv. The username follows an end-of-options marker,
+/// so a leading dash is data.
+fn set_credentials_args(arguments: &Value) -> Result<SetCredentialsCall, ProtocolError> {
+    let mut args = vec!["set".to_string(), "credentials".to_string()];
+    if let Some(origin) = optional_string(arguments, "origin")? {
+        args.push("--origin".to_string());
+        args.push(origin);
+    }
     let username = required_string(arguments, "username")?;
     let password = required_string(arguments, "password")?;
-    call_cli_tool(
-        arguments,
-        vec![
-            "set".to_string(),
-            "credentials".to_string(),
-            username,
-            password,
-        ],
-        None,
-    )
+    args.push("--password-stdin".to_string());
+    let marker = args.len();
+    args.push("--".to_string());
+    args.push(username);
+    Ok(SetCredentialsCall {
+        args,
+        literal_start: Some(marker),
+        stdin: Some(password),
+    })
 }
 
 fn call_set_media(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -7884,6 +7926,37 @@ mod tests {
             err.message,
             crate::validation::session_name_error("has space")
         );
+    }
+
+    #[test]
+    fn set_credentials_keeps_the_password_off_argv() {
+        let call = set_credentials_args(&json!({
+            "origin": "https://intranet.example",
+            "username": "-alice",
+            "password": "s3cret",
+        }))
+        .unwrap();
+        assert_eq!(
+            call.args,
+            vec![
+                "set",
+                "credentials",
+                "--origin",
+                "https://intranet.example",
+                "--password-stdin",
+                "--",
+                "-alice",
+            ]
+        );
+        assert_eq!(call.literal_start, Some(5));
+        assert_eq!(call.stdin.as_deref(), Some("s3cret"));
+        assert!(!call.args.iter().any(|arg| arg.contains("s3cret")));
+    }
+
+    #[test]
+    fn set_credentials_requires_username_and_password() {
+        assert!(set_credentials_args(&json!({ "username": "alice" })).is_err());
+        assert!(set_credentials_args(&json!({ "password": "s3cret" })).is_err());
     }
 
     #[test]
