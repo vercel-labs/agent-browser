@@ -1140,6 +1140,63 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
     }
 }
 
+/// Human output for the `passkey` commands. Their replies carry no private
+/// keys.
+fn print_passkey_result(action: &str, data: &serde_json::Value) {
+    let ok = color::success_indicator();
+    match action {
+        "passkey_enable" => {
+            let existing = data.get("existing").and_then(|v| v.as_bool()) == Some(true);
+            let state = if existing {
+                "already enabled on this tab"
+            } else {
+                "enabled on this tab"
+            };
+            println!("{ok} Passkeys {state}");
+        }
+        "passkey_import" => {
+            let imported = data
+                .get("imported")
+                .and_then(|v| v.as_array())
+                .map_or(&[][..], Vec::as_slice);
+            println!("{ok} Imported {} passkey(s)", imported.len());
+            for credential in imported {
+                print_passkey_line(credential);
+            }
+        }
+        "passkey_list" => {
+            let credentials = data
+                .get("credentials")
+                .and_then(|v| v.as_array())
+                .map_or(&[][..], Vec::as_slice);
+            if credentials.is_empty() {
+                println!("No passkeys on this tab");
+            }
+            for credential in credentials {
+                print_passkey_line(credential);
+            }
+        }
+        "passkey_disable" => println!("{ok} Passkeys turned off for this session"),
+        _ => {}
+    }
+}
+
+fn print_passkey_line(credential: &serde_json::Value) {
+    let field = |key: &str| {
+        credential
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-")
+    };
+    println!(
+        "  {}  {}  {}",
+        field("rpId"),
+        field("userName"),
+        field("credentialId")
+    );
+}
+
 fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
     if opts.json {
         if opts.content_boundaries {
@@ -1194,6 +1251,11 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
 
     if let Some(data) = &resp.data {
         print_lifecycle_note(data);
+
+        if let Some(action) = action.filter(|a| a.starts_with("passkey_")) {
+            print_passkey_result(action, data);
+            return;
+        }
 
         // Dialog status response
         if action == Some("dialog") {
@@ -3657,6 +3719,64 @@ Examples:
 "##
         }
 
+        // === Passkeys ===
+        "passkey" => {
+            r##"
+agent-browser passkey - Sign in with passkeys (Chromium only)
+
+Usage: agent-browser passkey <subcommand> [args]
+
+Subcommands:
+  enable                   Create a virtual passkey authenticator on the active tab
+  import <file|->          Load passkeys from a Bitwarden export or CDP-shaped JSON
+  list                     List the tab's passkeys (never private keys)
+  disable                  Turn passkeys off for the session
+
+Import Options:
+  --rp-id <id>             Import only credentials for this relying party
+  --sign-count <n>         Starting signature counter for every imported passkey
+                           (overrides the file)
+
+Signature counters:
+  Sites that enforce counters refuse a sign-in whose counter has not risen.
+  Each sign-in adds one to the imported counter, and the counter never goes
+  back. Bitwarden keeps a passkey it created at 0 and always sends 0, so a
+  vault copy used by an agent can be refused. Set the vault counter above the
+  count `passkey list` shows after sign-in, or import with --sign-count above
+  the count the site has already seen.
+
+Behavior:
+  The authenticator is a synced passkey: discoverable, user verification on,
+  backup eligible. Import creates it when the tab has none.
+  Each tab has its own authenticator. Import applies to every open tab, and
+  imported passkeys are added to every tab the session opens or switches to.
+  A passkey a site creates in one tab stays in that tab and is lost when the
+  tab closes.
+  Private keys stay in the daemon. No passkey command prints them.
+  Sign-in works in any tab, including a hidden one running site scripts.
+  Registration needs a visible tab (the front tab of a window that is not
+  covered or minimized); Chrome refuses it elsewhere with "the page does not
+  have focus". Switch to the tab with `tab <id>` first.
+  A popup that signs in the moment it opens can start before its authenticator
+  is attached, and then waits for a real device. Reload the popup.
+  One authenticator holds one discoverable passkey per user and site, so import
+  refuses a second one and names the rpId and user.
+  Needs Chrome or another Chromium browser. Firefox, Lightpanda, and Obscura
+  return a clear error.
+
+Global Options:
+  --json                   Output as JSON
+  --session <name>         Session name
+
+Examples:
+  bw get item github.com | agent-browser passkey import -
+  agent-browser open https://github.com/login
+  agent-browser passkey list
+  agent-browser passkey import ./passkeys.json --rp-id example.com
+  agent-browser passkey import ./passkeys.json --sign-count 1000
+"##
+        }
+
         // === Auth ===
         "auth" => {
             r##"
@@ -5002,6 +5122,7 @@ Auth Vault:
                              Resolve credentials from a configured plugin
   auth login <name> --username-selector <s> --password-selector <s>
                              Override selectors for one login
+  passkey <subcommand>       Passkeys on Chromium: enable, import, list, disable
   auth list                  List saved auth profiles
   auth show <name>           Show auth profile metadata
   auth delete <name>         Delete auth profile

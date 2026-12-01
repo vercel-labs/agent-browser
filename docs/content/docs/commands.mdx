@@ -536,6 +536,81 @@ agent-browser plugin run captcha captcha.solve --payload '{"siteKey":"...","url"
 agent-browser auth list
 ```
 
+### Passkeys
+
+Passkeys work on Chromium. Each tab gets a Chrome WebAuthn virtual authenticator, so a site's "Sign in with a passkey" flow completes without a hardware key or a phone. Firefox and other non-Chromium backends return a clear error.
+
+Load a passkey exported from a password manager, then sign in:
+
+```bash
+bw get item github.com | agent-browser passkey import -
+agent-browser open https://github.com/login
+```
+
+`passkey import` accepts a Bitwarden item, a Bitwarden fido2 credential, CDP-shaped JSON, or an array of any of these. It reads the file, or stdin when the path is `-`, so key material never appears in argv. Import creates the authenticator when the tab has none. The authenticator always acts as a synced passkey: discoverable, with user verification, and backup eligible.
+
+<table>
+  <thead>
+    <tr>
+      <th>Command</th>
+      <th>What it does</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>passkey enable</code></td>
+      <td>Creates the authenticator on the active tab, for example to test a site's passkey registration. Running it again keeps the existing authenticator.</td>
+    </tr>
+    <tr>
+      <td><code>passkey import &lt;file|-&gt;</code></td>
+      <td>Loads passkeys. <code>--rp-id &lt;id&gt;</code> keeps one relying party. <code>--sign-count &lt;n&gt;</code> sets the starting signature counter for every passkey.</td>
+    </tr>
+    <tr>
+      <td><code>passkey list</code></td>
+      <td>Shows credential ids, relying parties, user names and sign counts. Private keys are never printed.</td>
+    </tr>
+    <tr>
+      <td><code>passkey disable</code></td>
+      <td>Turns passkeys off for the session and forgets imported passkeys.</td>
+    </tr>
+  </tbody>
+</table>
+
+Each tab has its own authenticator. Imported passkeys are added to every tab the session opens or switches to. A passkey that a site creates during registration stays in that tab and is gone when the tab closes.
+
+`passkey import` changes every open tab that has an authenticator, not only the active tab. A tab that closes takes its authenticator with it.
+
+Sign-in works in any tab, including a background or hidden tab running site scripts. Registration needs a visible tab, which is the front tab of a window that is not covered or minimized. Chrome refuses a registration from any other tab with "the page does not have focus", so run `tab <id>` first to bring the tab to the front.
+
+A popup that signs in the moment it opens can start before agent-browser attaches its authenticator, because a page-opened popup cannot be paused before its first script. That request waits for a real device and never finishes. Switch to the popup with `tab <popup>`, then run `reload` to retry with the authenticator in place.
+
+One authenticator holds one discoverable passkey per user and site. `passkey import` refuses a second one before it touches the browser, and the error names the rpId and user. Import only one of them, or run `passkey disable` and import again.
+
+Passkeys need Chrome or another Chromium browser. On Firefox, Lightpanda, and Obscura, every passkey command fails with an error that names the engine.
+
+```bash
+agent-browser passkey enable
+agent-browser passkey import ./passkeys.json --rp-id example.com
+agent-browser passkey list
+agent-browser passkey disable
+```
+
+### Signature counters
+
+Each passkey has a signature counter. Every sign-in adds one to it, and a site that enforces counters refuses a sign-in whose counter has not risen. Chrome's virtual authenticator counts every assertion, so the counter the agent sends is the imported value plus one for each sign-in.
+
+Bitwarden keeps a passkey it created at counter 0 and always sends 0. It only increments a counter that is already above 0. A vault copy that an agent has already used can therefore be refused by a site that enforces counters, such as GitHub.
+
+To keep a passkey working:
+
+- Never import a passkey at a counter the site has already seen.
+- Keep the vault counter ahead of the site. After a sign-in, read the counter with `passkey list`, then set the vault item's counter above that value before you import it again.
+- Or pass `--sign-count` with a value above the count the site has seen. The flag overrides the counter in the file for every credential in the import. A large jump is fine, because the site only requires the counter to rise.
+
+```bash
+agent-browser passkey import ./passkeys.json --sign-count 1000
+```
+
 ## Confirmation
 
 When `--confirm-actions` is set, certain action categories return a `confirmation_required` response instead of executing immediately. Use `confirm` or `deny` to approve or reject the action.

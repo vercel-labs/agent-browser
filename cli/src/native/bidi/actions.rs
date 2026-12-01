@@ -82,7 +82,9 @@ macro_rules! firefox_actions {
 
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
         pub fn unsupported_error(action: &str) -> Option<String> {
-            if CHROME_ONLY_ACTIONS.contains(&action) {
+            if crate::native::webauthn::is_passkey_action(action) {
+                Some(crate::native::webauthn::NOT_CHROMIUM.to_string())
+            } else if CHROME_ONLY_ACTIONS.contains(&action) {
                 Some(format!(
                     "`{action}` is Chrome-only and is not available with --engine firefox"
                 ))
@@ -255,6 +257,21 @@ mod tests {
         }
         let e = execute("vitals", &json!({}), &mut state).await.unwrap_err();
         assert_eq!(e, "`vitals` is not supported on Firefox");
+        assert!(state.firefox.is_none());
+    }
+
+    #[tokio::test]
+    async fn passkey_commands_name_the_chromium_requirement_on_firefox() {
+        let mut state = DaemonState::new();
+        for action in [
+            "passkey_enable",
+            "passkey_import",
+            "passkey_list",
+            "passkey_disable",
+        ] {
+            let e = execute(action, &json!({}), &mut state).await.unwrap_err();
+            assert_eq!(e, crate::native::webauthn::NOT_CHROMIUM, "{action}");
+        }
         assert!(state.firefox.is_none());
     }
 
