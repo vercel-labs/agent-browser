@@ -5967,7 +5967,8 @@ mod tests {
     }
 
     /// An observed tab closes through the browser-level `Target.closeTarget`,
-    /// which needs no session on this connection.
+    /// which needs no session on this connection. The `tab close` handler
+    /// refuses a live peer pin first; this test covers the primitive itself.
     #[tokio::test]
     async fn test_tab_close_closes_observed_page_by_target() {
         let (url, methods, server) = recording_cdp_server("https://mine.example/").await;

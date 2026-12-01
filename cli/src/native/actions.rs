@@ -10977,6 +10977,10 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             None => None,
         }
     };
+    // A tab another live session pinned is only observable here: closing it
+    // would destroy that session's tab, so close enforces the same live-pin
+    // check as switch and keep.
+    check_tab_unlocked(state, tab_id)?;
     let dialog_session = state
         .pending_dialog
         .as_ref()
@@ -21537,6 +21541,97 @@ mod tests {
         );
         server.abort();
     }
+
+    /// `tab close` enforces the live peer pin like switch and keep, then closes
+    /// the released tab through the browser-level `Target.closeTarget`.
+    #[tokio::test]
+    async fn tab_close_refuses_a_live_peer_pin_then_closes_the_released_tab() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        env.remove("XDG_RUNTIME_DIR");
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://peer.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-TAKEOVER").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-c".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = BrowserManager::for_test(client, url.clone());
+        let own_tab = mgr.assign_tab_id();
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: own_tab,
+            label: None,
+            target_id: "T-OWN".to_string(),
+            session_id: "S-OWN".to_string(),
+            url: "https://mine.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        mgr.register_observed_page(
+            "T-PINNED",
+            "https://peer.test/".to_string(),
+            String::new(),
+            "page".to_string(),
+        );
+        let peer_tab = mgr.tab_list()[1]["tabId"].as_str().unwrap().to_string();
+        state.browser = Some(mgr);
+
+        let locked = handle_tab_close(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap_err();
+        assert!(locked.starts_with("tab_locked:"), "{locked}");
+        {
+            let recorded = methods.lock().unwrap().clone();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(method, _)| method == "Target.closeTarget"),
+                "a locked tab must not be closed: {recorded:?}"
+            );
+        }
+        assert_eq!(state.browser.as_ref().unwrap().tab_list().len(), 2);
+
+        // The pin holder exits: the pin stops counting and the tab frees up.
+        std::fs::remove_file(sock_dir.path().join("peer.pid")).unwrap();
+
+        let closed = handle_tab_close(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(closed["targetId"], "T-PINNED");
+        assert_eq!(closed["closed"], true);
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, session)| method == "Target.closeTarget" && session.is_none()),
+            "the released tab must be closed from the browser endpoint: {recorded:?}"
+        );
+        assert_eq!(state.browser.as_ref().unwrap().tab_list().len(), 1);
+        server.abort();
+    }
+
+    /// Every child session the drain prepares is bounded, so one that never
     /// answers and never reports a detach holds the drain (and with it every
     /// queued command) for the setup bound, not the 30 s CDP timeout of each
     /// command it sends.
