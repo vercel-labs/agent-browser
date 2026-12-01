@@ -19972,7 +19972,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
 
         // Simulate the quiet period having elapsed, then run the tick again.
         state.last_command_finished =
-            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10));
+            tokio::time::Instant::now().checked_sub(std::time::Duration::from_secs(10));
         maybe_autosave_restore_state(&mut state, 30_000).await;
         assert_eq!(state.restore_save_status, "saved");
         assert!(
@@ -19987,7 +19987,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
         // An idle session stays eligible: once the interval elapses again the
         // tick re-saves, capturing page-driven mutations like token refreshes.
         state.last_autosave_attempt =
-            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+            tokio::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
         state.restore_save_status = "not_attempted".to_string();
         maybe_autosave_restore_state(&mut state, 30_000).await;
         assert_eq!(

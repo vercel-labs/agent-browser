@@ -259,7 +259,7 @@ pub(super) async fn accept_loop(
     listener: TcpListener,
     frame_tx: broadcast::Sender<String>,
     frame_watch: watch::Receiver<Option<Arc<StreamFrame>>>,
-    client_count: Arc<Mutex<usize>>,
+    client_count: watch::Sender<usize>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     firefox_live: Arc<RwLock<Option<FirefoxLive>>>,
     client_notify: Arc<Notify>,
@@ -360,7 +360,7 @@ async fn handle_connection(
     addr: SocketAddr,
     frame_tx: broadcast::Sender<String>,
     frame_watch: watch::Receiver<Option<Arc<StreamFrame>>>,
-    client_count: Arc<Mutex<usize>>,
+    client_count: watch::Sender<usize>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     firefox_live: Arc<RwLock<Option<FirefoxLive>>>,
     client_notify: Arc<Notify>,
@@ -432,7 +432,7 @@ async fn handle_ws_client(
     initial_config: ClientConfig,
     mut broadcast_rx: broadcast::Receiver<String>,
     mut frame_watch: watch::Receiver<Option<Arc<StreamFrame>>>,
-    client_count: Arc<Mutex<usize>>,
+    client_count: watch::Sender<usize>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     firefox_live: Arc<RwLock<Option<FirefoxLive>>>,
     client_notify: Arc<Notify>,
@@ -475,10 +475,7 @@ async fn handle_ws_client(
         Err(_) => return,
     };
 
-    {
-        let mut count = client_count.lock().await;
-        *count += 1;
-    }
+    client_count.send_modify(|count| *count += 1);
 
     let (mut ws_tx, ws_rx) = ws_stream.split();
 
@@ -646,10 +643,7 @@ async fn handle_ws_client(
 
     drop(reader_task);
 
-    {
-        let mut count = client_count.lock().await;
-        *count = count.saturating_sub(1);
-    }
+    client_count.send_modify(|count| *count = count.saturating_sub(1));
 
     client_notify.notify_one();
 }

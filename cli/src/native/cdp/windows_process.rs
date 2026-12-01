@@ -15,11 +15,14 @@ use std::io;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
+
+use tokio::sync::Notify;
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -33,11 +36,12 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     HDESK,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+    CloseThreadpoolWait, CreateProcessW, CreateThreadpoolWait, DeleteProcThreadAttributeList,
+    GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList, SetThreadpoolWait,
+    UpdateProcThreadAttribute, WaitForSingleObject, WaitForThreadpoolWaitCallbacks,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PTP_CALLBACK_INSTANCE,
+    PTP_WAIT, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 /// Windows equivalent of the small `std::process::Child` surface Chrome uses.
@@ -48,6 +52,65 @@ pub(crate) struct Child {
     _desktop: Option<Desktop>,
     pid: u32,
     pub stderr: Option<File>,
+}
+
+impl AsHandle for Child {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.process.as_handle()
+    }
+}
+
+/// A one-shot OS wait on this browser's process, independent of its transport.
+pub(crate) struct ChildExit {
+    wait: PTP_WAIT,
+    _process: OwnedHandle,
+    _wake: Arc<Notify>,
+}
+
+impl ChildExit {
+    pub(crate) fn watch(process: BorrowedHandle<'_>, wake: Arc<Notify>) -> io::Result<Self> {
+        let process = process.try_clone_to_owned()?;
+        // SAFETY: The Arc keeps the context at a stable address through unregistration.
+        let wait = unsafe {
+            CreateThreadpoolWait(
+                Some(notify_exit),
+                Arc::as_ptr(&wake).cast_mut().cast(),
+                null(),
+            )
+        };
+        if wait == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The process handle stays open until the wait is dismantled.
+        unsafe { SetThreadpoolWait(wait, raw(&process), null()) };
+        Ok(Self {
+            wait,
+            _process: process,
+            _wake: wake,
+        })
+    }
+}
+
+unsafe extern "system" fn notify_exit(
+    _instance: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    _wait: PTP_WAIT,
+    _result: u32,
+) {
+    // SAFETY: ChildExit keeps the Notify alive until callbacks have finished.
+    unsafe { &*context.cast::<Notify>() }.notify_one();
+}
+
+impl Drop for ChildExit {
+    fn drop(&mut self) {
+        // SAFETY: Stop queuing callbacks and join any running callback before
+        // releasing either the context or the duplicated process handle.
+        unsafe {
+            SetThreadpoolWait(self.wait, 0, null());
+            WaitForThreadpoolWaitCallbacks(self.wait, 1);
+            CloseThreadpoolWait(self.wait);
+        }
+    }
 }
 
 struct Desktop(HDESK);

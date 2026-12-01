@@ -258,7 +258,7 @@ pub struct StreamServer {
     /// Latest-value channel for screencast frames. Slow clients skip straight
     /// to the newest frame instead of draining a stale ordered backlog.
     frame_watch: watch::Sender<Option<Arc<StreamFrame>>>,
-    client_count: Arc<Mutex<usize>>,
+    client_count: watch::Sender<usize>,
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     firefox_live: Arc<RwLock<Option<FirefoxLive>>>,
     /// The active CDP page session ID (from Target.attachToTarget).
@@ -366,9 +366,9 @@ impl StreamServer {
             .is_some_and(|live| Arc::ptr_eq(&live.bidi, bidi) && live.context == context)
     }
 
-    /// True while at least one dashboard client is connected.
-    pub async fn has_clients(&self) -> bool {
-        *self.client_count.lock().await > 0
+    /// Tracks dashboard WebSocket connections without polling.
+    pub(crate) fn viewer_count(&self) -> watch::Receiver<usize> {
+        self.client_count.subscribe()
     }
 
     /// The registration slot a Firefox poller answers tab reads through.
@@ -465,7 +465,7 @@ impl StreamServer {
         let (frame_tx, _) = broadcast::channel::<String>(64);
         let (frame_watch_tx, frame_watch_rx) = watch::channel::<Option<Arc<StreamFrame>>>(None);
         let screencast_config = Arc::new(ScreencastConfig::from_env());
-        let client_count = Arc::new(Mutex::new(0usize));
+        let (client_count, _) = watch::channel(0);
         let client_notify = Arc::new(Notify::new());
         let screencasting = Arc::new(Mutex::new(false));
         let cdp_session_id = Arc::new(RwLock::new(None::<String>));
@@ -524,7 +524,7 @@ impl StreamServer {
         let client_slot_bg = client_slot.clone();
         let client_notify_bg = client_notify.clone();
         let screencasting_bg = screencasting.clone();
-        let client_count_bg = client_count.clone();
+        let client_count_bg = client_count.subscribe();
         let cdp_session_bg = cdp_session_id.clone();
         let vw_bg = viewport_width.clone();
         let vh_bg = viewport_height.clone();

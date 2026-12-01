@@ -549,17 +549,25 @@ pub async fn drain(state: &mut DaemonState) -> bool {
         let events = ff.drain_network_events();
         apply_events(state, events).await;
     }
-    let mode = if state.har_recording {
+    let mode = desired_collector(state);
+    if let Some(ff) = state.firefox.as_mut() {
+        collect_bodies(ff, mode).await;
+    }
+    active_changed
+}
+
+fn desired_collector(state: &DaemonState) -> DataCollectorMode {
+    if state.har_recording {
         DataCollectorMode::HarAndRequests
     } else if state.request_tracking {
         DataCollectorMode::RequestsOnly
     } else {
         DataCollectorMode::Off
-    };
-    if let Some(ff) = state.firefox.as_mut() {
-        collect_bodies(ff, mode).await;
     }
-    active_changed
+}
+
+pub(crate) fn collector_pending(state: &DaemonState, ff: &FirefoxSession) -> bool {
+    ff.data_collector.mode() != desired_collector(state)
 }
 
 /// Reconciles the Firefox BiDi data collector with `desired`, keeping request/response body

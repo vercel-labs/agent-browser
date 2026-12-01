@@ -20,6 +20,15 @@ pub struct LightpandaProcess {
 }
 
 impl LightpandaProcess {
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn child_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.child)
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

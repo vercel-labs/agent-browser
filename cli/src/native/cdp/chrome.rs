@@ -87,6 +87,11 @@ impl ChromeProcess {
         matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn child_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.child)
+    }
+
     /// Wait for Chrome to exit on its own (after Browser.close CDP command),
     /// falling back to kill() if it doesn't exit within the timeout.
     /// This allows Chrome to flush cookies and other state to the user-data-dir.

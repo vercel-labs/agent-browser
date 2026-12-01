@@ -90,6 +90,12 @@ fn live_view_event(event: &Value) -> bool {
     )
 }
 
+fn viewer_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
 /// Publishes frames, viewport, tabs and dialog state for the dashboard: frames only while one is
 /// connected, tabs also whenever `/api/tabs` asks for them.
 async fn poll(
@@ -100,17 +106,38 @@ async fn poll(
     let Some(mut live) = target.borrow_and_update().clone() else {
         return;
     };
-    let mut events = live.bidi.subscribe_matching(live_view_event);
+    let bidi = live.bidi.clone();
+    let mut events = bidi.subscribe_matching(live_view_event);
     let mut prompts = HashSet::<String>::new();
     let mut frame: Option<tokio::task::JoinHandle<Option<Shot>>> = None;
     let mut listing: Option<tokio::task::JoinHandle<Option<Vec<Value>>>> = None;
     let mut waiting: Vec<oneshot::Sender<Option<Vec<Value>>>> = Vec::new();
-    let mut frame_tick = tokio::time::interval(POLL_INTERVAL);
-    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut tab_tick = tokio::time::interval(TAB_INTERVAL);
-    tab_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut viewers = server.viewer_count();
+    let viewing = *viewers.borrow_and_update() > 0;
+    let mut frame_tick = viewing.then(|| viewer_interval(POLL_INTERVAL));
+    let mut tab_tick = viewing.then(|| viewer_interval(TAB_INTERVAL));
     loop {
         tokio::select! {
+            _ = bidi.disconnected() => {
+                let (width, height) = server.viewport().await;
+                server.broadcast_status(false, false, width, height, "firefox").await;
+                break;
+            }
+            Ok(()) = viewers.changed() => {
+                let viewing = *viewers.borrow_and_update() > 0;
+                if viewing && frame_tick.is_none() {
+                    // Both intervals tick immediately for the first viewer.
+                    frame_tick = Some(viewer_interval(POLL_INTERVAL));
+                    tab_tick = Some(viewer_interval(TAB_INTERVAL));
+                } else if !viewing {
+                    // Drop the timers, including any sleep already registered.
+                    frame_tick = None;
+                    tab_tick = None;
+                    if let Some(task) = frame.take() {
+                        task.abort();
+                    }
+                }
+            }
             Some(e) = events.recv() => {
                 let context = e["params"]["context"].as_str().unwrap_or_default();
                 let tab = live.contexts.tab_of(context).unwrap_or(context).to_string();
@@ -142,7 +169,7 @@ async fn poll(
                     }
                 }
                 live = next;
-                if server.has_clients().await {
+                if *viewers.borrow() > 0 {
                     if let Some(task) = listing.take() {
                         task.abort();
                     }
@@ -174,16 +201,11 @@ async fn poll(
                     server.broadcast_tabs(&tabs).await;
                 }
             }
-            _ = frame_tick.tick() => {
-                if live.bidi.is_closed() {
-                    let (width, height) = server.viewport().await;
-                    server.broadcast_status(false, false, width, height, "firefox").await;
-                    break;
-                }
+            _ = async { frame_tick.as_mut().unwrap().tick().await }, if frame_tick.is_some() => {
                 if frame.is_none()
                     && !live.context.is_empty()
                     && !prompts.contains(&live.context)
-                    && server.has_clients().await
+                    && *viewers.borrow() > 0
                 {
                     frame = Some(capture_frame(
                         &live,
@@ -195,8 +217,8 @@ async fn poll(
                     ));
                 }
             }
-            _ = tab_tick.tick() => {
-                if listing.is_none() && server.has_clients().await {
+            _ = async { tab_tick.as_mut().unwrap().tick().await }, if tab_tick.is_some() => {
+                if listing.is_none() && *viewers.borrow() > 0 {
                     listing = Some(list_tabs(&live));
                 }
             }
@@ -619,6 +641,55 @@ mod tests {
                 >= 1,
             "the dashboard must get frames from the session that replaced a closed one"
         );
+        server.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn firefox_polls_only_while_a_dashboard_viewer_is_connected() {
+        use crate::native::stream::IdleActivity;
+
+        let (ff, _events, calls) = fake_session().await;
+        let (server, _) = StreamServer::start_without_client(
+            0,
+            "firefox-viewers".into(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let mut viewers = server.viewer_count();
+        let live = FirefoxLive {
+            bidi: Arc::clone(&ff.bidi),
+            context: ff.contexts.active_tab().to_string(),
+            contexts: ff.contexts.clone(),
+            modifiers: Default::default(),
+        };
+        let _poller = spawn_poller(live, Arc::clone(&server));
+
+        tokio::time::sleep(TAB_INTERVAL * 2).await;
+        assert!(calls.lock().unwrap().is_empty());
+
+        let connected_at = tokio::time::Instant::now();
+        let ws = dashboard(&server).await;
+        let polled = [
+            "browsingContext.captureScreenshot",
+            "browsingContext.getTree",
+        ];
+        for method in polled {
+            assert_eq!(wait_for(&calls, method, 1, POLL_INTERVAL).await, 1);
+        }
+        assert!(connected_at.elapsed() < POLL_INTERVAL);
+
+        drop(ws);
+        tokio::time::timeout(POLL_INTERVAL, viewers.wait_for(|count| *count == 0))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(TAB_INTERVAL * 2).await;
+        for method in polled {
+            assert_eq!(asked(&calls, method), 1);
+        }
         server.shutdown().await;
     }
 

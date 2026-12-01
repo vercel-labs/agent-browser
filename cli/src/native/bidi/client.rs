@@ -5,9 +5,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -140,7 +140,8 @@ pub struct BidiClient {
     pending: Pending,
     buffered_events: Arc<Mutex<Vec<Subscriber>>>,
     pub(crate) lost_events: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
+    closed: watch::Receiver<bool>,
+    maintenance_wake: Arc<OnceLock<Arc<Notify>>>,
     next_id: AtomicU64,
     reader: AbortOnDrop,
 }
@@ -160,12 +161,13 @@ impl BidiClient {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let buffered_events = Arc::new(Mutex::new(Vec::<Subscriber>::new()));
         let lost_events = Arc::new(AtomicBool::new(false));
-        let closed = Arc::new(AtomicBool::new(false));
-        let (p, subscribers, lost, reader_closed) = (
+        let (reader_closed, closed) = watch::channel(false);
+        let maintenance_wake = Arc::new(OnceLock::<Arc<Notify>>::new());
+        let reader_wake = maintenance_wake.clone();
+        let (p, subscribers, lost) = (
             pending.clone(),
             buffered_events.clone(),
             lost_events.clone(),
-            closed.clone(),
         );
         let reader = tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
@@ -205,6 +207,9 @@ impl BidiClient {
                                 }
                             }
                         });
+                        if let Some(wake) = reader_wake.get() {
+                            wake.notify_one();
+                        }
                     }
                     Some(kind @ ("success" | "error")) => {
                         let Some(tx) = v["id"]
@@ -231,9 +236,12 @@ impl BidiClient {
                     _ => {}
                 }
             }
-            reader_closed.store(true, Ordering::Release);
+            reader_closed.send_replace(true);
             p.lock().unwrap().clear();
             subscribers.lock().unwrap().clear();
+            if let Some(wake) = reader_wake.get() {
+                wake.notify_one();
+            }
         });
         Ok(Self {
             sink: tokio::sync::Mutex::new(sink),
@@ -241,6 +249,7 @@ impl BidiClient {
             buffered_events,
             lost_events,
             closed,
+            maintenance_wake,
             next_id: AtomicU64::new(1),
             reader: AbortOnDrop(reader),
         })
@@ -279,7 +288,7 @@ impl BidiClient {
             }
         };
         let mut subscribers = self.buffered_events.lock().unwrap();
-        if !self.closed.load(Ordering::Acquire) {
+        if !self.is_closed() {
             subscribers.push(Subscriber {
                 tx,
                 queued_bytes: queued_bytes.clone(),
@@ -302,7 +311,18 @@ impl BidiClient {
 
     /// Returns whether the BiDi WebSocket reader has stopped.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.reader.0.is_finished()
+        *self.closed.borrow() || self.closed.has_changed().is_err() || self.reader.0.is_finished()
+    }
+
+    /// Wait for the reader to disconnect, independently of any event subscription.
+    pub(crate) async fn disconnected(&self) {
+        let mut closed = self.closed.clone();
+        let _ = closed.wait_for(|closed| *closed).await;
+    }
+
+    /// Wake the daemon after the reader enqueues events or disconnects.
+    pub(crate) fn wake_maintenance_on_events(&self, wake: Arc<Notify>) {
+        let _ = self.maintenance_wake.set(wake);
     }
 
     /// Sends a command with the default 30s timeout and returns its `result`.

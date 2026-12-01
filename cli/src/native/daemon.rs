@@ -1,3 +1,4 @@
+use futures_util::FutureExt;
 use serde_json::Value;
 use std::env;
 use std::fs;
@@ -9,11 +10,12 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::signal;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::time::Instant;
 
 use super::actions::{
     auto_save_restore_state, close_all_browser_backends, close_current_browser, execute_command,
-    maybe_autosave_restore_state, DaemonState,
+    maybe_autosave_restore_state, next_autosave_deadline, DaemonState,
 };
 use super::cdp::client::CdpClient;
 use super::state;
@@ -316,23 +318,30 @@ async fn run_socket_server(
 
     repair_stored_security(store.as_ref(), &security);
 
-    let state: std::sync::Arc<tokio::sync::Mutex<DaemonState>> =
-        std::sync::Arc::new(tokio::sync::Mutex::new(DaemonState::new_with_stream(
-            startup.settings,
-            startup.store,
-            stream_client,
-            stream_server,
-            idle_activity.clone(),
-        )));
+    // Listen before accepting any command that might launch a browser.
+    let mut child_exit = signal::unix::signal(signal::unix::SignalKind::child())
+        .map_err(|e| format!("Failed to listen for browser exits: {e}"))?;
+
+    let state = DaemonState::new_with_stream(
+        startup.settings,
+        startup.store,
+        stream_client,
+        stream_server,
+        idle_activity.clone(),
+    );
+    let maintenance_wake = state.maintenance_wake.clone();
+    let state = Arc::new(Mutex::new(state));
+    let maintenance = tokio::spawn(browser_maintenance(
+        state.clone(),
+        maintenance_wake.clone(),
+        autosave_interval_ms,
+    ));
 
     // Lets handle_connection end the daemon loop after a "close" command,
     // instead of calling process::exit() which skips destructors and can
     // leave Chrome processes orphaned (issue #1113).
     let close = Arc::new(CloseHandshake::default());
     let mut closed_by_command = false;
-
-    let mut drain_interval = tokio::time::interval(Duration::from_millis(100));
-    drain_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
@@ -357,8 +366,8 @@ async fn run_socket_server(
                     }
                 }
             }
-            _ = drain_interval.tick() => {
-                spawn_background_tick_if_idle(state.clone(), autosave_interval_ms);
+            Some(()) = child_exit.recv() => {
+                maintenance_wake.notify_one();
             }
             _ = async {
                 match idle_sleep_pin {
@@ -433,6 +442,7 @@ async fn run_socket_server(
         }
     }
 
+    maintenance.abort();
     if closed_by_command {
         close.finish(listener).await;
     }
@@ -469,14 +479,20 @@ async fn run_socket_server(
     let _ = fs::write(&port_path, actual_port.to_string());
     repair_stored_security(store.as_ref(), &security);
 
-    let state: std::sync::Arc<tokio::sync::Mutex<DaemonState>> =
-        std::sync::Arc::new(tokio::sync::Mutex::new(DaemonState::new_with_stream(
-            startup.settings,
-            startup.store,
-            stream_client,
-            stream_server,
-            idle_activity.clone(),
-        )));
+    let state = DaemonState::new_with_stream(
+        startup.settings,
+        startup.store,
+        stream_client,
+        stream_server,
+        idle_activity.clone(),
+    );
+    let maintenance_wake = state.maintenance_wake.clone();
+    let state = Arc::new(Mutex::new(state));
+    let maintenance = tokio::spawn(browser_maintenance(
+        state.clone(),
+        maintenance_wake,
+        autosave_interval_ms,
+    ));
 
     let close = Arc::new(CloseHandshake::default());
     let mut closed_by_command = false;
@@ -484,12 +500,6 @@ async fn run_socket_server(
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
     let mut idle_lock: Option<IdleLock> = None;
-
-    // Mirror the unix loop's background tick: reap a browser the user closed
-    // by hand, and drain CDP events (dialog state in particular) before
-    // autosave so a save never runs against a dialog-blocked renderer.
-    let mut drain_interval = tokio::time::interval(Duration::from_millis(100));
-    drain_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let idle_timeout = idle_activity.timeout();
@@ -509,9 +519,6 @@ async fn run_socket_server(
                         let _ = writeln!(std::io::stderr(), "Accept error: {}", e);
                     }
                 }
-            }
-            _ = drain_interval.tick() => {
-                spawn_background_tick_if_idle(state.clone(), autosave_interval_ms);
             }
             _ = async {
                 match idle_sleep_pin {
@@ -580,6 +587,7 @@ async fn run_socket_server(
         }
     }
 
+    maintenance.abort();
     if closed_by_command {
         close.finish(listener).await;
     }
@@ -591,39 +599,73 @@ type IdleLock = std::pin::Pin<
     Box<dyn std::future::Future<Output = tokio::sync::OwnedMutexGuard<DaemonState>> + Send>,
 >;
 
-/// Run the periodic browser maintenance tick in the background, skipping it
-/// when a command holds the state lock. A skipped tick loses nothing: CDP
-/// events stay buffered and autosave is rechecked on the next tick.
-fn spawn_background_tick_if_idle(
-    state: Arc<tokio::sync::Mutex<DaemonState>>,
+/// Wait for work without polling or blocking the accept loop. While a command
+/// holds the lock, one pending pass absorbs all reader and command wakeups.
+async fn browser_maintenance(
+    state: Arc<Mutex<DaemonState>>,
+    wake: Arc<Notify>,
     autosave_interval_ms: u64,
-) -> bool {
-    let Ok(mut state) = state.try_lock_owned() else {
-        return false;
-    };
-    tokio::spawn(async move {
-        let process_exited = state
-            .browser
-            .as_mut()
-            .map(|mgr| mgr.has_process_exited())
-            .or_else(|| state.firefox.as_mut().map(|ff| ff.has_exited()))
-            .unwrap_or(false);
-        if process_exited {
-            let _ = close_current_browser(&mut state).await;
-        } else if state.browser.is_some() || state.firefox.is_some() {
-            if let Err(error) = state.drain_cdp_events_background().await {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Failed to apply browser network controls: {}",
-                    error
-                );
-            } else {
-                maybe_autosave_restore_state(&mut state, autosave_interval_ms).await;
-                state.sync_firefox_live().await;
-            }
+) {
+    let mut deadline = None;
+    loop {
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
         }
-    });
-    true
+        let mut state = state.lock().await;
+        // Fold in wakeups that arrived while waiting for the lock. The channels
+        // still hold their events; wakeups during the drain queue another pass.
+        let _ = wake.notified().now_or_never();
+
+        deadline = maintain_browser(&mut state, autosave_interval_ms).await;
+    }
+}
+
+async fn maintain_browser(state: &mut DaemonState, autosave_interval_ms: u64) -> Option<Instant> {
+    // Only reap children this daemon owns. A closed CDP transport alone says
+    // nothing about whether its process exited.
+    let process_exited = state
+        .browser
+        .as_mut()
+        .map(|mgr| mgr.has_process_exited())
+        .or_else(|| state.firefox.as_mut().map(|ff| ff.has_exited()))
+        .unwrap_or(false);
+    if process_exited {
+        let _ = close_current_browser(state).await;
+        return None;
+    }
+    if state.browser.is_none() && state.firefox.is_none() {
+        return None;
+    }
+
+    // Drain dialogs before checking the deadline, so a save never runs
+    // against a renderer blocked on a newly opened dialog.
+    let drain_failed = if let Err(error) = state.drain_cdp_events_background().await {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Failed to apply browser network controls: {}",
+            error
+        );
+        true
+    } else {
+        maybe_autosave_restore_state(state, autosave_interval_ms).await;
+        state.sync_firefox_live().await;
+        false
+    };
+
+    let autosave = next_autosave_deadline(state, autosave_interval_ms);
+    // Keep the old retry cadence only while work that can be retried remains.
+    let retry = Instant::now() + Duration::from_millis(100);
+    let autosave = if drain_failed {
+        autosave.map(|due| due.max(retry))
+    } else {
+        autosave
+    };
+    if state.firefox_maintenance_pending() {
+        Some(autosave.map_or(retry, |due| due.min(retry)))
+    } else {
+        autosave
+    }
 }
 
 /// Orders a `close` between the connection that handled it and the accept
@@ -1052,22 +1094,119 @@ mod tests {
         assert!(close_completed_response("confirm", &confirmed));
     }
 
-    #[tokio::test]
-    async fn test_background_tick_skips_busy_state() {
-        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
-        let held = state.lock().await;
+    fn maintenance_state() -> DaemonState {
+        DaemonState::with_store(Running::defaults(), Arc::new(MemStore::default()))
+    }
 
-        for _ in 0..100 {
-            assert!(!spawn_background_tick_if_idle(state.clone(), 30_000));
-        }
-        // Skipped ticks must not leave tasks queued on the lock.
-        assert_eq!(Arc::strong_count(&state), 1);
+    #[tokio::test(start_paused = true)]
+    async fn test_browser_maintenance_does_not_wake_when_idle() {
+        let (firefox, _events, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = maintenance_state();
+        state.firefox = Some(firefox);
+        let wake = state.maintenance_wake.clone();
+        let state = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake.clone(), 30_000));
 
+        // Finish the installation pass before checking that no timer is armed.
+        wake.notify_one();
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let held = state.try_lock().unwrap();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut worker).is_pending());
         drop(held);
-        assert!(spawn_background_tick_if_idle(state.clone(), 30_000));
-        let _ = tokio::time::timeout(Duration::from_secs(1), state.lock())
-            .await
-            .expect("background tick should release the state lock");
+        assert!(state.try_lock().is_ok(), "idle maintenance queued a pass");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_browser_maintenance_coalesces_events_while_busy() {
+        let (firefox, events, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut received = firefox.bidi.subscribe_matching(|_| true);
+        let mut state = maintenance_state();
+        let wake = state.maintenance_wake.clone();
+        firefox.bidi.wake_maintenance_on_events(wake.clone());
+        state.firefox = Some(firefox);
+        let state = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake, 0));
+
+        let held = state.lock().await;
+        for i in 0..3 {
+            let event = serde_json::json!({
+                "type": "event",
+                "method": "browsingContext.userPromptOpened",
+                "params": {"context": "ctx-active", "type": "confirm", "message": format!("prompt {i}")}
+            });
+            events.send(event.clone()).unwrap();
+            assert_eq!(received.recv().await, Some(event));
+            assert!(futures_util::poll!(&mut worker).is_pending());
+        }
+        assert!(held.pending_dialog.is_none());
+        drop(held);
+        assert!(
+            state.try_lock().is_err(),
+            "the worker should be waiting for the lock"
+        );
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let held = state.try_lock().unwrap();
+        assert_eq!(held.pending_dialog.as_ref().unwrap().message, "prompt 2");
+
+        // There should be no extra pass queued from the other reader wakeups.
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        drop(held);
+        assert!(state.try_lock().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_browser_maintenance_autosaves_on_one_shot_deadlines() {
+        use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
+
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::test_utils::EnvGuard::new(&["HOME", "USERPROFILE"]);
+        env.set("HOME", home.path().to_str().unwrap());
+        env.set("USERPROFILE", home.path().to_str().unwrap());
+        let (firefox, _events, calls) = fake_session_with_replies(|request| {
+            assert_eq!(request["method"], "storage.getCookies");
+            FakeReply::Error {
+                error: "unknown error",
+                message: "cannot read cookies",
+            }
+        })
+        .await;
+        let mut state = maintenance_state();
+        state.firefox = Some(firefox);
+        state.session_name = Some("autosave-deadline".into());
+        state.restore_save = "always".into();
+        let now = Instant::now();
+        state.last_command_finished = Some(now);
+        let wake = state.maintenance_wake.clone();
+        wake.notify_one();
+        let state = Arc::new(Mutex::new(state));
+        let mut worker = std::pin::pin!(browser_maintenance(state.clone(), wake, 1_000));
+        assert!(futures_util::poll!(&mut worker).is_pending());
+
+        let mut last_attempt = None;
+        // First wait for command quiet, then save again after the interval without a command.
+        for due in [now + Duration::from_secs(2), now + Duration::from_secs(3)] {
+            tokio::time::advance(due - Instant::now() - Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            assert_eq!(
+                state.try_lock().unwrap().last_autosave_attempt,
+                last_attempt
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            assert!(
+                state.try_lock().is_err(),
+                "autosave should have started at {due:?}"
+            );
+            let guard = tokio::select! {
+                _ = &mut worker => panic!("maintenance worker stopped"),
+                guard = state.lock() => guard,
+            };
+            last_attempt = Some(due);
+            assert_eq!(guard.last_autosave_attempt, last_attempt);
+            assert_eq!(guard.restore_save_status, "error");
+        }
+        assert_eq!(calls.lock().unwrap().as_slice(), ["storage.getCookies"; 2]);
     }
 
     /// Guard against re-introducing `waitpid(-1)` in daemon code.
@@ -1080,7 +1219,7 @@ mod tests {
     /// and `ChromeProcess::kill()`, which can leave the daemon in a broken
     /// state or cause hangs on certain Linux configurations.
     ///
-    /// The fix uses the existing 500ms drain interval to call
+    /// The daemon uses SIGCHLD to wake maintenance, which calls
     /// `has_process_exited()` (which delegates to `Child::try_wait()`)
     /// for targeted, race-free zombie detection.
     #[test]
@@ -1186,9 +1325,8 @@ mod tests {
     }
 
     /// Verify that `ChromeProcess::has_exited()` (which uses `Child::try_wait()`)
-    /// correctly detects a killed child, the same way the drain interval does
-    /// in the fixed daemon code. This ensures crash detection works without
-    /// a SIGCHLD handler.
+    /// correctly detects a killed child, as browser maintenance does after
+    /// a child-exit notification.
     #[cfg(unix)]
     #[test]
     fn test_has_exited_detects_killed_process() {
@@ -1215,12 +1353,7 @@ mod tests {
         // try_wait should detect the exit
         match child.try_wait() {
             Ok(Some(_)) => {} // expected: detected the crash
-            other => panic!(
-                "expected Ok(Some(_)) after kill, got {:?}. \
-                 Crash detection via try_wait() must work for the drain \
-                 interval fix (issue #1035) to function correctly.",
-                other
-            ),
+            other => panic!("expected Ok(Some(_)) after kill, got {:?}.", other),
         }
     }
 }
