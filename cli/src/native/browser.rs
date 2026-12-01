@@ -1895,8 +1895,17 @@ impl BrowserManager {
         &self,
         script: &str,
     ) -> Result<RemoteObject, String> {
+        self.evaluate_remote_object_with_timeout(script, None).await
+    }
+
+    pub(crate) async fn evaluate_remote_object_with_timeout(
+        &self,
+        script: &str,
+        timeout: Option<Duration>,
+    ) -> Result<RemoteObject, String> {
         let session_id = self.active_session_id()?.to_string();
-        self.evaluate_remote_object_in(script, &session_id).await
+        self.evaluate_remote_object_in_with_timeout(script, &session_id, timeout)
+            .await
     }
 
     pub(crate) async fn evaluate_remote_object_in(
@@ -1904,7 +1913,18 @@ impl BrowserManager {
         script: &str,
         session_id: &str,
     ) -> Result<RemoteObject, String> {
-        self.eval_remote_object(session_id, script, None).await
+        self.evaluate_remote_object_in_with_timeout(script, session_id, None)
+            .await
+    }
+
+    pub(crate) async fn evaluate_remote_object_in_with_timeout(
+        &self,
+        script: &str,
+        session_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<RemoteObject, String> {
+        self.eval_remote_object(session_id, script, None, timeout)
+            .await
     }
 
     async fn eval_remote_object(
@@ -1912,6 +1932,7 @@ impl BrowserManager {
         session_id: &str,
         script: &str,
         context_id: Option<i64>,
+        timeout: Option<Duration>,
     ) -> Result<RemoteObject, String> {
         let mut params = json!({
             "expression": script,
@@ -1921,10 +1942,23 @@ impl BrowserManager {
         if let Some(id) = context_id {
             params["contextId"] = json!(id);
         }
-        let result: EvaluateResult = self
-            .client
-            .send_command_typed("Runtime.evaluate", &params, Some(session_id))
-            .await?;
+        let result: EvaluateResult = match timeout {
+            Some(dur) => {
+                self.client
+                    .send_command_typed_with_timeout(
+                        "Runtime.evaluate",
+                        &params,
+                        Some(session_id),
+                        dur,
+                    )
+                    .await?
+            }
+            None => {
+                self.client
+                    .send_command_typed("Runtime.evaluate", &params, Some(session_id))
+                    .await?
+            }
+        };
 
         if let Some(ref details) = result.exception_details {
             let msg = details
@@ -1943,8 +1977,9 @@ impl BrowserManager {
         session_id: &str,
         script: &str,
         context_id: i64,
+        timeout: Option<Duration>,
     ) -> Result<RemoteObject, String> {
-        self.eval_remote_object(session_id, script, Some(context_id))
+        self.eval_remote_object(session_id, script, Some(context_id), timeout)
             .await
     }
 
@@ -1956,7 +1991,10 @@ impl BrowserManager {
         known_context_id: Option<i64>,
     ) -> Result<(RemoteObject, Option<i64>), String> {
         if let Some(id) = known_context_id {
-            match self.eval_remote_object(session_id, script, Some(id)).await {
+            match self
+                .eval_remote_object(session_id, script, Some(id), None)
+                .await
+            {
                 Ok(obj) => return Ok((obj, None)),
                 Err(error) if error.contains("Cannot find context") => {}
                 Err(error) => return Err(error),
@@ -1964,7 +2002,7 @@ impl BrowserManager {
         }
         let fresh_id = self.frame_execution_context(session_id, frame_id).await?;
         let obj = self
-            .eval_remote_object(session_id, script, Some(fresh_id))
+            .eval_remote_object(session_id, script, Some(fresh_id), None)
             .await?;
         Ok((obj, Some(fresh_id)))
     }

@@ -1144,6 +1144,17 @@ impl CdpClient {
         params: Option<Value>,
         session_id: Option<&str>,
     ) -> Result<Value, String> {
+        self.send_command_with_timeout(method, params, session_id, CDP_COMMAND_TIMEOUT)
+            .await
+    }
+
+    pub async fn send_command_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let route = CommandRoute {
             session_id: session_id.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             needs_renderer: needs_renderer(method),
@@ -1191,7 +1202,7 @@ impl CdpClient {
                 }
                 guard.done = true;
                 flight.id = id;
-                flight.deadline = tokio::time::Instant::now() + CDP_COMMAND_TIMEOUT;
+                flight.deadline = tokio::time::Instant::now() + timeout;
                 flight.rx = command_rx.take();
                 if let Err(error) = ws_tx.start_send_unpin(Message::Text(json)) {
                     self.pending.lock().await.remove(&id);
@@ -1235,7 +1246,7 @@ impl CdpClient {
             }
         } else {
             let rx = command_rx.take().expect("command response waiter");
-            match tokio::time::timeout(CDP_COMMAND_TIMEOUT, rx).await {
+            match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(resp)) => {
                     guard.done = true;
                     resp
@@ -1322,10 +1333,24 @@ impl CdpClient {
         params: &P,
         session_id: Option<&str>,
     ) -> Result<R, String> {
+        self.send_command_typed_with_timeout(method, params, session_id, CDP_COMMAND_TIMEOUT)
+            .await
+    }
+
+    pub async fn send_command_typed_with_timeout<
+        P: serde::Serialize,
+        R: serde::de::DeserializeOwned,
+    >(
+        &self,
+        method: &str,
+        params: &P,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<R, String> {
         let params_value = serde_json::to_value(params)
             .map_err(|e| format!("Failed to serialize params: {}", e))?;
         let result = self
-            .send_command(method, Some(params_value), session_id)
+            .send_command_with_timeout(method, Some(params_value), session_id, timeout)
             .await?;
         serde_json::from_value(result)
             .map_err(|e| format!("Failed to deserialize CDP response for {}: {}", method, e))

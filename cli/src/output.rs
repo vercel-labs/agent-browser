@@ -3125,6 +3125,7 @@ For a top-level Chrome result JSON cannot represent, plain output prints its Jav
 Options:
   -b, --base64         Decode script from base64 (avoids shell escaping issues)
   --stdin              Read script from stdin (useful for heredocs/multiline)
+  --timeout <ms>       Timeout for script evaluation in milliseconds (default: 30000)
 
 Global Options:
   --json               Output as JSON
@@ -3134,6 +3135,7 @@ Examples:
   agent-browser eval "document.title"
   agent-browser eval "window.location.href"
   agent-browser eval "document.querySelectorAll('a').length"
+  agent-browser eval --timeout 60000 "await fetch('/api/slow').then(r => r.text())"
   agent-browser eval -b "ZG9jdW1lbnQudGl0bGU="
 
   # Read from stdin with heredoc
