@@ -10941,6 +10941,109 @@ async fn e2e_click_reports_covering_overlay() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_click_ref_accepts_the_target_own_pseudo_element() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // shadcn/ui and similar kits enlarge small controls with an absolutely
+    // positioned ::after box, so the box covers the control's own center.
+    let html = r#"
+        <html>
+        <head>
+            <style>
+                .box { position: relative; display: inline-block; width: 16px; height: 16px; border: 1px solid; }
+                .box::after { content: ""; position: absolute; inset: -8px -12px; }
+                #cover { position: fixed; left: 0; top: 120px; width: 200px; height: 40px; }
+                #cover::after { content: ""; position: absolute; inset: 0; }
+            </style>
+        </head>
+        <body>
+            <p><span id="toggle" class="box" role="checkbox" aria-checked="false" aria-label="Enlarged"
+                onclick="this.setAttribute('aria-checked', String(this.getAttribute('aria-checked') !== 'true'))"></span></p>
+            <p><button id="press" class="box" aria-label="Press"
+                onclick="this.dataset.pressed = 'yes'"></button></p>
+            <button id="covered" style="position:fixed;left:20px;top:130px"
+                onclick="this.dataset.pressed = 'yes'">Covered</button>
+            <div id="cover"></div>
+        </body>
+        </html>
+    "#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&resp);
+    let refs = get_data(&resp)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object")
+        .clone();
+    let ref_named = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| metadata["name"] == name)
+            .map(|(reference, _)| format!("@{reference}"))
+            .unwrap_or_else(|| panic!("no ref named {name}: {refs:?}"))
+    };
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": ref_named("Enlarged") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "5",
+        "document.getElementById('toggle').getAttribute('aria-checked')",
+        json!("true"),
+    )
+    .await;
+
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "click", "selector": ref_named("Press") }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "7",
+        "document.getElementById('press').dataset.pressed || 'no'",
+        json!("yes"),
+    )
+    .await;
+
+    // Another element's ::after still counts as a cover.
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "click", "selector": ref_named("Covered") }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "covered target should fail: {resp}");
+    assert_evaluate(
+        &mut state,
+        "9",
+        "document.getElementById('covered').dataset.pressed || 'no'",
+        json!("no"),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_click_rejects_unreachable_elements() {
     let mut state = DaemonState::new();
     let resp = execute_command(

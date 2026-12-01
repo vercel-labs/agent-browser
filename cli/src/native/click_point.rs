@@ -400,6 +400,9 @@ async fn resolve_in_context(
 }
 
 const RELATION_JS: &str = r#"function(other) {
+    // A ::before or ::after box resolves to a CSSPseudoElement; the browser
+    // delivers a press on it to the element that generates it.
+    if (other && other.nodeType === undefined && other.element) other = other.element;
     if (!other) return false;
     if (other === this) return true;
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
@@ -411,6 +414,9 @@ const RELATION_JS: &str = r#"function(other) {
 }"#;
 
 const FORM_CONTROL_RELATION_JS: &str = r#"function(other) {
+    // A ::before or ::after box resolves to a CSSPseudoElement; the browser
+    // delivers a press on it to the element that generates it.
+    if (other && other.nodeType === undefined && other.element) other = other.element;
     if (!other) return false;
     if (other === this) return true;
     const INTERACTIVE = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [contenteditable]:not([contenteditable="false"])';
