@@ -306,12 +306,15 @@ pub(super) fn is_active_iframe_console_event(
     ) && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
 }
 
-fn active_frame_scope_may_have_changed(drained: &DrainedEvents) -> bool {
-    !drained.attached_iframe_sessions.is_empty()
+fn active_frame_scope_may_have_changed(
+    drained: &DrainedEvents,
+    active_session_changed: bool,
+) -> bool {
+    active_session_changed
+        || !drained.attached_iframe_sessions.is_empty()
         || !drained.detached_iframe_sessions.is_empty()
         || !drained.attached_page_sessions.is_empty()
         || !drained.new_targets.is_empty()
-        || !drained.destroyed_targets.is_empty()
 }
 
 /// Launch fields that only describe a browser agent-browser starts itself. The CLI never
@@ -1827,16 +1830,12 @@ impl DaemonState {
             .as_ref()
             .and_then(|browser| browser.active_session_id().ok())
             .map(ToString::to_string);
-        // Popups and externally closed pages can change the active top-level
-        // target without changing iframe topology. Refresh after either kind
-        // of event so network capture stays scoped to the active page.
-        let active_frame_scope_changed = active_frame_scope_may_have_changed(&drained);
         // ACK screencast frames
         if !drained.pending_acks.is_empty() {
             if let Some(ref browser) = self.browser {
                 if let Ok(session_id) = browser.active_session_id() {
-                    for ack_sid in drained.pending_acks {
-                        let _ = stream::ack_screencast_frame(&browser.client, session_id, ack_sid)
+                    for ack_sid in &drained.pending_acks {
+                        let _ = stream::ack_screencast_frame(&browser.client, session_id, *ack_sid)
                             .await;
                     }
                 }
@@ -2257,7 +2256,19 @@ impl DaemonState {
             }
         }
 
-        if active_frame_scope_changed {
+        // Popups and externally closed pages can change the active top-level
+        // target without changing iframe topology. Refresh after either kind
+        // of event so network capture stays scoped to the active page, but
+        // only for the tab that is active now. A background tab that closes
+        // (including one `tab close` already removed) must not cost the
+        // unchanged active tab a frame-tree probe.
+        let active_session_changed = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.active_session_id().ok())
+            .map(ToString::to_string)
+            != previous_active_session;
+        if active_frame_scope_may_have_changed(&drained, active_session_changed) {
             self.refresh_active_iframe_sessions().await;
             for (sid, method, params) in &drained.early_iframe_console_events {
                 if self.active_iframe_sessions.contains(sid) {
@@ -4554,14 +4565,19 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         state.last_command_finished = Some(std::time::Instant::now());
     }
 
+    // `tab close` sends a browser-level `Target.closeTarget`, and only probes
+    // the successor when the closed tab owned the active slot. Its success,
+    // error, or timeout says nothing about the renderer of a tab it did not
+    // touch, so it must neither clear a strike nor take one.
+    let probes_active_renderer = action != "tab_close";
     let mut wedge = None;
-    if result.is_ok() {
+    if result.is_ok() && probes_active_renderer {
         if let Some(mgr) = state.browser.as_mut() {
             mgr.clear_wedge_suspect_if_responsive().await;
         }
     }
     if let Err(ref e) = result {
-        if e.contains("CDP command timed out") {
+        if probes_active_renderer && e.contains("CDP command timed out") {
             // A dialog opened by this command blocks the renderer like a
             // wedge does; its event is only seen once events are drained.
             let _ = state.drain_cdp_events_background().await;
@@ -10930,7 +10946,7 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
 }
 
 async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (tab_id, closed_session_id, prev_active_target, prev_bound_gone) = {
+    let (tab_id, closed_session_id, prev_active_target, prev_active_session, prev_bound_gone) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let tab_id = match cmd.get("tabId").and_then(|v| v.as_str()) {
             Some(s) => {
@@ -10939,10 +10955,17 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             }
             None => None,
         };
+        // Capture the target now: once the close commits the tab leaves
+        // `pages`, so neither the session nor the target can be looked up.
+        let closed_session_id = match tab_id {
+            Some(id) => mgr.session_id_for_tab(id).map(str::to_string),
+            None => mgr.active_session_id().ok().map(str::to_string),
+        };
         (
             tab_id,
-            tab_id.and_then(|id| mgr.session_id_for_tab(id).map(str::to_string)),
+            closed_session_id,
             mgr.raw_active_target_id().map(str::to_string),
+            mgr.active_session_id().ok().map(str::to_string),
             mgr.bound_target_is_gone(),
         )
     };
@@ -10955,11 +10978,31 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         mgr.tab_close_by_id(tab_id, dialog_session.as_deref())
             .await?
     };
-    // Drop the closed tab's own frame bookkeeping. A rejected close never
-    // reaches this point, so the caller keeps its refs and frame scope.
-    if let Some(session_id) = closed_session_id {
-        state.frame_contexts.retain(|(s, _), _| s != &session_id);
-        state.iframe_sessions.retain(|_, s| s != &session_id);
+    // The close committed, so `Target.targetDestroyed` can no longer attribute
+    // this session. Retire it here, mirroring that handler. A rejected close
+    // returns before this point and keeps every entry.
+    if let Some(session_id) = closed_session_id.as_deref() {
+        let owned_active_slot = Some(session_id) == prev_active_session.as_deref();
+        if owned_active_slot {
+            // The ref table belongs to the tab that was active when the
+            // snapshot ran, so only its own close invalidates the whole map.
+            state.ref_map.invalidate_page(session_id);
+            state.webmcp.clear_page_scope(session_id);
+        } else {
+            state.ref_map.forget_documents(session_id);
+            state.webmcp.clear_page_tools(session_id);
+        }
+        state.webmcp.observations.remove(session_id);
+        state.touch_sessions.remove(session_id);
+        state.frame_contexts.retain(|(s, _), _| s != session_id);
+        state.iframe_sessions.retain(|_, s| s != session_id);
+        if state
+            .pending_dialog
+            .as_ref()
+            .is_some_and(|d| d.session_id.as_deref() == Some(session_id))
+        {
+            state.pending_dialog = None;
+        }
     }
     let new_active_target = state
         .browser
@@ -19323,11 +19366,29 @@ mod tests {
     // tab close (#2407)
     // -----------------------------------------------------------------------
 
+    /// Every command a mock browser received, as
+    /// `(method, sessionId, params.targetId)`.
+    type Recorder = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
     /// How the mock browser answers `Target.closeTarget`.
     #[derive(Clone, Copy, PartialEq)]
     enum CloseReply {
         Accepted,
         Refused,
+        Error,
+        /// Fails with the text a hung command produces, so the timeout branch
+        /// runs without waiting for the 30 second command timeout.
+        TimedOut,
+    }
+
+    struct MockBrowser {
+        targets: &'static [&'static str],
+        /// Index in `targets` of the tab that starts active.
+        active: usize,
+        close_reply: CloseReply,
+        /// Announce `Target.targetDestroyed` for these targets before
+        /// answering the close, the way a real browser does.
+        destroyed_events: &'static [&'static str],
     }
 
     fn tab_page(tab_id: u32, target_id: &str) -> super::super::browser::PageInfo {
@@ -19342,25 +19403,36 @@ mod tests {
         }
     }
 
-    /// Daemon state with two live tabs (T1 active) plus a recorder of every CDP
-    /// command the daemon sends, as `(method, sessionId)`.
-    async fn tab_close_state(
-        close_reply: CloseReply,
-    ) -> (
-        DaemonState,
-        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    ) {
+    /// Daemon state attached to a mock browser that records every CDP command.
+    /// The env guard keeps a concurrent test's `AGENT_BROWSER_*` values from
+    /// pointing the dispatcher at another engine or browser.
+    async fn tab_close_state(mock: MockBrowser) -> (IsolatedEnv, DaemonState, Recorder) {
         use futures_util::{SinkExt, StreamExt};
         use std::sync::{Arc, Mutex};
         use tokio_tungstenite::tungstenite::Message;
 
-        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded: Recorder = Arc::new(Mutex::new(Vec::new()));
         let recorded_task = recorded.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "ws://127.0.0.1:{}/devtools/browser/mock",
             listener.local_addr().unwrap().port()
         );
+        let target_infos: Vec<Value> = mock
+            .targets
+            .iter()
+            .map(|target| {
+                json!({
+                    "targetId": target,
+                    "type": "page",
+                    "title": target,
+                    "url": format!("https://{}.test/", target.to_ascii_lowercase()),
+                    "attached": false,
+                })
+            })
+            .collect();
+        let close_reply = mock.close_reply;
+        let destroyed_events = mock.destroyed_events;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -19385,16 +19457,48 @@ mod tests {
                 };
                 let method = cmd["method"].as_str().unwrap_or("").to_string();
                 let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                let target = cmd["params"]["targetId"].as_str().unwrap_or("").to_string();
                 recorded_task
                     .lock()
                     .unwrap()
-                    .push((method.clone(), session));
+                    .push((method.clone(), session, target));
                 let respond = |result: Value| json!({ "id": id, "result": result }).to_string();
+
                 let reply = match method.as_str() {
-                    "Target.closeTarget" => Some(match close_reply {
-                        CloseReply::Accepted => respond(json!({ "success": true })),
-                        CloseReply::Refused => respond(json!({ "success": false })),
-                    }),
+                    "Target.getTargets" => Some(
+                        json!({ "id": id, "result": { "targetInfos": target_infos } }).to_string(),
+                    ),
+                    "Target.attachToTarget" => {
+                        let target = cmd["params"]["targetId"].as_str().unwrap_or("");
+                        Some(respond(json!({ "sessionId": format!("S-{target}") })))
+                    }
+                    "Target.closeTarget" => {
+                        for destroyed in destroyed_events {
+                            let _ = tx
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Target.targetDestroyed",
+                                        "params": { "targetId": destroyed },
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
+                        Some(match close_reply {
+                            CloseReply::Accepted => respond(json!({ "success": true })),
+                            CloseReply::Refused => respond(json!({ "success": false })),
+                            CloseReply::Error => json!({
+                                "id": id,
+                                "error": { "code": -32602, "message": "No target with given id found" },
+                            })
+                            .to_string(),
+                            CloseReply::TimedOut => json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "CDP command timed out" },
+                            })
+                            .to_string(),
+                        })
+                    }
                     "Runtime.evaluate" => Some(respond(json!({
                         "result": { "type": "string", "value": "1" }
                     }))),
@@ -19408,12 +19512,21 @@ mod tests {
 
         let client = CdpClient::connect(&url).await.unwrap();
         let mut browser = BrowserManager::for_test(client, url);
-        browser.add_page(tab_page(1, "T1"));
-        browser.add_page_without_activation(tab_page(2, "T2"));
-
-        let mut state = DaemonState::new();
+        for (index, target) in mock.targets.iter().enumerate() {
+            let page = tab_page(index as u32 + 1, target);
+            if index == mock.active {
+                browser.add_page(page);
+            } else {
+                browser.add_page_without_activation(page);
+            }
+        }
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
         state.browser = Some(browser);
-        (state, recorded)
+        (isolated, state, recorded)
     }
 
     /// Seeds the caller-visible state a tab close could invalidate.
@@ -19437,12 +19550,57 @@ mod tests {
             .unwrap();
     }
 
+    fn closed_tab_state(state: &mut DaemonState, session_id: &str) {
+        state
+            .ref_map
+            .observe_document(session_id, None, session_id, Some("L1"));
+        state
+            .frame_contexts
+            .insert((session_id.to_string(), "F1".to_string()), 7);
+        state
+            .webmcp
+            .observations
+            .insert(session_id.to_string(), Ok(()));
+        state.touch_sessions.insert(session_id.to_string());
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "alert".to_string(),
+            message: "hi".to_string(),
+            url: "https://t1.test/".to_string(),
+            default_prompt: None,
+            session_id: Some(session_id.to_string()),
+            owner_context: None,
+        });
+    }
+
+    fn commands_touching(recorded: &Recorder, session: &str, target_id: &str) -> Vec<String> {
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, command_session, command_target)| {
+                (command_session == session
+                    && matches!(
+                        method.as_str(),
+                        "Runtime.evaluate" | "Page.enable" | "Page.getFrameTree"
+                    ))
+                    || (method == "Target.activateTarget" && command_target == target_id)
+            })
+            .map(|(method, command_session, _)| format!("{method} on {command_session}"))
+            .collect()
+    }
+
     /// Closing a background tab must leave the active tab's refs, frame scope,
     /// iframe sessions and WebMCP invocations intact, and must not send a
-    /// single renderer or domain command to the unchanged active tab.
+    /// single renderer, domain, frame-tree, or activation command to it.
     #[tokio::test]
     async fn closing_a_background_tab_keeps_the_active_tab_state() {
-        let (mut state, recorded) = tab_close_state(CloseReply::Accepted).await;
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+        })
+        .await;
         seed_active_scope(&mut state);
         recorded.lock().unwrap().clear();
 
@@ -19457,31 +19615,23 @@ mod tests {
         assert!(state.active_iframe_sessions.contains("IFRAME-A"));
         assert_eq!(state.webmcp.invocations["i1"].status, "pending");
         assert_eq!(state.browser.as_ref().unwrap().page_count(), 1);
-
-        let commands = recorded.lock().unwrap().clone();
-        assert!(
-            commands
-                .iter()
-                .any(|(method, _)| method == "Target.closeTarget"),
-            "the background tab must still be closed: {commands:?}"
+        assert_eq!(
+            commands_touching(&recorded, "S-T1", "T1"),
+            Vec::<String>::new()
         );
-        for (method, session) in &commands {
-            assert!(
-                !(session == "S-T1"
-                    && matches!(
-                        method.as_str(),
-                        "Runtime.evaluate" | "Page.enable" | "Target.activateTarget"
-                    )),
-                "a background close must not touch the active tab: {method} on {session}"
-            );
-        }
     }
 
     /// Closing the active tab still invalidates the caller's refs, frame scope,
     /// iframe sessions and WebMCP invocations, and enables the successor.
     #[tokio::test]
     async fn closing_the_active_tab_clears_the_callers_state() {
-        let (mut state, recorded) = tab_close_state(CloseReply::Accepted).await;
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+        })
+        .await;
         seed_active_scope(&mut state);
         recorded.lock().unwrap().clear();
 
@@ -19510,35 +19660,75 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|(method, session)| method == "Page.enable" && session == "S-T2"),
+                .any(|(method, session, _)| method == "Page.enable" && session == "S-T2"),
             "the successor must have its domains enabled: {commands:?}"
         );
     }
 
-    /// Chrome refusing the close must keep the tab AND the caller's refs, so
-    /// the same `tab close` can be retried.
+    /// Chrome refusing the close must keep the tab, its keep mode, its frame
+    /// contexts and the caller's refs, so the same `tab close` can be retried.
     #[tokio::test]
-    async fn a_refused_close_keeps_the_tab_and_the_refs() {
-        let (mut state, _recorded) = tab_close_state(CloseReply::Refused).await;
-        seed_active_scope(&mut state);
+    async fn a_refused_close_keeps_the_tab_and_its_state() {
+        for reply in [CloseReply::Refused, CloseReply::Error] {
+            let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+                targets: &["T1", "T2"],
+                active: 0,
+                close_reply: reply,
+                destroyed_events: &[],
+            })
+            .await;
+            seed_active_scope(&mut state);
+            closed_tab_state(&mut state, "S-T2");
+            state
+                .browser
+                .as_mut()
+                .unwrap()
+                .set_tab_keep(Some(2), TabKeep::Live)
+                .await
+                .unwrap();
 
-        let error = super::handle_tab_close(&json!({ "tabId": "t2" }), &mut state)
-            .await
-            .expect_err("a refused close must fail");
+            let error = super::handle_tab_close(&json!({ "tabId": "t2" }), &mut state)
+                .await
+                .expect_err("a refused close must fail");
 
-        assert_eq!(error, "Failed to close tab t2");
-        assert_eq!(state.browser.as_ref().unwrap().page_count(), 2);
-        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
-        assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
-        assert!(state.active_iframe_sessions.contains("IFRAME-A"));
-        assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+            assert!(
+                error.starts_with("Failed to close tab t2")
+                    || error.contains("No target with given id found"),
+                "{error}"
+            );
+            assert_eq!(state.browser.as_ref().unwrap().page_count(), 2);
+            let keep = state
+                .browser
+                .as_ref()
+                .unwrap()
+                .tab_list()
+                .into_iter()
+                .find(|tab| tab["targetId"] == json!("T2"))
+                .map(|tab| tab["keep"].clone());
+            assert_eq!(keep, Some(json!(TabKeep::Live.as_str())));
+            assert!(state
+                .frame_contexts
+                .contains_key(&("S-T2".to_string(), "F1".to_string())));
+            assert!(state.webmcp.observations.contains_key("S-T2"));
+            assert!(state.pending_dialog.is_some());
+            assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+            assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+            assert!(state.active_iframe_sessions.contains("IFRAME-A"));
+            assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+        }
     }
 
     /// In the pin-tab `tab_gone` state there is no current tab to close, and
     /// the error must not wipe the caller's refs.
     #[tokio::test]
     async fn closing_the_current_tab_in_tab_gone_state_keeps_the_refs() {
-        let (mut state, _recorded) = tab_close_state(CloseReply::Accepted).await;
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+        })
+        .await;
         seed_active_scope(&mut state);
         let browser = state.browser.as_mut().unwrap();
         browser.set_pin_tab(true);
@@ -19560,7 +19750,13 @@ mod tests {
     /// The last tab cannot be closed and its refs stay valid.
     #[tokio::test]
     async fn closing_the_last_tab_keeps_the_refs() {
-        let (mut state, _recorded) = tab_close_state(CloseReply::Accepted).await;
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+        })
+        .await;
         seed_active_scope(&mut state);
         state
             .browser
@@ -19575,6 +19771,150 @@ mod tests {
         assert_eq!(error, "Cannot close the last tab");
         assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
         assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+    }
+
+    /// `Target.closeTarget` is browser-level, so a timeout from it must not
+    /// count as a strike on the active tab (and must not clear an existing
+    /// one), or a wedged-tab replacement could close an unrelated tab.
+    #[tokio::test]
+    async fn a_tab_close_timeout_neither_strikes_nor_probes_the_active_tab() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::TimedOut,
+            destroyed_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state);
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .seed_wedge_suspect(Some("T1"));
+        recorded.lock().unwrap().clear();
+
+        let response = execute_command(
+            &json!({ "id": "close", "action": "tab_close", "tabId": "t2" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CDP command timed out"),
+            "{response}"
+        );
+        assert_ne!(
+            response.get("code"),
+            Some(&json!("page_wedged")),
+            "{response}"
+        );
+        assert_eq!(
+            state.browser.as_ref().unwrap().wedge_suspect(),
+            Some("T1"),
+            "a close timeout must not clear the active tab's strike"
+        );
+        assert_eq!(state.browser.as_ref().unwrap().page_count(), 2);
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(
+            commands_touching(&recorded, "S-T1", "T1"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Closing a tab before the active one through the dispatcher, with the
+    /// browser's `Target.targetDestroyed` events arriving in the post-command
+    /// drain (one for the closed tab, one for another background tab that
+    /// proves the drain ran), must leave the active tab alone and retire the
+    /// closed tab's state.
+    #[tokio::test]
+    async fn a_dispatched_background_close_keeps_active_scope_and_retires_the_tab() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2", "T3"],
+            active: 2,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &["T1", "T2"],
+        })
+        .await;
+        seed_active_scope(&mut state);
+        closed_tab_state(&mut state, "S-T1");
+        state
+            .frame_contexts
+            .insert(("S-T3".to_string(), "F3".to_string()), 9);
+        recorded.lock().unwrap().clear();
+
+        let response = execute_command(
+            &json!({ "id": "close", "action": "tab_close", "tabId": "t1" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["data"]["closed"], true, "{response}");
+        assert_eq!(response["data"]["tabId"], "t1");
+
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+        assert!(state.active_iframe_sessions.contains("IFRAME-A"));
+        assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+        let browser = state.browser.as_ref().unwrap();
+        assert_eq!(browser.raw_active_target_id(), Some("T3"));
+        assert_eq!(
+            browser.page_count(),
+            1,
+            "the drain must have removed the other destroyed tab"
+        );
+        assert_eq!(
+            commands_touching(&recorded, "S-T3", "T3"),
+            Vec::<String>::new()
+        );
+
+        assert!(!state.webmcp.observations.contains_key("S-T1"));
+        assert!(!state.touch_sessions.contains("S-T1"));
+        assert!(state.pending_dialog.is_none());
+        assert!(!state
+            .frame_contexts
+            .contains_key(&("S-T1".to_string(), "F1".to_string())));
+        assert!(state
+            .frame_contexts
+            .contains_key(&("S-T3".to_string(), "F3".to_string())));
+        assert!(state.ref_map.document_identity("S-T1", None).is_none());
+    }
+
+    /// With pin-tab, closing the bound tab enters `tab_gone` and clears the
+    /// caller's scope without probing or activating the neighbor.
+    #[tokio::test]
+    async fn a_dispatched_pinned_close_enters_tab_gone_without_probing_the_neighbor() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &["T1"],
+        })
+        .await;
+        seed_active_scope(&mut state);
+        {
+            let browser = state.browser.as_mut().unwrap();
+            browser.set_pin_tab(true);
+            assert!(browser.restore_target_binding("T1", "https://t1.test/"));
+        }
+        recorded.lock().unwrap().clear();
+
+        let response =
+            execute_command(&json!({ "id": "close", "action": "tab_close" }), &mut state).await;
+
+        assert_eq!(response["success"], true, "{response}");
+        assert!(state.browser.as_ref().unwrap().bound_target_is_gone());
+        assert!(state.ref_map.get("e1").is_none());
+        assert!(state.active_iframe_sessions.is_empty());
+        assert!(state.active_frame_id.is_none());
+        assert_eq!(
+            commands_touching(&recorded, "S-T2", "T2"),
+            Vec::<String>::new()
+        );
     }
 
     #[tokio::test]
@@ -20448,20 +20788,24 @@ mod tests {
     #[test]
     fn test_active_frame_scope_tracks_top_level_and_iframe_changes() {
         assert!(!active_frame_scope_may_have_changed(
-            &DrainedEvents::default()
+            &DrainedEvents::default(),
+            false
         ));
 
+        // A page that closes in the background must not cost the unchanged
+        // active tab a frame-tree probe; only a new active session does.
         let mut destroyed_page = DrainedEvents::default();
         destroyed_page
             .destroyed_targets
             .push("page-target".to_string());
-        assert!(active_frame_scope_may_have_changed(&destroyed_page));
+        assert!(!active_frame_scope_may_have_changed(&destroyed_page, false));
+        assert!(active_frame_scope_may_have_changed(&destroyed_page, true));
 
         let mut attached_iframe = DrainedEvents::default();
         attached_iframe
             .attached_iframe_sessions
             .push(("frame".to_string(), "session".to_string()));
-        assert!(active_frame_scope_may_have_changed(&attached_iframe));
+        assert!(active_frame_scope_may_have_changed(&attached_iframe, false));
     }
 
     #[test]

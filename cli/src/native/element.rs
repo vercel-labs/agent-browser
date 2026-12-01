@@ -257,9 +257,16 @@ impl RefMap {
     }
 
     pub fn invalidate_page(&mut self, page_session: &str) {
+        self.forget_documents(page_session);
+        self.map.clear();
+    }
+
+    /// Drop the document identities a page session owned, keeping refs that
+    /// another page issued resolvable. A closed background tab is retired this
+    /// way so the active tab's snapshot stays usable.
+    pub fn forget_documents(&mut self, page_session: &str) {
         self.documents
             .retain(|(entry_page, _), _| entry_page != page_session);
-        self.map.clear();
     }
 
     /// Session and loader of the document refs were issued in for a page/frame.

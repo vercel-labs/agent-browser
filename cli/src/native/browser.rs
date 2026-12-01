@@ -2187,6 +2187,18 @@ impl BrowserManager {
         self.product_checked
     }
 
+    /// Seeds the strike a prior renderer timeout would have left behind, so
+    /// tests can drive the timeout path without a real hung renderer.
+    #[cfg(test)]
+    pub(crate) fn seed_wedge_suspect(&mut self, target_id: Option<&str>) {
+        self.wedge_suspect = target_id.map(str::to_string);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wedge_suspect(&self) -> Option<&str> {
+        self.wedge_suspect.as_deref()
+    }
+
     pub fn mark_product_checked(&mut self) {
         self.product_checked = true;
     }
@@ -6376,6 +6388,10 @@ mod tests {
         assert_eq!(mgr.pages.len(), 1);
     }
 
+    /// Every command a mock browser received, as
+    /// `(method, sessionId, params.targetId)`.
+    type Recorder = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
     /// How a mock browser answers `Target.closeTarget`.
     #[derive(Clone, Copy, PartialEq)]
     enum CloseReply {
@@ -6385,14 +6401,9 @@ mod tests {
     }
 
     /// Two live tabs plus a recorder of every command the manager sends, as
-    /// `(method, sessionId)`. Used to prove a background tab close never
-    /// touches the unchanged active tab.
-    async fn start_mock_cdp_tab_close(
-        close_reply: CloseReply,
-    ) -> (
-        String,
-        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    ) {
+    /// `(method, sessionId, params.targetId)`. Used to prove a background tab
+    /// close never touches the unchanged active tab.
+    async fn start_mock_cdp_tab_close(close_reply: CloseReply) -> (String, Recorder) {
         use futures_util::{SinkExt, StreamExt};
         use std::sync::{Arc, Mutex};
         use tokio_tungstenite::tungstenite::Message;
@@ -6428,10 +6439,11 @@ mod tests {
                 };
                 let method = cmd["method"].as_str().unwrap_or("").to_string();
                 let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                let target = cmd["params"]["targetId"].as_str().unwrap_or("").to_string();
                 recorded_task
                     .lock()
                     .unwrap()
-                    .push((method.clone(), session));
+                    .push((method.clone(), session, target));
                 let respond = |result: Value| json!({ "id": id, "result": result }).to_string();
 
                 let reply = match method.as_str() {
@@ -6483,7 +6495,7 @@ mod tests {
         (url, recorded)
     }
 
-    fn sent(recorded: &std::sync::Mutex<Vec<(String, String)>>) -> Vec<(String, String)> {
+    fn sent(recorded: &Recorder) -> Vec<(String, String, String)> {
         recorded.lock().unwrap().clone()
     }
 
@@ -6513,10 +6525,16 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|(method, _)| method == "Target.closeTarget"),
+                .any(|(method, _, target)| method == "Target.closeTarget" && target == "T2"),
             "the closed tab must be closed: {commands:?}"
         );
-        for (method, session) in &commands {
+        assert!(
+            !commands
+                .iter()
+                .any(|(method, _, target)| method == "Target.activateTarget" && target == "T1"),
+            "a background close must not reactivate the active tab: {commands:?}"
+        );
+        for (method, session, _) in &commands {
             assert_ne!(
                 (method.as_str(), session.as_str()),
                 ("Runtime.evaluate", "S-T1"),
@@ -6526,11 +6544,6 @@ mod tests {
                 (method.as_str(), session.as_str()),
                 ("Page.enable", "S-T1"),
                 "a background close must not re-enable domains on the active tab"
-            );
-            assert_ne!(
-                (method.as_str(), session.as_str()),
-                ("Target.activateTarget", "S-T1"),
-                "a background close must not reactivate the active tab"
             );
         }
     }
@@ -6556,14 +6569,20 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|(method, session)| method == "Page.enable" && session == "S-T2"),
+                .any(|(method, session, _)| method == "Page.enable" && session == "S-T2"),
             "the successor must have its domains enabled: {commands:?}"
         );
         assert!(
             !commands
                 .iter()
-                .any(|(method, session)| method == "Page.enable" && session == "S-T1"),
+                .any(|(method, session, _)| method == "Page.enable" && session == "S-T1"),
             "the closed tab must not be re-enabled: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|(method, _, target)| method == "Target.activateTarget" && target == "T1"),
+            "the closed tab must not be reactivated: {commands:?}"
         );
     }
 
@@ -6626,7 +6645,7 @@ mod tests {
         assert!(
             !sent(&recorded)
                 .iter()
-                .any(|(method, _)| method == "Target.closeTarget"),
+                .any(|(method, _, _)| method == "Target.closeTarget"),
             "a refused close must not reach the browser"
         );
     }
