@@ -317,7 +317,7 @@ impl WebDriverBackend {
             ids.push(id);
         }
         let nodes = ax_nodes(&walked, &ids);
-        let known = ref_map.observe_document(&session, None, &session, Some(&document));
+        let known = ref_map.observe_document(&session, None, Some(&document));
         let elements = &self.elements;
         let client = &self.client;
         Ok(snapshot_from_ax_nodes(
