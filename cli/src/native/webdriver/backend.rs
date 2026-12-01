@@ -183,9 +183,22 @@ impl WebDriverBackend {
         let expr = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
         let wrapped = format!("return (\n{expr}\n);");
         match self.client.execute_script(&wrapped, vec![]).await {
-            Err(err) if is_syntax_error(&err) => self.client.execute_script(script, vec![]).await,
-            other => other,
+            Ok(value) => Ok(value),
+            Err(err) => {
+                if self.compiles_as_expression(expr).await {
+                    Err(err)
+                } else {
+                    self.client.execute_script(script, vec![]).await
+                }
+            }
         }
+    }
+
+    /// Reports whether `expr` compiles as an expression, without running it, so a compile failure
+    /// is detected from any driver instead of from the wording of its syntax error.
+    async fn compiles_as_expression(&self, expr: &str) -> bool {
+        let probe = format!("void (function () {{\nreturn (\n{expr}\n);\n}});\nreturn true;");
+        self.client.execute_script(&probe, vec![]).await.is_ok()
     }
 
     pub async fn screenshot(&self) -> Result<String, String> {
@@ -331,10 +344,6 @@ return {{ blocker, x: px, y: py, vw: pvw, vh: pvh }};
     )
 }
 
-fn is_syntax_error(error: &str) -> bool {
-    error.starts_with("javascript error:") && error.contains("SyntaxError")
-}
-
 /// An interaction with one element.
 #[derive(Clone, Copy)]
 enum Action<'a> {
@@ -477,21 +486,27 @@ mod tests {
         (port, handle)
     }
 
-    /// Evaluates expressions without JS `eval()` so CSP pages succeed, falling back on syntax error only.
+    /// Evaluates expressions without JS `eval()` so CSP pages succeed, falling back to the raw
+    /// script when it does not compile as an expression, whatever wording the driver reports.
     #[tokio::test]
-    async fn test_evaluate_avoids_eval_and_falls_back_only_on_syntax_error() {
+    async fn test_evaluate_avoids_eval_and_falls_back_only_when_the_wrapper_does_not_compile() {
         let (port, server) = mock_webdriver_server(vec![
             ("200 OK", r#"{"value":2}"#),
             ("200 OK", r#"{"value":"Title"}"#),
             (
                 "500 Internal Server Error",
-                r#"{"value":{"error":"javascript error","message":"SyntaxError: Unexpected token"}}"#,
+                r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
             ),
             ("200 OK", r#"{"value":42}"#),
             (
                 "500 Internal Server Error",
                 r#"{"value":{"error":"javascript error","message":"ReferenceError: missing is not defined"}}"#,
             ),
+            ("200 OK", r#"{"value":true}"#),
         ])
         .await;
 
@@ -510,11 +525,21 @@ mod tests {
         assert!(runtime_err.contains("ReferenceError"));
 
         let reqs = server.await.unwrap();
-        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs.len(), 7);
         assert_eq!(reqs[0].1["script"], "return (\n1 + 1\n);");
         assert!(!reqs[0].1["script"].as_str().unwrap().contains("eval"));
         assert_eq!(reqs[1].1["script"], "return document.title");
-        assert_eq!(reqs[3].1["script"], "const x = 42; return x");
+        assert_eq!(reqs[2].1["script"], "return (\nconst x = 42; return x\n);");
+        assert!(reqs[3].1["script"]
+            .as_str()
+            .unwrap()
+            .starts_with("void (function () {\nreturn (\nconst x = 42; return x\n);\n});"));
+        assert_eq!(reqs[4].1["script"], "const x = 42; return x");
+        assert_eq!(reqs[5].1["script"], "return (\nmissing()\n);");
+        assert!(reqs[6].1["script"]
+            .as_str()
+            .unwrap()
+            .starts_with("void (function () {\nreturn (\nmissing()\n);\n});"));
     }
 
     /// Covered elements return an intercepted-click error instead of dispatching pointer actions.
