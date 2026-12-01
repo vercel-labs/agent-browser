@@ -309,10 +309,11 @@ pub(super) fn is_active_iframe_console_event(
 fn active_frame_scope_may_have_changed(
     drained: &DrainedEvents,
     active_session_changed: bool,
+    detached_from_active_scope: bool,
 ) -> bool {
     active_session_changed
+        || detached_from_active_scope
         || !drained.attached_iframe_sessions.is_empty()
-        || !drained.detached_iframe_sessions.is_empty()
         || !drained.attached_page_sessions.is_empty()
         || !drained.new_targets.is_empty()
 }
@@ -2074,9 +2075,13 @@ impl DaemonState {
             }
         }
 
+        // Only a session that belonged to the active tab's own frame scope
+        // needs the scope rebuilt; a background tab or its OOPIF going away
+        // must not cost the unchanged active tab a frame-tree probe.
+        let mut detached_from_active_scope = false;
         for sid in &drained.detached_iframe_sessions {
+            detached_from_active_scope |= self.active_iframe_sessions.remove(sid);
             self.iframe_sessions.retain(|_, v| v != sid);
-            self.active_iframe_sessions.remove(sid);
             self.frame_contexts.retain(|(s, _), _| s != sid);
         }
 
@@ -2268,7 +2273,11 @@ impl DaemonState {
             .and_then(|browser| browser.active_session_id().ok())
             .map(ToString::to_string)
             != previous_active_session;
-        if active_frame_scope_may_have_changed(&drained, active_session_changed) {
+        if active_frame_scope_may_have_changed(
+            &drained,
+            active_session_changed,
+            detached_from_active_scope,
+        ) {
             self.refresh_active_iframe_sessions().await;
             for (sid, method, params) in &drained.early_iframe_console_events {
                 if self.active_iframe_sessions.contains(sid) {
@@ -19389,6 +19398,8 @@ mod tests {
         /// Announce `Target.targetDestroyed` for these targets before
         /// answering the close, the way a real browser does.
         destroyed_events: &'static [&'static str],
+        /// Announce `Target.detachedFromTarget` for these sessions too.
+        detached_events: &'static [&'static str],
     }
 
     fn tab_page(tab_id: u32, target_id: &str) -> super::super::browser::PageInfo {
@@ -19433,6 +19444,7 @@ mod tests {
             .collect();
         let close_reply = mock.close_reply;
         let destroyed_events = mock.destroyed_events;
+        let detached_events = mock.detached_events;
 
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -19473,6 +19485,17 @@ mod tests {
                         Some(respond(json!({ "sessionId": format!("S-{target}") })))
                     }
                     "Target.closeTarget" => {
+                        for detached in detached_events {
+                            let _ = tx
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Target.detachedFromTarget",
+                                        "params": { "sessionId": detached },
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
                         for destroyed in destroyed_events {
                             let _ = tx
                                 .send(Message::Text(
@@ -19599,6 +19622,7 @@ mod tests {
             active: 0,
             close_reply: CloseReply::Accepted,
             destroyed_events: &[],
+            detached_events: &[],
         })
         .await;
         seed_active_scope(&mut state);
@@ -19630,6 +19654,7 @@ mod tests {
             active: 0,
             close_reply: CloseReply::Accepted,
             destroyed_events: &[],
+            detached_events: &[],
         })
         .await;
         seed_active_scope(&mut state);
@@ -19675,6 +19700,7 @@ mod tests {
                 active: 0,
                 close_reply: reply,
                 destroyed_events: &[],
+                detached_events: &[],
             })
             .await;
             seed_active_scope(&mut state);
@@ -19727,6 +19753,7 @@ mod tests {
             active: 0,
             close_reply: CloseReply::Accepted,
             destroyed_events: &[],
+            detached_events: &[],
         })
         .await;
         seed_active_scope(&mut state);
@@ -19755,6 +19782,7 @@ mod tests {
             active: 0,
             close_reply: CloseReply::Accepted,
             destroyed_events: &[],
+            detached_events: &[],
         })
         .await;
         seed_active_scope(&mut state);
@@ -19783,6 +19811,7 @@ mod tests {
             active: 0,
             close_reply: CloseReply::TimedOut,
             destroyed_events: &[],
+            detached_events: &[],
         })
         .await;
         seed_active_scope(&mut state);
@@ -19837,10 +19866,19 @@ mod tests {
             active: 2,
             close_reply: CloseReply::Accepted,
             destroyed_events: &["T1", "T2"],
+            detached_events: &["S-T1", "IFRAME-B"],
         })
         .await;
         seed_active_scope(&mut state);
         closed_tab_state(&mut state, "S-T1");
+        // A cross-origin iframe of the closed tab, seeded so its session is
+        // tracked and can be detached by the browser.
+        state
+            .iframe_sessions
+            .insert("FRAME-B".to_string(), "IFRAME-B".to_string());
+        state
+            .frame_contexts
+            .insert(("IFRAME-B".to_string(), "F2".to_string()), 11);
         state
             .frame_contexts
             .insert(("S-T3".to_string(), "F3".to_string()), 9);
@@ -19882,6 +19920,16 @@ mod tests {
             .frame_contexts
             .contains_key(&("S-T3".to_string(), "F3".to_string())));
         assert!(state.ref_map.document_identity("S-T1", None).is_none());
+        assert!(
+            !state.iframe_sessions.contains_key("FRAME-B"),
+            "the closed tab's iframe session must be dropped"
+        );
+        assert!(
+            !state
+                .frame_contexts
+                .contains_key(&("IFRAME-B".to_string(), "F2".to_string())),
+            "the closed tab's iframe frame contexts must be dropped"
+        );
     }
 
     /// With pin-tab, closing the bound tab enters `tab_gone` and clears the
@@ -19893,6 +19941,7 @@ mod tests {
             active: 0,
             close_reply: CloseReply::Accepted,
             destroyed_events: &["T1"],
+            detached_events: &[],
         })
         .await;
         seed_active_scope(&mut state);
@@ -20789,6 +20838,7 @@ mod tests {
     fn test_active_frame_scope_tracks_top_level_and_iframe_changes() {
         assert!(!active_frame_scope_may_have_changed(
             &DrainedEvents::default(),
+            false,
             false
         ));
 
@@ -20798,14 +20848,43 @@ mod tests {
         destroyed_page
             .destroyed_targets
             .push("page-target".to_string());
-        assert!(!active_frame_scope_may_have_changed(&destroyed_page, false));
-        assert!(active_frame_scope_may_have_changed(&destroyed_page, true));
+        assert!(!active_frame_scope_may_have_changed(
+            &destroyed_page,
+            false,
+            false
+        ));
+        assert!(active_frame_scope_may_have_changed(
+            &destroyed_page,
+            true,
+            false
+        ));
 
         let mut attached_iframe = DrainedEvents::default();
         attached_iframe
             .attached_iframe_sessions
             .push(("frame".to_string(), "session".to_string()));
-        assert!(active_frame_scope_may_have_changed(&attached_iframe, false));
+        assert!(active_frame_scope_may_have_changed(
+            &attached_iframe,
+            false,
+            false
+        ));
+
+        // A detached session only matters when it was part of the active
+        // tab's frame scope.
+        let mut detached_session = DrainedEvents::default();
+        detached_session
+            .detached_iframe_sessions
+            .push("background-iframe".to_string());
+        assert!(!active_frame_scope_may_have_changed(
+            &detached_session,
+            false,
+            false
+        ));
+        assert!(active_frame_scope_may_have_changed(
+            &detached_session,
+            false,
+            true
+        ));
     }
 
     #[test]
