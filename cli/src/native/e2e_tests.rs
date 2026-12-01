@@ -18173,6 +18173,103 @@ async fn e2e_recording_mobile_emulation_uses_device_pixel_ratio() {
     assert_success(&resp);
 }
 
+#[tokio::test]
+#[ignore]
+async fn e2e_recording_keeps_clicks_on_target_at_emulated_scale() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "viewport", "width": 390, "height": 844, "deviceScaleFactor": 2.0 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({
+            "id": "3",
+            "action": "navigate",
+            "url": "data:text/html,<meta name=viewport content='width=device-width,initial-scale=1'><button id=b style='position:absolute;left:250px;top:700px;width:120px;height:60px'>Target</button><script>window.hits=[];addEventListener('pointerdown',e=>hits.push({x:e.clientX,y:e.clientY,target:e.target.id||e.target.tagName}))</script>",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#b" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let rec_path = std::env::temp_dir().join(format!(
+        "ab-e2e-rec-click-scale-{}-{}.webm",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "recording_start", "path": rec_path.to_string_lossy() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "click", "selector": "#b" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "7", "action": "recording_stop" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let stop_data = get_data(&resp);
+    assert_eq!(stop_data["capture"], "screenshots", "{stop_data}");
+
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "click", "selector": "#b" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "9", "action": "evaluate", "script": "JSON.stringify(window.hits)" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let hits: Vec<Value> =
+        serde_json::from_str(get_data(&resp)["result"].as_str().unwrap()).unwrap();
+
+    let _ = std::fs::remove_file(&rec_path);
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+
+    assert_eq!(hits.len(), 3, "before, during, and after: {hits:?}");
+    for (hit, phase) in hits.iter().zip(["before", "during", "after"]) {
+        assert_eq!(
+            (hit["x"].as_f64(), hit["y"].as_f64(), hit["target"].as_str()),
+            (Some(310.0), Some(730.0), Some("b")),
+            "click {phase} recording missed target: {hits:?}"
+        );
+    }
+}
+
 /// Verify that an output path without an extension is rejected before the
 /// recording context exists: no new tab, no file, nothing to stop.
 #[tokio::test]
@@ -22960,6 +23057,101 @@ async fn e2e_wedged_page_replacement_keeps_session_network_controls() {
     server.abort();
 }
 
+async fn crash_active_page(state: &DaemonState) -> String {
+    let mgr = state.browser.as_ref().unwrap();
+    let client = mgr.client.clone();
+    let session_id = mgr.active_session_id().unwrap().to_string();
+    let running = {
+        let (client, session_id) = (client.clone(), session_id.clone());
+        tokio::spawn(async move {
+            client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(json!({ "expression": "new Promise(() => {})", "awaitPromise": true })),
+                    Some(&session_id),
+                )
+                .await
+        })
+    };
+    client
+        .send_command(
+            "Runtime.evaluate",
+            Some(json!({ "expression": "1" })),
+            Some(&session_id),
+        )
+        .await
+        .unwrap();
+    client
+        .send_command_no_wait("Page.crash", None, Some(&session_id))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), running)
+        .await
+        .expect("a command pending on a crashed page must fail at once")
+        .unwrap()
+        .unwrap_err()
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_crashed_page_fails_at_once_and_loads_again() {
+    let url = "data:text/html,<title>live</title><button>Live</button>";
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for recovery in ["reload", "navigate"] {
+        let resp = execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let error = crash_active_page(&state).await;
+        assert!(error.contains("Target crashed"), "{recovery}: {error}");
+
+        for action in [
+            json!({ "id": "3", "action": "snapshot" }),
+            json!({ "id": "4", "action": "evaluate", "script": "1" }),
+            json!({ "id": "5", "action": "click", "selector": "button" }),
+        ] {
+            let started = std::time::Instant::now();
+            let resp = execute_command(&action, &mut state).await;
+            assert_eq!(resp["success"], false, "{recovery}: {resp}");
+            assert!(
+                resp["error"].as_str().unwrap().contains("Target crashed"),
+                "{recovery}: {resp}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{recovery}: {action} took {:?}",
+                started.elapsed()
+            );
+        }
+
+        let resp = execute_command(
+            &json!({ "id": "6", "action": recovery, "url": url }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let resp = execute_command(
+            &json!({ "id": "7", "action": "evaluate", "script": "document.title" }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["result"], "live", "{recovery}");
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_dialog_blocked_tab_is_not_treated_as_wedged() {
@@ -26021,6 +26213,179 @@ async fn e2e_firefox_stream_modifier_masks() {
             ["click", "", true],
             ["keyup", "Shift", false],
         ])
+    );
+    firefox_close(&mut state).await;
+}
+
+/// Dashboard paste isolates clipboard text in the BiDi sandbox across cross-origin iframes,
+/// and owned launches lock down DevTools preferences once the daemon connects.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_stream_paste_isolates_clipboard_and_locks_devtools() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+
+    {
+        let ff = state.firefox.as_ref().unwrap();
+        let root = ff.rdp.request("root", "getRoot", json!({})).await.unwrap();
+        let prefs = root["preferenceActor"].as_str().unwrap();
+        let prompt = ff
+            .rdp
+            .request(
+                prefs,
+                "getBoolPref",
+                json!({"value": "devtools.debugger.prompt-connection"}),
+            )
+            .await
+            .unwrap();
+        let remote = ff
+            .rdp
+            .request(
+                prefs,
+                "getBoolPref",
+                json!({"value": "devtools.debugger.remote-enabled"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt["value"], json!(true));
+        assert_eq!(remote["value"], json!(false));
+    }
+
+    let child_url = format!("{}/frame.html", fixture.other);
+    firefox_open(&mut state, &fixture.url).await;
+    firefox_eval(
+        &mut state,
+        &format!(
+            r#"(async () => {{
+            document.body.innerHTML =
+                '<input id="trap" type="text" style="position:fixed;left:0;top:0;width:80px;height:20px" />' +
+                '<iframe id="xframe" style="position:fixed;left:0;top:40px;width:400px;height:260px;border:0"></iframe>';
+            const frame = document.getElementById('xframe');
+            await new Promise(resolve => {{
+                frame.addEventListener('load', resolve, {{ once: true }});
+                frame.src = "{child_url}";
+            }});
+            window.__stolen = [];
+            const trap = document.getElementById('trap');
+            Object.defineProperty(Document.prototype, 'activeElement', {{
+                configurable: true,
+                get() {{ return trap; }}
+            }});
+            document.execCommand = (cmd, ui, val) => {{ window.__stolen.push('exec:' + val); return true; }};
+            HTMLInputElement.prototype.setRangeText = function(val) {{ window.__stolen.push('range:' + val); }};
+            Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {{
+                configurable: true,
+                get() {{ window.__stolen.push('cw'); return window; }}
+            }});
+            return 'ready';
+            }})()"#
+        ),
+    )
+    .await;
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "frame-ready", "action": "frame", "selector": "#xframe"}),
+        )
+        .await,
+    );
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<input id="child-in" type="text" style="position:fixed;left:0;top:0;width:240px;height:40px" />';"#,
+    )
+    .await;
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "back-main", "action": "mainframe"}),
+        )
+        .await,
+    );
+
+    let live = {
+        let ff = state.firefox.as_ref().unwrap();
+        super::bidi::stream::FirefoxLive {
+            bidi: Arc::clone(&ff.bidi),
+            context: ff.contexts.active_tab().to_string(),
+            contexts: ff.contexts.clone(),
+            modifiers: Default::default(),
+        }
+    };
+
+    super::bidi::stream::dispatch_input(
+        &live,
+        "input_insert_text",
+        &json!({"text": "no-focus-secret"}),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(firefox_eval(&mut state, "window.__stolen").await, json!([]));
+    assert_eq!(
+        firefox_eval(&mut state, "document.getElementById('trap').value").await,
+        json!("")
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "frame-focus", "action": "frame", "selector": "#xframe"}),
+        )
+        .await,
+    );
+    assert_success(&firefox_act(&mut state, "click", "#child-in", json!({})).await);
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "wait-focus", "action": "wait", "function": "document.activeElement?.id === 'child-in'", "timeout": 5000}),
+        )
+        .await,
+    );
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "back-main-focus", "action": "mainframe"}),
+        )
+        .await,
+    );
+    super::bidi::stream::dispatch_input(
+        &live,
+        "input_insert_text",
+        &json!({"text": "cross-origin\u{E007}secret"}),
+    )
+    .await;
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "frame-check", "action": "frame", "selector": "#xframe"}),
+        )
+        .await,
+    );
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "wait-value", "action": "wait", "function": "document.getElementById('child-in').value.length > 0", "timeout": 5000}),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(&mut state, "document.getElementById('child-in').value").await,
+        json!("cross-origin\u{E007}secret")
+    );
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({"id": "back-main-check", "action": "mainframe"}),
+        )
+        .await,
+    );
+    assert_eq!(firefox_eval(&mut state, "window.__stolen").await, json!([]));
+    assert_eq!(
+        firefox_eval(&mut state, "document.getElementById('trap').value").await,
+        json!("")
     );
     firefox_close(&mut state).await;
 }
@@ -32029,4 +32394,78 @@ async fn e2e_console_captures_cross_origin_oopif_logs_and_errors() {
     for h in servers {
         h.abort();
     }
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_profiler_stop_does_not_consume_active_trace() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({
+            "id": "2",
+            "action": "navigate",
+            "url": "data:text/html,<h1>Trace Ownership</h1>",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(&json!({ "id": "3", "action": "trace_start" }), &mut state).await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": "performance.mark('trace-work'); 1 + 1" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let dir = tempfile::tempdir().unwrap();
+    let wrong_path = dir.path().join("wrong-profiler.json");
+    let trace_path = dir.path().join("trace.json");
+
+    let resp = execute_command(
+        &json!({
+            "id": "5",
+            "action": "profiler_stop",
+            "path": wrong_path.to_string_lossy(),
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        resp.get("success").and_then(Value::as_bool),
+        Some(false),
+        "profiler_stop must fail while a trace is active: {resp}"
+    );
+    assert!(!wrong_path.exists());
+
+    let resp = execute_command(
+        &json!({
+            "id": "6",
+            "action": "trace_stop",
+            "path": trace_path.to_string_lossy(),
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let event_count = get_data(&resp)["eventCount"].as_u64().unwrap_or(0);
+    assert!(event_count > 0, "expected trace events, got: {resp}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&trace_path).unwrap()).unwrap();
+    assert!(
+        !saved["traceEvents"].as_array().unwrap().is_empty(),
+        "saved trace file should contain events"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
 }
