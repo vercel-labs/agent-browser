@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -10,7 +10,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{
-    broadcast, mpsc, oneshot, watch, Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+    broadcast, mpsc, oneshot, watch, Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
+    RwLock,
 };
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -493,6 +494,7 @@ pub struct CdpClient {
     pending: PendingMap,
     raw_pending: RawPendingMap,
     event_tx: broadcast::Sender<CdpEvent>,
+    maintenance_wake: Arc<OnceLock<Arc<Notify>>>,
     raw_tx: broadcast::Sender<RawCdpMessage>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     keepalive_handle: Mutex<Option<JoinHandle<()>>>,
@@ -709,6 +711,7 @@ impl CdpClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let raw_pending: RawPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
+        let maintenance_wake = Arc::new(OnceLock::<Arc<Notify>>::new());
         let (raw_tx, _) = broadcast::channel(4096);
         let closed = Arc::new(AtomicBool::new(false));
 
@@ -725,6 +728,7 @@ impl CdpClient {
         let pending_clone = pending.clone();
         let raw_pending_clone = raw_pending.clone();
         let event_tx_clone = event_tx.clone();
+        let reader_wake = maintenance_wake.clone();
         let raw_tx_clone = raw_tx.clone();
         let closed_reader = closed.clone();
         let private_clone = private_sessions.clone();
@@ -958,6 +962,9 @@ impl CdpClient {
                         });
                         drop(taps);
                         let _ = event_tx_clone.send(event);
+                        if let Some(wake) = reader_wake.get() {
+                            wake.notify_one();
+                        }
                     }
                 }
             }
@@ -1007,6 +1014,7 @@ impl CdpClient {
             pending,
             raw_pending,
             event_tx,
+            maintenance_wake,
             raw_tx,
             reader_handle: Mutex::new(Some(reader_handle)),
             keepalive_handle: Mutex::new(Some(keepalive_handle)),
@@ -1261,6 +1269,11 @@ impl CdpClient {
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Wake the daemon after the reader publishes events to the shared broadcast.
+    pub(crate) fn wake_maintenance_on_events(&self, wake: Arc<Notify>) {
+        let _ = self.maintenance_wake.set(wake);
     }
 
     /// Deliver every event whose method is in `methods` to the returned

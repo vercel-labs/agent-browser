@@ -373,6 +373,11 @@ impl FirefoxProcess {
         Err(format!("{failure}\nstderr:\n{}", p.stderr_tail()))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn child_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        std::os::windows::io::AsHandle::as_handle(&self.child)
+    }
+
     /// Returns true if the process has exited.
     pub fn has_exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))

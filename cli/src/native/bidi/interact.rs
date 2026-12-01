@@ -1437,20 +1437,16 @@ pub(crate) async fn release_pending(
     let Some(release) = hold.as_ref() else {
         return;
     };
-    let owning = match ff.contexts.tab_of(release.owner_tab()) {
-        Some(tab) => Some(tab.to_string()),
-        None => ff.contexts.tab_of(&release.session_id).map(str::to_string),
-    };
-    let Some(owning) = owning else {
+    let Some(owning) = release_owner(ff, release) else {
         retire_release(hold, buttons);
         return;
     };
-    if release.blocked || dialog_holds_tab(dialog, &owning) {
+    if release.blocked || dialog_holds_tab(dialog, owning) {
         return;
     }
     let frame = (release.session_id != owning && ff.contexts.tab_of(&release.session_id).is_some())
         .then(|| release.session_id.clone());
-    let context = frame.as_deref().unwrap_or(owning.as_str());
+    let context = frame.as_deref().unwrap_or(owning);
     let position = if frame.is_some() {
         (release.x, release.y)
     } else {
@@ -1468,10 +1464,25 @@ pub(crate) async fn release_pending(
         retire_release(hold, buttons);
         return;
     }
-    let retried = send_release(ff, &owning, release.owner_position, release).await;
+    let retried = send_release(ff, owning, release.owner_position, release).await;
     if retried.is_ok() || retried.as_ref().err().is_some_and(context_gone) {
         retire_release(hold, buttons);
     }
+}
+
+fn release_owner<'a>(ff: &'a FirefoxSession, release: &'a PendingRelease) -> Option<&'a str> {
+    ff.contexts
+        .tab_of(release.owner_tab())
+        .or_else(|| ff.contexts.tab_of(&release.session_id))
+}
+
+/// Whether maintenance can retry the release without waiting for a prompt to close.
+pub(crate) fn pending_release_ready(
+    ff: &FirefoxSession,
+    dialog: Option<&PendingDialog>,
+    release: &PendingRelease,
+) -> bool {
+    release_owner(ff, release).is_none_or(|tab| !release.blocked && !dialog_holds_tab(dialog, tab))
 }
 
 /// Sends the release for `release` at `position` in `context` and returns the browser's verdict.

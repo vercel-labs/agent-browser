@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{watch, RwLock};
 
 #[cfg(windows)]
 use crate::connection::resolve_port;
@@ -116,7 +116,7 @@ pub(super) async fn handle_http_request(
     peeked: &[u8],
     last_tabs: &Arc<RwLock<Vec<Value>>>,
     last_engine: &Arc<RwLock<String>>,
-    clients: &Arc<Mutex<usize>>,
+    clients: &watch::Sender<usize>,
     firefox_tabs: &Arc<FirefoxTabs>,
     session_name: &str,
 ) {
@@ -275,11 +275,11 @@ pub(super) async fn handle_http_request(
 /// whenever no dashboard client is keeping the cache current.
 async fn tabs_for_request(
     last_tabs: &Arc<RwLock<Vec<Value>>>,
-    clients: &Arc<Mutex<usize>>,
+    clients: &watch::Sender<usize>,
     firefox_tabs: &Arc<FirefoxTabs>,
 ) -> Vec<Value> {
     let cached = last_tabs.read().await.clone();
-    if *clients.lock().await > 0 && !cached.is_empty() {
+    if *clients.borrow() > 0 && !cached.is_empty() {
         return cached;
     }
     let Some(refresher) = firefox_tabs.refresher() else {
@@ -475,7 +475,7 @@ mod tests {
         let peeked = request.as_bytes().to_vec();
         let last_tabs = Arc::new(RwLock::new(Vec::new()));
         let last_engine = Arc::new(RwLock::new("chrome".to_string()));
-        let clients = Arc::new(Mutex::new(0));
+        let (clients, _) = watch::channel(0);
         let firefox_tabs = Arc::new(FirefoxTabs::default());
         let session_name = session_name.to_string();
 

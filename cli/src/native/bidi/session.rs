@@ -557,6 +557,11 @@ impl FirefoxSession {
             || self.bidi.is_closed()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn child_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.process.as_ref().map(FirefoxProcess::child_handle)
+    }
+
     /// Returns whether this session attached to a Firefox someone else runs.
     pub(crate) fn is_attached(&self) -> bool {
         #[cfg(test)]

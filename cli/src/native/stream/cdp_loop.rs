@@ -120,7 +120,7 @@ pub(super) async fn cdp_event_loop(
     client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
     client_notify: Arc<tokio::sync::Notify>,
     screencasting: Arc<Mutex<bool>>,
-    client_count: Arc<Mutex<usize>>,
+    client_count: watch::Receiver<usize>,
     cdp_session_id: Arc<RwLock<Option<String>>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
@@ -153,7 +153,7 @@ pub(super) async fn cdp_event_loop(
             _ = client_notify.notified() => {}
         }
 
-        let count = *client_count.lock().await;
+        let count = *client_count.borrow();
         let guard = client_slot.read().await;
 
         if count > 0 {
@@ -273,7 +273,7 @@ pub(super) async fn cdp_event_loop(
                             }
                         }
                         _ = client_notify.notified() => {
-                            let count = *client_count.lock().await;
+                            let count = *client_count.borrow();
                             let new_session_id = cdp_session_id.read().await.clone();
                             if count == 0 {
                                 if supports_screencast {
@@ -861,7 +861,7 @@ mod tests {
         let (frame_watch, frames) = watch::channel(None);
         let client_slot = Arc::new(RwLock::new(Some(client)));
         let client_notify = Arc::new(tokio::sync::Notify::new());
-        let client_count = Arc::new(Mutex::new(1));
+        let (_, client_count) = watch::channel(1);
         let cdp_session_id = Arc::new(RwLock::new(active_session.map(String::from)));
         let viewport_width = Arc::new(Mutex::new(1280));
         let last_tabs = Arc::new(RwLock::new(vec![
@@ -1458,6 +1458,7 @@ mod tests {
         let client = silent_frame_tree_cdp().await;
         let (frame_tx, mut messages) = broadcast::channel(64);
         let (frame_watch, _) = watch::channel(None);
+        let (_, client_count) = watch::channel(1);
         let client_notify = Arc::new(tokio::sync::Notify::new());
         let (shutdown, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(cdp_event_loop(
@@ -1467,7 +1468,7 @@ mod tests {
             Arc::new(RwLock::new(Some(client.clone()))),
             client_notify.clone(),
             Arc::new(Mutex::new(false)),
-            Arc::new(Mutex::new(1)),
+            client_count,
             Arc::new(RwLock::new(Some("S-ACTIVE".to_string()))),
             Arc::new(Mutex::new(1280)),
             Arc::new(Mutex::new(720)),

@@ -739,7 +739,7 @@ impl BrowserProcess {
     pub fn has_exited(&mut self) -> bool {
         match self {
             BrowserProcess::Chrome(p) => p.has_exited(),
-            BrowserProcess::Lightpanda(_) => false,
+            BrowserProcess::Lightpanda(p) => p.has_exited(),
             BrowserProcess::Obscura(p) => p.has_exited(),
         }
     }
@@ -2155,6 +2155,15 @@ impl BrowserManager {
 
     pub fn get_cdp_url(&self) -> &str {
         &self.ws_url
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn child_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        Some(match self.browser_process.as_ref()? {
+            BrowserProcess::Chrome(p) => p.child_handle(),
+            BrowserProcess::Lightpanda(p) => p.child_handle(),
+            BrowserProcess::Obscura(p) => p.child_handle(),
+        })
     }
 
     /// A manager over an already connected client, for tests that serve CDP
