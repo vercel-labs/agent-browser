@@ -108,9 +108,21 @@
       {
         "from": "not available with Safari or iOS WebDriver sessions",
         "to": "not available with Safari, iOS, or Ladybird WebDriver sessions"
+      },
+      {
+        "from": "agent-browser tab <t<N>|label> # Switch to a tab by id or label agent-browser tab close [t<N>|label] # Close a tab (defaults to active)",
+        "to": "agent-browser tab <t<N>|label> # Switch to a tab by id or label agent-browser bringtofront # Bring the session's active CDP tab to the foreground agent-browser tab close [t<N>|label] # Close a tab (defaults to active)"
       }
     ],
     "/configuration": [
+      {
+        "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
+        "to": "This applies to boolean flags such as `--headed`, `--background`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
+      },
+      {
+        "from": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog.",
+        "to": "This applies to boolean flags such as --headed, --background, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
+      },
       {
         "from": "Browser engine to use: chrome (default), lightpanda, obscura (experimental).",
         "to": "Browser engine to use: chrome (default), lightpanda, firefox, obscura (experimental)."
@@ -587,8 +599,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 9845,
-      "sha256": "49f5ff702ebdfd97cc87b923ac6a92cce646b6ab21d291474b202ef7ebd68b40"
+      "size": 10026,
+      "sha256": "dc30bfcb73f97576b65c752d4ab85fdcdd0d66cadf5133fde0ab5d46678141d5"
     }
   }
 }

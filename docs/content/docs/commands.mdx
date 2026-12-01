@@ -356,7 +356,7 @@ agent-browser click @e3         # uses docs's refs
 
 ### Discarded tab revival
 
-Browsers discard background tabs to save memory, leaving a tab with no renderer to drive. By default, switching to a discarded tab reactivates it, which reloads the page and resets its unsaved state; the switch result adds `"revived": true` so the reload is visible rather than silent. A tab whose page is paused by a JavaScript dialog is alive rather than discarded: the switch leaves it untouched and adds `"dialogBlocked": true`. Resolve the dialog with `dialog accept` or `dialog dismiss` and the tab keeps its state. Closing the active tab onto a discarded successor revives it the same way and reports `"activeTabRevived": true`.
+Browsers discard background tabs to save memory, leaving a tab with no renderer to drive. Switching to a discarded tab reactivates it, which reloads the page and resets its unsaved state; the switch result adds `"revived": true` so the reload is visible rather than silent. A tab whose page is paused by a JavaScript dialog is alive rather than discarded: the switch leaves it untouched and adds `"dialogBlocked": true`. Resolve the dialog with `dialog accept` or `dialog dismiss` and the tab keeps its state. Closing the active tab onto a discarded successor revives it the same way and reports `"activeTabRevived": true`.
 
 With `--background`, agent-browser returns an error instead of activating an unresponsive CDP tab. Activate that tab in the browser and retry. If it is already the session's active tab, you can run `agent-browser bringtofront` instead.
 
@@ -364,7 +364,7 @@ With `--background`, agent-browser returns an error instead of activating an unr
 
 Use `--background` to create and switch CDP tabs without taking desktop focus. Agent-created tabs start in `live` mode when supported. Tabs already open keep their existing mode. The MCP tools `agent_browser_open` and `agent_browser_connect` accept the boolean `background`. Use `agent_browser_bring_to_front` to show the selected tab explicitly.
 
-By default, only the front tab of a window is visible. Chrome slows every other tab down: timers fire about once per second, less often after the tab has been hidden for several minutes, and animation frames stop. A page you leave to work in another tab therefore falls behind, and you read stale state when you switch back.
+Only the front tab of a window is visible. Chrome slows every other tab down: timers fire about once per second, less often after the tab has been hidden for several minutes, and animation frames stop. A page you leave to work in another tab therefore falls behind, and you read stale state when you switch back.
 
 `tab keep live` keeps one tab running at full speed in the background. The daemon holds Chrome's focus emulation on the tab, so the page reports `document.visibilityState === "visible"` and `document.hasFocus() === true` while another tab is in front. In a test, a 100 ms timer in a hidden tab fired 10 times per second when live and once per second when throttled. The setting survives reloads and navigation, and lasts until you run `tab keep throttled`, close the tab, or end the session. Without a tab ref, both commands apply to the active tab.
 

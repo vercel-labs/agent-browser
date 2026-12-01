@@ -447,6 +447,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "is",
     "stream",
     "tab",
+    "bringtofront",
     "clipboard",
     "session",
     "webmcp",
