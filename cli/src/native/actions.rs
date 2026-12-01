@@ -804,6 +804,11 @@ pub struct DaemonState {
     /// Address rules for the tab a `poppy join` is running in, checked by the
     /// fetch handler before each of its requests is sent.
     pub poppy_guard: Arc<RwLock<Option<super::poppy::JoinGuard>>>,
+    /// A failed join's browser process whose death could not be confirmed. While
+    /// this is set, every browser command is refused until the kill succeeds.
+    pub quarantined_poppy_process: Option<super::browser::BrowserProcess>,
+    /// Why the last confirmed-kill attempt failed, for the refusal message.
+    pub poppy_quarantine_error: Option<String>,
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
@@ -1115,6 +1120,8 @@ impl DaemonState {
             origin_headers: Arc::new(RwLock::new(HashMap::new())),
             blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
             poppy_guard: Arc::new(RwLock::new(None)),
+            quarantined_poppy_process: None,
+            poppy_quarantine_error: None,
             proxy_credentials: Arc::new(RwLock::new(None)),
             fetch_handler_task: None,
             dialog_handler_task: None,
@@ -3455,8 +3462,30 @@ pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
 /// `poppy join` uses this, because a browser that is still alive keeps its
 /// unguarded page running.
 pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> Result<(), String> {
-    if let Some(mgr) = state.browser.as_mut() {
-        mgr.kill_and_reap().await?;
+    let killed = match state.browser.as_mut() {
+        Some(mgr) => mgr.kill_and_reap().await,
+        None => Ok(()),
+    };
+    if let Err(kill_error) = killed {
+        // Keep the un-reaped process owned so a later command can retry, and cut
+        // every CDP message path so nothing it still runs can be driven. The
+        // caller keeps `poppy_guard` in teardown.
+        let process = state
+            .browser
+            .as_mut()
+            .and_then(|mgr| mgr.take_browser_process());
+        state.quarantined_poppy_process = process;
+        if let Some(mgr) = state.browser.as_mut() {
+            let _ = mgr.client.close().await;
+        }
+        state.poppy_quarantine_error = Some(kill_error.clone());
+        state.browser = None;
+        if let Some(task) = state.fetch_handler_task.take() {
+            task.abort();
+        }
+        state.attached_target = None;
+        state.ref_map.invalidate_all_documents();
+        return Err(kill_error);
     }
     // The process is gone, so nothing below can race a live page.
     if let Err(error) = close_current_browser(state).await {
@@ -3468,6 +3497,63 @@ pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> 
     state.attached_target = None;
     state.ref_map.invalidate_all_documents();
     Ok(())
+}
+
+fn quarantine_error(reason: &str) -> String {
+    format!("Poppy failed-join browser shutdown is still unconfirmed: {reason}")
+}
+
+/// Refuses to touch the browser while a failed join's browser process could not
+/// be confirmed dead. It retries the kill, and only a confirmed kill releases
+/// the guard and lifts the quarantine.
+pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<(), String> {
+    let tearing_down = state
+        .poppy_guard
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|guard| guard.is_tearing_down());
+    if state.quarantined_poppy_process.is_none() && !tearing_down {
+        return Ok(());
+    }
+    let Some(mut process) = state.quarantined_poppy_process.take() else {
+        return Err(quarantine_error(
+            state
+                .poppy_quarantine_error
+                .as_deref()
+                .unwrap_or("no browser process handle was kept"),
+        ));
+    };
+    let attempt = match tokio::task::spawn_blocking(move || {
+        let result = process.kill_and_wait();
+        (process, result)
+    })
+    .await
+    {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            let reason = format!("could not join the browser kill task: {error}");
+            state.poppy_quarantine_error = Some(reason.clone());
+            return Err(quarantine_error(&reason));
+        }
+    };
+    match attempt {
+        (_process, Ok(())) => {
+            state.poppy_quarantine_error = None;
+            let mut slot = state.poppy_guard.write().await;
+            if let Some(guard) = slot.as_ref() {
+                guard.release();
+            }
+            *slot = None;
+            drop(slot);
+            Ok(())
+        }
+        (process, Err(error)) => {
+            state.quarantined_poppy_process = Some(process);
+            state.poppy_quarantine_error = Some(error.clone());
+            Err(quarantine_error(&error))
+        }
+    }
 }
 
 /// Lifecycle shutdown paths use this instead of `close_current_browser`
@@ -3887,6 +3973,14 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 ];
 
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    // A failed join whose browser could not be confirmed dead quarantines the
+    // session: no command reaches the browser until the kill succeeds.
+    if let Err(error) = resolve_poppy_quarantine(state).await {
+        let id = cmd.get("id").and_then(Value::as_str).unwrap_or("1");
+        let mut resp = error_response(id, &error);
+        resp["code"] = json!("browser_quarantine");
+        return resp;
+    }
     execute_command_flow(cmd, state).await
 }
 
@@ -8820,6 +8914,9 @@ pub(crate) async fn handle_close(state: &mut DaemonState) -> Result<Value, Strin
 /// forgotten only when `forget_settings` is set and the close succeeded: the
 /// daemon restarts the CLI asks for (upgrade, changed options) keep them.
 async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result<Value, String> {
+    // A failed join that could not confirm its browser died keeps this session
+    // quarantined, so close must not clear the guard while the process may live.
+    resolve_poppy_quarantine(state).await?;
     let save_result = auto_save_restore_state(state).await;
     let unfreeze_error = match state.browser.as_mut() {
         Some(mgr) => mgr.thaw_frozen_tabs().await.err(),
@@ -20727,6 +20824,71 @@ mod tests {
         assert!(
             seen.is_empty(),
             "a held target is left paused with nothing sent to it: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        // Signal 0 only checks for the process; once it is killed and reaped the
+        // call fails.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// The next command retries the quarantine. When the retained process dies,
+    /// the quarantine and the guard go, and the command runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quarantined_failed_join_clears_once_the_process_dies() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+
+        let resp = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            state.poppy_guard.read().await.is_none(),
+            "a confirmed kill lifts the quarantine"
+        );
+        assert_eq!(resp["success"], json!(true), "{resp}");
+    }
+
+    /// Without a retained handle the kill can never be confirmed, so close keeps
+    /// the guard and refuses instead of clearing it.
+    #[tokio::test]
+    async fn a_quarantine_without_a_handle_keeps_the_guard_through_close() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        state.poppy_quarantine_error = Some("the process handle was lost".to_string());
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "snapshot", "interactive": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["code"], json!("browser_quarantine"), "{resp}");
+
+        let error = handle_close(&mut state).await.unwrap_err();
+        assert!(error.contains("still unconfirmed"), "{error}");
+        assert!(error.contains("the process handle was lost"), "{error}");
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::TearingDown);
+        assert!(
+            state.poppy_guard.read().await.is_some(),
+            "close must not clear the guard while death is unconfirmed"
         );
     }
 

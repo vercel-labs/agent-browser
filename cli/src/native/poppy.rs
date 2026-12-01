@@ -351,6 +351,10 @@ impl JoinGuard {
         }
     }
 
+    pub(super) fn is_tearing_down(&self) -> bool {
+        self.phase() == GuardPhase::TearingDown
+    }
+
     /// Marks the join over, so no session installs join controls after this.
     pub(super) fn release(&self) {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = GuardPhase::Released;

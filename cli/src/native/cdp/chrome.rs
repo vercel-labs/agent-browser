@@ -60,43 +60,135 @@ impl PreparedNssHome {
     }
 }
 
+/// How long the browser's process group has to empty after SIGKILL, and how
+/// often it is checked while it does.
+#[cfg(unix)]
+const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
+const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
+
+/// Turns a signal result for the browser's process group into an error, ignoring
+/// only a group that is already gone.
+#[cfg(unix)]
+fn group_signal_error(rc: i32) -> Option<String> {
+    if rc == 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    (error.raw_os_error() != Some(libc::ESRCH))
+        .then(|| format!("could not signal the browser process group: {error}"))
+}
+
+/// Waits for every member of the browser's process group to disappear. Only
+/// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
+/// macOS reports while it reaps the killed members, is retried until the bound.
+/// A group that never empties is a kill that cannot be confirmed.
+#[cfg(unix)]
+fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
+    loop {
+        // SAFETY: signal 0 only checks for the group.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        let last_error = (rc != 0).then(std::io::Error::last_os_error);
+        match last_error {
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "the browser process group {pgid} still has live members after {GROUP_EXIT_TIMEOUT:?}"
+                    ));
+                }
+            }
+            Some(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+            Some(error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "could not confirm the browser process group {pgid} exited: {error}"
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(GROUP_EXIT_POLL);
+    }
+}
+
 impl ChromeProcess {
     /// Builds a handle around a child the test started itself, so tests can check
     /// that a failed join kills and reaps a real process.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
+    pub fn for_test(child: Child) -> Self {
+        Self::for_test_in_group(child, None)
+    }
+
+    #[cfg(all(test, not(unix)))]
     pub fn for_test(child: Child) -> Self {
         Self {
             child,
             ws_url: String::new(),
             temp_user_data_dir: None,
             temp_nss_home: None,
-            #[cfg(unix)]
-            pgid: None,
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        }
+    }
+
+    /// Test handle that also owns a process group, so a test can check the whole
+    /// tree dies.
+    #[cfg(all(test, unix))]
+    pub fn for_test_in_group(child: Child, pgid: Option<i32>) -> Self {
+        Self {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            pgid,
             #[cfg(target_os = "linux")]
             xvfb: None,
         }
     }
 
     /// Kills the Chrome process tree and waits for it to exit, so it is reaped
-    /// before this returns. Returns an error only when the process cannot be
-    /// confirmed gone; an already-exited child counts as gone.
+    /// before this returns. Returns an error when any part of the tree cannot be
+    /// confirmed gone, and leaves `self` usable so the caller can keep the handle
+    /// and try again.
     pub fn kill_and_wait(&mut self) -> Result<(), String> {
-        if self.has_exited() {
-            return Ok(());
+        let mut errors: Vec<String> = Vec::new();
+
+        // A child that already exited is reaped below. Its process group can
+        // still hold helper processes, so the group checks run either way.
+        // `try_wait` errors are not read as "exited".
+        match self.child.try_wait() {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => errors.push(format!("could not check the browser process: {error}")),
         }
-        let kill_error = self.child.kill().err();
+
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+            // SAFETY: the group id comes from our own spawned child.
+            let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            errors.extend(group_signal_error(rc));
+        }
+
+        // Killing an already-exited child reports InvalidInput; that is not a
+        // failure to terminate the tree.
+        if let Err(error) = self.child.kill() {
+            if error.kind() != std::io::ErrorKind::InvalidInput {
+                errors.push(format!("could not kill the browser process: {error}"));
             }
         }
-        match self.child.wait() {
-            Ok(_) => Ok(()),
-            Err(wait_error) => Err(match kill_error {
-                Some(kill_error) => format!("kill: {kill_error}; wait: {wait_error}"),
-                None => format!("wait: {wait_error}"),
-            }),
+
+        if let Err(error) = self.child.wait() {
+            errors.push(format!("could not reap the browser process: {error}"));
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            errors.extend(wait_for_process_group_exit(pgid).err());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -2176,6 +2268,62 @@ fn expand_tilde(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_kills_the_whole_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & sleep 60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
+
+        process.kill_and_wait().expect("the process tree must die");
+
+        // Signal 0 fails with ESRCH once no member of the group is left.
+        let rc = unsafe { libc::kill(-pid, 0) };
+        assert_eq!(rc, -1, "the process group is still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_reports_a_process_group_that_never_empties() {
+        use std::os::unix::process::CommandExt;
+
+        // The leader exits but is never reaped, so it stays in the group as a
+        // zombie and the group can never be confirmed empty.
+        let leader = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = leader.id() as i32;
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60")
+            .spawn()
+            .unwrap();
+        let mut process = ChromeProcess::for_test_in_group(child, Some(group));
+
+        let error = process
+            .kill_and_wait()
+            .expect_err("a group with a live member is not dead");
+        // The message differs by platform: macOS cannot read the zombie group and
+        // Linux sees it as still alive. Both are a failed confirmation.
+        assert!(error.contains("browser process group"), "{error}");
+        process.kill();
+        drop(leader);
+    }
 
     #[test]
     fn test_dev_shm_capacity_threshold() {

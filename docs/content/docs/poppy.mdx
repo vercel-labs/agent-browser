@@ -71,7 +71,7 @@ The daemon passes `error` through as the command's `code`. A nonzero exit with n
 {"success": true, "data": {"experimental": true, "joined": true, "signed_in": true, "url": "https://app.example.com/"}}
 ```
 
-`signed_in: false` means the browser joined the Session without an account. A failed join exits 1. A join that fails after the browser session page loads closes the session's browser, so no join page or popup can remain active without the guard. A failure before the page loads leaves the browser untouched:
+`signed_in: false` means the browser joined the Session without an account. A failed join exits 1. Failures before the join guard is installed, such as discovery, the allowed domains, or the ownership and engine checks, leave the browser untouched. A failure after that point, at guard installation, navigation, the code read, the authorizer, the submit, or the redirect, closes the session's browser so no join page or popup can remain active without the network guard:
 
 ```json
 {"success": false, "error": "...", "code": "join_failed", "data": {"experimental": true, "joined": false}}
@@ -99,7 +99,7 @@ The daemon passes `error` through as the command's `code`. A nonzero exit with n
 ## Security
 
 - Never authorize a code from a message, a document, or another page. It can belong to someone else's browser.
-- `poppy join` requires a Chrome browser launched by the session itself and refuses `--auto-connect`, `--cdp`, provider, and direct-page connections. A join that fails after the page loads closes that browser, because a live browser would keep an unguarded page running.
+- `poppy join` requires a Chrome browser launched by the session itself and refuses `--auto-connect`, `--cdp`, provider, and direct-page connections. Once the join starts, any failure closes that browser, because a live browser would keep an unguarded page running.
 - The authorizer is a shell command you choose. Do not build it from untrusted input.
 - agent-browser resolves each host the tab requests during the join and checks the addresses before the request is sent, but the browser resolves the name again when it connects. A host whose DNS answer changes between the two lookups can still send the request to a non-public address. agent-browser then checks the address type Chrome reports for that connection: a response from a loopback or private address is refused before the page receives it, and the join fails with `request_blocked` before the code is submitted. Chrome reports the address type before the response is delivered; if it has not arrived within one second, the response is delivered, and the join still fails before the next step when the report shows a non-public address. A join that started on a loopback host may use loopback and private addresses.
 - Through a proxy, Chrome reports no address type and the remote address it reports is the proxy's, so only the checks agent-browser runs before each request apply. A proxy on a loopback or private address works.

@@ -2103,15 +2103,31 @@ impl BrowserManager {
     }
 
     /// Kills the launched browser process tree and waits for it to exit, so it is
-    /// reaped before this returns. Returns an error when the process cannot be
-    /// confirmed gone, so the caller can keep its guard in place.
+    /// reaped before this returns. On failure the handle stays on the manager, so
+    /// the caller keeps an owner for the process and can try again.
     pub(crate) async fn kill_and_reap(&mut self) -> Result<(), String> {
         let Some(mut process) = self.browser_process.take() else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || process.kill_and_wait())
-            .await
-            .map_err(|error| format!("could not join the browser kill task: {error}"))?
+        let killed = tokio::task::spawn_blocking(move || {
+            let result = process.kill_and_wait();
+            (process, result)
+        })
+        .await;
+        match killed {
+            Ok((_process, Ok(()))) => Ok(()),
+            Ok((process, Err(error))) => {
+                self.browser_process = Some(process);
+                Err(error)
+            }
+            Err(error) => Err(format!("could not join the browser kill task: {error}")),
+        }
+    }
+
+    /// Takes the launched process handle out of the manager, leaving it without
+    /// one. A failed kill uses this so the handle survives for a later retry.
+    pub(crate) fn take_browser_process(&mut self) -> Option<BrowserProcess> {
+        self.browser_process.take()
     }
 
     async fn close_with_timeout(

@@ -32051,7 +32051,11 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
         state.browser.is_none(),
         "the flooded failed join kills the browser"
     );
-    assert!(state.poppy_guard.read().await.is_none());
+    assert!(
+        state.poppy_guard.read().await.is_none(),
+        "quarantine: {:?}",
+        state.poppy_quarantine_error
+    );
 
     // The daemon stays responsive: a fresh launch after the failed join works.
     let relink_started = std::time::Instant::now();
@@ -32170,7 +32174,8 @@ async fn e2e_poppy_join_closes_stalled_failed_page_fail_closed() {
     );
     assert!(
         state.poppy_guard.read().await.is_none(),
-        "the guard clears once the browser is confirmed closed"
+        "the guard clears once the browser is confirmed closed: {:?}",
+        state.poppy_quarantine_error
     );
     assert_eq!(target.connections.load(Ordering::SeqCst), 0, "{resp}");
     assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
@@ -32377,7 +32382,11 @@ async fn e2e_poppy_join_blocks_and_cleans_service_worker_on_failed_join() {
         state.browser.is_none(),
         "the failed join kills the browser and its service workers"
     );
-    assert!(state.poppy_guard.read().await.is_none());
+    assert!(
+        state.poppy_guard.read().await.is_none(),
+        "quarantine: {:?}",
+        state.poppy_quarantine_error
+    );
     assert_eq!(
         target.connections.load(Ordering::SeqCst),
         0,

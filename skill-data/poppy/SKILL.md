@@ -48,7 +48,7 @@ Success prints `{"success": true, "data": {"experimental": true, "joined": true,
 - `join_failed`: the tab was not on the endpoint, the page had no code form, or the site rejected the submission. Run the join again.
 - Any other code came from the authorizer, such as `invalid_request`, `insufficient_scope`, `invalid_session`, `invalid_token`, or `version_unsupported`. Do not retry `version_unsupported`.
 
-When a join fails after the browser session page has loaded, the session's browser is closed so no join page or popup can remain active without the guard. A failure before the page loads leaves the browser untouched. The whole join runs within `AGENT_BROWSER_DEFAULT_TIMEOUT`. A signed-out browser still belongs to the Session. To sign in again, run the join again with the same authorizer.
+A failure before the join guard is installed, such as discovery, the allowed domains, or the ownership and engine checks, leaves the browser untouched. Once the join starts, any failure, at guard installation, navigation, the code read, the authorizer, the submit, or the redirect, closes the session's browser so no join page or popup can remain active without the guard. The whole join runs within `AGENT_BROWSER_DEFAULT_TIMEOUT`. A signed-out browser still belongs to the Session. To sign in again, run the join again with the same authorizer.
 
 ## Safety
 
