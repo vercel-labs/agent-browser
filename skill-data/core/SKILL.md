@@ -246,7 +246,7 @@ When several sessions share one Chrome over `--cdp <port>`, add `--pin-tab` so e
 
 ### Iframes and dialogs
 
-Iframes are inlined in the snapshot, so their refs work directly. To scope a snapshot to one frame, run `agent-browser frame @e3`, then `agent-browser frame main` to return.
+Iframes are inlined in the snapshot, so their refs work directly. To scope a snapshot or `eval` to one frame, run `agent-browser frame @e3`, then `agent-browser frame main` to return.
 
 `alert` and `beforeunload` are accepted automatically. Handle `confirm` and `prompt` with `agent-browser dialog status`, `dialog accept [text]`, or `dialog dismiss`.
 
@@ -260,11 +260,12 @@ Run `agent-browser doctor` before anything else when a command fails unexpectedl
 - **"Stale ref ... cannot be recovered"**: the element was replaced and duplicates make the match ambiguous, so nothing ran. Snapshot again.
 - **`page_wedged`**: the page stopped responding. When agent-browser launched the browser and the tab times out twice in a row, it is replaced by a blank one, so navigate again and snapshot. With `--cdp` or `--auto-connect`, or when policy gates `tab_new` or `tab_close`, the tab is left alone; close it or switch tabs.
 - **"Target closed: CDP session ... detached"**: the tab closed while the command ran, for example a script called `window.close()`. Run `agent-browser tab`, switch to a remaining tab, and snapshot.
+- **"Target crashed"**: the page's renderer crashed. Run `agent-browser reload` or `agent-browser open <url>`, then snapshot again.
 - **A background tab shows stale state or its timers and animations stall**: Chrome throttles tabs in the background. Run `agent-browser tab keep live` on it before switching away.
 - **Element in the DOM but not in the snapshot**: it is off-screen or not rendered yet. Scroll or `wait --text "..."`, then snapshot.
 - **Click does nothing**: an overlay is covering the target. If `click` reports `covered by <...>`, dismiss that element first.
 - **Fill or type has no effect**: a custom input is intercepting key events. Run `focus @e1`, then `keyboard inserttext "text"` (or `keyboard type "text"` for raw keystrokes).
-- **Cross-origin iframe missing from the snapshot**: it blocks accessibility access. Try `frame "#iframe"`; otherwise use `eval` in that origin.
+- **Cross-origin iframe missing from the snapshot**: it blocks accessibility access. Select it with `frame "#iframe"`; element commands and `eval` then run inside it.
 - **WebGPU page screenshots black**: relaunch with `--webgpu`, wait for the first rendered frame, then capture. Load `references/webgpu.md` for Linux and Windows.
 
 ## Working safely

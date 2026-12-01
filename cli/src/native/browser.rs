@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use super::cdp::chrome::{auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions};
-use super::cdp::client::{is_session_detached_error, CdpClient};
-use super::cdp::discovery::discover_cdp_url_with_headers;
+use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
+use super::cdp::discovery::discover_cdp_url_with_headers_and_tls;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
@@ -124,6 +124,8 @@ const RENDERER_PROBE_TIMEOUT_MS: u64 = 3_000;
 /// How long a reactivated renderer gets to start answering before the tab is
 /// declared unrecoverable.
 const REVIVED_RENDERER_TIMEOUT_MS: u64 = 10_000;
+
+const RENDERER_REVIVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Outcome of ensuring a tab's renderer can serve commands.
 enum RendererState {
@@ -793,6 +795,37 @@ impl BrowserEvents {
         }
     }
 
+    /// A mutable sender for tests that publish one event at a time.
+    /// Target lifecycle events go to the lossless tap and the broadcast, and
+    /// each event gets the next connection-local sequence number.
+    #[cfg(test)]
+    pub(super) fn test_publisher() -> (impl FnMut(Option<&str>, &str, Value), Self) {
+        let (event_tx, events) = broadcast::channel(64);
+        let (target_tx, targets) = mpsc::unbounded_channel();
+        let mut sequence = 0u64;
+        let publish = move |session_id: Option<&str>, method: &str, params: Value| {
+            sequence += 1;
+            let event = CdpEvent {
+                sequence,
+                method: method.to_string(),
+                params,
+                session_id: session_id.map(str::to_string),
+            };
+            if Self::TARGET_METHODS.contains(&method) {
+                target_tx.send(event.clone()).unwrap();
+            }
+            let _ = event_tx.send(event);
+        };
+        (
+            publish,
+            Self {
+                events,
+                targets,
+                pending_target: None,
+            },
+        )
+    }
+
     /// Drain a finite batch in wire order. The broadcast's last received event
     /// bounds the batch: a newer target must wait for its accompanying telemetry
     /// rather than overtake it just because the target tap is polled later.
@@ -1159,7 +1192,14 @@ impl BrowserManager {
     }
 
     pub async fn connect_cdp(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None).await
+        Self::connect_cdp_with_tls(url, &crate::tls::TrustOptions::default()).await
+    }
+
+    pub async fn connect_cdp_with_tls(
+        url: &str,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<Self, String> {
+        Self::connect_cdp_inner(url, false, None, trust).await
     }
 
     /// Like [`Self::connect_cdp`], but first waits up to two seconds while the target
@@ -1178,12 +1218,21 @@ impl BrowserManager {
         input: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<String, String> {
+        Self::resolve_cdp_target_with_tls(input, headers, &crate::tls::TrustOptions::default())
+            .await
+    }
+
+    pub async fn resolve_cdp_target_with_tls(
+        input: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<String, String> {
         wait_while_cdp_port_refuses(input, CDP_PORT_WAIT).await;
-        let ws_url = resolve_cdp_url(input, headers.as_deref().unwrap_or_default()).await?;
+        let ws_url = resolve_cdp_url(input, headers.as_deref().unwrap_or_default(), trust).await?;
         let address = cdp_port_address(input);
         let client = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
-            CdpClient::connect_with_headers(&ws_url, headers),
+            CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust),
         )
         .await
         .map_err(|_| match &address {
@@ -1207,23 +1256,41 @@ impl BrowserManager {
     /// Connect to a provider CDP proxy where the WebSocket IS the page session.
     /// Skips browser-level Target.* commands that most proxies don't support.
     pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, None).await
+        Self::connect_cdp_direct_with_tls(url, &crate::tls::TrustOptions::default()).await
+    }
+
+    pub async fn connect_cdp_direct_with_tls(
+        url: &str,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<Self, String> {
+        Self::connect_cdp_inner(url, true, None, trust).await
     }
 
     pub async fn connect_cdp_with_headers(
         url: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers).await
+        Self::connect_cdp_with_headers_and_tls(url, headers, &crate::tls::TrustOptions::default())
+            .await
+    }
+
+    pub async fn connect_cdp_with_headers_and_tls(
+        url: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<Self, String> {
+        Self::connect_cdp_inner(url, false, headers, trust).await
     }
 
     async fn connect_cdp_inner(
         url: &str,
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        let ws_url = resolve_cdp_url(url, headers.as_deref().unwrap_or_default()).await?;
-        let client = Arc::new(CdpClient::connect_with_headers(&ws_url, headers).await?);
+        let ws_url = resolve_cdp_url(url, headers.as_deref().unwrap_or_default(), trust).await?;
+        let client =
+            Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
         let mut manager = Self {
             initial_events: Some(BrowserEvents::subscribe(&client)),
             client,
@@ -1304,6 +1371,7 @@ impl BrowserManager {
                     "Target.createTarget",
                     &CreateTargetParams {
                         url: "about:blank".to_string(),
+                        ..Default::default()
                     },
                     None,
                 )
@@ -1471,7 +1539,7 @@ impl BrowserManager {
     /// `timeout_ms`. A discarded tab keeps its CDP session but has no
     /// renderer to reply (#1528). A CDP error still counts as responding.
     async fn renderer_responds(&self, session_id: &str, timeout_ms: u64) -> bool {
-        tokio::time::timeout(
+        let answer = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             self.client.send_command(
                 "Runtime.evaluate",
@@ -1479,6 +1547,20 @@ impl BrowserManager {
                 Some(session_id),
             ),
         )
+        .await;
+        match answer {
+            Ok(Ok(_)) => true,
+            Ok(Err(error)) => !is_target_crashed_error(&error),
+            Err(_) => false,
+        }
+    }
+
+    async fn renderer_revives(&self, session_id: &str, timeout_ms: u64) -> bool {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            while !self.renderer_responds(session_id, timeout_ms).await {
+                tokio::time::sleep(RENDERER_REVIVAL_POLL).await;
+            }
+        })
         .await
         .is_ok()
     }
@@ -1587,6 +1669,7 @@ impl BrowserManager {
                 "Target.createTarget",
                 &CreateTargetParams {
                     url: "about:blank".to_string(),
+                    ..Default::default()
                 },
                 None,
             )
@@ -1654,7 +1737,7 @@ impl BrowserManager {
             }
         }
         if self
-            .renderer_responds(session_id, REVIVED_RENDERER_TIMEOUT_MS)
+            .renderer_revives(session_id, REVIVED_RENDERER_TIMEOUT_MS)
             .await
         {
             Ok(RendererState::Revived)
@@ -1947,24 +2030,39 @@ impl BrowserManager {
         Ok(result.value.unwrap_or(Value::Null))
     }
 
-    /// Returns the raw CDP result so direct eval can preserve special values.
     pub(crate) async fn evaluate_remote_object(
         &self,
         script: &str,
     ) -> Result<RemoteObject, String> {
         let session_id = self.active_session_id()?.to_string();
+        self.evaluate_remote_object_in(script, &session_id).await
+    }
 
+    pub(crate) async fn evaluate_remote_object_in(
+        &self,
+        script: &str,
+        session_id: &str,
+    ) -> Result<RemoteObject, String> {
+        self.eval_remote_object(session_id, script, None).await
+    }
+
+    async fn eval_remote_object(
+        &self,
+        session_id: &str,
+        script: &str,
+        context_id: Option<i64>,
+    ) -> Result<RemoteObject, String> {
+        let mut params = json!({
+            "expression": script,
+            "returnByValue": true,
+            "awaitPromise": true,
+        });
+        if let Some(id) = context_id {
+            params["contextId"] = json!(id);
+        }
         let result: EvaluateResult = self
             .client
-            .send_command_typed(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: script.to_string(),
-                    return_by_value: Some(true),
-                    await_promise: Some(true),
-                },
-                Some(&session_id),
-            )
+            .send_command_typed("Runtime.evaluate", &params, Some(session_id))
             .await?;
 
         if let Some(ref details) = result.exception_details {
@@ -1977,6 +2075,83 @@ impl BrowserManager {
         }
 
         Ok(result.result)
+    }
+
+    pub(crate) async fn eval_remote_object_in_context(
+        &self,
+        session_id: &str,
+        script: &str,
+        context_id: i64,
+    ) -> Result<RemoteObject, String> {
+        self.eval_remote_object(session_id, script, Some(context_id))
+            .await
+    }
+
+    pub(crate) async fn evaluate_in_same_process_frame(
+        &self,
+        script: &str,
+        session_id: &str,
+        frame_id: &str,
+        known_context_id: Option<i64>,
+    ) -> Result<(RemoteObject, Option<i64>), String> {
+        if let Some(id) = known_context_id {
+            match self.eval_remote_object(session_id, script, Some(id)).await {
+                Ok(obj) => return Ok((obj, None)),
+                Err(error) if error.contains("Cannot find context") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let fresh_id = self.frame_execution_context(session_id, frame_id).await?;
+        let obj = self
+            .eval_remote_object(session_id, script, Some(fresh_id))
+            .await?;
+        Ok((obj, Some(fresh_id)))
+    }
+
+    pub(crate) async fn frame_execution_context(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+    ) -> Result<i64, String> {
+        let mut rx = self
+            .client
+            .subscribe_methods(&["Runtime.executionContextCreated"]);
+        let _ = self
+            .client
+            .send_command_no_params("Runtime.disable", Some(session_id))
+            .await;
+        self.client
+            .send_command_no_params("Runtime.enable", Some(session_id))
+            .await?;
+
+        // CDP flushes existing contexts before Runtime.enable resolves; drain
+        // buffered matches first before waiting on a short grace window.
+        while let Ok(event) = rx.try_recv() {
+            if event.session_id.as_deref().unwrap_or_default() == session_id {
+                if let Some((fid, id)) = parse_default_execution_context(&event.params) {
+                    if fid == frame_id {
+                        return Ok(id);
+                    }
+                }
+            }
+        }
+
+        let lookup = async {
+            while let Some(event) = rx.recv().await {
+                if event.session_id.as_deref().unwrap_or_default() != session_id {
+                    continue;
+                }
+                if let Some((fid, id)) = parse_default_execution_context(&event.params) {
+                    if fid == frame_id {
+                        return Ok(id);
+                    }
+                }
+            }
+            Err("Lost the browser connection while resolving the frame".to_string())
+        };
+        tokio::time::timeout(Duration::from_millis(250), lookup)
+            .await
+            .map_err(|_| "Could not resolve the selected frame's execution context".to_string())?
     }
 
     async fn evaluate_simple(&self, expression: &str) -> Result<Value, String> {
@@ -2214,6 +2389,7 @@ impl BrowserManager {
                 "Target.createTarget",
                 &CreateTargetParams {
                     url: "about:blank".to_string(),
+                    ..Default::default()
                 },
                 None,
             )
@@ -2559,6 +2735,7 @@ impl BrowserManager {
                 "Target.createTarget",
                 &CreateTargetParams {
                     url: target_url.to_string(),
+                    ..Default::default()
                 },
                 None,
             )
@@ -3094,7 +3271,8 @@ impl BrowserManager {
         update_page_target_info_in_pages(&mut self.pages, target)
     }
 
-    pub fn remove_page_by_target_id(&mut self, target_id: &str) {
+    /// Remove a page by target id. Returns `true` when a tracked page was removed.
+    pub fn remove_page_by_target_id(&mut self, target_id: &str) -> bool {
         if let Some(pos) = self.pages.iter().position(|p| p.target_id == target_id) {
             let page = self.pages.remove(pos);
             self.tab_keep.remove(target_id);
@@ -3103,7 +3281,9 @@ impl BrowserManager {
             // e.g. by another session sharing this browser), fail loudly
             // under pin-tab instead of silently pointing at a neighbor.
             self.handle_bound_target_removed(&page.target_id, &page.url);
+            return true;
         }
+        false
     }
 
     pub fn has_target(&self, target_id: &str) -> bool {
@@ -3178,6 +3358,29 @@ impl BrowserManager {
 
     pub fn visited_origins(&self) -> &HashSet<String> {
         &self.visited_origins
+    }
+
+    pub fn owns_browser(&self) -> bool {
+        self.browser_process.is_some()
+    }
+
+    pub fn is_pin_tab(&self) -> bool {
+        self.pin_tab
+    }
+
+    pub fn tracked_target_ids(&self) -> HashSet<String> {
+        self.pages.iter().map(|p| p.target_id.clone()).collect()
+    }
+
+    pub fn record_visited_origins(&mut self, origins: impl IntoIterator<Item = String>) {
+        for origin in origins {
+            if let Ok(parsed) = url::Url::parse(&origin) {
+                let o = parsed.origin().ascii_serialization();
+                if o != "null" && !o.is_empty() {
+                    self.visited_origins.insert(o);
+                }
+            }
+        }
     }
 
     /// Keep the configured download location and turn on `Browser.download*`
@@ -3550,7 +3753,11 @@ async fn wait_while_cdp_port_refuses(input: &str, window: Duration) {
     }
 }
 
-async fn resolve_cdp_url(input: &str, headers: &[(String, String)]) -> Result<String, String> {
+async fn resolve_cdp_url(
+    input: &str,
+    headers: &[(String, String)],
+    trust: &crate::tls::TrustOptions,
+) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
     }
@@ -3578,18 +3785,47 @@ async fn resolve_cdp_url(input: &str, headers: &[(String, String)]) -> Result<St
         // Preserve the input's encryption: an https:// CDP URL must discover
         // over https/wss so CDP auth headers are never sent in plaintext.
         let secure = parsed.scheme() == "https";
-        return discover_cdp_url_with_headers(host, port, query.as_deref(), headers, secure).await;
+        return discover_cdp_url_with_headers_and_tls(
+            host,
+            port,
+            query.as_deref(),
+            headers,
+            secure,
+            trust,
+        )
+        .await;
     }
 
     // Try as numeric port
     if let Ok(port) = input.parse::<u16>() {
-        return discover_cdp_url_with_headers("127.0.0.1", port, None, headers, false).await;
+        return discover_cdp_url_with_headers_and_tls(
+            "127.0.0.1",
+            port,
+            None,
+            headers,
+            false,
+            trust,
+        )
+        .await;
     }
 
     Err(format!(
         "Invalid CDP target: {}. Use ws://, http://, or a port number.",
         input
     ))
+}
+
+/// Parse a `Runtime.executionContextCreated` payload for a frame's default
+/// JavaScript execution context (`(frame_id, context_id)`).
+pub(crate) fn parse_default_execution_context(params: &Value) -> Option<(String, i64)> {
+    let context = params.get("context")?;
+    let aux = context.get("auxData")?;
+    if aux.get("isDefault").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let frame_id = aux.get("frameId").and_then(Value::as_str)?;
+    let id = context.get("id").and_then(Value::as_i64)?;
+    Some((frame_id.to_string(), id))
 }
 
 #[cfg(test)]
@@ -4778,14 +5014,15 @@ mod tests {
         existing: bool,
     ) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None)
+        let trust = crate::tls::TrustOptions::default();
+        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust)
             .await
             .err()
             .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None),
+            BrowserManager::connect_cdp_inner(&url, direct, None, &trust),
         )
         .await
         .expect("retry should succeed after cleanup")
@@ -5906,6 +6143,94 @@ mod tests {
         );
     }
 
+    async fn start_mock_cdp_browser_with_crashed_tab() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let event = |method: &str| {
+                json!({ "method": method, "params": {}, "sessionId": "S-T-CRASHED" }).to_string()
+            };
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = cmd["id"].as_u64() else {
+                    continue;
+                };
+                let target = cmd["params"]["targetId"].as_str().unwrap_or("");
+                let mut reloads = false;
+                let result = match cmd["method"].as_str().unwrap_or("") {
+                    "Target.getTargets" => json!({
+                        "targetInfos": [
+                            { "targetId": "T-ALIVE", "type": "page", "title": "alive",
+                              "url": "https://alive.test/", "attached": false },
+                            { "targetId": "T-CRASHED", "type": "page", "title": "crashed",
+                              "url": "https://crashed.test/", "attached": false },
+                        ]
+                    }),
+                    "Target.attachToTarget" => {
+                        if target == "T-CRASHED" {
+                            let crashed = event("Inspector.targetCrashed");
+                            let _ = tx.send(Message::Text(crashed)).await;
+                        }
+                        json!({ "sessionId": format!("S-{}", target) })
+                    }
+                    "Target.activateTarget" if target == "T-CRASHED" => {
+                        reloads = true;
+                        json!({})
+                    }
+                    "Runtime.evaluate" => {
+                        json!({ "result": { "type": "string", "value": "https://crashed.test/" } })
+                    }
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": id, "result": result }).to_string();
+                let _ = tx.send(Message::Text(reply)).await;
+                if reloads {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let reloaded = event("Inspector.targetReloadedAfterCrash");
+                    let _ = tx.send(Message::Text(reloaded)).await;
+                }
+            }
+        });
+
+        url
+    }
+
+    #[tokio::test]
+    async fn test_tab_switch_revives_tab_that_crashed_in_the_background() {
+        let url = start_mock_cdp_browser_with_crashed_tab().await;
+        let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
+        assert_eq!(mgr.pages.len(), 2);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), mgr.tab_switch(1, None))
+            .await
+            .expect("tab_switch must not wait out the liveness probe")
+            .expect("switching to a crashed tab should revive it");
+
+        assert_eq!(result["revived"], json!(true));
+        assert_eq!(mgr.active_page_index, 1);
+    }
+
     // -----------------------------------------------------------------------
     // Regression tests for the #1528 review notes.
     // -----------------------------------------------------------------------
@@ -6459,5 +6784,151 @@ mod tests {
             0,
             "cancelled connect-time probes left orphaned CDP requests in the pending map"
         );
+    }
+
+    #[tokio::test]
+    async fn test_evaluate_in_same_process_frame_retry_filtering_and_errors() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let methods_srv = Arc::clone(&methods);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let sid = req["sessionId"].as_str().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(method.clone());
+
+                match method.as_str() {
+                    "Runtime.disable" => {
+                        ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    "Runtime.enable" if sid == "err-session" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "id": id,
+                                "error": { "code": -32001, "message": "Session with given id not found." }
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Runtime.enable" => {
+                        // Emit isolated world (isDefault: false) first, then real default context.
+                        for ev in [
+                            json!({
+                                "sessionId": sid,
+                                "method": "Runtime.executionContextCreated",
+                                "params": { "context": { "id": 99, "auxData": { "frameId": "f1", "isDefault": false } } }
+                            }),
+                            json!({
+                                "sessionId": sid,
+                                "method": "Runtime.executionContextCreated",
+                                "params": { "context": { "id": 7, "auxData": { "frameId": "f1", "isDefault": true } } }
+                            }),
+                        ] {
+                            ws.send(Message::Text(ev.to_string())).await.unwrap();
+                        }
+                        ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    "Runtime.evaluate" => {
+                        let ctx = req["params"]["contextId"].as_i64().unwrap_or(0);
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        let reply = if ctx == 1 {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "Cannot find context with specified id" }
+                            })
+                        } else if expr == "throw_js" {
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "result": { "type": "object" },
+                                    "exceptionDetails": {
+                                        "text": "Uncaught",
+                                        "exception": { "type": "object", "description": "ReferenceError: boom" }
+                                    }
+                                }
+                            })
+                        } else if expr == "transport_err" {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "Target closed" }
+                            })
+                        } else {
+                            json!({
+                                "id": id,
+                                "result": { "result": { "type": "string", "value": format!("ok-ctx-{ctx}") } }
+                            })
+                        };
+                        ws.send(Message::Text(reply.to_string())).await.unwrap();
+                    }
+                    _ => {
+                        ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = CdpClient::connect(&ws_url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, ws_url);
+
+        // Stale context id=1 triggers Runtime.disable/enable, skips isDefault=false (99), uses id=7.
+        let (obj, fresh) = mgr
+            .evaluate_in_same_process_frame("read", "s1", "f1", Some(1))
+            .await
+            .unwrap();
+        assert_eq!(obj.value, Some(json!("ok-ctx-7")));
+        assert_eq!(fresh, Some(7));
+
+        // JS exception returns "Evaluation error: ...".
+        let js_err = mgr
+            .evaluate_in_same_process_frame("throw_js", "s1", "f1", Some(7))
+            .await
+            .unwrap_err();
+        assert!(js_err.starts_with("Evaluation error: "), "{js_err}");
+        assert!(js_err.contains("ReferenceError: boom"), "{js_err}");
+
+        // Transport error after stale-context retry is NOT wrapped in "Evaluation error: ".
+        let cdp_err = mgr
+            .evaluate_in_same_process_frame("transport_err", "s1", "f1", Some(1))
+            .await
+            .unwrap_err();
+        assert!(!cdp_err.starts_with("Evaluation error: "), "{cdp_err}");
+        assert!(cdp_err.contains("Target closed"), "{cdp_err}");
+
+        // Permanent Runtime.enable error (-32001) is not blindly retried.
+        methods.lock().unwrap().clear();
+        let enable_err = mgr
+            .frame_execution_context("err-session", "f1")
+            .await
+            .unwrap_err();
+        assert!(
+            enable_err.contains("Session with given id not found"),
+            "{enable_err}"
+        );
+        assert_eq!(
+            *methods.lock().unwrap(),
+            vec!["Runtime.disable", "Runtime.enable"]
+        );
+
+        server.abort();
     }
 }
