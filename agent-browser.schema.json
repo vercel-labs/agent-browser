@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Agent Browser Configuration",
-  "description": "Configuration for agent-browser. All fields are supported in ~/.agent-browser/config.json or a file explicitly selected with --config or AGENT_BROWSER_CONFIG. Automatically discovered ./agent-browser.json accepts only headed, json, debug, userAgent, hideScrollbars, annotate, colorScheme, maxOutput, screenshotQuality, screenshotFormat, and idleTimeout; other fields are ignored with a warning.",
+  "description": "Configuration for agent-browser. All fields are supported in ~/.agent-browser/config.json or a file explicitly selected with --config or AGENT_BROWSER_CONFIG. Automatically discovered ./agent-browser.json accepts only headed, background, json, debug, userAgent, hideScrollbars, annotate, colorScheme, maxOutput, screenshotQuality, screenshotFormat, and idleTimeout; other fields are ignored with a warning.",
   "type": "object",
   "properties": {
     "headed": {
@@ -230,6 +230,10 @@
     "model": {
       "type": "string",
       "description": "AI model for chat command (e.g., 'openai/gpt-4o')."
+    },
+    "background": {
+      "type": "boolean",
+      "description": "Create and switch CDP tabs without bringing the browser to the foreground. Defaults to false."
     },
     "noAutoDialog": {
       "type": "boolean",

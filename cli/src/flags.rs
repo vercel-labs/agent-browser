@@ -10,6 +10,7 @@ const CONFIG_FILENAME: &str = "config.json";
 const PROJECT_CONFIG_FILENAME: &str = "agent-browser.json";
 pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
     "headed",
+    "background",
     "json",
     "debug",
     "userAgent",
@@ -311,6 +312,7 @@ pub struct Config {
     pub screenshot_quality: Option<u32>,
     pub screenshot_format: Option<String>,
     pub idle_timeout: Option<String>,
+    pub background: Option<bool>,
     pub no_auto_dialog: Option<bool>,
     pub model: Option<String>,
     pub plugins: Option<Vec<PluginConfig>>,
@@ -397,6 +399,7 @@ impl Config {
             screenshot_quality: other.screenshot_quality.or(self.screenshot_quality),
             screenshot_format: other.screenshot_format.or(self.screenshot_format),
             idle_timeout: other.idle_timeout.or(self.idle_timeout),
+            background: other.background.or(self.background),
             no_auto_dialog: other.no_auto_dialog.or(self.no_auto_dialog),
             model: other.model.or(self.model),
             plugins: match (self.plugins, other.plugins) {
@@ -478,9 +481,14 @@ fn env_var_is_truthy(name: &str) -> bool {
 }
 
 fn env_var_bool(name: &str) -> Option<bool> {
-    env::var(name)
-        .ok()
-        .map(|val| !matches!(val.to_lowercase().as_str(), "0" | "false" | "no" | ""))
+    env::var(name).ok().map(|val| parse_env_bool(&val))
+}
+
+pub(crate) fn parse_env_bool(value: &str) -> bool {
+    !matches!(
+        value.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | ""
+    )
 }
 
 fn resolve_ca_cert(
@@ -694,6 +702,7 @@ pub struct Flags {
     pub screenshot_format: Option<String>,
     pub idle_timeout: Option<String>, // Canonical milliseconds string for AGENT_BROWSER_IDLE_TIMEOUT_MS
     pub default_timeout: Option<u64>, // AGENT_BROWSER_DEFAULT_TIMEOUT in ms
+    pub background: Option<bool>,
     pub no_auto_dialog: bool,
     /// `--relaunch`: relaunch the session's browser even when no setting changed.
     pub relaunch: bool,
@@ -1024,6 +1033,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         default_timeout: env::var("AGENT_BROWSER_DEFAULT_TIMEOUT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok()),
+        background: env_var_bool("AGENT_BROWSER_BACKGROUND").or(config.background),
         no_auto_dialog: env_var_is_truthy("AGENT_BROWSER_NO_AUTO_DIALOG")
             || config.no_auto_dialog.unwrap_or(false),
         relaunch: false,
@@ -1527,6 +1537,13 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--background=true" => flags.background = Some(true),
+            "--background=false" => flags.background = Some(false),
+            "--background" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.background = Some(val);
+                i += usize::from(consumed);
+            }
             "--no-auto-dialog" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.no_auto_dialog = val;
@@ -1618,6 +1635,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--annotate",
     "--content-boundaries",
     "--confirm-interactive",
+    "--background",
     "--no-auto-dialog",
     "--relaunch",
     "-v",
@@ -1691,7 +1709,9 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             result.extend_from_slice(&args[i..]);
             break;
         }
-        if arg.starts_with("--restore=") {
+        if arg.starts_with("--restore=")
+            || matches!(arg.as_str(), "--background=true" | "--background=false")
+        {
             i += 1;
             continue;
         }
@@ -2357,6 +2377,7 @@ mod tests {
             r#"{
                 "$schema": "https://example.com/config.schema.json",
                 "headed": false,
+                "background": false,
                 "json": true,
                 "debug": true,
                 "userAgent": "test-agent",
@@ -2383,6 +2404,7 @@ mod tests {
 
         let project = read_config_file(&config_path, true).unwrap();
         assert_eq!(project.headed, Some(false));
+        assert_eq!(project.background, Some(false));
         assert_eq!(project.json, Some(true));
         assert_eq!(project.debug, Some(true));
         assert_eq!(project.user_agent.as_deref(), Some("test-agent"));
@@ -2409,8 +2431,10 @@ mod tests {
         assert_eq!(user.profile.as_deref(), Some("/test/profile"));
         assert_eq!(user.idle_timeout.as_deref(), Some("10000"));
         user.headed = Some(true);
+        user.background = Some(true);
         let merged = user.merge(project);
         assert_eq!(merged.headed, Some(false));
+        assert_eq!(merged.background, Some(false));
         assert_eq!(merged.executable_path.as_deref(), Some("/test/chrome"));
         assert_eq!(merged.args.as_deref(), Some("test-argument"));
         assert_eq!(merged.plugins.as_ref().unwrap()[0].command, "test-plugin");
@@ -2435,6 +2459,7 @@ mod tests {
         .unwrap();
         let expected_allowed_keys = [
             "headed",
+            "background",
             "json",
             "debug",
             "userAgent",
@@ -3043,6 +3068,34 @@ mod tests {
                 ),
                 (expected_ca_cert, expected_clear_ca_cert)
             );
+        }
+    }
+
+    #[test]
+    fn test_background_flag_and_environment_override_config() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_BACKGROUND", "AGENT_BROWSER_CONFIG"]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        env.set("AGENT_BROWSER_CONFIG", config.to_str().unwrap());
+        env.remove("AGENT_BROWSER_BACKGROUND");
+        fs::write(&config, "{}").unwrap();
+        assert_eq!(try_parse_flags(&[]).unwrap().background, None);
+        fs::write(&config, r#"{"background":true}"#).unwrap();
+        assert_eq!(try_parse_flags(&[]).unwrap().background, Some(true));
+        for off in ["false", "0"] {
+            env.set("AGENT_BROWSER_BACKGROUND", off);
+            assert_eq!(try_parse_flags(&[]).unwrap().background, Some(false));
+        }
+        for (flag, expected) in [
+            ("--background", true),
+            ("--background true", true),
+            ("--background false", false),
+            ("--background=false", false),
+            ("--background=true", true),
+        ] {
+            let input = args(&format!("{flag} tab new"));
+            assert_eq!(try_parse_flags(&input).unwrap().background, Some(expected));
+            assert_eq!(clean_args(&input), args("tab new"));
         }
     }
 

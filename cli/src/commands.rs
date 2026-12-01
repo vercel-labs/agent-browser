@@ -104,6 +104,7 @@ pub fn is_top_level_command(value: &str) -> bool {
             | "navigate"
             | "back"
             | "forward"
+            | "bringtofront"
             | "reload"
             | "read"
             | "click"
@@ -836,6 +837,9 @@ fn parse_command_inner(
         }
         "back" => parse_bare_command(&rest, &id, "back", &[], "back", batch_item),
         "forward" => parse_bare_command(&rest, &id, "forward", &[], "forward", batch_item),
+        "bringtofront" => {
+            parse_bare_command(&rest, &id, "bringtofront", &[], "bringtofront", batch_item)
+        }
         "reload" => parse_bare_command(&rest, &id, "reload", &[], "reload", batch_item),
         "read" => parse_read(&rest, &id, flags),
         "webmcp" => parse_webmcp(&rest, &id),
@@ -5093,6 +5097,7 @@ mod tests {
             screenshot_format: None,
             idle_timeout: None,
             default_timeout: None,
+            background: None,
             no_auto_dialog: false,
             relaunch: false,
             model: None,
@@ -6074,6 +6079,13 @@ mod tests {
     fn test_forward() {
         let cmd = parse_command(&args("forward"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "forward");
+    }
+
+    #[test]
+    fn test_bringtofront() {
+        assert!(is_top_level_command("bringtofront"));
+        let cmd = parse_command(&args("bringtofront"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "bringtofront");
     }
 
     #[test]

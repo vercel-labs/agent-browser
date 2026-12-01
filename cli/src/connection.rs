@@ -512,6 +512,7 @@ pub struct DaemonOptions<'a> {
     pub default_timeout: Option<u64>,
     pub cdp: Option<&'a str>,
     pub cdp_headers: Option<&'a str>,
+    pub background: Option<bool>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
 }
@@ -556,6 +557,7 @@ impl DaemonOptions<'static> {
             default_timeout: None,
             cdp: None,
             cdp_headers: None,
+            background: None,
             no_auto_dialog: false,
             plugins: None,
         }
@@ -683,6 +685,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(headers) = opts.cdp_headers {
         cmd.env("AGENT_BROWSER_CDP_HEADERS", headers);
+    }
+    if let Some(background) = opts.background {
+        cmd.env("AGENT_BROWSER_BACKGROUND", background.to_string());
     }
     if opts.no_auto_dialog {
         cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
@@ -1854,6 +1859,7 @@ mod tests {
             default_timeout: None,
             cdp: None,
             cdp_headers: None,
+            background: None,
             no_auto_dialog,
             plugins: None,
         }

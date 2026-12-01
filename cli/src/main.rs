@@ -1976,6 +1976,7 @@ fn main() {
         default_timeout: flags.default_timeout,
         cdp: flags.cdp.as_deref(),
         cdp_headers: flags.cdp_headers.as_deref(),
+        background: flags.background,
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
     };
@@ -3080,7 +3081,25 @@ mod tests {
     }
 
     #[test]
-    fn test_published_schemas_define_pin_tab_boolean() {
+    fn background_is_forwarded_for_single_and_batch_commands() {
+        let mut flags = neutral_launch_config_flags();
+        let cmd = json!({"action": "tab_list"});
+        for value in [None, Some(true), Some(false)] {
+            flags.background = value;
+            for patch in [
+                command_settings(&flags, &cmd),
+                batch_item_settings(&flags, &cmd, false),
+            ] {
+                assert_eq!(
+                    patch.to_wire().and_then(|v| v["background"].as_bool()),
+                    value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_published_schemas_define_matching_pin_tab_and_background_booleans() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("cli should have a repository parent");
@@ -3093,11 +3112,11 @@ mod tests {
         )
         .unwrap();
 
-        let root_pin_tab = &root_schema["properties"]["pinTab"];
-        let docs_pin_tab = &docs_schema["properties"]["pinTab"];
-        assert_eq!(root_pin_tab["type"], "boolean");
-        assert_eq!(docs_pin_tab["type"], "boolean");
-        assert_eq!(root_pin_tab, docs_pin_tab);
+        for key in ["pinTab", "background"] {
+            let definition = &root_schema["properties"][key];
+            assert_eq!(definition["type"], "boolean", "{key}");
+            assert_eq!(definition, &docs_schema["properties"][key], "{key}");
+        }
     }
 
     #[test]

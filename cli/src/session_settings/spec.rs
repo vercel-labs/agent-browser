@@ -38,7 +38,7 @@ keys! {
     // Security.
     AllowedDomains, ActionPolicy, ConfirmActions,
     // Lifetimes and per-session behaviour.
-    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Debug,
+    IdleTimeout, DefaultTimeout, Background, NoAutoDialog, PinTab, Debug,
     RestoreKey, RestoreSave, RestoreCheckUrl, RestoreCheckText, RestoreCheckFn,
 }
 
@@ -355,6 +355,9 @@ fn read_idle_timeout(f: &Flags) -> Option<Requested> {
 }
 fn read_default_timeout(f: &Flags) -> Option<Requested> {
     f.default_timeout.map(|ms| Requested::Set(Value::from(ms)))
+}
+fn read_background(f: &Flags) -> Option<Requested> {
+    f.background.map(|v| Requested::Set(Value::Bool(v)))
 }
 fn read_no_auto_dialog(f: &Flags) -> Option<Requested> {
     on(f.no_auto_dialog)
@@ -744,6 +747,16 @@ pub static SPECS: &[Spec] = &[
         false,
         Millis,
         read_default_timeout
+    ),
+    row!(
+        Background,
+        "background",
+        "--background",
+        Live,
+        Memory,
+        false,
+        Bool,
+        read_background
     ),
     row!(
         NoAutoDialog,
