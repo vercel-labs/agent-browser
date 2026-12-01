@@ -1,11 +1,11 @@
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
@@ -71,6 +71,126 @@ impl Drop for TestServer {
     }
 }
 
+/// Loopback socket address of the DevTools HTTP endpoint behind a browser WebSocket URL.
+fn devtools_loopback_addr(ws_url: &str) -> SocketAddr {
+    let authority = ws_url
+        .strip_prefix("ws://")
+        .or_else(|| ws_url.strip_prefix("wss://"))
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_else(|| panic!("invalid DevTools WebSocket URL: {ws_url}"));
+    let addr: SocketAddr = if let Some(port) = authority.strip_prefix("localhost:") {
+        let port: u16 = port
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid DevTools port in {ws_url}"));
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    } else {
+        authority
+            .parse()
+            .unwrap_or_else(|_| panic!("non-numeric DevTools host in {ws_url}"))
+    };
+    assert!(
+        addr.ip().is_loopback(),
+        "refusing non-loopback DevTools endpoint: {ws_url}"
+    );
+    addr
+}
+
+/// One bounded HTTP GET against a loopback Chrome DevTools endpoint.
+fn devtools_get(addr: SocketAddr, path: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .map_err(|e| format!("write {path}: {e}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("read headers {path}: {e}"))?;
+        if n == 0 {
+            return Err(format!("truncated HTTP headers for {path}"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..header_end])
+        .map_err(|e| format!("non-UTF-8 headers for {path}: {e}"))?;
+    let status = head.lines().next().unwrap_or_default();
+    if !(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")) {
+        return Err(format!("non-200 DevTools response for {path}: {status}"));
+    }
+    let content_length = head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    if let Some(len) = content_length {
+        while buf.len() - header_end < len {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("read body {path}: {e}"))?;
+            if n == 0 {
+                return Err(format!("truncated HTTP body for {path}"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8(buf[header_end..header_end + len].to_vec())
+            .map_err(|e| format!("non-UTF-8 body for {path}: {e}"))
+    } else {
+        stream
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read body {path}: {e}"))?;
+        String::from_utf8(buf[header_end..].to_vec())
+            .map_err(|e| format!("non-UTF-8 body for {path}: {e}"))
+    }
+}
+
+/// Close a tab the way a user does in Chrome. A pinned tab resists
+/// cross-session CLI closes, so the recovery path needs the browser side to do
+/// it.
+fn close_target_via_devtools(ws_url: &str, target_id: &str) {
+    let addr = devtools_loopback_addr(ws_url);
+    let body = devtools_get(addr, &format!("/json/close/{target_id}"))
+        .expect("DevTools /json/close request failed");
+    assert!(
+        body.contains("Target is closing"),
+        "unexpected DevTools close body: {body}"
+    );
+    // Wait until /json/list confirms the target is gone so the victim's next
+    // command cannot race the close and see a stale tab.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        match devtools_get(addr, "/json/list")
+            .and_then(|body| serde_json::from_str::<Vec<Value>>(&body).map_err(|e| e.to_string()))
+        {
+            Ok(targets) => {
+                let present = targets
+                    .iter()
+                    .any(|t| t.get("id").and_then(Value::as_str) == Some(target_id));
+                if !present {
+                    return;
+                }
+            }
+            Err(err) => last_err = err,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("tab {target_id} never left /json/list (last error: {last_err})");
+}
+
 struct Sessions {
     socket_dir: TempDir,
     names: Vec<&'static str>,
@@ -91,6 +211,9 @@ impl Sessions {
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("AGENT_BROWSER_NAMESPACE")
             .env_remove("AGENT_BROWSER_PIN_TAB")
+            .env_remove("AGENT_BROWSER_CDP")
+            .env_remove("AGENT_BROWSER_AUTO_CONNECT")
+            .env_remove("AGENT_BROWSER_PROVIDER")
             .env("NO_COLOR", "1");
         cmd
     }
@@ -346,7 +469,18 @@ fn e2e_tab_gone_exposes_safe_recovery_data_in_cli_and_batch() {
     let target_id = binding["targetId"].as_str().unwrap();
     assert_eq!(binding["url"], safe_url);
 
-    sessions.run_json(host, &["tab", "close", target_id]);
+    // While the victim holds the live pin, another session cannot close it.
+    let locked = sessions.run_json_failure(host, &["tab", "close", target_id]);
+    assert!(
+        locked["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("tab_locked:"),
+        "{locked}"
+    );
+
+    // A user closing the tab in Chrome is what a pin cannot prevent.
+    close_target_via_devtools(ws_url, target_id);
 
     let single = sessions.run_json_failure(victim, &["get", "url"]);
     assert_eq!(single["code"], "tab_gone");
