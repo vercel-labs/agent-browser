@@ -2887,6 +2887,436 @@ async fn e2e_check_refuses_interactive_cover_and_allows_plain_label() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_visually_hidden_checkbox_and_radio_label_fallback() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buffer[..n]);
+                let body = if req.starts_with("GET /nav ") {
+                    "<!doctype html><p>navigated</p>"
+                } else {
+                    "<!doctype html><html><head><style>\
+                    body{margin:0;padding:16px;font:14px/1.4 sans-serif}\
+                    .hidden-0{position:absolute;opacity:0;width:0;height:0;margin:0}\
+                    .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}\
+                    .box-wrap{position:relative;display:inline-block;width:20px;height:20px}\
+                    .checkmark{position:absolute;top:2px;left:2px;width:16px;height:16px;border:1px solid #333}\
+                    .row{margin:8px 0;position:relative}\
+                    </style></head><body>\
+                    <div class='row'>\
+                      <label for='cb1'>Accept terms</label>\
+                      <div class='box-wrap'><input type='checkbox' id='cb1' class='hidden-0'><span class='checkmark'></span></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='rd1'>Choice A</label>\
+                      <div class='box-wrap'><input type='radio' name='grp' id='rd1' class='hidden-0'><span class='checkmark'></span></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='cb-sr'>SR Checkbox</label>\
+                      <div class='box-wrap sr-wrap'><input type='checkbox' id='cb-sr' class='sr-only'><span class='checkmark'></span></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='cb-sr-check'>SR Check Action</label>\
+                      <div class='box-wrap sr-check-wrap'><input type='checkbox' id='cb-sr-check' class='sr-only'><span class='checkmark'></span></div>\
+                    </div>\
+                    <div class='row'>\
+                      <div class='box-wrap nolabel-0-wrap'><input type='checkbox' id='cb-nolabel' class='hidden-0'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <div class='box-wrap nolabel-sr-wrap'><input type='checkbox' id='cb-sr-nolabel' class='sr-only'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='cb-dis'>Disabled hidden</label>\
+                      <div class='box-wrap'><input type='checkbox' id='cb-dis' class='hidden-0' disabled></div>\
+                    </div>\
+                    <div class='row'>\
+                      <input type='checkbox' id='cb-link-only' class='hidden-0'>\
+                      <label for='cb-link-only'><a id='tos-only' href='/nav' style='display:inline-block;width:120px;height:24px'>Terms</a></label>\
+                    </div>\
+                    <div class='row'>\
+                      <input type='checkbox' id='cb-link-text' class='hidden-0'>\
+                      <label for='cb-link-text' style='display:inline-block;width:240px'>Agree <a id='tos-mid' href='/nav' style='display:inline-block;width:160px'>the full terms</a></label>\
+                    </div>\
+                    <div class='row'>\
+                      <input type='checkbox' id='cb-modal' class='hidden-0'>\
+                      <label id='lbl-modal' for='cb-modal' style='display:inline-block;width:120px;height:24px'>Covered label</label>\
+                      <div id='modal-overlay' style='position:absolute;left:0;top:0;width:200px;height:30px;background:rgba(0,0,0,0.2)'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='cb-multi' style='display:none'>Hidden label</label>\
+                      <label for='cb-multi'>Second visible label</label>\
+                      <div class='box-wrap'><input type='checkbox' id='cb-multi' class='hidden-0'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='cb-z'>Z-behind label</label>\
+                      <div class='box-wrap' style='background:transparent'><input type='checkbox' id='cb-z' style='position:absolute;left:0;top:0;width:10px;height:10px;z-index:-1'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <iframe id='cb-frame' style='width:240px;height:48px;border:0' srcdoc=\"<!doctype html><input type='checkbox' id='cb-in-frame' style='position:absolute;opacity:0;width:0;height:0'><label for='cb-in-frame'>Frame checkbox</label>\"></iframe>\
+                    </div>\
+                    <div style='margin-top:1600px'>\
+                      <label for='cb-scroll'>Scrolled label</label>\
+                      <div class='box-wrap'><input type='checkbox' id='cb-scroll' class='hidden-0'></div>\
+                    </div>\
+                    </body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/")}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // 1. 0x0 checkbox with external <label for="cb1">: CSS click, role click, and check.
+    assert_success(
+        &execute_command(
+            &json!({"id": "3", "action": "click", "selector": "#cb1"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "4",
+        "document.getElementById('cb1').checked",
+        json!(true),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "5", "action": "getbyrole", "role": "checkbox", "name": "Accept terms", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "6",
+        "document.getElementById('cb1').checked",
+        json!(false),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "7", "action": "getbyrole", "role": "checkbox", "name": "Accept terms", "subaction": "check"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "8",
+        "document.getElementById('cb1').checked",
+        json!(true),
+    )
+    .await;
+
+    // 2. 0x0 radio with external <label for="rd1">.
+    assert_success(
+        &execute_command(
+            &json!({"id": "9", "action": "click", "selector": "#rd1"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "10",
+        "document.getElementById('rd1').checked",
+        json!(true),
+    )
+    .await;
+
+    // 3. 1x1 sr-only checkbox with external <label>: CSS click, role click, and check.
+    assert_success(
+        &execute_command(
+            &json!({"id": "11", "action": "click", "selector": "#cb-sr"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "12",
+        "document.getElementById('cb-sr').checked",
+        json!(true),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "13", "action": "getbyrole", "role": "checkbox", "name": "SR Checkbox", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "14",
+        "document.getElementById('cb-sr').checked",
+        json!(false),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "15", "action": "check", "selector": "#cb-sr-check"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "16",
+        "document.getElementById('cb-sr-check').checked",
+        json!(true),
+    )
+    .await;
+
+    // 4. Negative controls:
+    // (a) 0x0 without label must fail (not silently click wrapper).
+    let nolabel_res = execute_command(
+        &json!({"id": "17", "action": "click", "selector": "#cb-nolabel"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        nolabel_res["success"], false,
+        "0x0 without label must fail: {nolabel_res}"
+    );
+
+    // (b) 1x1 sr-only inside wrapper div without label must fail with wrapper blocker.
+    let sr_nolabel_res = execute_command(
+        &json!({"id": "18", "action": "click", "selector": "#cb-sr-nolabel"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        sr_nolabel_res["success"], false,
+        "1x1 sr-only without label must fail: {sr_nolabel_res}"
+    );
+    assert!(
+        sr_nolabel_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("is covered by <div"),
+        "expected wrapper blocker error, got: {sr_nolabel_res}"
+    );
+
+    // (c) disabled 0x0 checkbox must fail even with visible label.
+    let dis_res = execute_command(
+        &json!({"id": "19", "action": "click", "selector": "#cb-dis"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        dis_res["success"], false,
+        "disabled hidden checkbox must fail: {dis_res}"
+    );
+    assert_evaluate(
+        &mut state,
+        "20",
+        "document.getElementById('cb-dis').checked",
+        json!(false),
+    )
+    .await;
+
+    // (d) label whose only content is an interactive <a> must refuse and not navigate.
+    let link_only_res = execute_command(
+        &json!({"id": "21", "action": "click", "selector": "#cb-link-only"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        link_only_res["success"], false,
+        "label covered by <a> must fail: {link_only_res}"
+    );
+    assert_evaluate(&mut state, "22", "location.pathname", json!("/")).await;
+
+    // (e) label with text + <a> where center hits <a> must click non-interactive label text and not navigate.
+    assert_success(
+        &execute_command(
+            &json!({"id": "23", "action": "click", "selector": "#cb-link-text"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "24",
+        "document.getElementById('cb-link-text').checked",
+        json!(true),
+    )
+    .await;
+    assert_evaluate(&mut state, "25", "location.pathname", json!("/")).await;
+
+    // (f) label covered by an unrelated modal overlay must refuse and leave unchecked.
+    let modal_res = execute_command(
+        &json!({"id": "26", "action": "click", "selector": "#cb-modal"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        modal_res["success"], false,
+        "covered label must fail: {modal_res}"
+    );
+    assert!(
+        modal_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("is covered by <div#modal-overlay>"),
+        "expected modal blocker error, got: {modal_res}"
+    );
+    assert_evaluate(
+        &mut state,
+        "27",
+        "document.getElementById('cb-modal').checked",
+        json!(false),
+    )
+    .await;
+
+    // 5. Multiple labels where first is display:none and second is visible.
+    assert_success(
+        &execute_command(
+            &json!({"id": "28", "action": "click", "selector": "#cb-multi"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "29",
+        "document.getElementById('cb-multi').checked",
+        json!(true),
+    )
+    .await;
+
+    // 6. Unclipped z-index:-1 checkbox inside wrapper div hits wrapper ancestor and falls back to label (both click & check).
+    assert_success(
+        &execute_command(
+            &json!({"id": "30", "action": "click", "selector": "#cb-z"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "31",
+        "document.getElementById('cb-z').checked",
+        json!(true),
+    )
+    .await;
+    assert_success(
+        &execute_command(
+            &json!({"id": "32", "action": "uncheck", "selector": "#cb-z"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "33",
+        "document.getElementById('cb-z').checked",
+        json!(false),
+    )
+    .await;
+
+    // 7. 0x0 checkbox with external label inside a same-origin iframe.
+    assert_success(
+        &execute_command(
+            &json!({"id": "34", "action": "frame", "selector": "#cb-frame"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "35", "action": "click", "selector": "#cb-in-frame"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "36",
+        "document.getElementById('cb-in-frame').checked",
+        json!(true),
+    )
+    .await;
+    assert_success(&execute_command(&json!({"id": "37", "action": "mainframe"}), &mut state).await);
+
+    // 8. Below-the-fold 0x0 checkbox whose visible label requires scrolling into view, plus snapshot @ref click.
+    assert_success(
+        &execute_command(
+            &json!({"id": "38", "action": "click", "selector": "#cb-scroll"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "39",
+        "document.getElementById('cb-scroll').checked",
+        json!(true),
+    )
+    .await;
+
+    let snap = execute_command(&json!({"id": "40", "action": "snapshot"}), &mut state).await;
+    assert_success(&snap);
+    let scroll_ref = get_data(&snap)["refs"]
+        .as_object()
+        .and_then(|refs| {
+            refs.iter().find_map(|(k, v)| {
+                (v["role"] == "checkbox" && v["name"] == "Scrolled label").then(|| format!("@{k}"))
+            })
+        })
+        .expect("expected snapshot ref for Scrolled label checkbox");
+    assert_success(
+        &execute_command(
+            &json!({"id": "41", "action": "click", "selector": scroll_ref}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "42",
+        "document.getElementById('cb-scroll').checked",
+        json!(false),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_semantic_find_honors_selected_frame() {
     let mut state = DaemonState::new();
     assert_success(

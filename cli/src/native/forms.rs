@@ -148,7 +148,8 @@ const PROBE_JS: &str = r#"function() {
         if (box) {
             const rect = box.getClientRects()[0];
             const style = getComputedStyle(box);
-            clickable = !!(rect && rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity) > 0 && style.pointerEvents !== 'none');
+            const srClipped = style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(50%)' || (rect && rect.width <= 1 && rect.height <= 1 && style.overflow === 'hidden');
+            clickable = !!(rect && rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity) > 0 && style.pointerEvents !== 'none' && !srClipped);
         }
         let value = null;
         if (isEditor(el)) value = el.innerText;

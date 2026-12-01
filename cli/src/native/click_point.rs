@@ -30,6 +30,14 @@ struct Receiver {
     frame_id: String,
 }
 
+/// Placement geometry for a click target when hit-testing against a separate
+/// control node (for example a visible `<label>` activating a hidden checkbox).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TargetBox {
+    pub backend_node_id: Option<i64>,
+    pub prefer_measured: bool,
+}
+
 /// Place a ref's press point in the viewport of `dispatch_session` and confirm
 /// the browser would deliver it to the ref. `measured` is the page-script point
 /// inside the ref's own frame, used only when the browser reports no box for an
@@ -47,9 +55,39 @@ pub async fn place_in_dispatch_viewport(
         dispatch_session,
         frame_id,
         backend_node_id,
+        TargetBox::default(),
         measured,
         target,
         RELATION_JS,
+    )
+    .await
+}
+
+/// Same as [`place_in_dispatch_viewport`], using `target_box` for geometry
+/// placement while still validating hit-test activation against `backend_node_id`.
+pub(crate) async fn place_in_dispatch_viewport_with_box(
+    client: &CdpClient,
+    dispatch_session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    target_box: TargetBox,
+    measured: &mut ClickPoint,
+    target: &str,
+) -> Result<(), String> {
+    let relation_js = if target_box.backend_node_id.is_some() {
+        FORM_CONTROL_RELATION_JS
+    } else {
+        RELATION_JS
+    };
+    place_in_dispatch_viewport_with_relation(
+        client,
+        dispatch_session,
+        frame_id,
+        backend_node_id,
+        target_box,
+        measured,
+        target,
+        relation_js,
     )
     .await
 }
@@ -71,6 +109,7 @@ pub async fn place_form_control_in_dispatch_viewport(
         dispatch_session,
         frame_id,
         backend_node_id,
+        TargetBox::default(),
         measured,
         target,
         FORM_CONTROL_RELATION_JS,
@@ -78,11 +117,35 @@ pub async fn place_form_control_in_dispatch_viewport(
     .await
 }
 
+pub(crate) async fn place_form_control_in_dispatch_viewport_with_box(
+    client: &CdpClient,
+    dispatch_session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    target_box: TargetBox,
+    measured: &mut ClickPoint,
+    target: &str,
+) -> Result<(), String> {
+    place_in_dispatch_viewport_with_relation(
+        client,
+        dispatch_session,
+        frame_id,
+        backend_node_id,
+        target_box,
+        measured,
+        target,
+        FORM_CONTROL_RELATION_JS,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn place_in_dispatch_viewport_with_relation(
     client: &CdpClient,
     dispatch_session: &str,
     frame_id: Option<&str>,
     backend_node_id: i64,
+    target_box: TargetBox,
     measured: &mut ClickPoint,
     target: &str,
     relation_js: &str,
@@ -92,10 +155,12 @@ async fn place_in_dispatch_viewport_with_relation(
         .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?
         .to_string();
     let ref_frame = frame_id.unwrap_or(&root_frame);
+    let box_node_id = target_box.backend_node_id.unwrap_or(backend_node_id);
     let point = dispatch_point(
         client,
         dispatch_session,
-        backend_node_id,
+        box_node_id,
+        target_box.prefer_measured,
         *measured,
         ref_frame == root_frame,
         target,
@@ -157,10 +222,14 @@ async fn dispatch_point(
     client: &CdpClient,
     dispatch_session: &str,
     backend_node_id: i64,
+    prefer_measured: bool,
     measured: ClickPoint,
     in_root_frame: bool,
     target: &str,
 ) -> Result<ClickPoint, String> {
+    if prefer_measured && in_root_frame {
+        return Ok(whole_pixels(measured));
+    }
     if let Some(center) = content_quad_center(client, dispatch_session, backend_node_id).await? {
         return Ok(whole_pixels(center));
     }

@@ -4,7 +4,10 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
-use super::click_point::{place_in_dispatch_viewport, ClickPoint};
+use super::click_point::{
+    place_form_control_in_dispatch_viewport_with_box, place_in_dispatch_viewport_with_box,
+    ClickPoint, TargetBox,
+};
 
 #[derive(Debug, Clone)]
 pub struct RefEntry {
@@ -387,7 +390,7 @@ async fn resolve_center_in_same_process_frame(
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
     let result = async {
-        let mut point = node_click_point(
+        let mut target_point = node_click_point(
             client,
             host_session,
             &object_id,
@@ -409,16 +412,17 @@ async fn resolve_center_in_same_process_frame(
             .and_then(|v| v.as_i64())
             .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
 
-        place_in_dispatch_viewport(
+        place_in_dispatch_viewport_with_box(
             client,
             host_session,
             Some(frame_id),
             backend_node_id,
-            &mut point,
+            target_point.target_box,
+            &mut target_point.point,
             selector,
         )
         .await?;
-        Ok((point.x, point.y))
+        Ok((target_point.point.x, target_point.point.y))
     }
     .await;
 
@@ -628,7 +632,7 @@ async fn resolve_ref_center(
         if let Some(object_id) =
             resolve_node_object_id(client, effective_session_id, backend_node_id).await
         {
-            if let Some(mut point) = node_click_point(
+            if let Some(mut target_point) = node_click_point(
                 client,
                 effective_session_id,
                 &object_id,
@@ -637,16 +641,21 @@ async fn resolve_ref_center(
             )
             .await?
             {
-                place_in_dispatch_viewport(
+                place_in_dispatch_viewport_with_box(
                     client,
                     effective_session_id,
                     entry.frame_id.as_deref(),
                     backend_node_id,
-                    &mut point,
+                    target_point.target_box,
+                    &mut target_point.point,
                     selector_or_ref,
                 )
                 .await?;
-                return Ok((point.x, point.y, effective_session_id.to_string()));
+                return Ok((
+                    target_point.point.x,
+                    target_point.point.y,
+                    effective_session_id.to_string(),
+                ));
             }
         }
         if !entry.allow_role_fallback {
@@ -669,7 +678,7 @@ async fn resolve_ref_center(
     let object_id = resolve_node_object_id(client, effective_session_id, fresh_id)
         .await
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    let mut point = node_click_point(
+    let mut target_point = node_click_point(
         client,
         effective_session_id,
         &object_id,
@@ -678,16 +687,21 @@ async fn resolve_ref_center(
     )
     .await?
     .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    place_in_dispatch_viewport(
+    place_in_dispatch_viewport_with_box(
         client,
         effective_session_id,
         entry.frame_id.as_deref(),
         fresh_id,
-        &mut point,
+        target_point.target_box,
+        &mut target_point.point,
         selector_or_ref,
     )
     .await?;
-    Ok((point.x, point.y, effective_session_id.to_string()))
+    Ok((
+        target_point.point.x,
+        target_point.point.y,
+        effective_session_id.to_string(),
+    ))
 }
 
 pub async fn resolve_element_center(
@@ -838,6 +852,11 @@ async fn resolve_node_object_id(
     resolved.object.object_id
 }
 
+struct NodeClickTarget {
+    point: ClickPoint,
+    target_box: TargetBox,
+}
+
 /// Press point for a resolved node: scroll it in, wait for the page to settle,
 /// and report why the point cannot be pressed before input is dispatched.
 async fn node_click_point(
@@ -846,15 +865,26 @@ async fn node_click_point(
     object_id: &str,
     target: &str,
     require_actionable: bool,
-) -> Result<Option<ClickPoint>, String> {
+) -> Result<Option<NodeClickTarget>, String> {
     let function = format!(
         r#"async function() {{
             if (!this.isConnected) return {{ connected: false }};
             const doc = this.ownerDocument || document;
+            const blockerAt = {BLOCKER_AT_JS};
             const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(this, doc);
+            const point = await clickPoint(this, doc, blockerAt);
             const notActionable = {ACTIONABILITY_JS};
-            return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView) }};
+            const targetEl = point.target || this;
+            const reason = point.disabled ? 'disabled' : notActionable(targetEl, point.inView);
+            return {{
+                connected: true,
+                x: point.x,
+                y: point.y,
+                reason,
+                blocker: point.blocker ?? null,
+                labelIndex: point.labelIndex ?? null,
+                subPoint: !!point.subPoint,
+            }};
         }}"#,
     );
     let result = client
@@ -882,13 +912,83 @@ async fn node_click_point(
             return Err(not_actionable_error(target, reason));
         }
     }
+    if let Some(blocker) = value
+        .and_then(|v| v.get("blocker"))
+        .and_then(|v| v.as_str())
+    {
+        return Err(intercepted_error(target, blocker));
+    }
+    let box_backend_node_id = if let Some(label_idx) = value
+        .and_then(|v| v.get("labelIndex"))
+        .and_then(|v| v.as_u64())
+    {
+        resolve_label_backend_node_id(client, session_id, object_id, label_idx).await?
+    } else {
+        None
+    };
+    let prefer_measured = value
+        .and_then(|v| v.get("subPoint"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     match (
         value.and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
         value.and_then(|v| v.get("y")).and_then(|v| v.as_f64()),
     ) {
-        (Some(x), Some(y)) => Ok(Some(ClickPoint { x, y })),
+        (Some(x), Some(y)) => Ok(Some(NodeClickTarget {
+            point: ClickPoint { x, y },
+            target_box: TargetBox {
+                backend_node_id: box_backend_node_id,
+                prefer_measured,
+            },
+        })),
         _ => Err(format!("Element not found: {}", target)),
     }
+}
+
+async fn resolve_label_backend_node_id(
+    client: &CdpClient,
+    session_id: &str,
+    control_object_id: &str,
+    label_index: u64,
+) -> Result<Option<i64>, String> {
+    let resolved = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": control_object_id,
+                "functionDeclaration": format!(
+                    "function() {{ return (this.labels && this.labels[{label_index}]) || null; }}"
+                ),
+                "returnByValue": false,
+                "awaitPromise": false,
+            })),
+            Some(session_id),
+        )
+        .await?;
+    let Some(label_oid) = resolved
+        .pointer("/result/objectId")
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(None);
+    };
+    let describe = client
+        .send_command(
+            "DOM.describeNode",
+            Some(serde_json::json!({ "objectId": label_oid, "depth": 0 })),
+            Some(session_id),
+        )
+        .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": label_oid })),
+            Some(session_id),
+        )
+        .await;
+    let describe = describe?;
+    Ok(describe
+        .pointer("/node/backendNodeId")
+        .and_then(|v| v.as_i64()))
 }
 
 async fn resolve_ref_object_id(
@@ -1261,6 +1361,12 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
         hit = d.elementFromPoint(lx, ly);
     }
     if (!hit || hit === el) return null;
+    while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint && hit !== el) {
+        const inner = hit.shadowRoot.elementFromPoint(lx, ly);
+        if (!inner || inner === hit) break;
+        hit = inner;
+    }
+    if (hit === el) return null;
     const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
     const isInteractive = (n) => !!n && ((n.matches && n.matches(interactiveSel)) || typeof n.onclick === 'function');
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
@@ -1282,7 +1388,15 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
             return null;
         }
     }
-    for (let n = el; n; n = up(n)) { if (n === hit) return null; }
+    const isCheckableInput = el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio');
+    const elRoot = el.getRootNode ? el.getRootNode() : null;
+    const hitRoot = hit.getRootNode ? hit.getRootNode() : null;
+    for (let n = el; n; n = up(n)) {
+        if (n === hit) {
+            if (!isCheckableInput || elRoot !== hitRoot) return null;
+            break;
+        }
+    }
     const hitLabel = hit.closest ? hit.closest('label') : null;
     let hitInteractiveInsideLabel = false;
     if (hitLabel) {
@@ -1308,14 +1422,11 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     return desc;
 }"#;
 
-const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
-    const measure = () => {
-        const r = el.getBoundingClientRect();
-        const lx = r.x + r.width / 2;
-        const ly = r.y + r.height / 2;
+const CLICK_POINT_JS: &str = r#"(async (el, doc, blockerAt) => {
+    const own = doc.defaultView || window;
+    const toTopCoords = (lx, ly) => {
         let x = lx;
         let y = ly;
-        const own = doc.defaultView || window;
         let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
         const frames = [];
         let win = own;
@@ -1354,33 +1465,141 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         const view = win || own;
         reachable = reachable && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight;
-        return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
+        return { x, y, lx, ly, frames, view, inView: reachable };
     };
-    const settle = async (m) => {
+    const measureEl = (target) => {
+        const r = target.getBoundingClientRect();
+        const pt = toTopCoords(r.x + r.width / 2, r.y + r.height / 2);
+        return { ...pt, box: r.width > 0 || r.height > 0 };
+    };
+    const settle = async (target, m) => {
         for (let i = 0; i < 5; i++) {
             await new Promise((resolve) => {
                 requestAnimationFrame(() => requestAnimationFrame(resolve));
                 setTimeout(resolve, 100);
             });
-            const next = measure();
+            const next = measureEl(target);
             const moved = next.x !== m.x || next.y !== m.y;
             m = next;
             if (!moved) break;
         }
         return m;
     };
-    let m = measure();
-    if (el.scrollIntoViewIfNeeded) {
-        el.scrollIntoViewIfNeeded(true);
-        const next = measure();
-        m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
+    const scrollTarget = async (target) => {
+        let m = measureEl(target);
+        if (target.scrollIntoViewIfNeeded) {
+            target.scrollIntoViewIfNeeded(true);
+            const next = measureEl(target);
+            m = next.x !== m.x || next.y !== m.y ? await settle(target, next) : next;
+        }
+        for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
+            target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            m = await settle(target, measureEl(target));
+        }
+        return m;
+    };
+    const isCheckableInput = el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio');
+    let isDisabled = false;
+    try { isDisabled = !!(el.disabled || (el.matches && el.matches(':disabled'))); } catch (e) {}
+    const isVisuallyHiddenInput = () => {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return true;
+        const s = own.getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return true;
+        if (parseFloat(s.opacity) === 0 || s.pointerEvents === 'none') return true;
+        if (s.clip === 'rect(0px, 0px, 0px, 0px)' || s.clipPath === 'inset(50%)') return true;
+        return r.width <= 1 && r.height <= 1 && s.overflow === 'hidden';
+    };
+    const isNonLabelAncestorHit = (lx, ly) => {
+        let hit = doc.elementFromPoint(lx, ly);
+        while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint && hit !== el) {
+            const inner = hit.shadowRoot.elementFromPoint(lx, ly);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        if (!hit || hit === el) return false;
+        if (hit.closest && hit.closest('label')) return false;
+        const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
+        for (let n = el; n; n = up(n)) {
+            if (n === hit) return true;
+        }
+        return false;
+    };
+    const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
+    const hasInteractiveAncestorIn = (node, root) => {
+        for (let cur = node; cur && cur !== root; cur = cur.parentElement) {
+            if ((cur.matches && cur.matches(interactiveSel)) || typeof cur.onclick === 'function') return true;
+        }
+        return false;
+    };
+    const findFallbackLabel = async () => {
+        if (!blockerAt || !el.labels || !el.labels.length) return null;
+        let firstBlocked = null;
+        const labels = Array.from(el.labels);
+        const nf = own.NodeFilter || NodeFilter;
+        for (let idx = 0; idx < labels.length; idx++) {
+            const label = labels[idx];
+            const lr = label.getBoundingClientRect();
+            if (lr.width <= 0 || lr.height <= 0) continue;
+            const ls = own.getComputedStyle(label);
+            if (ls.display === 'none' || ls.visibility === 'hidden' || ls.visibility === 'collapse' || parseFloat(ls.opacity) === 0 || ls.pointerEvents === 'none') continue;
+            const lm = await scrollTarget(label);
+            if (!lm.inView) continue;
+            let topDoc = doc;
+            try { if (lm.view && lm.view.document) topDoc = lm.view.document; } catch (e) {}
+            const labelBlocker = (lx, ly, x, y) =>
+                blockerAt(doc, label, lx, ly, true) || (topDoc !== doc ? blockerAt(topDoc, label, x, y, true) : null);
+            const centerBlocker = labelBlocker(lm.lx, lm.ly, lm.x, lm.y);
+            if (!centerBlocker) {
+                return { x: lm.x, y: lm.y, lx: lm.lx, ly: lm.ly, view: lm.view, inView: lm.inView, target: label, usedLabel: true, labelIndex: idx, subPoint: false, blocker: null, disabled: isDisabled };
+            }
+            const tryRect = (r) => {
+                if (r.width <= 0 || r.height <= 0) return null;
+                const px = r.x + r.width / 2;
+                const py = r.y + r.height / 2;
+                const pt = toTopCoords(px, py);
+                if (!pt.inView) return null;
+                if (!labelBlocker(px, py, pt.x, pt.y)) {
+                    return { x: pt.x, y: pt.y, lx: px, ly: py, view: pt.view, inView: pt.inView, target: label, usedLabel: true, labelIndex: idx, subPoint: true, blocker: null, disabled: isDisabled };
+                }
+                return null;
+            };
+            const textWalker = doc.createTreeWalker(label, nf.SHOW_TEXT);
+            let tn;
+            while ((tn = textWalker.nextNode())) {
+                if (!tn.textContent || !tn.textContent.trim()) continue;
+                if (hasInteractiveAncestorIn(tn.parentElement, label)) continue;
+                const range = doc.createRange();
+                range.selectNodeContents(tn);
+                for (const r of range.getClientRects()) {
+                    const hit = tryRect(r);
+                    if (hit) return hit;
+                }
+            }
+            const elWalker = doc.createTreeWalker(label, nf.SHOW_ELEMENT);
+            let child;
+            while ((child = elWalker.nextNode())) {
+                if (hasInteractiveAncestorIn(child, label)) continue;
+                const hit = tryRect(child.getBoundingClientRect());
+                if (hit) return hit;
+            }
+            if (!firstBlocked) {
+                firstBlocked = { x: lm.x, y: lm.y, lx: lm.lx, ly: lm.ly, view: lm.view, inView: lm.inView, target: label, usedLabel: true, labelIndex: idx, subPoint: false, blocker: centerBlocker, disabled: isDisabled };
+            }
+        }
+        return firstBlocked;
+    };
+    if (isCheckableInput && !isDisabled && isVisuallyHiddenInput()) {
+        const fb = await findFallbackLabel();
+        if (fb) return fb;
     }
-    for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        m = await settle(measure());
+    const m = await scrollTarget(el);
+    if (isCheckableInput && !isDisabled && m.inView && isNonLabelAncestorHit(m.lx, m.ly)) {
+        const fb = await findFallbackLabel();
+        if (fb) return fb;
     }
-    return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
+    return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView, disabled: isDisabled };
 })"#;
 
 /// Returns why a click at (x, y) cannot reach `el`, or null when it can.
@@ -1401,12 +1620,19 @@ fn build_selector_js(selector: &str) -> String {
         r#"(async () => {{
             const el = {find_expr};
             if (!el) return null;
-            const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(el, document);
             const blockerAt = {BLOCKER_AT_JS};
+            const clickPoint = {CLICK_POINT_JS};
+            const point = await clickPoint(el, document, blockerAt);
             const notActionable = {ACTIONABILITY_JS};
-            const topDoc = (point.view && point.view.document) || document;
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
+            const targetEl = point.target || el;
+            const reason = point.disabled ? 'disabled' : notActionable(targetEl, point.inView);
+            let topDoc = document;
+            try {{ if (point.view && point.view.document) topDoc = point.view.document; }} catch (e) {{}}
+            const strict = !!point.usedLabel;
+            const blocker = point.blocker !== undefined
+                ? point.blocker
+                : (blockerAt(document, targetEl, point.lx, point.ly, strict) || blockerAt(topDoc, targetEl, point.x, point.y, strict));
+            return {{ x: point.x, y: point.y, reason, blocker }};
         }})()"#,
     )
 }
@@ -1760,7 +1986,7 @@ pub(crate) async fn place_object_click_point(
     object_id: &str,
     target: &str,
 ) -> Result<(f64, f64), String> {
-    let mut point = node_click_point(client, session_id, object_id, target, true)
+    let mut target_point = node_click_point(client, session_id, object_id, target, true)
         .await?
         .ok_or_else(|| format!("Element not found: {target}"))?;
     let describe: Value = client
@@ -1774,16 +2000,17 @@ pub(crate) async fn place_object_click_point(
         .pointer("/node/backendNodeId")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| format!("Element not found: {target}"))?;
-    super::click_point::place_form_control_in_dispatch_viewport(
+    place_form_control_in_dispatch_viewport_with_box(
         client,
         session_id,
         frame_id,
         backend_node_id,
-        &mut point,
+        target_point.target_box,
+        &mut target_point.point,
         target,
     )
     .await?;
-    Ok((point.x, point.y))
+    Ok((target_point.point.x, target_point.point.y))
 }
 
 pub(crate) const ELEMENT_INNER_TEXT_JS: &str = "function() { return this.innerText || ''; }";
