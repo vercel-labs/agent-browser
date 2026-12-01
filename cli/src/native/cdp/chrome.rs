@@ -1528,7 +1528,7 @@ async fn verify_ws_endpoint(ws_url: &str, timeout: Duration) -> WsVerify {
 }
 
 /// Returns the default Chrome user-data directory paths for the current platform.
-/// Includes Chrome, Chrome Canary, Chromium, and Brave.
+/// Includes Chrome, Chrome Canary, Chromium, Brave, and Vivaldi.
 pub fn get_chrome_user_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
@@ -1541,6 +1541,7 @@ pub fn get_chrome_user_data_dirs() -> Vec<PathBuf> {
                 "Google/Chrome Canary",
                 "Chromium",
                 "BraveSoftware/Brave-Browser",
+                "Vivaldi",
             ] {
                 dirs.push(base.join(name));
             }
@@ -1556,6 +1557,7 @@ pub fn get_chrome_user_data_dirs() -> Vec<PathBuf> {
                 "google-chrome-unstable",
                 "chromium",
                 "BraveSoftware/Brave-Browser",
+                "vivaldi",
             ] {
                 dirs.push(config.join(name));
             }
@@ -1571,6 +1573,7 @@ pub fn get_chrome_user_data_dirs() -> Vec<PathBuf> {
                 r"Google\Chrome SxS\User Data",
                 r"Chromium\User Data",
                 r"BraveSoftware\Brave-Browser\User Data",
+                r"Vivaldi\User Data",
             ] {
                 dirs.push(base.join(name));
             }
@@ -3148,6 +3151,19 @@ exec sleep 60
         assert!(!is_chrome_profile_name("~/my-profile"));
         assert!(!is_chrome_profile_name("C:\\Users\\foo"));
         assert!(!is_chrome_profile_name("relative/path"));
+    }
+
+    #[test]
+    fn test_get_chrome_user_data_dirs_includes_vivaldi() {
+        let dirs = get_chrome_user_data_dirs();
+        #[cfg(target_os = "macos")]
+        assert!(dirs
+            .iter()
+            .any(|d| d.ends_with("Library/Application Support/Vivaldi")));
+        #[cfg(target_os = "linux")]
+        assert!(dirs.iter().any(|d| d.ends_with(".config/vivaldi")));
+        #[cfg(target_os = "windows")]
+        assert!(dirs.iter().any(|d| d.ends_with(r"Vivaldi\User Data")));
     }
 
     /// Helper to create a fake Chrome user-data dir with a `Local State` file.
