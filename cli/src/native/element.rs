@@ -1502,15 +1502,16 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, blockerAt) => {
     const isCheckableInput = el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio');
     let isDisabled = false;
     try { isDisabled = !!(el.disabled || (el.matches && el.matches(':disabled'))); } catch (e) {}
-    const isVisuallyHiddenInput = () => {
+    const isUnclickableHiddenInput = () => {
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return true;
         const s = own.getComputedStyle(el);
         if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return true;
-        if (parseFloat(s.opacity) === 0 || s.pointerEvents === 'none') return true;
+        if (s.pointerEvents === 'none') return true;
         if (s.clip === 'rect(0px, 0px, 0px, 0px)' || s.clipPath === 'inset(50%)') return true;
         return r.width <= 1 && r.height <= 1 && s.overflow === 'hidden';
     };
+    const isOpacityZero = () => parseFloat(own.getComputedStyle(el).opacity) === 0;
     const isNonLabelAncestorHit = (lx, ly) => {
         let hit = doc.elementFromPoint(lx, ly);
         while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint && hit !== el) {
@@ -1549,7 +1550,7 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, blockerAt) => {
             let topDoc = doc;
             try { if (lm.view && lm.view.document) topDoc = lm.view.document; } catch (e) {}
             const labelBlocker = (lx, ly, x, y) =>
-                blockerAt(doc, label, lx, ly, true) || (topDoc !== doc ? blockerAt(topDoc, label, x, y, true) : null);
+                blockerAt(doc, el, lx, ly, true) || (topDoc !== doc ? blockerAt(topDoc, el, x, y, true) : null);
             const centerBlocker = labelBlocker(lm.lx, lm.ly, lm.x, lm.y);
             if (!centerBlocker) {
                 return { x: lm.x, y: lm.y, lx: lm.lx, ly: lm.ly, view: lm.view, inView: lm.inView, target: label, usedLabel: true, labelIndex: idx, subPoint: false, blocker: null, disabled: isDisabled };
@@ -1590,14 +1591,26 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, blockerAt) => {
         }
         return firstBlocked;
     };
-    if (isCheckableInput && !isDisabled && isVisuallyHiddenInput()) {
+    if (isCheckableInput && !isDisabled && isUnclickableHiddenInput()) {
         const fb = await findFallbackLabel();
         if (fb) return fb;
     }
     const m = await scrollTarget(el);
-    if (isCheckableInput && !isDisabled && m.inView && isNonLabelAncestorHit(m.lx, m.ly)) {
-        const fb = await findFallbackLabel();
-        if (fb) return fb;
+    if (isCheckableInput && !isDisabled) {
+        if (m.inView && isNonLabelAncestorHit(m.lx, m.ly)) {
+            const fb = await findFallbackLabel();
+            if (fb) return fb;
+        } else if (isOpacityZero()) {
+            let topDoc = doc;
+            try { if (m.view && m.view.document) topDoc = m.view.document; } catch (e) {}
+            const ownBlocker = m.inView && blockerAt
+                ? (blockerAt(doc, el, m.lx, m.ly, false) || (topDoc !== doc ? blockerAt(topDoc, el, m.x, m.y, false) : null))
+                : null;
+            if (!m.inView || ownBlocker) {
+                const fb = await findFallbackLabel();
+                if (fb && !fb.blocker) return fb;
+            }
+        }
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView, disabled: isDisabled };
 })"#;
@@ -1631,7 +1644,7 @@ fn build_selector_js(selector: &str) -> String {
             const strict = !!point.usedLabel;
             const blocker = point.blocker !== undefined
                 ? point.blocker
-                : (blockerAt(document, targetEl, point.lx, point.ly, strict) || blockerAt(topDoc, targetEl, point.x, point.y, strict));
+                : (blockerAt(document, el, point.lx, point.ly, strict) || blockerAt(topDoc, el, point.x, point.y, strict));
             return {{ x: point.x, y: point.y, reason, blocker }};
         }})()"#,
     )

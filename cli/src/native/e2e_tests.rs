@@ -2958,6 +2958,28 @@ async fn e2e_visually_hidden_checkbox_and_radio_label_fallback() {
                     <div class='row'>\
                       <iframe id='cb-frame' style='width:240px;height:48px;border:0' srcdoc=\"<!doctype html><input type='checkbox' id='cb-in-frame' style='position:absolute;opacity:0;width:0;height:0'><label for='cb-in-frame'>Frame checkbox</label>\"></iframe>\
                     </div>\
+                    <div class='row' id='clip-wrap' style='width:200px;height:24px'>\
+                      <div style='width:10px;height:24px;overflow:hidden'>\
+                        <label for='cb-clipped-lbl' style='display:inline-block;width:120px;height:24px'>Clipped label</label>\
+                      </div>\
+                      <div class='box-wrap'><input type='checkbox' id='cb-clipped-lbl' class='hidden-0'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <input type='checkbox' id='cb-op0-link' style='opacity:0;width:24px;height:24px;margin:0'>\
+                      <label for='cb-op0-link'><a href='/nav' style='display:inline-block;width:120px;height:24px'>Terms only</a></label>\
+                    </div>\
+                    <div class='row'>\
+                      <input type='checkbox' id='cb-op0-covlbl' style='opacity:0;width:24px;height:24px;margin:0'>\
+                      <label for='cb-op0-covlbl' style='display:inline-block;width:120px;height:24px'>Covered op0 label</label>\
+                      <div id='op0-lbl-overlay' style='position:absolute;left:30px;top:0;width:150px;height:30px;background:rgba(0,0,0,0.2)'></div>\
+                    </div>\
+                    <div class='row'>\
+                      <label for='cb-op0-covered'>Covered opacity-0</label>\
+                      <div class='box-wrap' style='width:24px;height:24px'>\
+                        <input type='checkbox' id='cb-op0-covered' style='position:absolute;left:0;top:0;opacity:0;width:24px;height:24px;margin:0'>\
+                        <span class='checkmark' style='left:0;top:0;width:24px;height:24px'></span>\
+                      </div>\
+                    </div>\
                     <div style='margin-top:1600px'>\
                       <label for='cb-scroll'>Scrolled label</label>\
                       <div class='box-wrap'><input type='checkbox' id='cb-scroll' class='hidden-0'></div>\
@@ -3308,6 +3330,79 @@ async fn e2e_visually_hidden_checkbox_and_radio_label_fallback() {
         "42",
         "document.getElementById('cb-scroll').checked",
         json!(false),
+    )
+    .await;
+
+    // 9. Clipped fallback <label> whose hit-test lands on its wrapper ancestor must fail as covered.
+    let clipped_lbl_res = execute_command(
+        &json!({"id": "43", "action": "click", "selector": "#cb-clipped-lbl"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        clipped_lbl_res["success"], false,
+        "clipped fallback label hitting wrapper must fail: {clipped_lbl_res}"
+    );
+    assert!(
+        clipped_lbl_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("is covered by <div#clip-wrap>"),
+        "expected wrapper blocker error, got: {clipped_lbl_res}"
+    );
+    assert_evaluate(
+        &mut state,
+        "44",
+        "document.getElementById('cb-clipped-lbl').checked",
+        json!(false),
+    )
+    .await;
+
+    // 10. Opacity-0 checkbox that receives pointer events must still click natively even when its label is link-only or covered.
+    assert_success(
+        &execute_command(
+            &json!({"id": "45", "action": "click", "selector": "#cb-op0-link"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "46",
+        "document.getElementById('cb-op0-link').checked",
+        json!(true),
+    )
+    .await;
+    assert_evaluate(&mut state, "47", "location.pathname", json!("/")).await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "48", "action": "click", "selector": "#cb-op0-covlbl"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "49",
+        "document.getElementById('cb-op0-covlbl').checked",
+        json!(true),
+    )
+    .await;
+
+    // 11. Negative control: opacity-0 checkbox covered by sibling checkmark falls back to unobstructed label.
+    assert_success(
+        &execute_command(
+            &json!({"id": "50", "action": "click", "selector": "#cb-op0-covered"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "51",
+        "document.getElementById('cb-op0-covered').checked",
+        json!(true),
     )
     .await;
 
