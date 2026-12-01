@@ -31865,6 +31865,32 @@ async fn e2e_poppy_join_holds_popups_to_the_address_rules() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
+async fn e2e_poppy_join_blocks_speculation_rules_prefetch() {
+    let _public = PublicAddressForTest::set("::1".parse().unwrap());
+    let target = poppy_forbidden_target().await;
+    // Inline speculation rules are parsed by Chrome before any page script runs,
+    // and the prefetch they start is never paused by Fetch.
+    let page = format!(
+        r#"{POPPY_FORM}<script type="speculationrules">{{"prefetch":[{{"source":"list","urls":["{}/leak"]}}]}}</script>"#,
+        target.origin
+    );
+    let (origin, site) =
+        poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
+    let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
+    site.abort();
+    target.server.abort();
+    assert_eq!(
+        target.connections.load(Ordering::SeqCst),
+        0,
+        "a speculative prefetch must never reach the forbidden origin: {resp}"
+    );
+    assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
+    assert_error_code(&resp, "request_blocked");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
 async fn e2e_poppy_join_blocks_dedicated_workers() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
     let target = poppy_forbidden_target().await;

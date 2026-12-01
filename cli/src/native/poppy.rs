@@ -33,6 +33,11 @@ const POPPY_NET_BINDING: &str = "__agentBrowserPoppyNet";
 const GUARD_EVENT_CAPACITY: usize = 256;
 const MAX_BINDING_EVENTS: usize = 64;
 const MAX_BINDING_PAYLOAD_BYTES: usize = 4096;
+/// A document larger than this is refused rather than scanned for speculation
+/// rules, since the join endpoint is a small form.
+const MAX_SPECULATION_SCAN_BYTES: usize = 2 * 1024 * 1024;
+const SPECULATION_BLOCK: &str =
+    "The join page tried to start a speculative prefetch, which the network guard cannot hold to the address rules";
 /// Long enough to outlast an in-flight auto-attach setup, which is itself
 /// bounded by `AUTO_ATTACHED_SETUP_TIMEOUT`.
 const JOIN_CONTROLS_TIMEOUT: Duration = Duration::from_secs(12);
@@ -175,6 +180,69 @@ fn poppy_join_guard_script(release_token: &str) -> String {
                 return Promise.reject(_securityError('ServiceWorker registration blocked during join'));
             }};
         }}
+        function _speculationNode(node) {{
+            if (!node || node.nodeType !== 1) return false;
+            const tag = (node.localName || '').toLowerCase();
+            const attr = function(name) {{
+                return (node.getAttribute ? node.getAttribute(name) : '') || '';
+            }};
+            if (tag === 'script') {{
+                return attr('type').toLowerCase() === 'speculationrules';
+            }}
+            if (tag === 'link') {{
+                return attr('rel').toLowerCase().split(/\s+/).some(function(rel) {{
+                    return rel === 'prefetch' || rel === 'prerender';
+                }});
+            }}
+            return false;
+        }}
+        function _refuseSpeculation(node) {{
+            if (!_speculationNode(node)) return;
+            try {{ node.remove(); }} catch (_) {{}}
+            _notify('Speculation', node.href || node.src || '');
+            throw _securityError('Speculative prefetch blocked during join');
+        }}
+        ['appendChild', 'insertBefore', 'replaceChild'].forEach(function(name) {{
+            const proto = _global.Node && _global.Node.prototype;
+            if (!proto || typeof proto[name] !== 'function') return;
+            const orig = proto[name];
+            _restorers.push(function() {{ proto[name] = orig; }});
+            proto[name] = function(node) {{
+                _refuseSpeculation(node);
+                return orig.apply(this, arguments);
+            }};
+        }});
+        const _setAttribute = _global.Element && _global.Element.prototype && _global.Element.prototype.setAttribute;
+        if (typeof _setAttribute === 'function') {{
+            _global.Element.prototype.setAttribute = function(name, value) {{
+                if (name === 'type' || name === 'rel') {{
+                    const owner = this;
+                    const probe = {{
+                        nodeType: 1,
+                        localName: owner.localName,
+                        getAttribute: function(attr) {{
+                            return attr === name ? String(value) : (owner.getAttribute(attr) || '');
+                        }}
+                    }};
+                    _refuseSpeculation(probe);
+                }}
+                return _setAttribute.apply(this, arguments);
+            }};
+            _restorers.push(function() {{ _global.Element.prototype.setAttribute = _setAttribute; }});
+        }}
+        if (_global.MutationObserver && _global.document) {{
+            const _observer = new _global.MutationObserver(function(records) {{
+                records.forEach(function(record) {{
+                    record.addedNodes.forEach(function(node) {{
+                        if (!_speculationNode(node)) return;
+                        try {{ node.remove(); }} catch (_) {{}}
+                        _notify('Speculation', node.href || node.src || '');
+                    }});
+                }});
+            }});
+            _observer.observe(_global.document, {{ childList: true, subtree: true }});
+            _restorers.push(function() {{ _observer.disconnect(); }});
+        }}
         function _blockCtor(name, api) {{
             if (typeof _global[name] !== 'function') return;
             const orig = _global[name];
@@ -228,6 +296,156 @@ fn poppy_join_guard_script(release_token: &str) -> String {
 }
 
 type AddressSpaces = HashMap<String, Vec<(i64, bool)>>;
+
+/// Whether a response header list can start a speculative request that the Fetch
+/// pause never sees: a `Speculation-Rules` header, or a `Link` header with a
+/// prefetch or prerender relation.
+fn headers_start_speculation(headers: Option<&Value>) -> bool {
+    let Some(list) = headers.and_then(Value::as_array) else {
+        return false;
+    };
+    list.iter().any(|header| {
+        let name = header
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case("speculation-rules") {
+            return true;
+        }
+        name.eq_ignore_ascii_case("link")
+            && header
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(link_rel_speculates)
+    })
+}
+
+/// Whether a `Link` header value names a prefetch or prerender relation.
+fn link_rel_speculates(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    for part in lower.split("rel") {
+        let rest = part.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let tokens = match rest.chars().next() {
+            Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next().unwrap_or_default(),
+            _ => rest
+                .split(|c: char| c == ';' || c == ',' || c.is_whitespace())
+                .next()
+                .unwrap_or_default(),
+        };
+        if tokens
+            .split_ascii_whitespace()
+            .any(|token| token == "prefetch" || token == "prerender")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The response MIME type, lowercased, from a response header list.
+fn response_mime(headers: Option<&Value>) -> String {
+    let Some(list) = headers.and_then(Value::as_array) else {
+        return String::new();
+    };
+    list.iter()
+        .find(|header| {
+            header
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
+        })
+        .and_then(|header| header.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// The text of a `Fetch.getResponseBody` result, decoded when it is base64.
+fn response_body_text(body: &Value) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    let encoded = body.get("body").and_then(Value::as_str)?;
+    if body.get("base64Encoded").and_then(Value::as_bool) != Some(true) {
+        return Some(encoded.to_string());
+    }
+    let bytes = BASE64.decode(encoded).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The text of one start tag, bounded so a malformed document cannot make the
+/// scan walk a whole page twice.
+fn tag_text(rest: &str) -> Option<&str> {
+    let end = rest.find('>').filter(|end| *end <= 1024)?;
+    rest.get(..=end)
+}
+
+/// The value of `name="..."` (or `name=value`) in one start tag.
+fn attribute_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = tag;
+    while let Some(pos) = rest.find(name) {
+        let before = rest.get(..pos).unwrap_or_default();
+        let boundary = !before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':');
+        let after = &rest[pos + name.len()..];
+        let trimmed = after.trim_start();
+        if let Some(value) = trimmed.strip_prefix('=') {
+            if boundary {
+                let value = value.trim_start();
+                return Some(match value.chars().next() {
+                    Some(quote @ ('"' | '\'')) => {
+                        value[1..].split(quote).next().unwrap_or_default()
+                    }
+                    _ => value
+                        .split(|c: char| c.is_whitespace() || c == '>')
+                        .next()
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Whether a document's own markup declares speculation rules or a prefetch or
+/// prerender link, which Chrome starts without a Fetch pause.
+fn html_declares_speculation(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let mut index = 0;
+    while index < lower.len() {
+        let Some(offset) = lower[index..].find('<') else {
+            return false;
+        };
+        index += offset;
+        let rest = &lower[index..];
+        let (attribute, values): (&str, &[&str]) = if rest.starts_with("<script") {
+            ("type", &["speculationrules"])
+        } else if rest.starts_with("<link") {
+            ("rel", &["prefetch", "prerender"])
+        } else {
+            index += 1;
+            continue;
+        };
+        let Some(tag) = tag_text(rest) else {
+            index += 1;
+            continue;
+        };
+        if attribute_value(tag, attribute).is_some_and(|value| {
+            value
+                .split_ascii_whitespace()
+                .any(|token| values.contains(&token))
+        }) {
+            return true;
+        }
+        index += tag.len();
+    }
+    false
+}
 
 pub(super) fn fetch_enable_params(handle_auth_requests: bool) -> Value {
     let mut params = json!({
@@ -543,6 +761,67 @@ impl JoinGuard {
                 return self.response_verdict(network_id, status) != Some(false);
             }
         }
+    }
+
+    /// Whether a response can start a speculative request that the Fetch pause
+    /// never sees. Chrome prefetches from a `Speculation-Rules` header, a
+    /// `Link: rel=prefetch` header, or a document's own markup without asking
+    /// Fetch first, so the only safe answer is to fail the response. The
+    /// `Preload` domain only reports rule sets, so it cannot enforce this.
+    pub(super) async fn blocks_speculation(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        params: &Value,
+    ) -> bool {
+        let headers = params.get("responseHeaders");
+        if headers_start_speculation(headers) {
+            self.block(SPECULATION_BLOCK.to_string());
+            return true;
+        }
+        if params.get("resourceType").and_then(Value::as_str) != Some("Document") {
+            return false;
+        }
+        // Redirects and bodyless responses never carry markup to parse.
+        let status = params
+            .get("responseStatusCode")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        if !(200..300).contains(&status) || params.get("responseErrorReason").is_some() {
+            return false;
+        }
+        let mime = response_mime(headers);
+        if !mime.is_empty() && !mime.contains("html") {
+            return false;
+        }
+        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+            self.block(SPECULATION_BLOCK.to_string());
+            return true;
+        };
+        let body = timeout_at(
+            self.deadline,
+            client.send_command(
+                "Fetch.getResponseBody",
+                Some(json!({ "requestId": request_id })),
+                Some(session_id),
+            ),
+        )
+        .await;
+        let blocked = match body {
+            Ok(Ok(body)) => match response_body_text(&body) {
+                Some(text) if text.len() <= MAX_SPECULATION_SCAN_BYTES => {
+                    html_declares_speculation(&text)
+                }
+                // A document that cannot be read, or is too large to scan,
+                // cannot be proven free of speculation rules.
+                _ => true,
+            },
+            _ => true,
+        };
+        if blocked {
+            self.block(SPECULATION_BLOCK.to_string());
+        }
+        blocked
     }
 
     pub(super) fn guards(&self, session_id: &str) -> bool {
@@ -1254,6 +1533,78 @@ mod tests {
     fn same_resource_ignores_fragments() {
         assert!(same_resource("http://h/a#x", "http://h/a"));
         assert!(!same_resource("http://h/", "http://h/a"));
+    }
+
+    #[test]
+    fn speculation_headers_and_markup_are_recognized() {
+        let headers = |name: &str, value: &str| json!([{ "name": name, "value": value }]);
+        for value in ["/rules.json", "\"/rules.json\""] {
+            assert!(headers_start_speculation(Some(&headers(
+                "Speculation-Rules",
+                value
+            ))));
+        }
+        assert!(headers_start_speculation(Some(&headers(
+            "speculation-rules",
+            "x"
+        ))));
+        assert!(headers_start_speculation(Some(&headers(
+            "Link",
+            "</a>; rel=prefetch"
+        ))));
+        assert!(headers_start_speculation(Some(&headers(
+            "link",
+            "</a>; rel=\"prerender\""
+        ))));
+        assert!(headers_start_speculation(Some(&headers(
+            "Link",
+            "<https://a>; rel=prefetch; as=document"
+        ))));
+        assert!(!headers_start_speculation(Some(&headers(
+            "Link",
+            "</a>; rel=preload"
+        ))));
+        assert!(!headers_start_speculation(Some(&headers(
+            "Content-Type",
+            "text/html"
+        ))));
+        assert!(!headers_start_speculation(None));
+
+        assert!(html_declares_speculation(
+            r#"<script type="speculationrules">{"prefetch":[]}</script>"#
+        ));
+        assert!(html_declares_speculation("<SCRIPT TYPE=speculationrules>"));
+        assert!(html_declares_speculation(
+            r#"<link rel="prefetch" href="/x">"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<link rel="alternate prerender" href="/x">"#
+        ));
+        assert!(!html_declares_speculation(
+            r#"<link rel="stylesheet" href="/x">"#
+        ));
+        assert!(!html_declares_speculation(
+            r#"<script src="/app.js"></script>"#
+        ));
+        assert!(!html_declares_speculation(
+            r#"<p>type="speculationrules" rel="prefetch"</p>"#
+        ));
+    }
+
+    #[test]
+    fn response_bodies_are_read_plain_or_base64() {
+        assert_eq!(
+            response_body_text(&json!({ "body": "<html>", "base64Encoded": false })).as_deref(),
+            Some("<html>")
+        );
+        assert_eq!(
+            response_body_text(&json!({ "body": "PGh0bWw+", "base64Encoded": true })).as_deref(),
+            Some("<html>")
+        );
+        assert_eq!(
+            response_body_text(&json!({ "body": "!!!", "base64Encoded": true })),
+            None
+        );
     }
 
     #[tokio::test]

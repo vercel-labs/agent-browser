@@ -100,10 +100,27 @@ fn host_ip(url: &Url) -> Option<IpAddr> {
     }
 }
 
+/// Whether `host` is a loopback name or address, so a local join may use plain
+/// HTTP to it: `localhost`, any `*.localhost` name, or an address in
+/// `127.0.0.0/8` or `::1`. An IPv6 bracket pair is stripped first.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower.ends_with(".localhost") {
+        return true;
+    }
+    lower
+        .parse::<IpAddr>()
+        .is_ok_and(|ip: IpAddr| ip.is_loopback())
+}
+
 /// HTTPS, or plain HTTP to a loopback host when the join started on this
 /// machine, for local testing.
 fn check_scheme(url: &Url, local: bool) -> Result<(), JoinError> {
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    let loopback = url.host_str().is_some_and(is_loopback_host);
     let test_public = host_ip(url).is_some_and(public_for_test);
     match url.scheme() {
         "https" => Ok(()),
@@ -703,6 +720,44 @@ mod tests {
     fn plain_http_is_only_for_a_local_join_on_a_loopback_host() {
         assert!(check_scheme(&Url::parse("http://127.0.0.1:3000/").unwrap(), true).is_ok());
         assert!(check_scheme(&Url::parse("http://localhost/").unwrap(), true).is_ok());
+
+        // Every loopback form a local start can use gets plain HTTP.
+        for allowed in [
+            "http://[::1]:8080/",
+            "http://127.0.0.2:8080/",
+            "http://app.localhost:8080/",
+        ] {
+            assert!(
+                check_scheme(&Url::parse(allowed).unwrap(), true).is_ok(),
+                "{allowed} is loopback"
+            );
+            assert!(
+                check_scheme(&Url::parse(allowed).unwrap(), false).is_err(),
+                "{allowed} needs a local start for plain HTTP"
+            );
+        }
+        assert!(
+            check_scheme(&Url::parse("http://evil-localhost.com/").unwrap(), true).is_err(),
+            "a name that only looks like localhost is not loopback"
+        );
+        for loopback in [
+            "localhost",
+            "app.localhost",
+            "[::1]",
+            "::1",
+            "127.0.0.2",
+            "127.255.255.254",
+        ] {
+            assert!(is_loopback_host(loopback), "{loopback} is loopback");
+        }
+        for other in [
+            "evil-localhost.com",
+            "localhost.example",
+            "10.0.0.1",
+            "93.184.216.34",
+        ] {
+            assert!(!is_loopback_host(other), "{other} is not loopback");
+        }
         assert!(check_scheme(&Url::parse("http://example.com/").unwrap(), true).is_err());
         assert!(check_scheme(&Url::parse("https://example.com/").unwrap(), false).is_ok());
         // A join that started on a public host gets an HTTPS endpoint only.

@@ -1374,7 +1374,11 @@ impl DaemonState {
                                         .params
                                         .get("responseStatusCode")
                                         .and_then(|v| v.as_i64());
-                                    guard.admits_response(network_id, status).await
+                                    let admitted = guard.admits_response(network_id, status).await;
+                                    admitted
+                                        && !guard
+                                            .blocks_speculation(&client, &sid, &event.params)
+                                            .await
                                 }
                                 None => true,
                             };
@@ -3574,7 +3578,7 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
     if state.quarantined_poppy_process.is_none() && !tearing_down {
         return Ok(());
     }
-    let Some(mut process) = state.quarantined_poppy_process.take() else {
+    let Some(process) = state.quarantined_poppy_process.take() else {
         return Err(quarantine_error(
             state
                 .poppy_quarantine_error
@@ -3582,21 +3586,10 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
                 .unwrap_or("no browser process handle was kept"),
         ));
     };
-    let attempt = match tokio::task::spawn_blocking(move || {
-        let result = process.kill_and_wait();
-        (process, result)
-    })
-    .await
-    {
-        Ok(attempt) => attempt,
-        Err(error) => {
-            let reason = format!("could not join the browser kill task: {error}");
-            state.poppy_quarantine_error = Some(reason.clone());
-            return Err(quarantine_error(&reason));
-        }
-    };
+    let attempt =
+        super::browser::kill_shared_process(process, |process| process.kill_and_wait()).await;
     match attempt {
-        (_process, Ok(())) => {
+        (None, Ok(())) => {
             if let Some(task) = state.fetch_handler_task.take() {
                 task.abort();
             }
@@ -3613,8 +3606,11 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
             state.restore_identity_unresolved = false;
             Ok(())
         }
-        (process, Err(error)) => {
-            state.quarantined_poppy_process = Some(process);
+        (leftover, result) => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "the browser process could not be confirmed dead".to_string());
+            state.quarantined_poppy_process = leftover;
             state.poppy_quarantine_error = Some(error.clone());
             Err(quarantine_error(&error))
         }
@@ -4586,8 +4582,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         mgr.thaw_active_tab(unpinned).await;
     }
 
+    // `poppy join` answers every engine from its own handler, so a Firefox
+    // session gets the documented `browser_not_owned` envelope instead of a
+    // generic BiDi "not supported" error.
     let firefox_routed = state.engine == "firefox"
-        && !matches!(action, "launch" | "confirm")
+        && !matches!(action, "launch" | "confirm" | "poppy_join")
         && (!skip_launch || bidi::actions::handles(action));
 
     // WebDriver backend: reject unsupported CDP-only actions
@@ -5546,6 +5545,14 @@ async fn setup_auto_attached_session(
                     .await?;
                 }
                 if let Some(guard) = poppy_guard.filter(|_| join_controls) {
+                    if target_supports_worker_fetch_controls(target) {
+                        // The worker controls never enable the Network domain, and
+                        // without it the response-stage address check sees no
+                        // address space and admits a rebound response.
+                        client
+                            .send_command_no_params("Network.enable", Some(sid))
+                            .await?;
+                    }
                     guard
                         .install_session_guard(client, sid, target_is_worker_like(target))
                         .await?;
@@ -21797,6 +21804,37 @@ mod tests {
         assert!(!state.screencasting);
     }
 
+    /// The response-stage address check needs the Network domain, which the
+    /// worker controls never enable, so a joined service worker gets it first.
+    #[tokio::test]
+    async fn a_service_worker_during_a_join_enables_network_before_fetch() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before Fetch.enable: {seen:?}"
+        );
+    }
+
     /// Without a retained handle the kill can never be confirmed, so close keeps
     /// the guard and refuses instead of clearing it.
     #[tokio::test]
@@ -33626,6 +33664,37 @@ mod firefox_routing_tests {
         assert_eq!(
             server.firefox_live_context().await.as_deref(),
             Some("ctx-popup")
+        );
+    }
+    /// A Firefox session answers `poppy join` with the documented code instead of
+    /// a generic BiDi error.
+    #[tokio::test]
+    async fn poppy_join_on_a_firefox_session_returns_browser_not_owned() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.engine = "firefox".to_string();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "poppy_join",
+                "url": "https://example.com/",
+                "authorizer": "true",
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], json!(false), "{resp}");
+        assert_eq!(resp["code"], json!("browser_not_owned"), "{resp}");
+        assert_eq!(resp["data"]["experimental"], json!(true), "{resp}");
+        assert_eq!(resp["data"]["joined"], json!(false), "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Chrome browser launched by this session"),
+            "{resp}"
         );
     }
 }

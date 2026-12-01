@@ -899,6 +899,41 @@ const CDP_PORT_WAIT: Duration = Duration::from_secs(2);
 const CDP_PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Runs `kill` on the browser process off the async runtime. The handle lives in
+/// a shared slot, so it is handed back even when the blocking task panics or is
+/// cancelled: the caller never loses its only way to retry the kill.
+pub(crate) async fn kill_shared_process(
+    process: BrowserProcess,
+    kill: impl FnOnce(&mut BrowserProcess) -> Result<(), String> + Send + 'static,
+) -> (Option<BrowserProcess>, Result<(), String>) {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(process)));
+    let worker = std::sync::Arc::clone(&shared);
+    let task = tokio::task::spawn_blocking(move || {
+        let mut slot = worker.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(process) = slot.as_mut() else {
+            return Err("the browser process handle was lost".to_string());
+        };
+        let result = kill(process);
+        if result.is_ok() {
+            *slot = None;
+        }
+        result
+    })
+    .await;
+    // A panic poisons the slot, but the process is still inside it.
+    let leftover = shared
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    match task {
+        Ok(result) => (leftover, result),
+        Err(error) => (
+            leftover,
+            Err(format!("could not join the browser kill task: {error}")),
+        ),
+    }
+}
+
 impl BrowserManager {
     #[cfg(test)]
     pub(super) fn owns_obscura_process(&self) -> bool {
@@ -2112,24 +2147,16 @@ impl BrowserManager {
 
     /// Kills the launched browser process tree and waits for it to exit, so it is
     /// reaped before this returns. On failure the handle stays on the manager, so
-    /// the caller keeps an owner for the process and can try again.
+    /// the caller keeps an owner for the process and can try again, even when the
+    /// blocking task itself fails.
     pub(crate) async fn kill_and_reap(&mut self) -> Result<(), String> {
-        let Some(mut process) = self.browser_process.take() else {
+        let Some(process) = self.browser_process.take() else {
             return Ok(());
         };
-        let killed = tokio::task::spawn_blocking(move || {
-            let result = process.kill_and_wait();
-            (process, result)
-        })
-        .await;
-        match killed {
-            Ok((_process, Ok(()))) => Ok(()),
-            Ok((process, Err(error))) => {
-                self.browser_process = Some(process);
-                Err(error)
-            }
-            Err(error) => Err(format!("could not join the browser kill task: {error}")),
-        }
+        let (leftover, result) =
+            kill_shared_process(process, |process| process.kill_and_wait()).await;
+        self.browser_process = leftover;
+        result
     }
 
     /// Takes the launched process handle out of the manager, leaving it without
@@ -3979,6 +4006,31 @@ pub(crate) fn parse_default_execution_context(params: &Value) -> Option<(String,
 
 #[cfg(test)]
 mod tests {
+    /// A blocking kill that panics must still hand the process handle back, so a
+    /// quarantine keeps a way to retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_panicking_kill_keeps_the_process_handle() {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let process = super::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        );
+
+        let (leftover, result) = super::kill_shared_process(process, |_| panic!("boom")).await;
+
+        assert!(result.is_err(), "a panicking kill does not succeed");
+        let mut leftover = leftover.expect("the process handle survives a panicking kill");
+        leftover.kill();
+        assert!(
+            unsafe { libc::kill(pid as i32, 0) } == -1,
+            "the recovered handle still owns the process"
+        );
+    }
+
     #[test]
     fn ensure_file_input_accepts_only_file_inputs() {
         let node =
