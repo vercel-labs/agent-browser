@@ -2335,25 +2335,16 @@ impl BrowserManager {
         }
     }
 
-    /// Index of the controlled page closest to `index`, preferring later pages
-    /// (the direction a close falls back to), if any is tracked.
-    fn nearest_controlled_index(&self, index: usize) -> Option<usize> {
-        let later = self
-            .pages
+    /// Index of the controlled page nearest to `fallback` on either side.
+    /// Equidistant pages break toward the right, the direction a close falls
+    /// back to.
+    fn nearest_controlled_index(&self, fallback: usize) -> Option<usize> {
+        self.pages
             .iter()
             .enumerate()
-            .skip(index)
-            .find(|(_, page)| !self.is_observed_page(page))
-            .map(|(i, _)| i);
-        later.or_else(|| {
-            self.pages
-                .iter()
-                .enumerate()
-                .take(index)
-                .rev()
-                .find(|(_, page)| !self.is_observed_page(page))
-                .map(|(i, _)| i)
-        })
+            .filter(|(_, page)| !self.is_observed_page(page))
+            .map(|(index, _)| index)
+            .min_by_key(|&index| (index.abs_diff(fallback), usize::from(index < fallback)))
     }
 
     pub fn tab_list(&self) -> Vec<Value> {
@@ -3196,10 +3187,21 @@ impl BrowserManager {
             self.pages.push(page);
             return;
         }
+        // The first controlled page takes the active slot even when only
+        // observed rows came before it, so a pinned session does not stay on
+        // "No active page" while it already controls a tab.
+        let takes_first_controlled_slot = !activate
+            && self.pin_tab
+            && self.bound_target_gone.is_none()
+            && !self.is_observed_page(&page)
+            && self.active_controlled_page().is_none();
         let was_empty = self.pages.is_empty();
         self.pages.push(page);
-        self.active_page_index =
-            active_page_index_after_add(self.active_page_index, new_index, was_empty, activate);
+        self.active_page_index = if takes_first_controlled_slot {
+            new_index
+        } else {
+            active_page_index_after_add(self.active_page_index, new_index, was_empty, activate)
+        };
         // Only pages that actually became active update the session binding;
         // background-registered pages must never overwrite it.
         if self.active_page_index == new_index {
@@ -3259,6 +3261,18 @@ impl BrowserManager {
         title: String,
         target_type: String,
     ) -> bool {
+        let existing_is_observed = self
+            .pages
+            .iter()
+            .find(|p| p.target_id == target_id)
+            .is_some_and(|p| self.is_observed_page(p));
+        // A CDP attachment arriving for a row that is still observed (the peer
+        // released its pin between drains) is retained for a later promotion
+        // instead of attaching again. The row stays observed: it is never
+        // activated and the binding is untouched.
+        if existing_is_observed && !session_id.is_empty() {
+            self.record_observed_control_session(target_id, session_id);
+        }
         if let Some(p) = self.pages.iter_mut().find(|p| p.target_id == target_id) {
             p.url = url;
             p.title = title;
@@ -6166,6 +6180,155 @@ mod tests {
             "an observed page must never be probed: {recorded:?}"
         );
         server.abort();
+    }
+
+    /// A late attachment drained for an already-observed row is retained, so a
+    /// later switch reuses it instead of attaching a second time.
+    #[tokio::test]
+    async fn test_late_attachment_of_an_observed_row_is_retained() {
+        let (url, methods, server) = recording_cdp_server("https://peer.example/").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![page(1, TARGET_A, "https://mine.example")],
+        );
+        assert!(mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        let added = mgr.register_discovered_page(
+            TARGET_B,
+            "S-LATE",
+            "https://peer.example/late".to_string(),
+            String::new(),
+            "page".to_string(),
+        );
+
+        assert!(!added, "the row already exists");
+        assert_eq!(mgr.observed_control_session_for(TARGET_B), Some("S-LATE"));
+        assert!(
+            mgr.pages_list()[1].session_id.is_empty(),
+            "the row stays observed"
+        );
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_A, "no steal");
+        assert_eq!(mgr.bound_target_id(), None);
+
+        let switched = mgr.tab_switch(1, None).await.unwrap();
+
+        assert_eq!(switched["targetId"], TARGET_B);
+        assert_eq!(mgr.pages_list()[1].session_id, "S-LATE");
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "the retained attachment must be reused: {recorded:?}"
+        );
+        server.abort();
+    }
+
+    /// A pinned manager whose only row is observed selects the first controlled
+    /// page, while `tab_gone` still blocks implicit adoption.
+    #[tokio::test]
+    async fn test_pinned_manager_selects_the_first_controlled_page_after_observed_rows() {
+        let mut mgr = test_manager(Vec::new()).await;
+        mgr.set_pin_tab(true);
+        assert!(mgr.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+        assert!(!mgr.has_controlled_page());
+        assert_eq!(mgr.active_target_id().unwrap_err(), "No active page");
+
+        assert!(mgr.register_discovered_page(
+            TARGET_A,
+            "session-a",
+            "https://mine.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        assert_eq!(
+            mgr.active_target_id().unwrap(),
+            TARGET_A,
+            "the first controlled page must take the active slot"
+        );
+        assert_eq!(mgr.bound_target_id(), Some(TARGET_A));
+
+        let mut gone = test_manager(vec![page(1, TARGET_A, "https://mine.example")]).await;
+        gone.set_pin_tab(true);
+        assert!(gone.restore_target_binding(TARGET_A, "https://mine.example"));
+        gone.remove_page_by_target_id(TARGET_A);
+        assert!(gone.bound_target_is_gone());
+        assert!(gone.register_observed_page(
+            TARGET_B,
+            "https://peer.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+        assert!(gone.register_discovered_page(
+            TARGET_A,
+            "session-new",
+            "https://mine.example".to_string(),
+            String::new(),
+            "page".to_string(),
+        ));
+
+        assert!(
+            gone.bound_target_is_gone(),
+            "tab_gone must still block adoption"
+        );
+        assert!(gone.active_target_id().is_err());
+        assert_eq!(gone.bound_target_id(), None);
+    }
+
+    /// The nearest controlled fallback is measured on both sides of the slot,
+    /// and ties break toward the right.
+    #[tokio::test]
+    async fn test_nearest_controlled_index_measures_both_sides() {
+        let mut mgr = test_manager(Vec::new()).await;
+        for (tab_id, target_id, observed) in [
+            (1, "T-LEFT", false),
+            (2, "T-PEER-1", true),
+            (3, "T-PEER-2", true),
+            (4, "T-RIGHT", false),
+        ] {
+            let mut entry = page(tab_id, target_id, "https://example.com/");
+            if observed {
+                entry.session_id.clear();
+            }
+            mgr.pages.push(entry);
+        }
+
+        assert_eq!(
+            mgr.nearest_controlled_index(2),
+            Some(3),
+            "the closer right page must win over the farther left one"
+        );
+        assert_eq!(
+            mgr.nearest_controlled_index(1),
+            Some(0),
+            "the closer left page must win over the farther right one"
+        );
+
+        let mut tie = test_manager(Vec::new()).await;
+        tie.pages.push(page(1, "T-LEFT", "https://example.com/"));
+        let mut peer = page(2, "T-PEER", "https://peer.example/");
+        peer.session_id.clear();
+        tie.pages.push(peer);
+        tie.pages.push(page(3, "T-RIGHT", "https://example.com/"));
+
+        assert_eq!(
+            tie.nearest_controlled_index(1),
+            Some(2),
+            "equidistant controlled pages break toward the right"
+        );
     }
 
     #[tokio::test]
