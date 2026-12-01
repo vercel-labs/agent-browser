@@ -3420,7 +3420,6 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.screencasting = false;
     state.pending_dialog = None;
     state.reset_input_state();
-    state.restore_identity_unresolved = false;
     state.update_stream_client().await;
 }
 
@@ -3450,6 +3449,7 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     if let Some(err) = close_error {
         return Err(err);
     }
+    state.restore_identity_unresolved = false;
     Ok(())
 }
 
@@ -3553,6 +3553,7 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
             // The replacement browser must install its own auto-attach and start
             // with clean browser-scoped state.
             reset_browser_scoped_state(state).await;
+            state.restore_identity_unresolved = false;
             Ok(())
         }
         (process, Err(error)) => {
