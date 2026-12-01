@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -239,7 +238,6 @@ jobs:
 
   native-e2e:
     name: Native E2E Tests
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -259,6 +257,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install Chrome
+        if: github.event_name != 'pull_request'
         run: |
           cargo run --profile ci-test --manifest-path cli/Cargo.toml -- install --with-deps
 
@@ -266,18 +265,32 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install Obscura
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/obscura"
           curl -fsSL https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.4/obscura-x86_64-linux.tar.gz \
             | tar xz -C "$RUNNER_TEMP/obscura"
           echo "OBSCURA_BIN=$RUNNER_TEMP/obscura/obscura" >> "$GITHUB_ENV"
 
+      - name: Install Firefox
+        run: |
+          mkdir -p "$RUNNER_TEMP/firefox"
+          curl -fsSL "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US" \
+            | tar xJ -C "$RUNNER_TEMP/firefox"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox/firefox" >> "$GITHUB_ENV"
+
       - name: Run e2e tests
+        if: github.event_name != 'pull_request'
         env:
           RUST_MIN_STACK: 8388608
           AGENT_BROWSER_TEST_CDP_TIMEOUT_MS: 2000
           AGENT_BROWSER_TEST_PROBE_TIMEOUT_MS: 500
-        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --run-ignored only --test-threads 4 --no-fail-fast e2e
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --run-ignored only --test-threads 4 --no-fail-fast -E 'test(e2e) - test(e2e_firefox)'
+
+      - name: Run Firefox e2e tests
+        env:
+          RUST_MIN_STACK: 8388608
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --run-ignored only --test-threads 4 --no-fail-fast e2e_firefox
 
   windows-integration:
     name: Windows Integration Test
@@ -411,7 +424,7 @@ jobs:
       # built above. The launcher resolves it from the global node_modules.
       - name: Install with install scripts blocked
         run: |
-          npm install -g --omit=optional --ignore-scripts packs/*.tgz
+          npm install -g --omit=optional --ignore-scripts ./packs/*.tgz
           agent-browser --version
           agent-browser --version
         shell: bash
@@ -459,7 +472,7 @@ jobs:
         shell: bash
 
       - name: Install with install scripts allowed
-        run: npm install -g --omit=optional packs/*.tgz
+        run: npm install -g --omit=optional ./packs/*.tgz
         shell: bash
 
       - name: Verify postinstall linked the native binary (Unix)

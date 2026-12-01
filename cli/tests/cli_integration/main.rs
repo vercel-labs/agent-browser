@@ -3,6 +3,8 @@ mod batch_cli;
 mod daemon_acquire_cli;
 mod dashboard_cli;
 mod doctor_cli;
+#[cfg(unix)]
+mod firefox_proxy_cli;
 mod max_output_cli;
 mod mcp_call_cli;
 mod mcp_unknown_commands_cli;
