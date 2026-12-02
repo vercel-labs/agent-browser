@@ -1517,17 +1517,37 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         let y = ly;
         const own = doc.defaultView || window;
         let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
-        for (let cur = el; cur; cur = cur.parentElement || (cur.getRootNode ? cur.getRootNode().host : null)) {
+        const nextAncestor = (node) => node.parentElement || (node.getRootNode ? node.getRootNode().host : null);
+        const establishesBlock = (cs, fixedOnly) =>
+            (!fixedOnly && cs.position !== 'static')
+            || (cs.transform && cs.transform !== 'none')
+            || (cs.filter && cs.filter !== 'none')
+            || (cs.perspective && cs.perspective !== 'none')
+            || (cs.backdropFilter && cs.backdropFilter !== 'none')
+            || /layout|paint|strict|content/.test(cs.contain || '')
+            || (cs.willChange && /\b(transform|filter|perspective|backdrop-filter)\b/.test(cs.willChange));
+        const docEl = el.ownerDocument.documentElement;
+        const body = el.ownerDocument.body;
+        let skipping = null;
+        for (let cur = el; cur; cur = nextAncestor(cur)) {
             const cs = own.getComputedStyle(cur);
-            if (cs.position === 'fixed') break;
-            if (cur === el || cur === el.ownerDocument.documentElement || cur === el.ownerDocument.body) continue;
-            const ar = cur.getBoundingClientRect();
-            if (cs.overflowY !== 'visible' && cs.overflowY !== 'clip' && cur.scrollHeight > cur.clientHeight) {
-                reachable = reachable && ly >= ar.top && ly < ar.bottom;
+            if (cur !== el) {
+                if (skipping) {
+                    if (!establishesBlock(cs, skipping === 'fixed')) continue;
+                    skipping = null;
+                }
+                if (cur !== docEl && cur !== body) {
+                    const ar = cur.getBoundingClientRect();
+                    if (cs.overflowY !== 'visible' && cs.overflowY !== 'clip' && cur.scrollHeight > cur.clientHeight) {
+                        reachable = reachable && ly >= ar.top && ly < ar.bottom;
+                    }
+                    if (cs.overflowX !== 'visible' && cs.overflowX !== 'clip' && cur.scrollWidth > cur.clientWidth) {
+                        reachable = reachable && lx >= ar.left && lx < ar.right;
+                    }
+                }
             }
-            if (cs.overflowX !== 'visible' && cs.overflowX !== 'clip' && cur.scrollWidth > cur.clientWidth) {
-                reachable = reachable && lx >= ar.left && lx < ar.right;
-            }
+            if (cs.position === 'fixed') skipping = 'fixed';
+            else if (cs.position === 'absolute') skipping = 'abs';
         }
         const frames = [];
         let win = own;

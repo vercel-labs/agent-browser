@@ -32763,6 +32763,21 @@ const CLIPPED_CLICK_PAGE: &str = concat!(
     "</div></body></html>"
 );
 
+/// An absolute button that escapes a static overflow container's clip, and one
+/// that a positioned overflow container really clips.
+const ABSOLUTE_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>body{margin:0;height:2000px}",
+    "#escape{position:static;width:200px;height:80px;overflow:auto}",
+    "#clip{position:relative;width:200px;height:80px;overflow:auto;margin-top:240px}",
+    "</style></head><body><div id='escape'><div style='height:1000px'></div>",
+    "<button id='escaped' style='position:absolute;top:260px;left:20px' ",
+    "onclick=\"window.__escaped = true\">Escaped</button></div>",
+    "<div id='clip'>",
+    "<button id='contained' style='position:absolute;top:600px;left:10px' ",
+    "onclick=\"window.__contained = true\">Contained</button>",
+    "</div></body></html>"
+);
+
 /// Returns the page to the top without animating, and reports the offset it landed on.
 const RESET_SCROLL_SCRIPT: &str =
     "window.scrollTo({ top: 0, behavior: 'instant' }), Math.round(window.scrollY)";
@@ -33024,6 +33039,82 @@ async fn e2e_click_scrolls_clipped_item_in_overflow_container() {
     assert!(
         data["scrolled"].as_f64().unwrap_or(0.0) > 500.0,
         "the click must scroll the overflow container to the button: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click reaches an absolutely positioned button that escapes its static
+/// overflow ancestor's clip, and still scrolls one that a positioned ancestor
+/// really clips.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_reaches_absolute_target_escaping_overflow_ancestor() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(ABSOLUTE_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-escaped", "action": "click", "selector": "#escaped" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "read-escaped",
+            "action": "evaluate",
+            "script": "window.__escaped === true"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "the click must reach a button painted outside its static overflow ancestor: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-contained", "action": "click", "selector": "#contained" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "read-contained",
+            "action": "evaluate",
+            "script": "window.__contained === true"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "the click must scroll a button its positioned overflow ancestor clips: {resp}"
     );
 
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;

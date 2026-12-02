@@ -332,7 +332,6 @@ const LOCAL_ONLY_LAUNCH_FIELDS: &[&str] = &[
     "profile",
     "proxy",
     "proxyBypass",
-    "smoothScrolling",
     "storageState",
     "userAgent",
     "webgpu",

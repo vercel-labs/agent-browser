@@ -94,7 +94,7 @@ The video uses the requested frame rate and holds the latest Chrome frame betwee
 
 ## Smooth Scrolling
 
-agent-browser launches browsers with smooth scrolling disabled, so pages that animate scrolling, including CSS `scroll-behavior: smooth`, jump to their destination and the recording shows a single frame at the end of the jump. Pass `--smooth-scrolling` on the command that launches the browser when a take needs the page's own scroll animation. `scroll` and `scrollintoview` follow the page's CSS `scroll-behavior`, so they animate only on pages that ask for it, while `mouse wheel` uses the browser's native smooth scrolling on any page:
+agent-browser launches browsers with smooth scrolling disabled, so pages that animate scrolling, including CSS `scroll-behavior: smooth`, jump to their destination and the recording shows a single frame at the end of the jump. Pass `--smooth-scrolling` when a take needs the page's own scroll animation; a launched browser picks it up at launch, and an attached browser takes it in place without reconnecting. `scroll` and `scrollintoview` follow the page's CSS `scroll-behavior`, so they animate only on pages that ask for it, while `mouse wheel` uses the browser's native smooth scrolling on any page:
 
 ```bash
 agent-browser --smooth-scrolling open https://example.com
