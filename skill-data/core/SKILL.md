@@ -242,6 +242,8 @@ agent-browser --session a open https://app.example.com
 agent-browser --session b open https://app.example.com
 ```
 
+When you share a headed Chrome or Brave with a person, use `--background` to keep CDP tab operations from taking desktop focus. Run `bringtofront` only when you want to show the session's active tab.
+
 When several sessions share one Chrome over `--cdp <port>`, add `--pin-tab` so each session keeps its own tab.
 
 ### Iframes and dialogs

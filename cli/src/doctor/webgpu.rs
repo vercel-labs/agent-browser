@@ -230,6 +230,7 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         default_timeout: None,
         cdp: None,
         cdp_headers: None,
+        background: None,
         no_auto_dialog: false,
         plugins: None,
     };

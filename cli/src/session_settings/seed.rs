@@ -115,10 +115,13 @@ impl Running {
             r.set(Key::Webmcp, Value::Bool(!is_one_true_or_yes(&v)));
         }
 
-        // Anything but `0`, `false`, `no` or empty hides; unset hides.
-        if let Some(v) = lookup("AGENT_BROWSER_HIDE_SCROLLBARS") {
-            let off = matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "");
-            r.set(Key::HideScrollbars, Value::Bool(!off));
+        for (key, name) in [
+            (Key::Background, "AGENT_BROWSER_BACKGROUND"),
+            (Key::HideScrollbars, "AGENT_BROWSER_HIDE_SCROLLBARS"),
+        ] {
+            if let Some(v) = lookup(name) {
+                r.set(key, Value::Bool(crate::flags::parse_env_bool(&v)));
+            }
         }
 
         if let Some(v) = lookup("AGENT_BROWSER_DEFAULT_TIMEOUT").and_then(|s| s.parse::<u64>().ok())

@@ -761,6 +761,8 @@ impl BrowserProcess {
 
 pub struct BrowserManager {
     pub client: Arc<CdpClient>,
+    /// Keep CDP tab creation and selection from taking desktop focus.
+    pub background: bool,
     browser_process: Option<BrowserProcess>,
     ws_url: String,
     pages: Vec<PageInfo>,
@@ -918,7 +920,11 @@ impl BrowserManager {
         self.browser_process.is_none() || !self.headless
     }
 
-    pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
+    pub async fn launch(
+        options: LaunchOptions,
+        engine: Option<&str>,
+        background: bool,
+    ) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
 
         match engine {
@@ -990,9 +996,9 @@ impl BrowserManager {
         };
 
         let mut manager = if engine == "lightpanda" {
-            initialize_lightpanda_manager(ws_url, process).await?
+            initialize_lightpanda_manager(ws_url, process, background).await?
         } else if engine == "obscura" {
-            initialize_obscura_manager(ws_url, process).await?
+            initialize_obscura_manager(ws_url, process, background).await?
         } else {
             let client = Arc::new(CdpClient::connect(&ws_url).await?);
             let mut manager = Self {
@@ -1000,6 +1006,7 @@ impl BrowserManager {
                 browser_process: Some(process),
                 ws_url,
                 pages: Vec::new(),
+                background,
                 tab_keep: HashMap::new(),
                 observed_control_sessions: HashMap::new(),
                 active_page_index: 0,
@@ -1074,14 +1081,15 @@ impl BrowserManager {
     }
 
     pub async fn connect_cdp(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_with_tls(url, &crate::tls::TrustOptions::default()).await
+        Self::connect_cdp_with_tls(url, &crate::tls::TrustOptions::default(), false).await
     }
 
     pub async fn connect_cdp_with_tls(
         url: &str,
         trust: &crate::tls::TrustOptions,
+        background: bool,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, None, trust).await
+        Self::connect_cdp_inner(url, false, None, trust, background).await
     }
 
     /// Like [`Self::connect_cdp`], but first waits up to two seconds while the target
@@ -1138,30 +1146,37 @@ impl BrowserManager {
     /// Connect to a provider CDP proxy where the WebSocket IS the page session.
     /// Skips browser-level Target.* commands that most proxies don't support.
     pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_direct_with_tls(url, &crate::tls::TrustOptions::default()).await
+        Self::connect_cdp_direct_with_tls(url, &crate::tls::TrustOptions::default(), false).await
     }
 
     pub async fn connect_cdp_direct_with_tls(
         url: &str,
         trust: &crate::tls::TrustOptions,
+        background: bool,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, None, trust).await
+        Self::connect_cdp_inner(url, true, None, trust, background).await
     }
 
     pub async fn connect_cdp_with_headers(
         url: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Result<Self, String> {
-        Self::connect_cdp_with_headers_and_tls(url, headers, &crate::tls::TrustOptions::default())
-            .await
+        Self::connect_cdp_with_headers_and_tls(
+            url,
+            headers,
+            &crate::tls::TrustOptions::default(),
+            false,
+        )
+        .await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
         url: &str,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
+        background: bool,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, false, headers, trust).await
+        Self::connect_cdp_inner(url, false, headers, trust, background).await
     }
 
     async fn connect_cdp_inner(
@@ -1169,6 +1184,7 @@ impl BrowserManager {
         direct_page: bool,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
+        background: bool,
     ) -> Result<Self, String> {
         let ws_url = resolve_cdp_url(url, headers.as_deref().unwrap_or_default(), trust).await?;
         let client =
@@ -1178,6 +1194,7 @@ impl BrowserManager {
             browser_process: None,
             ws_url,
             pages: Vec::new(),
+            background,
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
@@ -1220,9 +1237,9 @@ impl BrowserManager {
         Ok(manager)
     }
 
-    pub async fn connect_auto() -> Result<Self, String> {
+    pub async fn connect_auto(background: bool) -> Result<Self, String> {
         let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        Self::connect_cdp_with_tls(&ws_url, &crate::tls::TrustOptions::default(), background).await
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -1246,45 +1263,7 @@ impl BrowserManager {
             .collect();
 
         if page_targets.is_empty() {
-            // Create a new tab
-            let result: CreateTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.createTarget",
-                    &CreateTargetParams {
-                        url: "about:blank".to_string(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await?;
-
-            let attach_result: AttachToTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.attachToTarget",
-                    &AttachToTargetParams {
-                        target_id: result.target_id.clone(),
-                        flatten: true,
-                    },
-                    None,
-                )
-                .await?;
-
-            let tab_id = self.next_tab_id;
-            self.next_tab_id += 1;
-            self.pages.push(PageInfo {
-                tab_id,
-                label: None,
-                target_id: result.target_id,
-                session_id: attach_result.session_id.clone(),
-                url: "about:blank".to_string(),
-                title: String::new(),
-                target_type: "page".to_string(),
-            });
-            self.active_page_index = 0;
-            self.bind_active_target();
-            self.enable_domains(&attach_result.session_id).await?;
+            self.ensure_page().await?;
         } else {
             for target in &page_targets {
                 let attach_result: AttachToTargetResult = self
@@ -1521,9 +1500,11 @@ impl BrowserManager {
         page.title.clear();
         page.target_id = replacement.0.clone();
         page.session_id = replacement.1;
+        let tab_id = page.tab_id;
         if was_bound {
             self.bind_active_target();
         }
+        self.initialize_tab_keep(tab_id).await;
         report.replacement_target_id = Some(replacement.0);
         Some(report)
     }
@@ -1548,19 +1529,36 @@ impl BrowserManager {
         }
     }
 
-    /// Create and attach a blank target, returning `(target_id, session_id)`.
-    async fn open_blank_target(&self) -> Result<(String, String), String> {
-        let created: CreateTargetResult = self
-            .client
+    /// Interactive pages must remain visible to CDP screenshots, even when created in the background.
+    pub async fn create_interactive_target(
+        &self,
+        url: &str,
+        browser_context_id: Option<String>,
+    ) -> Result<CreateTargetResult, String> {
+        self.client
             .send_command_typed(
                 "Target.createTarget",
                 &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
+                    url: url.to_string(),
+                    background: self.background.then_some(true),
+                    hidden: None,
+                    browser_context_id,
                 },
                 None,
             )
-            .await?;
+            .await
+    }
+
+    /// Set the initial keep mode once, only for tabs this session creates.
+    pub async fn initialize_tab_keep(&mut self, tab_id: u32) {
+        if self.background {
+            let _ = self.set_tab_keep(Some(tab_id), TabKeep::Live).await;
+        }
+    }
+
+    /// Create and attach a blank target, returning `(target_id, session_id)`.
+    async fn open_blank_target(&self) -> Result<(String, String), String> {
+        let created = self.create_interactive_target("about:blank", None).await?;
         let attach: AttachToTargetResult = self
             .client
             .send_command_typed(
@@ -1598,6 +1596,9 @@ impl BrowserManager {
         // paused, so the probe times out without the tab being discarded.
         if dialog_session == Some(session_id) {
             return Ok(RendererState::DialogBlocked);
+        }
+        if self.background {
+            return Err(format!("Target {target_id} is not responding. Activate the tab in the browser (or run `bringtofront` if it is already the session's active tab) and retry."));
         }
         match tokio::time::timeout(
             Duration::from_millis(REVIVED_RENDERER_TIMEOUT_MS),
@@ -2186,6 +2187,7 @@ impl BrowserManager {
             browser_process: None,
             ws_url,
             pages: Vec::new(),
+            background: false,
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
@@ -2276,17 +2278,7 @@ impl BrowserManager {
             return Ok(());
         }
 
-        let result: CreateTargetResult = self
-            .client
-            .send_command_typed(
-                "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
+        let result = self.create_interactive_target("about:blank", None).await?;
 
         let attach_result: AttachToTargetResult = self
             .client
@@ -2315,6 +2307,7 @@ impl BrowserManager {
         self.active_page_index = index;
         self.bind_active_target();
         self.enable_domains(&attach_result.session_id).await?;
+        self.initialize_tab_keep(tab_id).await;
 
         Ok(())
     }
@@ -2672,17 +2665,7 @@ impl BrowserManager {
 
         let target_url = url.unwrap_or("about:blank");
 
-        let result: CreateTargetResult = self
-            .client
-            .send_command_typed(
-                "Target.createTarget",
-                &CreateTargetParams {
-                    url: target_url.to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
+        let result = self.create_interactive_target(target_url, None).await?;
 
         let attach: AttachToTargetResult = self
             .client
@@ -2714,6 +2697,7 @@ impl BrowserManager {
         });
         self.active_page_index = index;
         self.bind_active_target();
+        self.initialize_tab_keep(tab_id).await;
 
         Ok(json!({
             "tabId": format_tab_id(tab_id),
@@ -2768,11 +2752,9 @@ impl BrowserManager {
         // An explicit switch re-binds the session and clears any tab_gone.
         self.bind_active_target();
 
-        // Bring tab to front
-        let _ = self
-            .client
-            .send_command("Page.bringToFront", None, Some(&session_id))
-            .await;
+        if !self.background {
+            let _ = self.bring_to_front().await;
+        }
 
         // A dialog-blocked tab cannot answer script evaluation until the dialog
         // is resolved, so fall back to the last known url/title instead of
@@ -3663,6 +3645,7 @@ async fn connect_cdp_with_retry(
 async fn initialize_lightpanda_manager(
     ws_url: String,
     process: BrowserProcess,
+    background: bool,
 ) -> Result<BrowserManager, String> {
     let deadline = Instant::now() + LIGHTPANDA_TARGET_INIT_TIMEOUT;
     let mut process = Some(process);
@@ -3690,6 +3673,7 @@ async fn initialize_lightpanda_manager(
             browser_process: None,
             ws_url: ws_url.clone(),
             pages: Vec::new(),
+            background,
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
@@ -3772,6 +3756,7 @@ fn lightpanda_target_init_timeout(last_error: Option<&str>) -> String {
 async fn initialize_obscura_manager(
     ws_url: String,
     process: BrowserProcess,
+    background: bool,
 ) -> Result<BrowserManager, String> {
     let deadline = Instant::now() + OBSCURA_TARGET_INIT_TIMEOUT;
     let mut process = Some(process);
@@ -3803,6 +3788,7 @@ async fn initialize_obscura_manager(
             browser_process: None,
             ws_url: ws_url.clone(),
             pages: Vec::new(),
+            background,
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
@@ -4346,7 +4332,7 @@ mod tests {
         ];
         for (mut options, expected) in cases {
             options.executable_path = Some("/nonexistent/obscura".into());
-            let error = BrowserManager::launch(options, Some("obscura"))
+            let error = BrowserManager::launch(options, Some("obscura"), false)
                 .await
                 .err()
                 .expect("unsupported option must fail before spawn");
@@ -4968,6 +4954,7 @@ mod tests {
             browser_process: None,
             ws_url,
             pages,
+            background: false,
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
@@ -5032,6 +5019,7 @@ mod tests {
             browser_process: None,
             ws_url: format!("ws://{}", addr),
             pages: Vec::new(),
+            background: false,
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
@@ -5142,14 +5130,14 @@ mod tests {
     ) {
         let (url, server) = initialization_server(fail_method, existing, 2, false).await;
         let trust = crate::tls::TrustOptions::default();
-        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust)
+        let error = BrowserManager::connect_cdp_inner(&url, direct, None, &trust, false)
             .await
             .err()
             .expect("initialization should fail");
         assert!(error.contains("injected initialization failure"), "{error}");
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            BrowserManager::connect_cdp_inner(&url, direct, None, &trust),
+            BrowserManager::connect_cdp_inner(&url, direct, None, &trust, false),
         )
         .await
         .expect("retry should succeed after cleanup")
@@ -5302,7 +5290,7 @@ mod tests {
         ] {
             let (url, server) = initialization_server(method, false, 1, ignore_close).await;
             let (dir, options) = initialization_process(&url);
-            let error = BrowserManager::launch(options, None)
+            let error = BrowserManager::launch(options, None, false)
                 .await
                 .err()
                 .expect("launch should fail");
@@ -5324,7 +5312,7 @@ mod tests {
             .unwrap();
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
-            initialize_lightpanda_manager(url, BrowserProcess::Chrome(process)),
+            initialize_lightpanda_manager(url, BrowserProcess::Chrome(process), false),
         )
         .await
         .expect("Lightpanda should release the failed connection and retry")
@@ -5367,7 +5355,7 @@ mod tests {
             let (dir, process) = obscura_initialization_process(&url);
             let mut manager = tokio::time::timeout(
                 Duration::from_secs(4),
-                initialize_obscura_manager(url, process),
+                initialize_obscura_manager(url, process, false),
             )
             .await
             .expect("Obscura should disconnect before retrying")
@@ -5398,7 +5386,7 @@ mod tests {
         let started = Instant::now();
         let error = tokio::time::timeout(
             OBSCURA_TARGET_INIT_TIMEOUT + Duration::from_secs(2),
-            initialize_obscura_manager(url, process),
+            initialize_obscura_manager(url, process, false),
         )
         .await
         .expect("Obscura handshake must obey its startup deadline")
@@ -5443,7 +5431,7 @@ mod tests {
         let (dir, process) = obscura_initialization_process(&url);
         let error = tokio::time::timeout(
             OBSCURA_TARGET_INIT_TIMEOUT + Duration::from_secs(2),
-            initialize_obscura_manager(url, process),
+            initialize_obscura_manager(url, process, false),
         )
         .await
         .expect("Obscura target setup must obey its startup deadline")
@@ -6965,18 +6953,16 @@ mod tests {
     // Regression tests for the #1528 review notes.
     // -----------------------------------------------------------------------
 
-    /// Mock CDP endpoint whose second tab is responsive. Returns a counter of
-    /// Target.activateTarget calls, so a test can assert a responsive tab is
-    /// never needlessly reactivated.
+    /// Record the CDP calls used to initialize and switch tabs.
     async fn start_mock_cdp_browser_responsive(
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        existing_tabs: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use futures_util::{SinkExt, StreamExt};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
         use tokio_tungstenite::tungstenite::Message;
 
-        let activations = Arc::new(AtomicUsize::new(0));
-        let activations_task = activations.clone();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let recorded = commands.clone();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -7008,11 +6994,13 @@ mod tests {
                 let method = cmd["method"].as_str().unwrap_or("");
                 let respond = |result: Value| json!({ "id": id, "result": result }).to_string();
 
-                if method == "Target.activateTarget" {
-                    activations_task.fetch_add(1, Ordering::SeqCst);
-                }
+                recorded.lock().unwrap().push(cmd.clone());
 
                 let reply = match method {
+                    "Target.createTarget" => Some(respond(json!({"targetId":"T-NEW"}))),
+                    "Target.getTargets" if !existing_tabs => {
+                        Some(respond(json!({"targetInfos":[]})))
+                    }
                     "Target.getTargets" => Some(respond(json!({
                         "targetInfos": [
                             { "targetId": "T-ONE", "type": "page", "title": "one",
@@ -7036,7 +7024,78 @@ mod tests {
             }
         });
 
-        (url, activations)
+        (url, commands)
+    }
+
+    #[tokio::test]
+    async fn background_creation_and_switch_only_focus_on_request() {
+        for existing_tabs in [false, true] {
+            let (url, calls) = start_mock_cdp_browser_responsive(existing_tabs).await;
+            let mut mgr = BrowserManager::connect_cdp_with_tls(&url, &Default::default(), true)
+                .await
+                .unwrap();
+            if existing_tabs {
+                assert!(mgr.tab_keep.is_empty());
+                mgr.tab_new(Some("about:blank"), None).await.unwrap();
+            }
+            assert_eq!(mgr.tab_keep_of("T-NEW"), TabKeep::Live);
+            mgr.set_tab_keep(None, TabKeep::Throttled).await.unwrap();
+            mgr.tab_switch(0, None).await.unwrap();
+            let selected = mgr.active_target_id().unwrap().to_string();
+            assert_eq!(mgr.bound_target_id.as_deref(), Some(selected.as_str()));
+            assert_eq!(mgr.tab_keep_of("T-NEW"), TabKeep::Throttled);
+            assert!(!calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c["method"] == "Page.bringToFront"));
+            mgr.bring_to_front().await.unwrap();
+            let calls = calls.lock().unwrap();
+            let creates: Vec<_> = calls
+                .iter()
+                .filter(|c| c["method"] == "Target.createTarget")
+                .collect();
+            assert_eq!(creates.len(), 1);
+            assert_eq!(
+                creates[0]["params"],
+                json!({"url":"about:blank","background":true})
+            );
+            let live: Vec<_> = calls
+                .iter()
+                .filter(|c| {
+                    c["method"] == "Emulation.setFocusEmulationEnabled"
+                        && c["params"]["enabled"] == true
+                })
+                .collect();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0]["sessionId"], "S-T-NEW");
+            assert_eq!(calls.last().unwrap()["method"], "Page.bringToFront");
+            assert_eq!(
+                calls.last().unwrap()["sessionId"],
+                mgr.active_session_id().unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn background_discarded_tab_error_preserves_selection() {
+        let (url, activations) =
+            start_mock_cdp_connect(vec![("LIVE", true), ("DISCARDED", false)], true).await;
+        let mut mgr = BrowserManager::connect_cdp_with_tls(&url, &Default::default(), true)
+            .await
+            .unwrap();
+        mgr.tab_switch(0, None).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(6), mgr.tab_switch(1, None))
+            .await
+            .expect("background switch must stop after the responsiveness probe")
+            .unwrap_err();
+        assert!(
+            error.contains("DISCARDED") && error.contains("bringtofront"),
+            "{error}"
+        );
+        assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mgr.active_target_id().unwrap(), "LIVE");
+        assert_eq!(mgr.bound_target_id.as_deref(), Some("LIVE"));
     }
 
     /// A responsive tab must not be reactivated: recovery only runs when the
@@ -7044,7 +7103,7 @@ mod tests {
     /// never touched by Target.activateTarget (#1528).
     #[tokio::test]
     async fn test_tab_switch_does_not_revive_responsive_tab() {
-        let (url, activations) = start_mock_cdp_browser_responsive().await;
+        let (url, commands) = start_mock_cdp_browser_responsive(true).await;
         let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
         assert_eq!(mgr.pages.len(), 2);
 
@@ -7057,11 +7116,11 @@ mod tests {
             result.get("revived").is_none(),
             "a responsive tab must not be marked revived"
         );
-        assert_eq!(
-            activations.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a responsive tab must not be reactivated"
-        );
+        assert!(!commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd["method"] == "Target.activateTarget"));
     }
 
     /// A liveness probe that times out (discarded tab never answers) must not

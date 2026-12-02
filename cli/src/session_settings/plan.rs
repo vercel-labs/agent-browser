@@ -152,6 +152,7 @@ fn default_value(key: Key) -> Option<Value> {
         | Key::AllowFileAccess
         | Key::Webgpu
         | Key::NoXvfb
+        | Key::Background
         | Key::NoAutoDialog
         | Key::PinTab
         | Key::Debug => Some(Value::Bool(false)),

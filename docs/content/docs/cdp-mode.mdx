@@ -96,6 +96,18 @@ This is useful when:
 - You want a zero-configuration connection to your existing browser
 - You don't want to track which port Chrome is using
 
+## Keep desktop focus while automating tabs
+
+Use `--background` with headed Chrome, Brave, or Chromium to open and switch CDP tabs without bringing the browser to the foreground:
+
+```bash
+agent-browser --auto-connect --background open https://example.com
+agent-browser tab new https://example.org
+agent-browser bringtofront
+```
+
+Only the last command requests focus. New agent tabs use [live mode](/commands#background-tab-modes) when supported so that page timers and animations can run. Tabs that were already open keep their mode. Firefox uses WebDriver BiDi and still switches tabs with `browsingContext.activate`.
+
 ## Tab pinning
 
 When several sessions share one browser over CDP, each session remembers which tab it is bound to (by CDP target id, persisted across daemon restarts). A restarted daemon reattaches to the session's own tab instead of adopting whatever tab is currently active, which in a shared browser is usually another session's.
@@ -172,6 +184,7 @@ This enables control of:
     <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts <code>?devtools=&lt;port&gt;</code>)</td></tr>
     <tr><td><code>--auto-connect</code></td><td>Auto-discover and connect to running Chrome</td></tr>
     <tr><td><code>--no-auto-connect</code></td><td>Return a session attached with <code>--auto-connect</code> to a local launch; also <code>--auto-connect false</code>. Overrides <code>AGENT_BROWSER_AUTO_CONNECT</code> and config <code>autoConnect</code></td></tr>
+    <tr><td><code>--background [true|false]</code></td><td>Create and switch CDP tabs without taking desktop focus</td></tr>
     <tr><td><code>--pin-tab</code></td><td>Pin the session to its bound tab (CDP only; Firefox attach rejects it)</td></tr>
     <tr><td><code>--no-pin-tab</code></td><td>Disable a sticky pin previously enabled with <code>--pin-tab</code></td></tr>
     <tr><td><code>--color-scheme &lt;scheme&gt;</code></td><td>Persistent color scheme (<code>dark</code>, <code>light</code>, <code>no-preference</code>)</td></tr>

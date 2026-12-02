@@ -230,14 +230,18 @@ fn is_cdp_error(error: &str) -> bool {
 
 /// Create the scratch page used to read storage from other origins without
 /// foregrounding Chrome, stepping down when a browser rejects `hidden` or
-/// `background`.
-async fn create_scratch_target(client: &CdpClient) -> Result<CreateTargetResult, String> {
+/// `background`. In background mode, never fall back to a foreground target.
+async fn create_scratch_target(
+    client: &CdpClient,
+    background: bool,
+) -> Result<CreateTargetResult, String> {
     let [hidden, background_only, plain] =
         [(Some(true), Some(true)), (Some(true), None), (None, None)].map(|(background, hidden)| {
             CreateTargetParams {
                 url: "about:blank".to_string(),
                 background,
                 hidden,
+                ..Default::default()
             }
         });
     for params in [&hidden, &background_only] {
@@ -245,7 +249,9 @@ async fn create_scratch_target(client: &CdpClient) -> Result<CreateTargetResult,
             .send_command_typed("Target.createTarget", params, None)
             .await
         {
-            Err(error) if is_cdp_error(&error) => continue,
+            Err(error) if is_cdp_error(&error) && (!background || params.hidden.is_some()) => {
+                continue
+            }
             result => return result,
         }
     }
@@ -254,10 +260,11 @@ async fn create_scratch_target(client: &CdpClient) -> Result<CreateTargetResult,
         .await
 }
 
-/// Scope controlling which open page targets from `Target.getTargets` may
-/// contribute origins during `save_state`.
+/// Which targets a state save may read, and how it may create a scratch target.
 #[derive(Debug, Clone, Default)]
-pub struct TargetOriginScope {
+pub struct StateSaveTargets {
+    /// Forbid creating a foreground scratch tab, even if the browser rejects background tabs.
+    pub background: bool,
     /// Target IDs tracked/owned by this session (`BrowserManager::pages`).
     pub tracked_target_ids: HashSet<String>,
     /// Allow unpinned browser targets opened by attached sessions when this
@@ -272,7 +279,7 @@ pub struct TargetOriginScope {
 fn origins_from_targets(
     target_infos: &[TargetInfo],
     own_session_id: &str,
-    scope: &TargetOriginScope,
+    scope: &StateSaveTargets,
 ) -> HashSet<String> {
     let storage_targets = STORAGE_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     let mut origins = HashSet::new();
@@ -308,8 +315,9 @@ async fn collect_storage_via_temp_target(
     client: &CdpClient,
     origins: &[String],
     origin_js: &str,
+    background: bool,
 ) -> Result<Vec<OriginStorage>, String> {
-    let create_result = create_scratch_target(client).await?;
+    let create_result = create_scratch_target(client, background).await?;
     let target_id = create_result.target_id;
     let _target_guard = StorageTargetGuard::register(target_id.clone());
 
@@ -570,7 +578,7 @@ pub async fn save_state(
     session_name: Option<&str>,
     session_id_str: &str,
     visited_origins: &HashSet<String>,
-    target_scope: &TargetOriginScope,
+    target_scope: &StateSaveTargets,
 ) -> Result<String, String> {
     let cookies = cookies::get_all_cookies(client, session_id).await?;
 
@@ -612,7 +620,13 @@ pub async fn save_state(
     all_origins.remove(&current_origin);
     if !all_origins.is_empty() {
         let remaining: Vec<String> = all_origins.into_iter().collect();
-        let temp_origins = collect_storage_via_temp_target(client, &remaining, &origin_js).await?;
+        let temp_origins = collect_storage_via_temp_target(
+            client,
+            &remaining,
+            &origin_js,
+            target_scope.background,
+        )
+        .await?;
         origins.extend(temp_origins);
     }
 
@@ -737,7 +751,7 @@ pub async fn save_auto_state_transactional(
     session_name: &str,
     session_id_str: &str,
     visited_origins: &HashSet<String>,
-    target_scope: &TargetOriginScope,
+    target_scope: &StateSaveTargets,
 ) -> Result<String, String> {
     let (candidate_json_path, final_path) = auto_state_paths(session_name, session_id_str)?;
     let candidate_arg = candidate_json_path.to_string_lossy().to_string();
@@ -1501,7 +1515,8 @@ mod tests {
             mk("int1", "page", "chrome://settings"),
             mk("blank", "page", "about:blank"),
         ];
-        let host_scope = TargetOriginScope {
+        let host_scope = StateSaveTargets {
+            background: false,
             tracked_target_ids: HashSet::from(["p1".to_string()]),
             include_unpinned_browser_targets: true,
         };
@@ -1512,7 +1527,8 @@ mod tests {
         assert!(!origins.contains("https://sw.test"));
         assert_eq!(origins.len(), 2);
 
-        let attached_scope = TargetOriginScope {
+        let attached_scope = StateSaveTargets {
+            background: false,
             tracked_target_ids: HashSet::from(["p1".to_string()]),
             include_unpinned_browser_targets: false,
         };
@@ -1565,13 +1581,17 @@ mod tests {
         });
 
         let client = CdpClient::connect(&ws_url).await.unwrap();
-        let created = create_scratch_target(&client).await.unwrap();
+        let err = create_scratch_target(&client, true).await.unwrap_err();
+        assert!(err.contains("Invalid parameters"), "{err}");
+        let created = create_scratch_target(&client, false).await.unwrap();
         assert_eq!(created.target_id, "t-plain");
         drop(client);
         let seen = server.await.unwrap();
         assert_eq!(
             seen,
             vec![
+                json!({ "url": "about:blank", "background": true, "hidden": true }),
+                json!({ "url": "about:blank", "background": true }),
                 json!({ "url": "about:blank", "background": true, "hidden": true }),
                 json!({ "url": "about:blank", "background": true }),
                 json!({ "url": "about:blank" }),
@@ -1615,7 +1635,7 @@ mod tests {
             Some("preserve-test"),
             "s1",
             &HashSet::new(),
-            &TargetOriginScope::default(),
+            &StateSaveTargets::default(),
         )
         .await;
         assert!(save_res.is_err(), "capture error should propagate");
@@ -1781,6 +1801,7 @@ mod tests {
             &client,
             &["http://127.0.0.1:9001".to_string()],
             "({})",
+            false,
         )
         .await
         .expect("collection should succeed after ignoring stale loadEventFired");
@@ -1857,7 +1878,7 @@ mod tests {
             Some("keep"),
             "s1",
             &visited,
-            &TargetOriginScope::default(),
+            &StateSaveTargets::default(),
         )
         .await;
         assert!(

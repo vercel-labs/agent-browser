@@ -88,6 +88,7 @@ pub(crate) fn full_flags() -> Flags {
     f.engine = Some("chrome".to_string());
     f.idle_timeout = Some("120000".to_string());
     f.default_timeout = Some(7000);
+    f.background = Some(false);
     f.no_auto_dialog = true;
     f.plugins = vec![serde_json::from_value(json!({"name": "p", "path": "/p"})).unwrap()];
     f
@@ -156,6 +157,7 @@ fn launch_class_is_what_changes_the_browser() {
         Key::DefaultTimeout,
         Key::IdleTimeout,
         Key::PinTab,
+        Key::Background,
         Key::NoAutoDialog,
     ] {
         assert_eq!(spec(key).effect, Effect::Live, "{:?}", key);
@@ -250,6 +252,7 @@ fn patch_carries_every_daemon_options_field() {
         set(&p, Key::CdpHeaders),
         json!(r#"{"Authorization":"Bearer x"}"#)
     ); // cdp_headers
+    assert_eq!(set(&p, Key::Background), json!(false));
     assert_eq!(set(&p, Key::NoAutoDialog), json!(true)); // no_auto_dialog
     assert_eq!(
         set(&p, Key::Plugins),
@@ -525,6 +528,23 @@ fn seeded(pairs: &[(&str, &str)]) -> Running {
 }
 
 #[test]
+fn background_changes_live_and_omission_keeps_the_running_value() {
+    let mut running = seeded(&[("AGENT_BROWSER_BACKGROUND", "yes")]);
+    assert!(running.background());
+    assert!(!seeded(&[("AGENT_BROWSER_BACKGROUND", "0")]).background());
+    let mut flags = blank_flags();
+    for (request, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+        flags.background = request;
+        let patch = Patch::from_flags(&flags);
+        assert_eq!(patch.to_wire(), request.map(|v| json!({"background": v})));
+        let plan = running.plan(&patch);
+        assert!(!plan.relaunch);
+        assert_eq!(plan.next.background(), expected);
+        running = plan.next;
+    }
+}
+
+#[test]
 fn defaults_view() {
     let r = seeded(&[]);
     let o = r.launch_options();
@@ -542,6 +562,7 @@ fn defaults_view() {
     assert_eq!(r.default_timeout_ms(), 25_000);
     assert_eq!(r.engine(), None);
     assert!(!r.pin_tab());
+    assert!(!r.background());
     assert!(!r.no_auto_dialog());
     assert_eq!(r.security(), SecurityView::default());
     assert_eq!(r.restore().save, "auto");

@@ -299,6 +299,10 @@ impl Running {
         self.bool(Key::PinTab).unwrap_or(false)
     }
 
+    pub fn background(&self) -> bool {
+        self.bool(Key::Background).unwrap_or(false)
+    }
+
     pub fn no_auto_dialog(&self) -> bool {
         self.bool(Key::NoAutoDialog).unwrap_or(false)
     }
