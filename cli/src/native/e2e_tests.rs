@@ -22216,9 +22216,9 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
 
     let page = concat!(
         "data:text/html,<html><body>",
-        "<button>Keep</button>",
+        "<input id='name' aria-label='Name' />",
         "<a href='data:text/html,click-popup' target='_blank'>Open tab</a>",
-        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 2000)</script>",
+        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 400)</script>",
         "</body></html>"
     );
     let resp = execute_command(
@@ -22236,7 +22236,7 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     assert!(snapshot.contains("ref=e2"));
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "wait", "timeout": 2500 }),
+        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world", "delay": 100 }),
         &mut state,
     )
     .await;
@@ -22269,78 +22269,6 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     assert_eq!(resp["success"], false);
 
     let resp = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
-    assert_success(&resp);
-}
-
-#[tokio::test]
-#[ignore]
-async fn e2e_timer_popup_during_slow_type_stays_in_background() {
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let page = concat!(
-        "data:text/html,<html><body>",
-        "<input id='name' aria-label='Name' />",
-        "<button id='keep' onclick='window.__kept = true'>Keep</button>",
-        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 400)</script>",
-        "</body></html>"
-    );
-    let resp = execute_command(
-        &json!({ "id": "2", "action": "navigate", "url": page }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-    let initial_url = get_data(&resp)["url"].clone();
-
-    let resp = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
-    assert_success(&resp);
-    let snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
-    assert!(snapshot.contains("ref=e1"));
-    assert!(snapshot.contains("ref=e2"));
-
-    let resp = execute_command(
-        &json!({
-            "id": "4",
-            "action": "type",
-            "selector": "e1",
-            "text": "hello world",
-            "delay": 100
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-    assert_eq!(
-        resp["warning"].as_str().unwrap_or_default(),
-        "New tab t2 opened in the background. Switch to it with `tab t2`."
-    );
-
-    let resp = execute_command(&json!({ "id": "5", "action": "url" }), &mut state).await;
-    assert_success(&resp);
-    assert_eq!(get_data(&resp)["url"], initial_url);
-
-    let resp = execute_command(
-        &json!({ "id": "6", "action": "click", "selector": "e2" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({ "id": "7", "action": "evaluate", "script": "window.__kept === true" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-    assert_eq!(get_data(&resp)["result"], json!(true));
-
-    let resp = execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await;
     assert_success(&resp);
 }
 

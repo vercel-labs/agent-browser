@@ -782,7 +782,7 @@ pub struct DaemonState {
     pub request_tracking: bool,
     pub active_frame_id: Option<String>,
     follow_opened_tabs: bool,
-    tab_notices: Vec<String>,
+    tab_notices: Vec<TabNotice>,
     /// Cross-origin iframe frame_id → dedicated CDP session_id.
     /// Populated by Target.attachedToTarget events from Target.setAutoAttach.
     /// Entries are retained across tab changes because Chrome does not emit a
@@ -1599,28 +1599,80 @@ impl DaemonState {
         recording::stop_recording_task(&mut self.recording_state).await
     }
 
+    fn set_follow_opened_tabs(&mut self, follow: bool) {
+        self.follow_opened_tabs = follow;
+        if let Some(ff) = self.firefox.as_mut() {
+            ff.contexts.set_follow_opened_tabs(follow);
+        }
+    }
+
+    fn active_tab_id(&self) -> Option<u32> {
+        self.browser
+            .as_ref()
+            .and_then(|mgr| mgr.active_tab_id())
+            .or_else(|| {
+                self.firefox
+                    .as_ref()
+                    .and_then(|ff| ff.contexts.active_tab_id())
+            })
+    }
+
+    fn has_tab_id(&self, tab_id: u32) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|mgr| mgr.target_id_for_tab(tab_id).is_some())
+            || self
+                .firefox
+                .as_ref()
+                .is_some_and(|ff| ff.contexts.has_tab_id(tab_id))
+    }
+
+    fn collect_firefox_tab_notices(&mut self, previous_tab: Option<u32>, active_tab_changed: bool) {
+        let Some(ff) = self.firefox.as_mut() else {
+            return;
+        };
+        let background = ff.contexts.take_background_tabs();
+        let current = ff.contexts.active_tab_id();
+        for tab_id in background {
+            self.tab_notices.push(TabNotice::Background(tab_id));
+        }
+        if let Some(curr) = current {
+            if active_tab_changed || previous_tab.is_some_and(|prev| prev != curr) {
+                self.tab_notices.push(TabNotice::Active(curr));
+            }
+        }
+    }
+
     pub(crate) fn drain_firefox_events(&mut self) -> bool {
-        let (held, active_changed) = {
+        let previous_tab = self.active_tab_id();
+        let held = self
+            .pending_pointer_release
+            .as_ref()
+            .and_then(|release| release.button);
+        let outcome = {
             let (firefox, dialog, hold) = (
                 &mut self.firefox,
                 &mut self.pending_dialog,
                 &mut self.pending_pointer_release,
             );
-            let held = hold.as_ref().and_then(|release| release.button);
-            let active_changed = firefox
+            firefox
                 .as_mut()
-                .is_some_and(|ff| ff.drain_events_with(dialog, hold));
-            (held, active_changed)
+                .map(|ff| ff.drain_events_with(dialog, hold))
+                .unwrap_or_default()
         };
-        if active_changed {
+        self.collect_firefox_tab_notices(previous_tab, outcome.active_tab_changed);
+        if outcome.active_changed {
             self.ref_map.invalidate_all_documents();
             self.active_iframe_sessions.clear();
             self.active_frame_id = None;
+            if let Some(ff) = self.firefox.as_mut() {
+                ff.forget_refs();
+            }
         }
         if let Some(button) = held.filter(|_| self.pending_pointer_release.is_none()) {
             self.mouse_state.buttons &= !button.mask();
         }
-        active_changed
+        outcome.active_changed
     }
 
     pub async fn drain_cdp_events_background(&mut self) -> Result<(), String> {
@@ -1628,6 +1680,7 @@ impl DaemonState {
             .firefox
             .as_ref()
             .map(|ff| ff.contexts.active_tab().to_string());
+        let previous_firefox_tab = self.active_tab_id();
         let firefox_tabs_changed = bidi::network::drain(self).await;
         let held = self
             .pending_pointer_release
@@ -1642,6 +1695,7 @@ impl DaemonState {
                 bidi::daemon::reset_page(self);
             }
         }
+        self.collect_firefox_tab_notices(previous_firefox_tab, false);
         if previous_firefox_context
             != self
                 .firefox
@@ -1865,7 +1919,7 @@ impl DaemonState {
             }
             let landed = self.browser.as_ref().and_then(|mgr| mgr.active_tab_id());
             if let (Some(_), Some(_), Some(tab_id)) = (previous, current, landed) {
-                self.tab_notices.push(tab_notice(tab_id, true));
+                self.tab_notices.push(TabNotice::Active(tab_id));
             }
         } else if previous_session != current_session {
             self.active_frame_id = None;
@@ -1973,7 +2027,15 @@ impl DaemonState {
 
         // Register top-level pages that browser-level auto-attach paused before
         // their first request. Controls must be installed before resuming.
+        let destroyed_targets: HashSet<&str> = drained
+            .destroyed_targets
+            .iter()
+            .map(String::as_str)
+            .collect();
         for (target_info, page_sid) in &drained.attached_page_sessions {
+            if destroyed_targets.contains(target_info.target_id.as_str()) {
+                continue;
+            }
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
@@ -2051,7 +2113,9 @@ impl DaemonState {
                 Ok(())
             };
             if let Some(tab_id) = background_tab {
-                self.tab_notices.push(tab_notice(tab_id, false));
+                if !matches!(&setup_result, Err(error) if is_session_detached_error(error)) {
+                    self.tab_notices.push(TabNotice::Background(tab_id));
+                }
             }
             match setup_result {
                 Ok(()) => {}
@@ -2134,6 +2198,9 @@ impl DaemonState {
 
         // Attach and register new targets
         for te in &drained.new_targets {
+            if destroyed_targets.contains(te.target_info.target_id.as_str()) {
+                continue;
+            }
             if tab_binding::pinned_owner(&te.target_info.target_id, &self.session_id).is_some() {
                 // Another live session pinned this target: keep it visible in
                 // `tab list` without attaching to or controlling it.
@@ -2209,7 +2276,9 @@ impl DaemonState {
                 Ok(())
             };
             if let Some(tab_id) = background_tab {
-                self.tab_notices.push(tab_notice(tab_id, false));
+                if !matches!(&setup_result, Err(error) if is_session_detached_error(error)) {
+                    self.tab_notices.push(TabNotice::Background(tab_id));
+                }
             }
             match setup_result {
                 Ok(()) => {}
@@ -3362,6 +3431,8 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
         task.abort();
         let _ = task.await;
     }
+    state.set_follow_opened_tabs(false);
+    state.tab_notices.clear();
     if let Some(ff) = state.firefox.take() {
         state.firefox_poller = None;
         state.pending_dialog = None;
@@ -3823,11 +3894,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     let outer = state.flow.enter();
+    let previous_follow = state.follow_opened_tabs;
     let mut resp = Box::pin(execute_command_inner(cmd, state)).await;
-    state.follow_opened_tabs = false;
-    for notice in std::mem::take(&mut state.tab_notices) {
-        append_warning(&mut resp, &notice);
-    }
+    state.set_follow_opened_tabs(previous_follow);
+    flush_tab_notices(state, &mut resp);
     if let Some(seq) = state.flow.exit(outer) {
         let ok = resp.get("success") == Some(&json!(true));
         let url = match state.browser.as_ref() {
@@ -4391,7 +4461,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
-    state.follow_opened_tabs = !state.pin_tab && should_follow_opened_tabs(action, cmd);
+    state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
 
     let mut result = match action {
         _ if firefox_routed => {
@@ -5529,15 +5599,45 @@ fn attach_action_warning(resp: &mut Value, state: &mut DaemonState) {
     }
 }
 
+/// A pending warning for an unrequested background tab or active tab change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TabNotice {
+    Background(u32),
+    Active(u32),
+}
+
 /// Warning for a tab that opened in the background, or that became active
 /// without a tab command. It carries only the daemon-assigned tab id, never
 /// a URL or title, because those are page-controlled text.
-fn tab_notice(tab_id: u32, active: bool) -> String {
+fn tab_notice(notice: TabNotice) -> String {
+    let tab_id = match notice {
+        TabNotice::Active(tab_id) | TabNotice::Background(tab_id) => tab_id,
+    };
     let tab = super::browser::format_tab_id(tab_id);
-    if active {
-        format!("Active tab is now {tab}. Refs from the previous tab were cleared; run `snapshot`.")
-    } else {
-        format!("New tab {tab} opened in the background. Switch to it with `tab {tab}`.")
+    match notice {
+        TabNotice::Active(_) => {
+            format!(
+                "Active tab is now {tab}. Refs from the previous tab were cleared; run `snapshot`."
+            )
+        }
+        TabNotice::Background(_) => {
+            format!("New tab {tab} opened in the background. Switch to it with `tab {tab}`.")
+        }
+    }
+}
+
+/// Appends live deduplicated tab notices to `resp`, dropping notices for closed or superseded tabs.
+fn flush_tab_notices(state: &mut DaemonState, resp: &mut Value) {
+    let active_tab = state.active_tab_id();
+    let mut seen = HashSet::new();
+    for notice in std::mem::take(&mut state.tab_notices) {
+        let live = match notice {
+            TabNotice::Active(tab_id) => active_tab == Some(tab_id),
+            TabNotice::Background(tab_id) => active_tab != Some(tab_id) && state.has_tab_id(tab_id),
+        };
+        if live && seen.insert(notice) {
+            append_warning(resp, &tab_notice(notice));
+        }
     }
 }
 
@@ -18887,6 +18987,9 @@ fn set_session_pin(state: &mut DaemonState, pin: bool) {
     if let Some(ref mut ff) = state.firefox {
         ff.set_pin(pin);
     }
+    if pin {
+        state.set_follow_opened_tabs(false);
+    }
 }
 
 fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
@@ -20498,6 +20601,63 @@ mod tests {
                 "{action} {cmd} must not follow tabs"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn execute_command_drops_tab_notices_for_closed_tabs() {
+        let mut state = DaemonState::new();
+        state.tab_notices.push(TabNotice::Background(2));
+        state.tab_notices.push(TabNotice::Active(2));
+        let resp =
+            execute_command(&json!({ "id": "1", "action": "stream_status" }), &mut state).await;
+        assert_eq!(resp["success"], true);
+        assert!(resp.get("warning").is_none(), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn close_current_browser_clears_tab_notices_and_follow_state() {
+        let (url, _methods, server) = recording_cdp_server("S-CLOSE").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state.tab_notices.push(TabNotice::Background(2));
+        state.set_follow_opened_tabs(true);
+
+        close_current_browser(&mut state).await.unwrap();
+
+        assert!(state.browser.is_none());
+        assert!(state.tab_notices.is_empty());
+        assert!(!state.follow_opened_tabs);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_drained_events_skips_targets_destroyed_in_the_same_batch() {
+        let (url, methods, server) = recording_cdp_server("S-SKIP").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let target_info = setup_test_target("T-GONE", "page");
+        let drained = DrainedEvents {
+            destroyed_targets: vec!["T-GONE".to_string()],
+            attached_page_sessions: vec![(target_info.clone(), "S-GONE".to_string())],
+            new_targets: vec![TargetCreatedEvent { target_info }],
+            ..DrainedEvents::default()
+        };
+
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+        let browser = state.browser.as_ref().unwrap();
+        assert!(browser.pages_list().is_empty());
+        assert!(state.tab_notices.is_empty());
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "a target destroyed in the same batch must not be attached"
+        );
+        server.abort();
     }
 
     /// Every entry in `FIND_ACTIONS` must actually dispatch in
