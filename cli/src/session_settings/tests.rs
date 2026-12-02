@@ -2391,22 +2391,32 @@ fn launch_only_options_are_ignored_and_dropped_for_an_external_session() {
         let plan = running_with(std::slice::from_ref(&target)).plan(&patch_of(&[
             is(Key::AllowFileAccess, json!(true)),
             is(Key::Webgpu, json!(true)),
+            is(Key::SmoothScrolling, json!(true)),
         ]));
         let ignored: Vec<Key> = plan.ignored.iter().map(|change| change.key).collect();
-        assert_eq!(ignored, vec![Key::AllowFileAccess, Key::Webgpu]);
+        assert_eq!(
+            ignored,
+            vec![Key::AllowFileAccess, Key::Webgpu, Key::SmoothScrolling]
+        );
         assert_eq!(plan.next.get(Key::AllowFileAccess), None);
         assert_eq!(plan.next.get(Key::Webgpu), None);
+        assert_eq!(plan.next.get(Key::SmoothScrolling), None);
 
         let plan = running_with(&[
             target.clone(),
             (Key::AllowFileAccess, json!(true)),
             (Key::Webgpu, json!(true)),
+            (Key::SmoothScrolling, json!(true)),
         ])
         .plan(&patch_of(&[is(Key::DefaultTimeout, json!(5000))]));
         let ignored: Vec<Key> = plan.ignored.iter().map(|change| change.key).collect();
-        assert_eq!(ignored, vec![Key::AllowFileAccess, Key::Webgpu]);
+        assert_eq!(
+            ignored,
+            vec![Key::AllowFileAccess, Key::Webgpu, Key::SmoothScrolling]
+        );
         assert_eq!(plan.next.get(Key::AllowFileAccess), None);
         assert_eq!(plan.next.get(Key::Webgpu), None);
+        assert_eq!(plan.next.get(Key::SmoothScrolling), None);
     }
 }
 
@@ -2440,19 +2450,16 @@ fn headed_and_no_xvfb_are_normalized_for_an_attached_browser_not_a_provider() {
 }
 
 #[test]
-fn smooth_scrolling_is_carried_into_an_attached_browser() {
+fn smooth_scrolling_is_ignored_on_an_attached_browser() {
     let mut running = Running::defaults();
     running.set(Key::Cdp, json!("ws://127.0.0.1:9333/devtools/browser/x"));
     let patch = patch_of(&[is(Key::SmoothScrolling, json!(true))]);
     let plan = running.plan(&patch);
-    assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
-    assert_eq!(changed_keys(&plan), vec![Key::SmoothScrolling]);
-    assert!(plan.relaunch);
-    assert_eq!(plan.next.get(Key::SmoothScrolling), Some(&json!(true)));
-    assert!(plan.next.smooth_scrolling());
-
-    let again = plan.next.plan(&patch);
-    assert!(again.changes.is_empty() && !again.relaunch);
+    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    assert!(!plan.relaunch);
+    assert_eq!(plan.ignored.len(), 1, "{:?}", plan.ignored);
+    assert_eq!(plan.ignored[0].key, Key::SmoothScrolling);
+    assert!(!plan.next.smooth_scrolling());
 }
 
 #[test]

@@ -47,6 +47,7 @@ pub fn placement(key: Key) -> Where {
         | Key::ProxyBypass
         | Key::ProxyUsername
         | Key::ProxyPassword
+        | Key::SmoothScrolling
         | Key::StorageState
         | Key::Webgpu => Where::Launch,
         Key::Cdp
@@ -56,7 +57,6 @@ pub fn placement(key: Key) -> Where {
         | Key::Device
         | Key::IgnoreHttpsErrors
         | Key::Webmcp
-        | Key::SmoothScrolling
         | Key::CaCert
         | Key::ClearCaCert
         | Key::InitScripts
