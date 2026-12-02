@@ -14124,6 +14124,42 @@ async fn start_auth_login_origin_guard_server(
                             r#"<button type="submit" aria-disabled="true">Sign in</button>"#,
                         ),
                     )
+                } else if path.starts_with("/blur-commit") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Blur commit login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" autocomplete="username" />
+      <input type="password" name="password" autocomplete="current-password" />
+      <button type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__committedUser = '';
+      window.__committedPass = '';
+      window.__passwordBlurred = false;
+      window.__submitted = false;
+      window.__submittedPass = '';
+      const email = document.querySelector('input[type=email]');
+      const pass = document.querySelector('input[type=password]');
+      email.addEventListener('blur', () => { window.__committedUser = email.value; });
+      pass.addEventListener('blur', () => {
+        window.__passwordBlurred = true;
+        window.__committedPass = pass.value;
+      });
+      pass.addEventListener('change', () => { window.__committedPass = pass.value; });
+      document.getElementById('login-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        window.__submitted = true;
+        window.__submittedPass = window.__committedPass;
+      });
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
                 } else if path.starts_with("/blank") {
                     (
                         "200 OK",
@@ -14892,6 +14928,48 @@ async fn e2e_auth_login_navigation_origin_guard() {
         )
         .await;
     }
+
+    let blur_profile = unique_auth_profile_name("navigation-blur-commit");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-blur",
+                "action": "auth_save",
+                "name": blur_profile.clone(),
+                "url": format!("{login_origin}/blur-commit"),
+                "username": "blur-user@example.com",
+                "password": "blur-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let blur_login = execute_command(
+        &json!({ "id": "login-blur", "action": "auth_login", "name": blur_profile.clone() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blur_login);
+    let blur_verify = execute_command(
+        &json!({
+            "id": "verify-blur",
+            "action": "evaluate",
+            "script": "({ blurred: window.__passwordBlurred, submitted: window.__submitted, committedUser: window.__committedUser, submittedPass: window.__submittedPass })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blur_verify);
+    let blur_result = &get_data(&blur_verify)["result"];
+    assert_eq!(blur_result["blurred"], true);
+    assert_eq!(blur_result["submitted"], true);
+    assert_eq!(blur_result["committedUser"], "blur-user@example.com");
+    assert_eq!(blur_result["submittedPass"], "blur-password-secret");
+    let _ = execute_command(
+        &json!({ "id": "delete-blur", "action": "auth_delete", "name": blur_profile }),
+        &mut state,
+    )
+    .await;
 
     let nav_profile = unique_auth_profile_name("navigation-error");
     assert_success(

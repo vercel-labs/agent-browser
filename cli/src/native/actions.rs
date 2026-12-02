@@ -17402,16 +17402,27 @@ const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdi
         this.textContent = value;
     }
     this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
     return this.isConnected ? 'filled' : 'document-changed';
 }"#;
 
 /// Isolated-world submit. Owns the click so a swapped document or overlay
-/// cannot receive it, and so the page cannot intercept the activation. A
-/// disabled control fails instead of silently reporting a completed login.
+/// cannot receive it, and so the page cannot intercept the activation. Blurs
+/// any previously focused input first so blur/change-committed forms commit
+/// their values before clicking, and rejects disabled controls.
 const AUTH_LOGIN_SUBMIT_JS: &str = r#"function(expectedOrigin) {
     const doc = this.ownerDocument;
     const win = doc && doc.defaultView;
     if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const active = doc.activeElement;
+    if (active && active !== this && typeof active.blur === 'function') {
+        active.blur();
+    }
+    if (typeof this.focus === 'function') {
+        this.focus({ preventScroll: true });
+    }
     if (!this.isConnected) return 'document-changed';
     if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
     if (this.disabled || this.matches(':disabled') ||
