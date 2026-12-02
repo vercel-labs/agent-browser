@@ -860,7 +860,7 @@ fn tools() -> Vec<Value> {
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
                 "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
                 "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
-                "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default. Set this to true to keep native smooth scrolling enabled, which suits recordings that should show scroll animations. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
+                "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling in launched browsers and let scroll and scrollintoview animate on pages that ask for it, which suits recordings that should show scroll animations. On an attached browser, it controls only scroll and scrollintoview. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
             }),
             &[],
         ),

@@ -32703,5 +32703,26 @@ async fn e2e_default_launch_disables_smooth_scrolling() {
         "expected <= 2 scroll events with --disable-smooth-scrolling, got: {data}"
     );
 
+    let resp = execute_command(
+        &json!({
+            "id": "5",
+            "action": "evaluate",
+            "script": "(() => { window.scrollTo({top:0,behavior:'instant'}); window.__scrollEvents = 0; window.scrollBy(0, 1500); return { y: Math.round(window.scrollY), events: window.__scrollEvents }; })()"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let data = &get_data(&resp)["result"];
+    assert_eq!(
+        data["y"].as_i64(),
+        Some(1500),
+        "expected window.scrollBy to land in one step on a CSS scroll-behavior: smooth page, got: {data}"
+    );
+    assert!(
+        data["events"].as_i64().unwrap_or(99) <= 2,
+        "expected <= 2 scroll events from a CSS smooth scroll with --disable-smooth-scrolling, got: {data}"
+    );
+
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
 }
