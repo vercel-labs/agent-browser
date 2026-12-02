@@ -73,11 +73,32 @@ const AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS: u64 = 100;
 /// fallback selectors are allowed.
 const AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS: u64 = 5_000;
 
-/// Local snapshot ref used to keep the auth element selected during detection
-/// bound to the exact DOM node used by the subsequent interaction.
-const AUTH_LOGIN_ELEMENT_REF: &str = "e1";
-
 const AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR: &str = "auth login --no-navigate requires an existing active HTTP(S) browser page; open the login page first";
+
+/// Fail-closed diagnostics for credential writes that cannot prove the live
+/// top-level document. They never include URL paths, queries, or secrets.
+const AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR: &str =
+    "Could not verify the live login page origin; aborting before filling credentials";
+const AUTH_LOGIN_PAGE_CHANGED_ERROR: &str =
+    "Login page changed during auth login; aborting before filling credentials";
+const AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR: &str =
+    "Login page origin changed during auth login; aborting before filling credentials";
+const AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR: &str =
+    "Active browser page changed during auth login; retry on the intended login page";
+
+/// Stage diagnostics for `auth login`. They are fixed strings so raw URLs,
+/// queries, provider output, and page text never reach the caller.
+const AUTH_LOGIN_NAVIGATION_ERROR: &str =
+    "Could not navigate to the login page; verify the credential URL is reachable";
+const AUTH_LOGIN_USERNAME_FIELD_ERROR: &str = "Could not find the username field on the login page";
+const AUTH_LOGIN_PASSWORD_FIELD_ERROR: &str = "Could not find the password field on the login page";
+const AUTH_LOGIN_SUBMIT_BUTTON_ERROR: &str = "Could not find the submit button on the login page";
+const AUTH_LOGIN_FILL_ERROR: &str =
+    "Could not fill the selected login field; it may have changed or lost focus";
+const AUTH_LOGIN_SUBMIT_ERROR: &str =
+    "Could not submit the login form; it may have changed or lost focus";
+const AUTH_LOGIN_SUBMIT_DISABLED_ERROR: &str =
+    "Could not submit the login form; the submit control is disabled";
 
 pub struct PendingConfirmation {
     pub action: String,
@@ -17300,114 +17321,346 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
 // ---------------------------------------------------------------------------
 
 struct AuthLoginElement {
-    ref_map: RefMap,
+    backend_node_id: i64,
+}
+
+/// Main-world pre-write checks. Nothing is written here and no origin decision
+/// is made here; the outcome only decides whether the isolated-world fill may
+/// proceed. Page method overrides stay visible in this world so tampering still
+/// fails closed.
+const AUTH_LOGIN_PROBE_JS: &str = r#"function() {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    const editable = () => this.isConnected &&
+        !this.matches(':disabled') && !this.readOnly;
+    const focused = () => editable() &&
+        this.ownerDocument.activeElement === this;
+    if (!editable()) return 'unusable';
+    this.focus();
+    if (!focused()) return 'unusable';
+    if (typeof this.select === 'function') {
+        this.select();
+    } else if (this.isContentEditable ||
+        this.contentEditable === 'true' ||
+        this.contentEditable === 'plaintext-only') {
+        const range = this.ownerDocument.createRange();
+        range.selectNodeContents(this);
+        const selection = this.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return 'unusable';
+    }
+    if (!focused()) return 'unusable';
+    return typeof this.ownerDocument.execCommand === 'function'
+        ? 'ready-exec' : 'ready-native';
+}"#;
+
+/// Isolated-world write. Page globals and page wrappers cannot alter these
+/// checks or intercept the insertion.
+const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdit) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const editable = () => this.isConnected &&
+        !this.matches(':disabled') && !this.readOnly;
+    const focused = () => editable() &&
+        this.ownerDocument.activeElement === this;
+    if (!editable()) return 'unusable';
+    this.focus();
+    if (!focused()) return 'unusable';
+    if (typeof this.select === 'function') {
+        this.select();
+    } else if (this.isContentEditable ||
+        this.contentEditable === 'true' ||
+        this.contentEditable === 'plaintext-only') {
+        const range = this.ownerDocument.createRange();
+        range.selectNodeContents(this);
+        const selection = this.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return 'unusable';
+    }
+    if (!focused()) return 'unusable';
+    if (!useNativeEdit && typeof this.ownerDocument.execCommand === 'function') {
+        const inserted = this.ownerDocument.execCommand(
+            value === '' ? 'delete' : 'insertText', false, value
+        );
+        if (!inserted) return 'unusable';
+        return this.isConnected ? 'filled' : 'document-changed';
+    }
+    if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        const prototype = this instanceof HTMLInputElement
+            ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, value);
+    } else {
+        this.textContent = value;
+    }
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    return this.isConnected ? 'filled' : 'document-changed';
+}"#;
+
+/// Isolated-world submit. Owns the click so a swapped document or overlay
+/// cannot receive it, and so the page cannot intercept the activation. A
+/// disabled control fails instead of silently reporting a completed login.
+const AUTH_LOGIN_SUBMIT_JS: &str = r#"function(expectedOrigin) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    if (this.disabled || this.matches(':disabled') ||
+        (this.getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true') {
+        return 'disabled';
+    }
+    if (typeof this.click !== 'function') return 'unusable';
+    this.click();
+    return 'submitted';
+}"#;
+
+fn auth_login_argument(value: Value) -> super::cdp::types::CallArgument {
+    super::cdp::types::CallArgument {
+        value: Some(value),
+        object_id: None,
+    }
+}
+
+fn auth_login_call_object_ids(
+    base_object_id: String,
+    result: &Result<super::cdp::types::EvaluateResult, String>,
+) -> std::collections::HashSet<String> {
+    let mut object_ids = std::collections::HashSet::from([base_object_id]);
+    if let Ok(result) = result {
+        object_ids.extend(result.result.object_id.clone());
+        object_ids.extend(
+            result
+                .exception_details
+                .as_ref()
+                .and_then(|details| details.exception.as_ref())
+                .and_then(|exception| exception.object_id.clone()),
+        );
+    }
+    object_ids
+}
+
+/// Isolated world pinned to one authorized document. The context id is reused
+/// across fills and the submit; a document swap destroys it, so every later
+/// call fails instead of running against a replaced document.
+#[derive(Debug, Clone)]
+struct AuthLoginPinnedWorld {
+    execution_context_id: i64,
+    loader_id: String,
+}
+
+impl AuthLoginPinnedWorld {
+    fn still_pinned_to(&self, authorized_page: &AuthLoginLivePage) -> bool {
+        self.loader_id == authorized_page.loader_id
+    }
+}
+
+/// Create or reuse the isolated world for the authorized document, then confirm
+/// from the browser that the frame is still the authorized loader and security
+/// origin before any node in that world is resolved.
+async fn pin_auth_login_world(
+    client: &super::cdp::client::CdpClient,
+    authorized_page: &AuthLoginLivePage,
+    previous: Option<&AuthLoginPinnedWorld>,
+) -> Result<AuthLoginPinnedWorld, String> {
+    if let Some(previous) = previous {
+        if previous.still_pinned_to(authorized_page) {
+            return Ok(previous.clone());
+        }
+    }
+
+    let execution_context_id = super::element::create_frame_isolated_world(
+        client,
+        &authorized_page.session_id,
+        &authorized_page.frame_id,
+    )
+    .await
+    .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let bound_page = AuthLoginBoundPage {
+        target_id: authorized_page.target_id.clone(),
+        session_id: authorized_page.session_id.clone(),
+    };
+    let live_page = read_auth_login_live_page(client, &bound_page)
+        .await
+        .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    check_auth_login_live_page(
+        Some(&live_page),
+        &authorized_page.origin,
+        Some(authorized_page),
+    )?;
+
+    Ok(AuthLoginPinnedWorld {
+        execution_context_id,
+        loader_id: authorized_page.loader_id.clone(),
+    })
 }
 
 impl AuthLoginElement {
-    async fn fill(
+    /// Resolve the exact node into the page's main world (`None`) or into an
+    /// isolated world, where page globals and wrappers are separate.
+    async fn resolve_object(
         &self,
         client: &super::cdp::client::CdpClient,
         session_id: &str,
-        value: &str,
-    ) -> Result<(), String> {
-        let (object_id, effective_session_id) = super::element::resolve_element_object_id(
-            client,
-            session_id,
-            &self.ref_map,
-            AUTH_LOGIN_ELEMENT_REF,
-            &HashMap::new(),
-        )
-        .await?;
+        isolated_context: Option<i64>,
+    ) -> Result<String, String> {
+        let mut params = json!({
+            "backendNodeId": self.backend_node_id,
+            "objectGroup": "agent-browser-auth",
+        });
+        if let Some(context_id) = isolated_context {
+            params["executionContextId"] = json!(context_id);
+        }
+        let resolved = client
+            .send_command("DOM.resolveNode", Some(params), Some(session_id))
+            .await
+            .map_err(|_| AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string())?;
+        resolved
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string())
+    }
+
+    /// Run `function_declaration` against the exact node in the requested
+    /// world and return its string outcome. Exceptions and missing outcomes
+    /// return `None` so callers fail closed.
+    async fn call(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        isolated_context: Option<i64>,
+        function_declaration: &str,
+        arguments: Vec<super::cdp::types::CallArgument>,
+    ) -> Result<Option<String>, String> {
+        let object_id = self
+            .resolve_object(client, session_id, isolated_context)
+            .await?;
         let result = client
             .send_command_typed::<_, super::cdp::types::EvaluateResult>(
                 "Runtime.callFunctionOn",
                 &super::cdp::types::CallFunctionOnParams {
-                    function_declaration: r#"function(value) {
-                        const editable = () => this.isConnected &&
-                            !this.matches(':disabled') && !this.readOnly;
-                        const focused = () => editable() &&
-                            this.ownerDocument.activeElement === this;
-                        if (!editable()) return false;
-                        this.focus();
-                        if (!focused()) return false;
-                        if (typeof this.select === 'function') {
-                            this.select();
-                        } else if (this.isContentEditable ||
-                            this.contentEditable === 'true' ||
-                            this.contentEditable === 'plaintext-only') {
-                            const range = this.ownerDocument.createRange();
-                            range.selectNodeContents(this);
-                            const selection = this.ownerDocument.getSelection();
-                            selection.removeAllRanges();
-                            selection.addRange(range);
-                        } else {
-                            return false;
-                        }
-                        if (!focused()) return false;
-                        if (typeof this.ownerDocument.execCommand === 'function') {
-                            const inserted = this.ownerDocument.execCommand(
-                                value === '' ? 'delete' : 'insertText', false, value
-                            );
-                            return inserted && this.isConnected;
-                        }
-                        if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-                            const prototype = this instanceof HTMLInputElement
-                                ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-                            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, value);
-                        } else {
-                            this.textContent = value;
-                        }
-                        this.dispatchEvent(new Event('input', { bubbles: true }));
-                        return this.isConnected;
-                    }"#
-                    .to_string(),
+                    function_declaration: function_declaration.to_string(),
                     object_id: Some(object_id.clone()),
-                    arguments: Some(vec![super::cdp::types::CallArgument {
-                        value: Some(json!(value)),
-                        object_id: None,
-                    }]),
+                    arguments: Some(arguments),
                     return_by_value: Some(true),
                     await_promise: Some(false),
                 },
-                Some(&effective_session_id),
+                Some(session_id),
             )
             .await;
-        let mut object_ids = std::collections::HashSet::from([object_id]);
-        if let Ok(result) = &result {
-            object_ids.extend(result.result.object_id.clone());
-            object_ids.extend(
-                result
-                    .exception_details
-                    .as_ref()
-                    .and_then(|details| details.exception.as_ref())
-                    .and_then(|exception| exception.object_id.clone()),
-            );
-        }
-        for object_id in object_ids {
+        for object_id in auth_login_call_object_ids(object_id, &result) {
             let _ = client
                 .send_command(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
-                    Some(&effective_session_id),
+                    Some(session_id),
                 )
                 .await;
         }
         let result = result?;
-        if result.exception_details.is_some() || result.result.value != Some(json!(true)) {
-            return Err(
-                "Could not fill the selected login field; it may have changed or lost focus"
-                    .to_string(),
-            );
+        if result.exception_details.is_some() {
+            return Ok(None);
         }
-        Ok(())
+        Ok(result
+            .result
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(String::from))
+    }
+
+    /// Probe the page-visible behavior, then write through the pinned isolated
+    /// world so the page cannot forge the origin checks or intercept the
+    /// insertion.
+    async fn fill(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+        value: &str,
+    ) -> Result<(), String> {
+        let probe = self
+            .call(client, session_id, None, AUTH_LOGIN_PROBE_JS, Vec::new())
+            .await
+            .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+        let use_native_edit = match probe.as_deref() {
+            Some("ready-exec") => false,
+            Some("ready-native") => true,
+            Some("document-changed") => return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            _ => return Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+        };
+
+        let outcome = self
+            .call(
+                client,
+                session_id,
+                Some(world.execution_context_id),
+                AUTH_LOGIN_FILL_JS,
+                vec![
+                    auth_login_argument(json!(value)),
+                    auth_login_argument(json!(expected_origin.0)),
+                    auth_login_argument(json!(use_native_edit)),
+                ],
+            )
+            .await
+            .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+
+        match outcome.as_deref() {
+            Some("filled") => Ok(()),
+            Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
+            Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            _ => Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+        }
+    }
+
+    /// Click the exact submit node from the pinned isolated world so a swapped
+    /// document or overlay cannot receive the activation. Disabled controls are
+    /// rejected instead of being reported as a completed login.
+    async fn submit(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+    ) -> Result<(), String> {
+        let outcome = self
+            .call(
+                client,
+                session_id,
+                Some(world.execution_context_id),
+                AUTH_LOGIN_SUBMIT_JS,
+                vec![auth_login_argument(json!(expected_origin.0))],
+            )
+            .await
+            .map_err(|_| AUTH_LOGIN_SUBMIT_ERROR.to_string())?;
+
+        match outcome.as_deref() {
+            Some("submitted") => Ok(()),
+            Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
+            Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            Some("disabled") => Err(AUTH_LOGIN_SUBMIT_DISABLED_ERROR.to_string()),
+            _ => Err(AUTH_LOGIN_SUBMIT_ERROR.to_string()),
+        }
     }
 }
 
 /// Wait for any selector in `selectors` to match a usable element and retain
-/// that element's stable backend node identity for the subsequent interaction.
+/// that element's exact backend node identity for the subsequent interaction.
 ///
 /// This is used by `auth_login` auto-detection so SPA login forms can render
-/// after initial navigation without requiring global network-idle.
+/// after initial navigation without requiring global network-idle. Every CDP
+/// call is bounded by the remaining deadline, and terminal target or session
+/// errors stop the wait instead of looping past it.
 async fn wait_for_any_selector(
     client: &super::cdp::client::CdpClient,
     session_id: &str,
@@ -17415,9 +17668,14 @@ async fn wait_for_any_selector(
     timeout_ms: u64,
 ) -> Result<AuthLoginElement, String> {
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let poll_interval = tokio::time::Duration::from_millis(AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS);
+    let timed_out = || format!("Wait timed out after {}ms", timeout_ms);
 
     loop {
         for selector in selectors {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
             let expression = format!(
                 r#"(() => {{
                     return Array.from(document.querySelectorAll({sel})).find((el) => {{
@@ -17440,8 +17698,9 @@ async fn wait_for_any_selector(
                 sel = serde_json::to_string(selector).unwrap_or_default()
             );
 
-            let result: super::cdp::types::EvaluateResult = client
-                .send_command_typed(
+            let evaluated = tokio::time::timeout_at(
+                deadline,
+                client.send_command_typed::<_, super::cdp::types::EvaluateResult>(
                     "Runtime.evaluate",
                     &super::cdp::types::EvaluateParams {
                         expression,
@@ -17449,8 +17708,18 @@ async fn wait_for_any_selector(
                         await_promise: Some(true),
                     },
                     Some(session_id),
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            let result = match evaluated {
+                Ok(result) => result,
+                Err(error) if auth_login_session_gone(&error) => return Err(error),
+                // A navigation can destroy the execution context mid-poll. Keep
+                // polling within the deadline: the live document guard rejects
+                // any document swap before credentials are written.
+                Err(_) => continue,
+            };
 
             if result.exception_details.is_some()
                 || result.result.subtype.as_deref() != Some("node")
@@ -17464,13 +17733,15 @@ async fn wait_for_any_selector(
                         .and_then(|exception| exception.object_id),
                 );
                 for object_id in object_ids {
-                    let _ = client
-                        .send_command(
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        client.send_command(
                             "Runtime.releaseObject",
                             Some(json!({ "objectId": object_id })),
                             Some(session_id),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -17478,22 +17749,29 @@ async fn wait_for_any_selector(
             let Some(object_id) = result.result.object_id else {
                 continue;
             };
-            let describe = client
-                .send_command(
+            let described = tokio::time::timeout_at(
+                deadline,
+                client.send_command(
                     "DOM.describeNode",
                     Some(json!({ "objectId": object_id })),
                     Some(session_id),
-                )
-                .await;
-            let _ = client
-                .send_command(
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                client.send_command(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
                     Some(session_id),
-                )
-                .await;
-            let Ok(describe) = describe else {
-                continue;
+                ),
+            )
+            .await;
+            let describe = match described {
+                Ok(describe) => describe,
+                Err(error) if auth_login_session_gone(&error) => return Err(error),
+                Err(_) => continue,
             };
             let Some(backend_node_id) = describe
                 .pointer("/node/backendNodeId")
@@ -17501,20 +17779,31 @@ async fn wait_for_any_selector(
             else {
                 continue;
             };
-            let mut ref_map = RefMap::new();
-            ref_map.add_exact_backend_node(AUTH_LOGIN_ELEMENT_REF.to_string(), backend_node_id);
-            return Ok(AuthLoginElement { ref_map });
+            return Ok(AuthLoginElement { backend_node_id });
         }
 
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(timed_out());
         }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(
-            AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS,
-        ))
-        .await;
+        tokio::time::sleep((deadline - now).min(poll_interval)).await;
     }
+}
+
+/// Terminal browser or session failures that polling cannot recover from.
+fn auth_login_session_gone(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "target closed",
+        "session closed",
+        "browser closed",
+        "target crashed",
+        "inspector detached",
+        "not attached to an active page",
+        "no active page",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
 }
 
 async fn handle_auth_save(cmd: &Value) -> Result<Value, String> {
@@ -17557,9 +17846,30 @@ struct AuthLoginBoundPage {
     session_id: String,
 }
 
+/// Browser-authoritative identity of the top-level document. It comes from one
+/// `Page.getFrameTree` response, so page globals cannot forge the origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthLoginLivePage {
+    target_id: String,
+    session_id: String,
+    frame_id: String,
+    loader_id: String,
+    origin: AuthLoginOrigin,
+}
+
+/// Root frame fields reported by `Page.getFrameTree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthLoginFrame {
+    frame_id: String,
+    loader_id: String,
+    url: String,
+    security_origin: String,
+}
+
 /// Parse a URL into the normalized HTTP(S) origin used to constrain
-/// `auth login --no-navigate`. Paths, queries, and fragments are intentionally
-/// excluded, and URL serialization normalizes explicit default ports.
+/// `auth login`. Paths, queries, and fragments are intentionally excluded, and
+/// URL serialization normalizes explicit default ports. Non-HTTP(S) schemes
+/// such as `about:`, `data:`, and `blob:` are rejected.
 fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, String> {
     let has_unambiguous_authority = raw_url
         .split_once(':')
@@ -17584,10 +17894,60 @@ fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, Stri
     Ok(AuthLoginOrigin(parsed.origin().ascii_serialization()))
 }
 
+/// Resolve the URL the credentials belong to. A command override wins over the
+/// provider or stored profile URL, matching the existing precedence.
+fn auth_login_credential_url(url_override: Option<&str>, fallback: Option<String>) -> String {
+    url_override
+        .map(String::from)
+        .or(fallback)
+        .unwrap_or_default()
+}
+
+/// Build the authorized page from the root frame. The committed URL and the
+/// browser-reported security origin must both be HTTP(S) and must agree, which
+/// rejects `about:blank`, `data:`, `blob:`, and opaque origins.
+fn auth_login_live_page(
+    bound_page: &AuthLoginBoundPage,
+    frame: &AuthLoginFrame,
+) -> Result<AuthLoginLivePage, String> {
+    let unverifiable = || AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string();
+    if frame.frame_id.is_empty() || frame.loader_id.is_empty() {
+        return Err(unverifiable());
+    }
+    let url_origin = auth_login_origin(&frame.url, "current page").map_err(|_| unverifiable())?;
+    let security_origin =
+        auth_login_origin(&frame.security_origin, "current page").map_err(|_| unverifiable())?;
+    if url_origin != security_origin {
+        return Err(unverifiable());
+    }
+
+    Ok(AuthLoginLivePage {
+        target_id: bound_page.target_id.clone(),
+        session_id: bound_page.session_id.clone(),
+        frame_id: frame.frame_id.clone(),
+        loader_id: frame.loader_id.clone(),
+        origin: url_origin,
+    })
+}
+
+/// Capture the page `auth login` is bound to before it navigates or resolves a
+/// credential. Default navigation only needs the identity, so a blank initial
+/// page still works; the origin is enforced after navigation.
+fn bind_auth_login_navigation_target(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    Ok(AuthLoginBoundPage {
+        target_id: mgr.active_target_id()?.to_string(),
+        session_id: mgr.active_session_id()?.to_string(),
+    })
+}
+
 /// Bind no-navigation login to the current top-level page before any external
-/// credential provider is invoked. This rejects missing, blank, opaque, and
-/// otherwise unusable pages without reading a secret unnecessarily.
-async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
+/// credential provider is invoked, and keep that exact document bound while the
+/// provider runs. Missing, blank, and opaque pages are rejected without reading
+/// a secret unnecessarily.
+async fn bind_auth_login_active_page(
+    state: &DaemonState,
+) -> Result<(AuthLoginBoundPage, AuthLoginLivePage), String> {
     let mgr = state
         .browser
         .as_ref()
@@ -17595,57 +17955,105 @@ async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBou
     if mgr.page_count() == 0 {
         return Err(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string());
     }
-    let target_id = mgr
-        .active_target_id()
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
-        .to_string();
-    let session_id = mgr
-        .active_session_id()
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
-        .to_string();
-    let current_url = mgr
-        .get_url()
+    let bound_page = bind_auth_login_navigation_target(state)
+        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
+    let live_page = read_auth_login_live_page(&mgr.client, &bound_page)
         .await
         .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
-    auth_login_origin(&current_url, "current page")
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
 
-    Ok(AuthLoginBoundPage {
-        target_id,
-        session_id,
-    })
+    Ok((bound_page, live_page))
 }
 
-/// Ensure credential-bearing work still targets the page that was active
-/// when no-navigation login began, and that its live document remains on the
-/// expected origin. Diagnostics contain origins only, never URL paths or
-/// credential values.
-async fn validate_auth_login_active_page(
+/// Read the root frame from a single `Page.getFrameTree` call. The frame URL
+/// and the browser-reported security origin are the authority; nothing is read
+/// through page JavaScript.
+async fn read_auth_login_live_page(
+    client: &super::cdp::client::CdpClient,
+    bound_page: &AuthLoginBoundPage,
+) -> Result<AuthLoginLivePage, String> {
+    let frame_tree = client
+        .send_command("Page.getFrameTree", None, Some(&bound_page.session_id))
+        .await
+        .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let frame = frame_tree
+        .pointer("/frameTree/frame")
+        .ok_or_else(|| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let frame = AuthLoginFrame {
+        frame_id: frame
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        loader_id: frame
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        url: frame
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        security_origin: frame
+            .get("securityOrigin")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+
+    auth_login_live_page(bound_page, &frame)
+}
+
+/// Reject a live document that cannot be verified, moved to another origin, or
+/// was replaced since it was authorized. Diagnostics contain origins only,
+/// never URL paths, queries, fragments, or credential values.
+fn check_auth_login_live_page(
+    live_page: Option<&AuthLoginLivePage>,
+    expected_origin: &AuthLoginOrigin,
+    authorized_page: Option<&AuthLoginLivePage>,
+) -> Result<(), String> {
+    let Some(live_page) = live_page else {
+        return Err(AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string());
+    };
+    ensure_auth_login_origin_matches(&live_page.origin, expected_origin)?;
+    if let Some(authorized_page) = authorized_page {
+        if authorized_page.target_id != live_page.target_id
+            || authorized_page.session_id != live_page.session_id
+            || authorized_page.frame_id != live_page.frame_id
+            || authorized_page.loader_id != live_page.loader_id
+        {
+            return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Ensure credential-bearing work still targets the bound page and that its
+/// live top-level document is authorized. Returns the live page so the caller
+/// can pin later checks to the same frame and document.
+async fn validate_auth_login_live_page(
     mgr: &BrowserManager,
     bound_page: &AuthLoginBoundPage,
     expected_origin: &AuthLoginOrigin,
-) -> Result<(), String> {
-    let active_target_id = mgr.active_target_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    let active_session_id = mgr.active_session_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    if active_target_id != bound_page.target_id || active_session_id != bound_page.session_id {
-        return Err(
-            "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-                .to_string(),
-        );
+    authorized_page: Option<&AuthLoginLivePage>,
+) -> Result<AuthLoginLivePage, String> {
+    let active_target_id = mgr
+        .active_target_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?;
+    let active_session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?;
+    if active_target_id != bound_page.target_id.as_str()
+        || active_session_id != bound_page.session_id.as_str()
+    {
+        return Err(AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string());
     }
 
-    let current_url = mgr.get_url().await.map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    let current_origin = auth_login_origin(&current_url, "current page")?;
-    ensure_auth_login_origin_matches(&current_origin, expected_origin)
+    let live_page = read_auth_login_live_page(&mgr.client, bound_page)
+        .await
+        .ok();
+    check_auth_login_live_page(live_page.as_ref(), expected_origin, authorized_page)?;
+    live_page.ok_or_else(|| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())
 }
 
 fn ensure_auth_login_origin_matches(
@@ -17670,14 +18078,16 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .get("noNavigate")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let bound_page = if no_navigate {
-        Some(bind_auth_login_active_page(state).await?)
-    } else {
-        None
-    };
     if !no_navigate && state.browser.is_none() {
         return Err("Browser not launched".to_string());
     }
+    let (bound_page, bound_live_page): (AuthLoginBoundPage, Option<AuthLoginLivePage>) =
+        if no_navigate {
+            let (bound_page, live_page) = bind_auth_login_active_page(state).await?;
+            (bound_page, Some(live_page))
+        } else {
+            (bind_auth_login_navigation_target(state)?, None)
+        };
     let url_override = cmd.get("url").and_then(|v| v.as_str());
     let override_origin = if no_navigate {
         url_override
@@ -17686,12 +18096,13 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     } else {
         None
     };
-    if let (Some(bound_page), Some(override_origin)) = (&bound_page, &override_origin) {
+    if let Some(override_origin) = &override_origin {
         let mgr = state
             .browser
             .as_ref()
             .ok_or(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR)?;
-        validate_auth_login_active_page(mgr, bound_page, override_origin).await?;
+        validate_auth_login_live_page(mgr, &bound_page, override_origin, bound_live_page.as_ref())
+            .await?;
     }
     let cred = if let Some(provider) = cmd.get("credentialProvider").and_then(|v| v.as_str()) {
         let command_plugins = cmd
@@ -17712,10 +18123,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .await?;
         auth::AuthProfile {
             name: name.to_string(),
-            url: url_override
-                .map(String::from)
-                .or(resolved.url)
-                .unwrap_or_default(),
+            url: auth_login_credential_url(url_override, resolved.url),
             username: resolved.username,
             password: resolved.password,
             username_selector: resolved.username_selector,
@@ -17726,9 +18134,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         }
     } else {
         let mut profile = auth::credentials_get_full(name)?;
-        if let Some(url) = url_override {
-            profile.url = url.to_string();
-        }
+        profile.url = auth_login_credential_url(url_override, Some(profile.url));
         profile
     };
     if cred.url.is_empty() {
@@ -17743,32 +18149,33 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         submit_selector: stored_submit_selector,
         ..
     } = cred;
+    let expected_origin = auth_login_origin(&url, "credential")?;
 
     // The login fills this password itself; a capture must not keep it.
     state.flow.add_secret(&password);
     let auth_timeout_ms = state.timeout_ms(cmd);
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let expected_origin = if no_navigate {
-        let origin = auth_login_origin(&url, "credential")?;
-        validate_auth_login_active_page(
-            mgr,
-            bound_page
-                .as_ref()
-                .expect("no-navigation login must bind an active page"),
-            &origin,
-        )
-        .await?;
-        // Auth login always locates its form in the top-level document. Ignore
-        // a prior `frame` selection for this command without mutating the
-        // caller's persistent frame selection.
-        super::element::set_active_frame(None);
-        Some(origin)
+
+    // Auth login always locates its form in the top-level document. Ignore a
+    // prior `frame` selection for this command without mutating the caller's
+    // persistent frame selection.
+    super::element::set_active_frame(None);
+
+    let authorized_page = if no_navigate {
+        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, bound_live_page.as_ref())
+            .await?
     } else {
-        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
-        None
+        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL)
+            .await
+            .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())?;
+        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?
     };
 
-    let session_id = mgr.active_session_id()?.to_string();
+    let session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?
+        .to_string();
+    let mut pinned_world: Option<AuthLoginPinnedWorld> = None;
 
     let preferred_user_selectors = [
         "input[type=email]",
@@ -17815,7 +18222,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let user_element = if let Some(s) = username_sel {
         wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
             .await
-            .map_err(|_| format!("Timed out waiting for username selector '{}'", s))?
+            .map_err(|_| AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string())?
     } else {
         let preferred_window_ms = auth_timeout_ms.min(AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS);
         let fallback_window_ms = auth_timeout_ms.saturating_sub(preferred_window_ms);
@@ -17828,14 +18235,10 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         )
         .await
         {
-            Ok(selector) => selector,
+            Ok(element) => element,
             Err(_) => {
                 if fallback_window_ms == 0 {
-                    return Err(format!(
-                        "Timed out waiting for username field (preferred selectors for {}ms: {})",
-                        preferred_window_ms,
-                        preferred_user_selectors.join(", ")
-                    ));
+                    return Err(AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string());
                 }
 
                 wait_for_any_selector(
@@ -17845,24 +18248,23 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
                     fallback_window_ms,
                 )
                 .await
-                .map_err(|_| {
-                    format!(
-                        "Timed out waiting for username field (preferred selectors for {}ms: {}; fallback selectors for {}ms: {})",
-                        preferred_window_ms,
-                        preferred_user_selectors.join(", "),
-                        fallback_window_ms,
-                        fallback_user_selectors.join(", ")
-                    )
-                })?
+                .map_err(|_| AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string())?
             }
         }
     };
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    user_element
-        .fill(&mgr.client, &session_id, &username)
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
         .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    user_element
+        .fill(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            &username,
+        )
+        .await?;
+    pinned_world = Some(world);
 
     // Find and fill password
     let pass_sel = password_sel.unwrap_or_else(|| "input[type=password]".to_string());
@@ -17873,19 +18275,26 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         auth_timeout_ms,
     )
     .await
-    .map_err(|_| format!("Timed out waiting for password selector '{}'", pass_sel))?;
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    pass_element
-        .fill(&mgr.client, &session_id, &password)
+    .map_err(|_| AUTH_LOGIN_PASSWORD_FIELD_ERROR.to_string())?;
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
         .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    pass_element
+        .fill(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            &password,
+        )
+        .await?;
+    pinned_world = Some(world);
 
-    // Find and click submit
+    // Find and submit
     let submit_element = if let Some(s) = submit_sel {
         wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
             .await
-            .map_err(|_| format!("Timed out waiting for submit selector '{}'", s))?
+            .map_err(|_| AUTH_LOGIN_SUBMIT_BUTTON_ERROR.to_string())?
     } else {
         wait_for_any_selector(
             &mgr.client,
@@ -17894,30 +18303,14 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
             auth_timeout_ms,
         )
         .await
-        .map_err(|_| {
-            format!(
-                "Timed out waiting for submit button (tried selectors: {})",
-                auto_submit_selectors.join(", ")
-            )
-        })?
+        .map_err(|_| AUTH_LOGIN_SUBMIT_BUTTON_ERROR.to_string())?
     };
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    let result = interaction::click(
-        &mgr.client,
-        &session_id,
-        &submit_element.ref_map,
-        AUTH_LOGIN_ELEMENT_REF,
-        ClickSpec::default(),
-        &state.iframe_sessions,
-    )
-    .await?;
-    record_click_animation(
-        &result,
-        &mut state.mouse_state,
-        &state.recording_state.shared_cursor,
-    );
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
+        .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    submit_element
+        .submit(&mgr.client, &session_id, &expected_origin, &world)
+        .await?;
 
     // Wait for navigation after submit (with fallback timeout)
     let mut rx = mgr.client.subscribe();
@@ -20031,51 +20424,80 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
-        for failure in ["selection", "describe", "fill-exception", "fill-protocol"] {
+        for failure in [
+            "ok",
+            "describe-transient",
+            "probe-exception",
+            "write-changed",
+            "write-exception",
+            "write-protocol",
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut releases = Vec::new();
-                let mut attempts = 0;
+                let mut issued: Vec<String> = Vec::new();
+                let mut evaluations = 0;
+                let mut calls = 0;
+                let mut resolves = 0;
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let mut response = json!({ "id": request["id"] });
                     response["result"] = match request["method"].as_str().unwrap() {
                         "Runtime.evaluate" => {
-                            attempts += 1;
-                            if failure == "selection" && attempts == 1 {
-                                json!({
-                                    "result": { "type": "object", "objectId": "rejected-result" },
-                                    "exceptionDetails": { "text": "Invalid selector",
-                                        "exception": { "type": "object", "objectId": "exception" } }
-                                })
-                            } else {
-                                json!({ "result": { "type": "object", "subtype": "node",
-                                    "objectId": format!("node-{attempts}") } })
-                            }
+                            evaluations += 1;
+                            let object_id = format!("node-{evaluations}");
+                            issued.push(object_id.clone());
+                            json!({ "result": { "type": "object", "subtype": "node",
+                                "objectId": object_id } })
                         }
-                        "DOM.describeNode" if failure == "describe" && attempts == 1 => {
+                        "DOM.describeNode"
+                            if failure == "describe-transient" && evaluations == 1 =>
+                        {
                             response["error"] =
                                 json!({ "code": -32000, "message": "Node unavailable" });
                             Value::Null
                         }
                         "DOM.describeNode" => json!({ "node": { "backendNodeId": 42 } }),
                         "DOM.resolveNode" => {
-                            json!({ "object": { "type": "object", "objectId": "login-node" } })
-                        }
-                        "Runtime.callFunctionOn" if failure == "fill-exception" => json!({
-                            "result": { "type": "object", "objectId": "rejected-result" },
-                            "exceptionDetails": { "text": "Page exception",
-                                "exception": { "type": "object", "objectId": "exception" } }
-                        }),
-                        "Runtime.callFunctionOn" if failure == "fill-protocol" => {
-                            response["error"] = json!({ "code": -32000, "message": "CDP failure" });
-                            Value::Null
+                            resolves += 1;
+                            let object_id = format!("auth-node-{resolves}");
+                            issued.push(object_id.clone());
+                            json!({ "object": { "type": "object", "objectId": object_id } })
                         }
                         "Runtime.callFunctionOn" => {
-                            json!({ "result": { "type": "boolean", "value": true } })
+                            calls += 1;
+                            if calls == 1 {
+                                if failure == "probe-exception" {
+                                    issued.push("probe-result".to_string());
+                                    issued.push("probe-exception".to_string());
+                                    json!({
+                                        "result": { "type": "object", "objectId": "probe-result" },
+                                        "exceptionDetails": { "text": "Page exception",
+                                            "exception": { "type": "object", "objectId": "probe-exception" } }
+                                    })
+                                } else {
+                                    json!({ "result": { "type": "string", "value": "ready-exec" } })
+                                }
+                            } else if failure == "write-exception" {
+                                issued.push("write-result".to_string());
+                                issued.push("write-exception".to_string());
+                                json!({
+                                    "result": { "type": "object", "objectId": "write-result" },
+                                    "exceptionDetails": { "text": "Page exception",
+                                        "exception": { "type": "object", "objectId": "write-exception" } }
+                                })
+                            } else if failure == "write-protocol" {
+                                response["error"] =
+                                    json!({ "code": -32000, "message": "CDP failure" });
+                                Value::Null
+                            } else if failure == "write-changed" {
+                                json!({ "result": { "type": "string", "value": "document-changed" } })
+                            } else {
+                                json!({ "result": { "type": "string", "value": "filled" } })
+                            }
                         }
                         "Runtime.releaseObject" => {
                             releases
@@ -20086,27 +20508,126 @@ mod tests {
                     };
                     ws.send(Message::Text(response.to_string())).await.unwrap();
                 }
-                (attempts, releases)
+                (issued, releases)
             });
             let client = CdpClient::connect(&url).await.unwrap();
             let element = super::wait_for_any_selector(&client, "session", &["input"], 1_000)
                 .await
                 .unwrap();
-            let filled = element.fill(&client, "session", "test-value").await;
-            client.close().await;
-            let (attempts, mut releases) = server.await.unwrap();
-            assert_eq!(filled.is_ok(), !failure.starts_with("fill"), "{failure}");
-            assert_eq!(attempts, if failure.starts_with("fill") { 1 } else { 2 });
-            let mut expected = match failure {
-                "selection" => vec!["exception", "rejected-result", "node-2", "login-node"],
-                "describe" => vec!["node-1", "node-2", "login-node"],
-                "fill-exception" => vec!["node-1", "rejected-result", "exception", "login-node"],
-                _ => vec!["node-1", "login-node"],
+            let origin =
+                super::auth_login_origin("https://example.com/login", "credential").unwrap();
+            let world = super::AuthLoginPinnedWorld {
+                execution_context_id: 7,
+                loader_id: "loader-1".to_string(),
             };
+            let filled = element
+                .fill(&client, "session", &origin, &world, "test-value")
+                .await;
+            client.close().await;
+            let (mut issued, mut releases) = server.await.unwrap();
+            assert_eq!(
+                filled.is_ok(),
+                matches!(failure, "ok" | "describe-transient"),
+                "{failure}"
+            );
+            issued.sort();
             releases.sort();
-            expected.sort();
-            assert_eq!(releases, expected, "{failure}");
+            assert_eq!(releases, issued, "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_auth_login_pinned_world_rechecks_frame_tree() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (case, expected_error) in [
+            ("matching", None),
+            ("loader-changed", Some(AUTH_LOGIN_PAGE_CHANGED_ERROR)),
+            ("security-changed", Some(AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let case = case.to_string();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let mut response = json!({ "id": request["id"] });
+                    response["result"] = match request["method"].as_str().unwrap() {
+                        "Page.createIsolatedWorld" => json!({ "executionContextId": 5 }),
+                        "Page.getFrameTree" => {
+                            let loader_id = if case == "loader-changed" {
+                                "loader-2"
+                            } else {
+                                "loader-1"
+                            };
+                            let security_origin = if case == "security-changed" {
+                                "https://attacker.example"
+                            } else {
+                                "https://example.com"
+                            };
+                            json!({ "frameTree": { "frame": {
+                                "id": "frame-1",
+                                "loaderId": loader_id,
+                                "url": "https://example.com/login",
+                                "securityOrigin": security_origin
+                            } } })
+                        }
+                        other => panic!("Unexpected command: {other}"),
+                    };
+                    ws.send(Message::Text(response.to_string())).await.unwrap();
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let bound = super::AuthLoginBoundPage {
+                target_id: "target-1".to_string(),
+                session_id: "session".to_string(),
+            };
+            let authorized = super::auth_login_live_page(
+                &bound,
+                &super::AuthLoginFrame {
+                    frame_id: "frame-1".to_string(),
+                    loader_id: "loader-1".to_string(),
+                    url: "https://example.com/login".to_string(),
+                    security_origin: "https://example.com".to_string(),
+                },
+            )
+            .unwrap();
+            let pinned = super::pin_auth_login_world(&client, &authorized, None).await;
+            client.close().await;
+            server.await.unwrap();
+            match expected_error {
+                None => assert_eq!(pinned.unwrap().execution_context_id, 5),
+                Some(expected) => assert_eq!(pinned.unwrap_err(), expected),
+            }
+        }
+    }
+
+    #[test]
+    fn test_auth_login_pinned_world_reuses_only_same_loader() {
+        let authorized = super::auth_login_live_page(
+            &super::AuthLoginBoundPage {
+                target_id: "target-1".to_string(),
+                session_id: "session".to_string(),
+            },
+            &super::AuthLoginFrame {
+                frame_id: "frame-1".to_string(),
+                loader_id: "loader-1".to_string(),
+                url: "https://example.com/login".to_string(),
+                security_origin: "https://example.com".to_string(),
+            },
+        )
+        .unwrap();
+        let mut world = super::AuthLoginPinnedWorld {
+            execution_context_id: 5,
+            loader_id: "loader-1".to_string(),
+        };
+        assert!(world.still_pinned_to(&authorized));
+        world.loader_id = "loader-2".to_string();
+        assert!(!world.still_pinned_to(&authorized));
     }
 
     #[tokio::test]
@@ -29907,6 +30428,183 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "credential-fragment-sentinel",
         ] {
             assert!(!error.contains(sentinel));
+        }
+    }
+
+    fn auth_login_test_bound_page() -> AuthLoginBoundPage {
+        AuthLoginBoundPage {
+            target_id: "target-1".to_string(),
+            session_id: "session-1".to_string(),
+        }
+    }
+
+    fn auth_login_test_frame(url: &str, security_origin: &str, loader_id: &str) -> AuthLoginFrame {
+        AuthLoginFrame {
+            frame_id: "frame-1".to_string(),
+            loader_id: loader_id.to_string(),
+            url: url.to_string(),
+            security_origin: security_origin.to_string(),
+        }
+    }
+
+    fn auth_login_test_live_page(origin: &str, loader_id: &str) -> AuthLoginLivePage {
+        auth_login_live_page(
+            &auth_login_test_bound_page(),
+            &auth_login_test_frame(&format!("{origin}/login"), origin, loader_id),
+        )
+        .expect("test frame should be authorized")
+    }
+
+    #[test]
+    fn test_auth_login_rejects_unverifiable_bound_document() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        assert_eq!(
+            check_auth_login_live_page(None, &expected, None).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR
+        );
+
+        for (url, security_origin) in [
+            ("about:blank", "null"),
+            ("data:text/html,login", "null"),
+            ("blob:https://example.com/id", "null"),
+            ("https://example.com/login", "null"),
+            ("https://example.com/login", "://"),
+            ("https://example.com/login", "file://"),
+            ("https://example.com/login", ""),
+            ("https://example.com/login", "https://attacker.example"),
+            ("blob:https://example.com/id", "https://example.com"),
+            ("https://attacker.example/login", "https://example.com"),
+        ] {
+            let frame = auth_login_test_frame(url, security_origin, "loader-1");
+            assert_eq!(
+                auth_login_live_page(&auth_login_test_bound_page(), &frame).unwrap_err(),
+                AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+                "{url} {security_origin}"
+            );
+        }
+
+        let frame = auth_login_test_frame("https://example.com/login", "https://example.com", "");
+        assert_eq!(
+            auth_login_live_page(&auth_login_test_bound_page(), &frame).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR
+        );
+    }
+
+    #[test]
+    fn test_auth_login_default_navigation_enforces_credential_origin() {
+        let provider_url = auth_login_credential_url(
+            None,
+            Some("https://id.example.com/provider/login".to_string()),
+        );
+        let provider_origin = auth_login_origin(&provider_url, "credential").unwrap();
+        assert_eq!(provider_origin.0, "https://id.example.com");
+        assert!(check_auth_login_live_page(
+            Some(&auth_login_test_live_page(
+                "https://id.example.com",
+                "loader-1"
+            )),
+            &provider_origin,
+            None,
+        )
+        .is_ok());
+
+        let override_url = auth_login_credential_url(
+            Some("https://login.example.com/override"),
+            Some("https://id.example.com/provider/login".to_string()),
+        );
+        assert_eq!(
+            auth_login_origin(&override_url, "credential").unwrap().0,
+            "https://login.example.com"
+        );
+    }
+
+    #[test]
+    fn test_auth_login_rejects_cross_origin_redirect() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let redirected = auth_login_test_live_page("https://attacker.example", "loader-2");
+        assert_eq!(
+            check_auth_login_live_page(Some(&redirected), &expected, None).unwrap_err(),
+            "Current page origin https://attacker.example does not match credential origin https://example.com"
+        );
+    }
+
+    #[test]
+    fn test_auth_login_rejects_document_change_between_checks() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let authorized = auth_login_test_live_page("https://example.com", "loader-1");
+        let replaced = auth_login_test_live_page("https://example.com", "loader-2");
+        assert_eq!(
+            check_auth_login_live_page(Some(&replaced), &expected, Some(&authorized)).unwrap_err(),
+            AUTH_LOGIN_PAGE_CHANGED_ERROR
+        );
+        assert!(
+            check_auth_login_live_page(Some(&authorized), &expected, Some(&authorized)).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_auth_login_live_page_errors_are_sanitized() {
+        let expected = auth_login_origin(
+            "https://example.com/credential-path-sentinel?credential-query-sentinel#credential-fragment-sentinel",
+            "credential",
+        )
+        .unwrap();
+        let unverifiable = check_auth_login_live_page(None, &expected, None).unwrap_err();
+        let mismatch = check_auth_login_live_page(
+            Some(&auth_login_test_live_page(
+                "https://login.example.com",
+                "loader-2",
+            )),
+            &expected,
+            None,
+        )
+        .unwrap_err();
+        let changed = check_auth_login_live_page(
+            Some(&auth_login_test_live_page(
+                "https://example.com",
+                "loader-2",
+            )),
+            &expected,
+            Some(&auth_login_test_live_page(
+                "https://example.com",
+                "loader-1",
+            )),
+        )
+        .unwrap_err();
+        let frame_error = auth_login_live_page(
+            &auth_login_test_bound_page(),
+            &auth_login_test_frame(
+                "https://example.com/current-path-sentinel?current-query-sentinel",
+                "null",
+                "loader-2",
+            ),
+        )
+        .map(|_| ())
+        .unwrap_err();
+
+        for error in [
+            unverifiable,
+            mismatch,
+            changed,
+            frame_error,
+            AUTH_LOGIN_NAVIGATION_ERROR.to_string(),
+            AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string(),
+            AUTH_LOGIN_PASSWORD_FIELD_ERROR.to_string(),
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR.to_string(),
+            AUTH_LOGIN_FILL_ERROR.to_string(),
+            AUTH_LOGIN_SUBMIT_ERROR.to_string(),
+        ] {
+            for sentinel in [
+                "credential-path-sentinel",
+                "credential-query-sentinel",
+                "credential-fragment-sentinel",
+                "current-path-sentinel",
+                "current-query-sentinel",
+                "username-secret-sentinel",
+                "password-secret-sentinel",
+            ] {
+                assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+            }
         }
     }
 
