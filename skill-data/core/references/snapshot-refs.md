@@ -101,6 +101,8 @@ Same-document updates preserve refs for surviving DOM elements. Replaced element
 
 `back` and `forward` are the exception to document replacement. When Chrome restores a document you snapshotted earlier from its back/forward cache, or a step stays in the same document, the refs issued for that document stay valid, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. A restored ref is checked when an action uses it, so a node the page removed or replaced after the restore fails as stale instead of matching by role and name. Any other navigation replaces the refs and fails with `Ref @eN is from a document that is no longer loaded`.
 
+Refs belong to the tab they were snapshotted on. When the active tab changes, by `tab t2` or by following a tab a click opened, the previous tab's refs stop working and the next action fails with `Unknown ref: e2` until you run `snapshot` on the new active tab.
+
 A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
 
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
