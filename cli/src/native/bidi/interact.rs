@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+use super::client::Script;
 use super::daemon::session;
 use super::frame_transform::{self, SETTLE_JS};
 use super::input::{
@@ -19,7 +20,8 @@ use crate::native::element::{
 };
 use crate::native::interaction::PendingRelease;
 use crate::native::interaction::{
-    dispatch_event_js, CLICK_HREF_JS, FOCUS_JS, HIGHLIGHT_JS, SCROLL_BY_JS, SCROLL_INTO_VIEW_JS,
+    dispatch_event_js, page_scroll_js, ScrollOutcome, CLICK_HREF_JS, FOCUS_JS, HIGHLIGHT_JS,
+    SCROLL_BY_JS, SCROLL_INTO_VIEW_JS,
 };
 use crate::native::pointer::{ClickPlan, Modifiers, MouseButton};
 
@@ -1079,6 +1081,20 @@ pub async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     Ok(json!({ "dragged": true, "source": source, "target": target_selector }))
 }
 
+/// The selector could not be resolved. A clean message replaces the page's own
+/// exception text, which is not a useful daemon error.
+fn scroll_target_error(selector: &str, error: String) -> String {
+    let ours = ["Unknown ref", "Stale ref for", "Element not found"];
+    if ours.iter().any(|prefix| error.starts_with(prefix)) {
+        return error;
+    }
+    if selector.starts_with('@') {
+        format!("Unknown or stale ref: {selector}. Run snapshot again and use a fresh ref.")
+    } else {
+        format!("Element not found: {selector}")
+    }
+}
+
 /// Scrolls an element, or the page when no selector is given.
 pub async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let (mut dx, mut dy) = (
@@ -1096,23 +1112,36 @@ pub async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         }
     }
 
-    if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
-        let target = resolve_target(state, selector).await?;
-        session(state)?
+    let outcome = if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
+        let target = resolve_target(state, selector)
+            .await
+            .map_err(|error| scroll_target_error(selector, error))?;
+        let reply = session(state)?
             .bidi
-            .call_function(
+            .run_function(
                 &target.context,
                 SCROLL_BY_JS,
-                Some(target.node_ref()),
+                target.node_ref(),
                 vec![json!(dx), json!(dy)],
             )
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
+        match reply {
+            Script::Returned(value) => ScrollOutcome::from_page_value(&value),
+            // A page that throws is a scroll that did not move, not an error.
+            Script::Threw(_) => ScrollOutcome::default(),
+        }
     } else {
-        session(state)?
-            .eval(&format!("window.scrollBy({dx}, {dy})"))
+        let value = session(state)?
+            .eval_lenient(&page_scroll_js(dx, dy))
             .await?;
-    }
-    Ok(json!({ "scrolled": true }))
+        ScrollOutcome::from_page_value(&value)
+    };
+    Ok(json!({
+        "scrolled": outcome.scrolled,
+        "x": outcome.x,
+        "y": outcome.y,
+    }))
 }
 
 /// Scrolls a ref or selector into view.
@@ -2545,11 +2574,11 @@ mod tests {
             )
             .await
             .unwrap(),
-            json!({ "scrolled": true })
+            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
         );
         assert_eq!(
             scroll(&json!({ "y": 80 }), &mut state).await.unwrap(),
-            json!({ "scrolled": true })
+            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
         );
         assert_eq!(
             wheel(&json!({ "x": 5, "y": 6, "deltaY": 100 }), &mut state)
