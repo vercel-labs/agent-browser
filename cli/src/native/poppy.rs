@@ -38,6 +38,8 @@ const MAX_BINDING_PAYLOAD_BYTES: usize = 4096;
 const MAX_SPECULATION_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const SPECULATION_BLOCK: &str =
     "The join page tried to start a speculative prefetch, which the network guard cannot hold to the address rules";
+const SPECULATION_UNREADABLE_BLOCK: &str =
+    "The join page could not be checked for speculative prefetches, which the network guard cannot hold to the address rules";
 /// Long enough to outlast an in-flight auto-attach setup, which is itself
 /// bounded by `AUTO_ATTACHED_SETUP_TIMEOUT`.
 const JOIN_CONTROLS_TIMEOUT: Duration = Duration::from_secs(12);
@@ -459,27 +461,242 @@ fn rel_parameter_speculates(entry: &str) -> bool {
     false
 }
 
-/// Whether a response is a document whose body can carry markup. A redirect or
-/// a bodyless response cannot, but a renderable error page can, and a malformed
-/// or missing content type does not exempt a document from the scan.
+fn response_has_location_header(headers: Option<&Value>) -> bool {
+    let Some(entries) = headers.and_then(Value::as_array) else {
+        return false;
+    };
+    entries.iter().any(|header| {
+        header
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("location"))
+            && header
+                .get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+/// Whether a response is a document whose body can carry markup. Bodyless
+/// responses and confirmed redirects (301/302/303/307/308 with a Location
+/// header) cannot; renderable error pages and non-redirect 3xx responses
+/// (such as 300 Multiple Choices) can.
 fn document_body_is_scannable(params: &Value) -> bool {
     let status = params
         .get("responseStatusCode")
         .and_then(Value::as_i64)
         .unwrap_or_default();
-    !matches!(status, 100..=199 | 204 | 205 | 300..=399)
+    let is_confirmed_redirect = matches!(status, 301 | 302 | 303 | 307 | 308)
+        && response_has_location_header(params.get("responseHeaders"));
+    !matches!(status, 100..=199 | 204 | 205 | 304)
+        && !is_confirmed_redirect
         && params.get("responseErrorReason").is_none()
 }
 
+fn is_ascii_superset_charset(raw: &str) -> bool {
+    let normalized = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "" | "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1" | "latin1" | "windows-1252"
+    )
+}
+
+/// Splits a MIME header or `<meta content>` value on `;` outside double-quoted
+/// parameters and checks every `charset` parameter. Fails closed if any
+/// declared charset is not an ASCII superset.
+fn has_unsupported_charset_in_segments(value: &str, skip_first_segment: bool) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut first_segment = skip_first_segment;
+    while i < bytes.len() {
+        let start = i;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b == b';' {
+                break;
+            }
+            i += 1;
+        }
+        let segment = &value[start..i];
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+        }
+        if first_segment {
+            first_segment = false;
+            continue;
+        }
+        let Some((name, val)) = segment.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("charset") && !is_ascii_superset_charset(val) {
+            return true;
+        }
+    }
+    false
+}
+
+fn content_type_has_unsupported_charset(value: &str) -> bool {
+    has_unsupported_charset_in_segments(value, true)
+}
+
+/// Checks HTML's `<meta http-equiv="content-type" content="...">` charset
+/// extraction rules, which allow `charset=...` at the start without a leading
+/// MIME type or preceded by whitespace/semicolons.
+fn meta_content_has_unsupported_charset(value: &str) -> bool {
+    if has_unsupported_charset_in_segments(value, false) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("charset") {
+        let after = &rest[pos + "charset".len()..];
+        let trimmed = after.trim_start();
+        if let Some(val_part) = trimmed.strip_prefix('=') {
+            let val_part = val_part.trim_start();
+            let charset = match val_part.as_bytes().first() {
+                Some(&q @ (b'"' | b'\'')) => {
+                    val_part[1..].split(q as char).next().unwrap_or_default()
+                }
+                _ => val_part
+                    .split(|c: char| c.is_ascii_whitespace() || c == ';')
+                    .next()
+                    .unwrap_or_default(),
+            };
+            if !is_ascii_superset_charset(charset) {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Whether response headers declare a non-ASCII-superset document charset
+/// (such as UTF-16 or ISO-2022-JP) that could hide HTML markup from an ASCII
+/// byte scan.
+fn headers_have_unsupported_charset(headers: Option<&Value>) -> bool {
+    let Some(entries) = headers.and_then(Value::as_array) else {
+        return false;
+    };
+    for header in entries {
+        let Some(name) = header.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let Some(value) = header.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if content_type_has_unsupported_charset(value) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The text of a `Fetch.getResponseBody` result, decoded when it is base64.
+/// Returns `None` (fail closed) for oversized bodies, UTF-16/UTF-32 BOMs, or
+/// NUL bytes so non-ASCII-superset encodings cannot smuggle markup past the
+/// scanner.
 fn response_body_text(body: &Value) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     let encoded = body.get("body").and_then(Value::as_str)?;
-    if body.get("base64Encoded").and_then(Value::as_bool) != Some(true) {
-        return Some(encoded.to_string());
+    let raw_bytes: Vec<u8> = if body.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+        BASE64.decode(encoded).ok()?
+    } else {
+        encoded.as_bytes().to_vec()
+    };
+    if raw_bytes.len() > MAX_SPECULATION_SCAN_BYTES {
+        return None;
     }
-    let bytes = BASE64.decode(encoded).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    if raw_bytes.starts_with(&[0xFF, 0xFE])
+        || raw_bytes.starts_with(&[0xFE, 0xFF])
+        || raw_bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || raw_bytes.contains(&0x00)
+    {
+        return None;
+    }
+    let slice = raw_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&raw_bytes);
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+/// Parses the next HTML5 attribute from `rest` starting at `*i` (inside a start
+/// tag after its tag name). Follows HTML5 §13.2.5.32 so an unexpected leading
+/// `=` starts an attribute name rather than swallowing the next attribute.
+/// Returns `None` once the tag closes (`>`) or input ends.
+fn next_html_attr<'a>(rest: &'a str, i: &mut usize) -> Option<(&'a str, Option<&'a str>)> {
+    let bytes = rest.as_bytes();
+    while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b'/') {
+        *i += 1;
+    }
+    if *i >= bytes.len() {
+        return None;
+    }
+    if bytes[*i] == b'>' {
+        *i += 1;
+        return None;
+    }
+    let name_start = *i;
+    if bytes[*i] == b'=' {
+        *i += 1;
+    }
+    while *i < bytes.len()
+        && !bytes[*i].is_ascii_whitespace()
+        && !matches!(bytes[*i], b'=' | b'/' | b'>')
+    {
+        *i += 1;
+    }
+    let attr_name = &rest[name_start..*i];
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+    let raw_value = if *i < bytes.len() && bytes[*i] == b'=' {
+        *i += 1;
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i < bytes.len() && matches!(bytes[*i], b'"' | b'\'') {
+            let quote = bytes[*i];
+            *i += 1;
+            let val_start = *i;
+            while *i < bytes.len() && bytes[*i] != quote {
+                *i += 1;
+            }
+            let val = &rest[val_start..*i];
+            if *i < bytes.len() {
+                *i += 1;
+            }
+            Some(val)
+        } else {
+            let val_start = *i;
+            while *i < bytes.len() && !bytes[*i].is_ascii_whitespace() && bytes[*i] != b'>' {
+                *i += 1;
+            }
+            Some(&rest[val_start..*i])
+        }
+    } else {
+        None
+    };
+    Some((attr_name, raw_value))
 }
 
 /// Scans one HTML start tag (after its tag name) respecting single- and
@@ -492,57 +709,9 @@ fn scan_start_tag_for_attr(
     attr: &str,
     values: &[&str],
 ) -> (usize, bool) {
-    let bytes = rest.as_bytes();
     let mut i = name_len;
     let mut matched = false;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return (bytes.len(), matched);
-        }
-        if bytes[i] == b'>' {
-            return (i + 1, matched);
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'=' | b'/' | b'>')
-        {
-            i += 1;
-        }
-        let attr_name = &rest[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let raw_value = if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let val_start = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                let val = &rest[val_start..i];
-                if i < bytes.len() {
-                    i += 1;
-                }
-                Some(val)
-            } else {
-                let val_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
-                    i += 1;
-                }
-                Some(&rest[val_start..i])
-            }
-        } else {
-            None
-        };
+    while let Some((attr_name, raw_value)) = next_html_attr(rest, &mut i) {
         if !matched && attr_name.eq_ignore_ascii_case(attr) {
             if let Some(raw) = raw_value {
                 let decoded = decode_html_entities(raw).to_ascii_lowercase();
@@ -555,11 +724,57 @@ fn scan_start_tag_for_attr(
             }
         }
     }
-    (bytes.len(), matched)
+    (i, matched)
+}
+
+/// Scans one `<meta ...>` start tag and returns `(bytes_consumed, unsupported_charset)`.
+/// Checks every `charset` and every `content` attribute (failing closed on duplicates).
+fn scan_meta_tag_for_unsupported_charset(rest: &str, name_len: usize) -> (usize, bool) {
+    let mut i = name_len;
+    let mut is_content_type = false;
+    let mut content_values: Vec<String> = Vec::new();
+    let mut unsupported = false;
+    while let Some((attr_name, raw_value)) = next_html_attr(rest, &mut i) {
+        if let Some(raw) = raw_value {
+            let decoded = decode_html_entities(raw);
+            if attr_name.eq_ignore_ascii_case("charset") {
+                if !is_ascii_superset_charset(&decoded) {
+                    unsupported = true;
+                }
+            } else if attr_name.eq_ignore_ascii_case("http-equiv") {
+                if decoded.trim().eq_ignore_ascii_case("content-type") {
+                    is_content_type = true;
+                }
+            } else if attr_name.eq_ignore_ascii_case("content") {
+                content_values.push(decoded);
+            }
+        }
+    }
+    if !unsupported && is_content_type {
+        for content in &content_values {
+            if meta_content_has_unsupported_charset(content) {
+                unsupported = true;
+                break;
+            }
+        }
+    }
+    (i, unsupported)
+}
+
+fn tag_is_self_closing(tag: &str) -> bool {
+    tag.strip_suffix('>')
+        .is_some_and(|inner| inner.ends_with('/'))
+}
+
+fn skip_start_tag(rest: &str, name_len: usize) -> usize {
+    let mut i = name_len;
+    while next_html_attr(rest, &mut i).is_some() {}
+    i
 }
 
 /// Decodes the character references a document can use to hide an attribute
-/// value, so `&#115;peculationrules` scans as `speculationrules`.
+/// value, including semicolon-less numeric references (`&#115`, `&#x73`) and
+/// arbitrary leading zeros (`&#0000115`) accepted by HTML5.
 fn decode_html_entities(text: &str) -> String {
     if !text.contains('&') {
         return text.to_string();
@@ -585,7 +800,8 @@ fn decode_html_entities(text: &str) -> String {
 }
 
 /// The character and byte length of one character reference at the start of
-/// `entity`, which begins with `&`.
+/// `entity`, which begins with `&`. Numeric references accept an optional
+/// trailing semicolon and arbitrary leading zeros per HTML5.
 fn decode_entity(entity: &str) -> Option<(char, usize)> {
     let body = entity.get(1..)?;
     let (digits, radix, prefix) =
@@ -600,6 +816,9 @@ fn decode_entity(entity: &str) -> Option<(char, usize)> {
                 ("amp", '&'),
                 ("lt", '<'),
                 ("gt", '>'),
+                ("tab", '\t'),
+                ("newline", '\n'),
+                ("nbsp", '\u{00A0}'),
             ] {
                 if body
                     .get(..name.len())
@@ -614,11 +833,21 @@ fn decode_entity(entity: &str) -> Option<(char, usize)> {
     let end = digits
         .find(|c: char| !c.is_digit(radix))
         .unwrap_or(digits.len());
-    if end == 0 || digits.as_bytes().get(end) != Some(&b';') {
+    if end == 0 {
         return None;
     }
-    let value = u32::from_str_radix(&digits[..end], radix).ok()?;
-    Some((char::from_u32(value)?, 1 + prefix + end + 1))
+    let has_semicolon = digits.as_bytes().get(end) == Some(&b';');
+    let consumed = 1 + prefix + end + usize::from(has_semicolon);
+    let trimmed = digits[..end].trim_start_matches('0');
+    let ch = if trimmed.is_empty() {
+        '\u{FFFD}'
+    } else {
+        u32::from_str_radix(trimmed, radix)
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or('\u{FFFD}')
+    };
+    Some((ch, consumed))
 }
 
 fn tag_name_matches(rest: &str, name: &str) -> bool {
@@ -631,9 +860,202 @@ fn tag_name_matches(rest: &str, name: &str) -> bool {
             .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
 }
 
-/// Whether a document's own markup declares speculation rules or a prefetch or
-/// prerender link, which Chrome starts without a Fetch pause.
-fn html_declares_speculation(body: &str) -> bool {
+/// Length of an HTML5 comment starting with `<!--`, handling abrupt closings
+/// (`<!-->`, `<!--->`) and incorrectly-closed comments (`--!>`) in a single
+/// forward scan so repeated comments stay strictly O(n).
+fn html5_comment_len(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    if bytes.get(4) == Some(&b'>') {
+        return 5;
+    }
+    if bytes.get(4..6) == Some(b"->") {
+        return 6;
+    }
+    let mut i = 4;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            if bytes[i + 2] == b'>' {
+                return i + 3;
+            }
+            if i + 3 < bytes.len() && bytes[i + 2] == b'!' && bytes[i + 3] == b'>' {
+                return i + 4;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Advances past rawtext/RCDATA body content until the matching `</tag_name`
+/// end tag closes (or EOF).
+fn skip_rawtext_body(rest: &str, tag_name: &str) -> usize {
+    let mut i = 0;
+    while i < rest.len() {
+        let Some(offset) = rest[i..].find("</") else {
+            return rest.len();
+        };
+        i += offset;
+        let candidate = &rest[i + 2..];
+        if candidate
+            .get(..tag_name.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(tag_name))
+            && candidate
+                .as_bytes()
+                .get(tag_name.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        {
+            if let Some(gt) = candidate[tag_name.len()..].find('>') {
+                return i + 2 + tag_name.len() + gt + 1;
+            }
+            return rest.len();
+        }
+        i += 2;
+    }
+    rest.len()
+}
+
+fn rawtext_tag_name(rest: &str) -> Option<&'static str> {
+    [
+        "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes",
+    ]
+    .into_iter()
+    .find(|&tag| tag_name_matches(rest, tag))
+}
+
+fn end_tag_name_matches(rest: &str, name: &str) -> bool {
+    let prefix_len = 2 + name.len();
+    rest.starts_with("</")
+        && rest
+            .get(2..prefix_len)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+        && rest
+            .as_bytes()
+            .get(prefix_len)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+}
+
+/// Pass 1 (O(n)): HTML5-aware scan that tracks real comments, foreign content
+/// (`<svg>`/`<math>` with self-closing tags and `<![CDATA[...]]>`), rawtext
+/// elements, and quoted start-tag attributes so fake tag fragments inside
+/// comments, JS strings, `<textarea>`, or other tag attributes cannot consume
+/// later real tags.
+fn html_declares_speculation_html5(body: &str) -> bool {
+    let mut index = 0;
+    let mut foreign_depth: usize = 0;
+    while index < body.len() {
+        let Some(offset) = body[index..].find('<') else {
+            return false;
+        };
+        index += offset;
+        let rest = &body[index..];
+        if rest.starts_with("<!--") {
+            index += html5_comment_len(rest);
+            continue;
+        }
+        if foreign_depth > 0 {
+            if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+                match after_cdata.find("]]>") {
+                    Some(end) => {
+                        index += 9 + end + 3;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+        }
+        if rest.starts_with("</") {
+            if end_tag_name_matches(rest, "svg") || end_tag_name_matches(rest, "math") {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            }
+            match rest.find('>') {
+                Some(gt) => {
+                    index += gt + 1;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if rest.starts_with("<!") {
+            match rest.find('>') {
+                Some(gt) => {
+                    index += gt + 1;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if tag_name_matches(rest, "svg") || tag_name_matches(rest, "math") {
+            let name_len = if tag_name_matches(rest, "svg") { 4 } else { 5 };
+            let consumed = skip_start_tag(rest, name_len);
+            if !tag_is_self_closing(&rest[..consumed]) {
+                foreign_depth += 1;
+            }
+            index += consumed.max(1);
+            continue;
+        }
+        if tag_name_matches(rest, "meta") {
+            let (consumed, unsupported) = scan_meta_tag_for_unsupported_charset(rest, 5);
+            if unsupported {
+                return true;
+            }
+            index += consumed.max(1);
+            continue;
+        }
+        if tag_name_matches(rest, "script") {
+            let (consumed, matched) =
+                scan_start_tag_for_attr(rest, 7, "type", &["speculationrules"]);
+            if matched {
+                return true;
+            }
+            let self_closing = foreign_depth > 0 && tag_is_self_closing(&rest[..consumed]);
+            index += consumed.max(1);
+            if !self_closing && index < body.len() {
+                index += skip_rawtext_body(&body[index..], "script");
+            }
+            continue;
+        }
+        if tag_name_matches(rest, "link") {
+            let (consumed, matched) =
+                scan_start_tag_for_attr(rest, 5, "rel", &["prefetch", "prerender"]);
+            if matched {
+                return true;
+            }
+            index += consumed.max(1);
+            continue;
+        }
+        if let Some(raw_tag) = rawtext_tag_name(rest) {
+            let consumed = skip_start_tag(rest, 1 + raw_tag.len());
+            index += consumed.max(1);
+            if foreign_depth == 0 && index < body.len() {
+                index += skip_rawtext_body(&body[index..], raw_tag);
+            }
+            continue;
+        }
+        // Any other HTML start tag `<tag ...>`: advance across its quoted
+        // attributes so `<div data-x='<script x="'>` does not leave a stray
+        // open quote to collide with later tags.
+        let bytes = rest.as_bytes();
+        if bytes.get(1).is_some_and(u8::is_ascii_alphabetic) {
+            let mut name_end = 2;
+            while name_end < bytes.len()
+                && !bytes[name_end].is_ascii_whitespace()
+                && !matches!(bytes[name_end], b'/' | b'>')
+            {
+                name_end += 1;
+            }
+            index += skip_start_tag(rest, name_end).max(1);
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Pass 2 (O(n)): comment- and rawtext-oblivious fail-closed safety net bounded
+/// at each `>` so no open quote inside a comment or escaped script block can
+/// ever skip across a `>` into a following real tag. Only searches for `>` on
+/// candidate `<meta`/`<script`/`<link` tags, and exits on EOF with no `>`.
+fn html_declares_speculation_flat(body: &str) -> bool {
     let mut index = 0;
     while index < body.len() {
         let Some(offset) = body[index..].find('<') else {
@@ -641,31 +1063,53 @@ fn html_declares_speculation(body: &str) -> bool {
         };
         index += offset;
         let rest = &body[index..];
-        if let Some(after_comment) = rest.strip_prefix("<!--") {
-            match after_comment.find("-->") {
-                Some(end) => {
-                    index += 4 + end + 3;
-                    continue;
-                }
-                None => return false,
-            }
+        enum Candidate {
+            Meta,
+            Script,
+            Link,
         }
-        let (name_len, attribute, values): (usize, &str, &[&str]) =
-            if tag_name_matches(rest, "script") {
-                (7, "type", &["speculationrules"])
-            } else if tag_name_matches(rest, "link") {
-                (5, "rel", &["prefetch", "prerender"])
-            } else {
-                index += 1;
-                continue;
-            };
-        let (consumed, matched) = scan_start_tag_for_attr(rest, name_len, attribute, values);
-        if matched {
+        let candidate = if tag_name_matches(rest, "meta") {
+            Candidate::Meta
+        } else if tag_name_matches(rest, "script") {
+            Candidate::Script
+        } else if tag_name_matches(rest, "link") {
+            Candidate::Link
+        } else {
+            index += 1;
+            continue;
+        };
+        let (tag_end, has_gt) = match rest.find('>') {
+            Some(gt) => (gt + 1, true),
+            None => (rest.len(), false),
+        };
+        let tag_slice = &rest[..tag_end];
+        let hit = match candidate {
+            Candidate::Meta => scan_meta_tag_for_unsupported_charset(tag_slice, 5).1,
+            Candidate::Script => {
+                scan_start_tag_for_attr(tag_slice, 7, "type", &["speculationrules"]).1
+            }
+            Candidate::Link => {
+                scan_start_tag_for_attr(tag_slice, 5, "rel", &["prefetch", "prerender"]).1
+            }
+        };
+        if hit {
             return true;
         }
-        index += consumed.max(1);
+        if !has_gt {
+            return false;
+        }
+        index += tag_end.max(1);
     }
     false
+}
+
+/// Whether a document's own markup declares speculation rules, a prefetch or
+/// prerender link, or an unsupported `<meta charset>` switch. Runs both an
+/// HTML5-aware pass (comments, rawtext, quote-aware `>`) and a `>`-bounded
+/// fail-closed pass so neither quoted `>` nor comment/rawtext recovery can hide
+/// a tag.
+fn html_declares_speculation(body: &str) -> bool {
+    html_declares_speculation_html5(body) || html_declares_speculation_flat(body)
 }
 
 pub(super) fn fetch_enable_params(handle_auth_requests: bool) -> Value {
@@ -1055,8 +1499,12 @@ impl JoinGuard {
         if !document_body_is_scannable(params) {
             return false;
         }
-        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+        if headers_have_unsupported_charset(headers) {
             self.block(SPECULATION_BLOCK.to_string());
+            return true;
+        }
+        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+            self.block(SPECULATION_UNREADABLE_BLOCK.to_string());
             return true;
         };
         let body = timeout_at(
@@ -1068,21 +1516,22 @@ impl JoinGuard {
             ),
         )
         .await;
-        let blocked = match body {
+        let block_reason: Option<&str> = match body {
             Ok(Ok(body)) => match response_body_text(&body) {
                 Some(text) if text.len() <= MAX_SPECULATION_SCAN_BYTES => {
-                    html_declares_speculation(&text)
+                    html_declares_speculation(&text).then_some(SPECULATION_BLOCK)
                 }
-                // A document that cannot be read, or is too large to scan,
-                // cannot be proven free of speculation rules.
-                _ => true,
+                // A document that cannot be read, uses a forbidden encoding,
+                // or is too large to scan cannot be proven free of speculation.
+                _ => Some(SPECULATION_UNREADABLE_BLOCK),
             },
-            _ => true,
+            _ => Some(SPECULATION_UNREADABLE_BLOCK),
         };
-        if blocked {
-            self.block(SPECULATION_BLOCK.to_string());
+        if let Some(reason) = block_reason {
+            self.block(reason.to_string());
+            return true;
         }
-        blocked
+        false
     }
 
     pub(super) fn guards(&self, session_id: &str) -> bool {
@@ -1947,16 +2396,29 @@ mod tests {
                 "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
             })
         };
-        for status in [200, 404, 500] {
+        for status in [200, 300, 302, 404, 500] {
             assert!(
                 document_body_is_scannable(&document(status)),
-                "a {status} page carries markup"
+                "a {status} page without a Location redirect carries markup"
             );
         }
-        for status in [101, 204, 205, 302, 304] {
+        for status in [101, 204, 205, 304] {
             assert!(
                 !document_body_is_scannable(&document(status)),
                 "a {status} response has no body to read"
+            );
+        }
+        for status in [301, 302, 303, 307, 308] {
+            assert!(
+                !document_body_is_scannable(&json!({
+                    "resourceType": "Document",
+                    "responseStatusCode": status,
+                    "responseHeaders": [
+                        { "name": "Content-Type", "value": "text/html" },
+                        { "name": "Location", "value": "/next" }
+                    ],
+                })),
+                "a {status} redirect with Location has no renderable body"
             );
         }
         assert!(!document_body_is_scannable(&json!({
@@ -2173,12 +2635,129 @@ mod tests {
         assert!(html_declares_speculation(
             r#"<script/type="&#115;peculationrules">{}</script>"#
         ));
-        assert!(!html_declares_speculation(
+        // Semicolon-less numeric refs, leading zeros, and named whitespace entities.
+        assert!(html_declares_speculation(
+            r#"<script type="&#115&#112&#101&#99&#117&#108&#97&#116&#105&#111&#110&#114&#117&#108&#101&#115">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script type="&#x73peculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script type="&#00000000000000000000115peculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<link rel="alternate&Tab;prefetch" href="http://127.0.0.1/">"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<link rel="alternate&NewLine;prerender" href="http://127.0.0.1/">"#
+        ));
+        // Comments are not skipped so HTML5 abrupt comment closings cannot smuggle tags.
+        assert!(html_declares_speculation(
+            r#"<!--><script type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<!---><script type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<!-- x --!><script type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
             r#"<!-- <script type="speculationrules">{}</script> --><p>ok</p>"#
         ));
         assert!(html_declares_speculation(
             r#"<!-- comment --><link data-a=">" rel="&#112;refetch" href="http://127.0.0.1/">"#
         ));
+        // Fake tag fragments with unclosed quotes inside comments, rawtext, or
+        // other attributes must never swallow a following real tag.
+        assert!(html_declares_speculation(
+            r#"<!-- <script x=" --><script type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<textarea><script x="</textarea><script type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script>var s = "<script x=\"";</script><script type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<div data-x='<script x="'></div><script type="speculationrules">{}</script>"#
+        ));
+        // Foreign SVG/MathML self-closing elements and CDATA blocks do not enter
+        // HTML rawtext, so a following script with a quoted `>` is still caught.
+        assert!(html_declares_speculation(
+            r#"<svg><title/><script data-x=">" type="speculationrules">{}</script></svg>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<svg><script/><script data-x=">" type="speculationrules">{}</script></svg>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<svg><![CDATA[<script x="]]><script data-x=">" type="speculationrules">{}</script></svg>"#
+        ));
+        // Linear-time behavior on repeated comments and stray `<` characters.
+        let many_comments = format!("{}<p>ok</p>", "<!-- c -->".repeat(5000));
+        assert!(!html_declares_speculation(&many_comments));
+        let many_lt = "<".repeat(50_000);
+        assert!(!html_declares_speculation(&many_lt));
+        // Unexpected leading `=` starts an attribute name per HTML5 §13.2.5.32.
+        assert!(html_declares_speculation(
+            r#"<script = type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<link = rel="prefetch" href="http://127.0.0.1/">"#
+        ));
+        assert!(html_declares_speculation(r#"<meta = charset="utf-16">"#));
+        // Unsupported document charsets (header, quoted MIME params, meta content
+        // starting directly with `charset=`, duplicate meta content, BOM, or NUL
+        // bytes) fail closed.
+        assert!(html_declares_speculation(r#"<meta charset="utf-16">"#));
+        assert!(html_declares_speculation(
+            r#"<meta http-equiv="content-type" content="charset=utf-16">"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<meta http-equiv="content-type" content="text/html; charset=iso-2022-jp">"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<meta http-equiv="content-type" content="text/html; charset=utf-16" content="text/html; charset=utf-8">"#
+        ));
+        assert!(!html_declares_speculation(
+            r#"<meta charset="utf-8"><p>ok</p>"#
+        ));
+        assert!(headers_have_unsupported_charset(Some(&json!([
+            {"name": "Content-Type", "value": "text/html; charset=utf-16le"}
+        ]))));
+        assert!(headers_have_unsupported_charset(Some(&json!([
+            {"name": "Content-Type", "value": "text/html; foo=\"a; charset=utf-8\"; charset=utf-16"}
+        ]))));
+        assert!(headers_have_unsupported_charset(Some(&json!([
+            {"name": "Content-Type", "value": "text/html; charset=utf-8; charset=utf-16"}
+        ]))));
+        assert!(!headers_have_unsupported_charset(Some(&json!([
+            {"name": "Content-Type", "value": "text/html; foo=\"a; charset=utf-16\"; charset=utf-8"}
+        ]))));
+        assert!(!headers_have_unsupported_charset(Some(&json!([
+            {"name": "Content-Type", "value": "text/html; charset=utf-8"}
+        ]))));
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        let utf16_le = BASE64.encode(b"\xFF\xFE<\x00p\x00>\x00");
+        assert!(response_body_text(&json!({
+            "body": utf16_le,
+            "base64Encoded": true
+        }))
+        .is_none());
+        let with_nul = BASE64.encode(b"<p>\x00</p>");
+        assert!(response_body_text(&json!({
+            "body": with_nul,
+            "base64Encoded": true
+        }))
+        .is_none());
+        let utf8_bom = BASE64.encode(b"\xEF\xBB\xBF<p>ok</p>");
+        assert_eq!(
+            response_body_text(&json!({
+                "body": utf8_bom,
+                "base64Encoded": true
+            }))
+            .as_deref(),
+            Some("<p>ok</p>")
+        );
     }
 
     #[cfg(unix)]
