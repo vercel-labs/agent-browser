@@ -998,7 +998,11 @@ impl DaemonState {
             firefox: None,
             firefox_poller: None,
             backend_type: BackendType::Cdp,
-            ref_map: RefMap::new(),
+            ref_map: {
+                let mut refs = RefMap::new();
+                refs.set_strict(settings.strict_refs());
+                refs
+            },
             snapshot_revisions: HashMap::new(),
             error_data: None,
             last_snapshots: HashMap::new(),
@@ -7955,6 +7959,9 @@ async fn apply_settings_patch_with_engine(
     if was(Key::IdleTimeout) {
         state.idle_activity.set_timeout(next.idle_timeout());
         state.idle_activity.mark();
+    }
+    if was(Key::StrictRefs) {
+        state.ref_map.set_strict(next.strict_refs());
     }
     if was(Key::NoAutoDialog) {
         state.auto_dialog = !next.no_auto_dialog();

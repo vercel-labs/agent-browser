@@ -227,6 +227,10 @@
       "type": "boolean",
       "description": "Disable automatic dismissal of alert/beforeunload dialogs."
     },
+    "strictRefs": {
+      "type": "boolean",
+      "description": "Fail an action when its ref's element is gone instead of matching another element by role and name."
+    },
     "headers": {
       "type": "string",
       "description": "Custom HTTP headers supplied as a JSON-formatted string."

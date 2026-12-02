@@ -20,6 +20,13 @@ pub struct RefEntry {
     loader_id: Option<String>,
 }
 
+impl RefEntry {
+    /// False when a stale ref must fail instead of matching another element by role and name.
+    pub fn allows_role_fallback(&self) -> bool {
+        self.allow_role_fallback
+    }
+}
+
 #[derive(Clone)]
 struct DocumentRefs {
     loader: String,
@@ -47,6 +54,8 @@ pub struct RefMap {
     documents: HashMap<(String, Option<String>), DocumentRefs>,
     history: Box<PageHistory>,
     next_ref: usize,
+    /// `--strict-refs`: refs issued while this is set never fall back by role and name.
+    strict: bool,
 }
 
 impl RefMap {
@@ -56,6 +65,19 @@ impl RefMap {
             documents: HashMap::new(),
             history: Box::default(),
             next_ref: 1,
+            strict: false,
+        }
+    }
+
+    /// Turn strict resolution on or off. Turning it on also applies to the refs
+    /// already held; turning it off applies from the next snapshot, because a ref
+    /// does not record why its fallback was disabled.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+        if strict {
+            for entry in self.map.values_mut() {
+                entry.allow_role_fallback = false;
+            }
         }
     }
 
@@ -88,7 +110,7 @@ impl RefMap {
                 nth,
                 selector: None,
                 frame_id: frame_id.map(str::to_string),
-                allow_role_fallback: true,
+                allow_role_fallback: !self.strict,
                 loader_id: None,
             },
         );
@@ -192,6 +214,7 @@ impl RefMap {
             documents: self.documents.clone(),
             history: self.history.clone(),
             next_ref: self.next_ref,
+            strict: self.strict,
         }
     }
 
@@ -2396,6 +2419,30 @@ mod tests {
 
         assert!(map.get("e1").is_none());
         assert_eq!(map.next_ref_num(), 2);
+    }
+
+    #[test]
+    fn strict_refs_never_fall_back_by_role_and_name() {
+        let mut map = RefMap::new();
+        map.add("e1".to_string(), Some(1), "button", "Pay", None);
+        assert!(map.get("e1").unwrap().allows_role_fallback());
+
+        // Turning strict on covers the refs already held and the ones issued next.
+        map.set_strict(true);
+        assert!(!map.get("e1").unwrap().allows_role_fallback());
+        map.add("e2".to_string(), Some(2), "button", "Pay", None);
+        assert!(!map.get("e2").unwrap().allows_role_fallback());
+
+        // A snapshot stages its refs in a fresh map, which stays strict.
+        let mut staged = map.for_snapshot();
+        staged.add("e3".to_string(), Some(3), "button", "Pay", None);
+        assert!(!staged.get("e3").unwrap().allows_role_fallback());
+
+        // Turning strict off applies from the next ref.
+        map.set_strict(false);
+        assert!(!map.get("e2").unwrap().allows_role_fallback());
+        map.add("e4".to_string(), Some(4), "button", "Pay", None);
+        assert!(map.get("e4").unwrap().allows_role_fallback());
     }
 
     #[test]

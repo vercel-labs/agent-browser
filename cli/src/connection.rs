@@ -513,6 +513,7 @@ pub struct DaemonOptions<'a> {
     pub cdp: Option<&'a str>,
     pub cdp_headers: Option<&'a str>,
     pub no_auto_dialog: bool,
+    pub strict_refs: bool,
     pub plugins: Option<&'a str>,
 }
 
@@ -557,6 +558,7 @@ impl DaemonOptions<'static> {
             cdp: None,
             cdp_headers: None,
             no_auto_dialog: false,
+            strict_refs: false,
             plugins: None,
         }
     }
@@ -687,6 +689,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if opts.no_auto_dialog {
         cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
     }
+    if opts.strict_refs {
+        cmd.env("AGENT_BROWSER_STRICT_REFS", "1");
+    }
     if let Some(plugins) = opts.plugins {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
     }
@@ -700,6 +705,7 @@ fn daemon_config_fingerprint(opts: &DaemonOptions) -> String {
     opts.idle_timeout.hash(&mut hasher);
     opts.default_timeout.hash(&mut hasher);
     opts.no_auto_dialog.hash(&mut hasher);
+    opts.strict_refs.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -713,6 +719,7 @@ fn daemon_config_json(opts: &DaemonOptions) -> String {
         "idle_timeout": opts.idle_timeout,
         "default_timeout": opts.default_timeout,
         "no_auto_dialog": opts.no_auto_dialog,
+        "strict_refs": opts.strict_refs,
     })
     .to_string()
 }
@@ -1855,6 +1862,7 @@ mod tests {
             cdp: None,
             cdp_headers: None,
             no_auto_dialog,
+            strict_refs: false,
             plugins: None,
         }
     }

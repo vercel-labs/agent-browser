@@ -88,6 +88,7 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         cdp: None,
         cdp_headers: None,
         no_auto_dialog: false,
+        strict_refs: false,
         plugins: None,
     };
 

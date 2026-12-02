@@ -5094,6 +5094,7 @@ mod tests {
             idle_timeout: None,
             default_timeout: None,
             no_auto_dialog: false,
+            strict_refs: false,
             relaunch: false,
             model: None,
             plugins: Vec::new(),

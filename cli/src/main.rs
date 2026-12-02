@@ -1977,6 +1977,7 @@ fn main() {
         cdp: flags.cdp.as_deref(),
         cdp_headers: flags.cdp_headers.as_deref(),
         no_auto_dialog: flags.no_auto_dialog,
+        strict_refs: flags.strict_refs,
         plugins: Some(plugin_registry_json.as_str()),
     };
 

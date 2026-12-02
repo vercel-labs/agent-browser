@@ -312,6 +312,7 @@ pub struct Config {
     pub screenshot_format: Option<String>,
     pub idle_timeout: Option<String>,
     pub no_auto_dialog: Option<bool>,
+    pub strict_refs: Option<bool>,
     pub model: Option<String>,
     pub plugins: Option<Vec<PluginConfig>>,
 }
@@ -398,6 +399,7 @@ impl Config {
             screenshot_format: other.screenshot_format.or(self.screenshot_format),
             idle_timeout: other.idle_timeout.or(self.idle_timeout),
             no_auto_dialog: other.no_auto_dialog.or(self.no_auto_dialog),
+            strict_refs: other.strict_refs.or(self.strict_refs),
             model: other.model.or(self.model),
             plugins: match (self.plugins, other.plugins) {
                 (Some(mut a), Some(b)) => {
@@ -695,6 +697,8 @@ pub struct Flags {
     pub idle_timeout: Option<String>, // Canonical milliseconds string for AGENT_BROWSER_IDLE_TIMEOUT_MS
     pub default_timeout: Option<u64>, // AGENT_BROWSER_DEFAULT_TIMEOUT in ms
     pub no_auto_dialog: bool,
+    /// `--strict-refs`: a ref whose element is gone fails instead of matching another by role and name.
+    pub strict_refs: bool,
     /// `--relaunch`: relaunch the session's browser even when no setting changed.
     pub relaunch: bool,
     pub model: Option<String>,
@@ -1026,6 +1030,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .and_then(|s| s.parse::<u64>().ok()),
         no_auto_dialog: env_var_is_truthy("AGENT_BROWSER_NO_AUTO_DIALOG")
             || config.no_auto_dialog.unwrap_or(false),
+        strict_refs: env_var_is_truthy("AGENT_BROWSER_STRICT_REFS")
+            || config.strict_refs.unwrap_or(false),
         relaunch: false,
         model: env::var("AI_GATEWAY_MODEL").ok().or(config.model),
         plugins,
@@ -1534,6 +1540,13 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--strict-refs" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.strict_refs = val;
+                if consumed {
+                    i += 1;
+                }
+            }
             "--relaunch" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.relaunch = val;
@@ -1619,6 +1632,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--content-boundaries",
     "--confirm-interactive",
     "--no-auto-dialog",
+    "--strict-refs",
     "--relaunch",
     "-v",
     "--verbose",
@@ -3067,6 +3081,31 @@ mod tests {
         ];
         let clean = clean_args(&input);
         assert_eq!(clean, vec!["open", "example.com"]);
+    }
+
+    #[test]
+    fn test_strict_refs_flag() {
+        let flags = parse_flags(&args("click @e1 --strict-refs"));
+        assert!(flags.strict_refs);
+    }
+
+    #[test]
+    fn test_strict_refs_default_false() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_STRICT_REFS"]);
+        guard.remove("AGENT_BROWSER_STRICT_REFS");
+        let flags = parse_flags(&args("click @e1"));
+        assert!(!flags.strict_refs);
+    }
+
+    #[test]
+    fn test_clean_args_removes_strict_refs() {
+        let input: Vec<String> = vec![
+            "click".to_string(),
+            "@e1".to_string(),
+            "--strict-refs".to_string(),
+        ];
+        let clean = clean_args(&input);
+        assert_eq!(clean, vec!["click", "@e1"]);
     }
 
     #[test]

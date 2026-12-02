@@ -1925,6 +1925,62 @@ async fn e2e_snapshot_refs_survive_dom_updates_and_never_recycle() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_strict_refs_refuse_a_replaced_element() {
+    for strict in [false, true] {
+        let mut state = DaemonState::new();
+        for command in [
+            json!({ "id": "1", "action": "launch", "headless": true }),
+            json!({ "id": "2", "action": "navigate", "url": "about:blank" }),
+            json!({ "id": "3", "action": "url", "settings": { "strict-refs": strict } }),
+            json!({ "id": "4", "action": "setcontent", "html": "<button id='a' onclick=\"document.title='old'\">Pay</button>" }),
+        ] {
+            assert_success(&execute_command(&command, &mut state).await);
+        }
+        let snapshot =
+            execute_command(&json!({ "id": "5", "action": "snapshot" }), &mut state).await;
+        assert_success(&snapshot);
+        let pay_ref = get_data(&snapshot)["refs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["name"] == "Pay")
+            .map(|(ref_id, _)| ref_id.clone())
+            .unwrap();
+
+        // The page swaps the button for another one with the same role and name.
+        assert_evaluate(
+            &mut state,
+            "6",
+            "const next = document.createElement('button'); next.textContent = 'Pay'; next.onclick = () => { document.title = 'new' }; document.getElementById('a').replaceWith(next); true",
+            json!(true),
+        )
+        .await;
+        let click = execute_command(
+            &json!({ "id": "7", "action": "click", "selector": format!("@{pay_ref}") }),
+            &mut state,
+        )
+        .await;
+        if strict {
+            assert_eq!(click["success"], false, "{click}");
+            assert!(
+                click["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("is stale")),
+                "{click}"
+            );
+            assert_evaluate(&mut state, "8", "document.title", json!("")).await;
+        } else {
+            assert_success(&click);
+            assert_evaluate(&mut state, "8", "document.title", json!("new")).await;
+        }
+        assert_success(
+            &execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await,
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_snapshot_refs_invalidate_iframe_navigation() {
     let mut state = DaemonState::new();
     for command in [
