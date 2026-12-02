@@ -102,9 +102,14 @@ fn host_ip(url: &Url) -> Option<IpAddr> {
 
 /// Whether `host` is a loopback name or address, so a local join may use plain
 /// HTTP to it: `localhost`, any `*.localhost` name, or an address in
-/// `127.0.0.0/8` or `::1`. An IPv6 bracket pair is stripped first.
+/// `127.0.0.0/8` or `::1`. An IPv6 bracket pair and a trailing dot are
+/// stripped first.
 fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim_end_matches('.');
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -497,6 +502,22 @@ pub fn check_address_space(space: &str, local: bool) -> Result<(), JoinError> {
     }
 }
 
+/// Refuses a connection whose address a public join must not reach. Returns the
+/// address when it is link-local, cloud metadata, or non-public for a join that
+/// did not start locally, and `None` when the address is allowed.
+pub fn connected_address_refused(remote: &str, local: bool) -> Option<IpAddr> {
+    if local || browser_address_trusted_for_test() {
+        return None;
+    }
+    let ip = remote
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok()?
+        .to_canonical();
+    (is_link_local_or_metadata(ip) || non_public(ip)).then_some(ip)
+}
+
 /// Refuses a response the browser received from a link-local or cloud metadata
 /// address. Other non-public addresses are not refused here, because a proxy
 /// the browser uses can be on one.
@@ -717,6 +738,20 @@ mod tests {
     }
 
     #[test]
+    fn a_public_join_refuses_a_non_public_connected_address() {
+        assert!(super::connected_address_refused("127.0.0.1", true).is_none());
+        assert_eq!(
+            super::connected_address_refused("127.0.0.1", false).map(|ip| ip.to_string()),
+            Some("127.0.0.1".to_string())
+        );
+        assert!(super::connected_address_refused("[::1]", false).is_some());
+        assert!(super::connected_address_refused("169.254.169.254", false).is_some());
+        assert!(super::connected_address_refused("93.184.216.34", false).is_none());
+        assert!(super::connected_address_refused("", false).is_none());
+        assert!(super::connected_address_refused("not-an-address", false).is_none());
+    }
+
+    #[test]
     fn plain_http_is_only_for_a_local_join_on_a_loopback_host() {
         assert!(check_scheme(&Url::parse("http://127.0.0.1:3000/").unwrap(), true).is_ok());
         assert!(check_scheme(&Url::parse("http://localhost/").unwrap(), true).is_ok());
@@ -726,6 +761,8 @@ mod tests {
             "http://[::1]:8080/",
             "http://127.0.0.2:8080/",
             "http://app.localhost:8080/",
+            "http://localhost.:8080/",
+            "http://app.localhost.:8080/",
         ] {
             assert!(
                 check_scheme(&Url::parse(allowed).unwrap(), true).is_ok(),
@@ -742,9 +779,12 @@ mod tests {
         );
         for loopback in [
             "localhost",
+            "localhost.",
             "app.localhost",
+            "app.localhost.",
             "[::1]",
             "::1",
+            "[::1].",
             "127.0.0.2",
             "127.255.255.254",
         ] {
@@ -752,6 +792,7 @@ mod tests {
         }
         for other in [
             "evil-localhost.com",
+            "evil-localhost.com.",
             "localhost.example",
             "10.0.0.1",
             "93.184.216.34",

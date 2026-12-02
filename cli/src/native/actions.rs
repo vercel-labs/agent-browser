@@ -1374,7 +1374,8 @@ impl DaemonState {
                                         .params
                                         .get("responseStatusCode")
                                         .and_then(|v| v.as_i64());
-                                    let admitted = guard.admits_response(network_id, status).await;
+                                    let admitted =
+                                        guard.admits_response(&sid, network_id, status).await;
                                     admitted
                                         && !guard
                                             .blocks_speculation(&client, &sid, &event.params)
@@ -5524,6 +5525,15 @@ async fn setup_auto_attached_session(
     let controls_result = match target_info {
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
+                if join_controls && target_supports_worker_fetch_controls(target) {
+                    // The worker controls enable Fetch without the Network
+                    // domain, and without it the response-stage address check
+                    // sees no address space and admits a rebound response. It
+                    // has to be on before the first Fetch.enable.
+                    client
+                        .send_command_no_params("Network.enable", Some(sid))
+                        .await?;
+                }
                 prepare_network_control_target_session(client, sid, target).await?;
                 if target_is_worker_like(target) {
                     install_worker_network_controls_for_session(
@@ -5545,14 +5555,6 @@ async fn setup_auto_attached_session(
                     .await?;
                 }
                 if let Some(guard) = poppy_guard.filter(|_| join_controls) {
-                    if target_supports_worker_fetch_controls(target) {
-                        // The worker controls never enable the Network domain, and
-                        // without it the response-stage address check sees no
-                        // address space and admits a rebound response.
-                        client
-                            .send_command_no_params("Network.enable", Some(sid))
-                            .await?;
-                    }
                     guard
                         .install_session_guard(client, sid, target_is_worker_like(target))
                         .await?;
@@ -21802,6 +21804,38 @@ mod tests {
         );
         assert!(!state.webmcp_enabled);
         assert!(!state.screencasting);
+    }
+
+    /// The domain filter enables Fetch on the worker session too, so the Network
+    /// domain has to be on before that first Fetch.enable.
+    #[tokio::test]
+    async fn a_service_worker_with_a_domain_filter_enables_network_first() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let filter = crate::native::network::DomainFilter::new("example.com");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            Some(&filter),
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before the filtered Fetch.enable: {seen:?}"
+        );
     }
 
     /// The response-stage address check needs the Network domain, which the

@@ -181,66 +181,137 @@ fn poppy_join_guard_script(release_token: &str) -> String {
             }};
         }}
         function _speculationNode(node) {{
-            if (!node || node.nodeType !== 1) return false;
+            if (!node || node.nodeType !== 1) return null;
             const tag = (node.localName || '').toLowerCase();
             const attr = function(name) {{
                 return (node.getAttribute ? node.getAttribute(name) : '') || '';
             }};
             if (tag === 'script') {{
-                return attr('type').toLowerCase() === 'speculationrules';
+                const type = attr('type').toLowerCase().trim().split(/[\s;]/)[0];
+                return type === 'speculationrules' ? node : null;
             }}
             if (tag === 'link') {{
-                return attr('rel').toLowerCase().split(/\s+/).some(function(rel) {{
-                    return rel === 'prefetch' || rel === 'prerender';
-                }});
+                const rels = attr('rel').toLowerCase().split(/\s+/);
+                if (rels.indexOf('prefetch') !== -1 || rels.indexOf('prerender') !== -1) {{
+                    return node;
+                }}
             }}
-            return false;
+            return null;
+        }}
+        function _speculationIn(node) {{
+            const direct = _speculationNode(node);
+            if (direct) return direct;
+            const found = node && node.querySelectorAll ? node.querySelectorAll('script, link') : [];
+            for (let i = 0; i < found.length; i += 1) {{
+                const hit = _speculationNode(found[i]);
+                if (hit) return hit;
+            }}
+            return null;
         }}
         function _refuseSpeculation(node) {{
-            if (!_speculationNode(node)) return;
-            try {{ node.remove(); }} catch (_) {{}}
-            _notify('Speculation', node.href || node.src || '');
+            const hit = _speculationIn(node);
+            if (!hit) return;
+            try {{ hit.remove(); }} catch (_) {{}}
+            _notify('Speculation', hit.href || hit.src || '');
             throw _securityError('Speculative prefetch blocked during join');
         }}
-        ['appendChild', 'insertBefore', 'replaceChild'].forEach(function(name) {{
-            const proto = _global.Node && _global.Node.prototype;
-            if (!proto || typeof proto[name] !== 'function') return;
-            const orig = proto[name];
-            _restorers.push(function() {{ proto[name] = orig; }});
-            proto[name] = function(node) {{
-                _refuseSpeculation(node);
+        function _refuseSpeculationMarkup(markup) {{
+            const text = String(markup || '');
+            const lower = text.toLowerCase();
+            if (lower.indexOf('speculationrules') === -1
+                && lower.indexOf('prefetch') === -1
+                && lower.indexOf('prerender') === -1) {{
+                return;
+            }}
+            const template = _global.document && _global.document.createElement('template');
+            if (!template) return;
+            template.innerHTML = text;
+            const hit = _speculationIn(template.content || template);
+            if (!hit) return;
+            _notify('Speculation', hit.href || hit.src || '');
+            throw _securityError('Speculative prefetch blocked during join');
+        }}
+        function _checkAttribute(owner, name, value) {{
+            if (name !== 'type' && name !== 'rel') return;
+            const probe = {{
+                nodeType: 1,
+                localName: owner.localName,
+                getAttribute: function(attr) {{
+                    if (attr === name) return String(value);
+                    return (owner.getAttribute && owner.getAttribute(attr)) || '';
+                }}
+            }};
+            if (!_speculationNode(probe)) return;
+            _notify('Speculation', '');
+            throw _securityError('Speculative prefetch blocked during join');
+        }}
+        function _guardMethod(target, name, check) {{
+            if (!target || typeof target[name] !== 'function') return;
+            const orig = target[name];
+            _restorers.push(function() {{ target[name] = orig; }});
+            target[name] = function() {{
+                check(arguments, this);
                 return orig.apply(this, arguments);
             }};
+        }}
+        function _checkNodeArgs(args) {{
+            for (let i = 0; i < args.length; i += 1) {{
+                if (args[i] && args[i].nodeType) _refuseSpeculation(args[i]);
+            }}
+        }}
+        ['appendChild', 'insertBefore', 'replaceChild'].forEach(function(name) {{
+            _guardMethod(_global.Node && _global.Node.prototype, name, _checkNodeArgs);
         }});
-        const _setAttribute = _global.Element && _global.Element.prototype && _global.Element.prototype.setAttribute;
-        if (typeof _setAttribute === 'function') {{
-            _global.Element.prototype.setAttribute = function(name, value) {{
-                if (name === 'type' || name === 'rel') {{
-                    const owner = this;
-                    const probe = {{
-                        nodeType: 1,
-                        localName: owner.localName,
-                        getAttribute: function(attr) {{
-                            return attr === name ? String(value) : (owner.getAttribute(attr) || '');
-                        }}
-                    }};
-                    _refuseSpeculation(probe);
-                }}
-                return _setAttribute.apply(this, arguments);
-            }};
-            _restorers.push(function() {{ _global.Element.prototype.setAttribute = _setAttribute; }});
+        ['append', 'prepend', 'before', 'after', 'replaceWith'].forEach(function(name) {{
+            _guardMethod(_global.Element && _global.Element.prototype, name, _checkNodeArgs);
+        }});
+        if (_global.Element && _global.Element.prototype) {{
+            const proto = _global.Element.prototype;
+            _guardMethod(proto, 'insertAdjacentElement', function(args) {{
+                if (args[1] && args[1].nodeType) _refuseSpeculation(args[1]);
+            }});
+            _guardMethod(proto, 'insertAdjacentHTML', function(args) {{
+                _refuseSpeculationMarkup(args[1]);
+            }});
+            _guardMethod(proto, 'setAttribute', function(args, owner) {{
+                _checkAttribute(owner, String(args[0]).toLowerCase(), args[1]);
+            }});
+            _guardMethod(proto, 'setAttributeNS', function(args, owner) {{
+                const local = String(args[1]).toLowerCase().split(':').pop();
+                _checkAttribute(owner, local, args[2]);
+            }});
+        }}
+        if (_global.document) {{
+            ['write', 'writeln'].forEach(function(name) {{
+                _guardMethod(_global.document, name, function(args) {{
+                    for (let i = 0; i < args.length; i += 1) _refuseSpeculationMarkup(args[i]);
+                }});
+            }});
         }}
         if (_global.MutationObserver && _global.document) {{
             const _observer = new _global.MutationObserver(function(records) {{
                 records.forEach(function(record) {{
+                    if (record.type === 'attributes') {{
+                        const hit = _speculationNode(record.target);
+                        if (!hit) return;
+                        try {{ hit.remove(); }} catch (_) {{}}
+                        _notify('Speculation', hit.href || hit.src || '');
+                        return;
+                    }}
                     record.addedNodes.forEach(function(node) {{
-                        if (!_speculationNode(node)) return;
-                        try {{ node.remove(); }} catch (_) {{}}
-                        _notify('Speculation', node.href || node.src || '');
+                        const hit = _speculationIn(node);
+                        if (!hit) return;
+                        try {{ hit.remove(); }} catch (_) {{}}
+                        _notify('Speculation', hit.href || hit.src || '');
                     }});
                 }});
             }});
-            _observer.observe(_global.document, {{ childList: true, subtree: true }});
+            _observer.observe(_global.document, {{
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['type', 'rel'],
+            }});
             _restorers.push(function() {{ _observer.disconnect(); }});
         }}
         function _blockCtor(name, api) {{
@@ -295,7 +366,9 @@ fn poppy_join_guard_script(release_token: &str) -> String {
     )
 }
 
-type AddressSpaces = HashMap<String, Vec<(i64, bool)>>;
+/// Recorded address-space reports, keyed by session and network request id, so
+/// two sessions cannot answer for each other.
+type AddressSpaces = HashMap<(String, String), Vec<(i64, bool)>>;
 
 /// Whether a response header list can start a speculative request that the Fetch
 /// pause never sees: a `Speculation-Rules` header, or a `Link` header with a
@@ -320,19 +393,43 @@ fn headers_start_speculation(headers: Option<&Value>) -> bool {
     })
 }
 
-/// Whether a `Link` header value names a prefetch or prerender relation.
+/// Whether a `Link` header value names a prefetch or prerender relation. Each
+/// entry is `<uri-reference>; param=value`, so only the parameters after the
+/// closing `>` are inspected: a `?rel=prefetch` inside the URI is not a
+/// relation.
 fn link_rel_speculates(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    for part in lower.split("rel") {
-        let rest = part.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
+    let mut rest = lower.as_str();
+    while let Some(close) = rest.find('>') {
+        let after = &rest[close + 1..];
+        let entry = match after.find('<') {
+            Some(next) => &after[..next],
+            None => after,
+        };
+        if rel_parameter_speculates(entry) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Whether the parameters of one link entry name a prefetch or prerender
+/// relation.
+fn rel_parameter_speculates(entry: &str) -> bool {
+    for parameter in entry.split(';') {
+        let parameter = parameter.trim();
+        let Some(value) = parameter.strip_prefix("rel") else {
             continue;
         };
-        let rest = rest.trim_start();
-        let tokens = match rest.chars().next() {
-            Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next().unwrap_or_default(),
-            _ => rest
-                .split(|c: char| c == ';' || c == ',' || c.is_whitespace())
+        let Some(value) = value.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let tokens = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
+            _ => value
+                .split(|c: char| c.is_whitespace() || c == ',')
                 .next()
                 .unwrap_or_default(),
         };
@@ -346,22 +443,16 @@ fn link_rel_speculates(value: &str) -> bool {
     false
 }
 
-/// The response MIME type, lowercased, from a response header list.
-fn response_mime(headers: Option<&Value>) -> String {
-    let Some(list) = headers.and_then(Value::as_array) else {
-        return String::new();
-    };
-    list.iter()
-        .find(|header| {
-            header
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name.eq_ignore_ascii_case("content-type"))
-        })
-        .and_then(|header| header.get("value"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase()
+/// Whether a response is a document whose body can carry markup. A redirect or
+/// a bodyless response cannot, but a renderable error page can, and a malformed
+/// or missing content type does not exempt a document from the scan.
+fn document_body_is_scannable(params: &Value) -> bool {
+    let status = params
+        .get("responseStatusCode")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    !matches!(status, 100..=199 | 204 | 205 | 300..=399)
+        && params.get("responseErrorReason").is_none()
 }
 
 /// The text of a `Fetch.getResponseBody` result, decoded when it is base64.
@@ -412,10 +503,73 @@ fn attribute_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+/// Decodes the character references a document can use to hide a tag or an
+/// attribute value, so `&#115;peculationrules` scans as `speculationrules`.
+fn decode_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let entity = &rest[index..];
+        match decode_entity(entity) {
+            Some((decoded, consumed)) => {
+                out.push(decoded);
+                rest = &entity[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &entity[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character and byte length of one character reference at the start of
+/// `entity`, which begins with `&`.
+fn decode_entity(entity: &str) -> Option<(char, usize)> {
+    let body = entity.get(1..)?;
+    let (digits, radix, prefix) =
+        if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+            (hex, 16u32, 2usize)
+        } else if let Some(decimal) = body.strip_prefix('#') {
+            (decimal, 10u32, 1usize)
+        } else {
+            for (name, value) in [
+                ("quot", '"'),
+                ("apos", '\''),
+                ("amp", '&'),
+                ("lt", '<'),
+                ("gt", '>'),
+            ] {
+                if body
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with(';'))
+                {
+                    return Some((value, 1 + name.len() + 1));
+                }
+            }
+            return None;
+        };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    if end == 0 || digits.as_bytes().get(end) != Some(&b';') {
+        return None;
+    }
+    let value = u32::from_str_radix(&digits[..end], radix).ok()?;
+    Some((char::from_u32(value)?, 1 + prefix + end + 1))
+}
+
 /// Whether a document's own markup declares speculation rules or a prefetch or
 /// prerender link, which Chrome starts without a Fetch pause.
 fn html_declares_speculation(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
+    let decoded = decode_html_entities(body);
+    let lower = decoded.to_ascii_lowercase();
     let mut index = 0;
     while index < lower.len() {
         let Some(offset) = lower[index..].find('<') else {
@@ -480,6 +634,9 @@ pub struct JoinGuard {
     deadline: Instant,
     blocked: Arc<Mutex<Option<String>>>,
     spaces: Arc<Mutex<AddressSpaces>>,
+    /// The address the browser connected to for a response, keyed the same way,
+    /// so a missing address-space report still has evidence.
+    remotes: Arc<Mutex<HashMap<(String, String), String>>>,
     recorded: Arc<tokio::sync::Notify>,
     code: Arc<Mutex<Option<String>>>,
     phase: Arc<Mutex<GuardPhase>>,
@@ -524,6 +681,7 @@ impl JoinGuard {
             deadline,
             blocked: Arc::default(),
             spaces: Arc::default(),
+            remotes: Arc::default(),
             recorded: Arc::default(),
             code: Arc::default(),
             phase: Arc::new(Mutex::new(GuardPhase::Active)),
@@ -708,7 +866,7 @@ impl JoinGuard {
         }
     }
 
-    fn record_address_space(&self, params: &Value) {
+    fn record_address_space(&self, session_id: &str, params: &Value) {
         let Some(network_id) = params.get("requestId").and_then(Value::as_str) else {
             return;
         };
@@ -730,22 +888,56 @@ impl JoinGuard {
         self.spaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(network_id.to_string())
+            .entry((session_id.to_string(), network_id.to_string()))
             .or_default()
             .push((status, admitted));
         self.recorded.notify_waiters();
     }
 
-    fn response_verdict(&self, network_id: &str, status: i64) -> Option<bool> {
+    /// Records the address the browser connected to for one response.
+    fn record_remote_address(&self, session_id: &str, params: &Value) {
+        let Some(network_id) = params.get("requestId").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(remote) = params
+            .get("response")
+            .and_then(|response| response.get("remoteIPAddress"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        self.remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((session_id.to_string(), network_id.to_string()))
+            .or_insert_with(|| remote.to_string());
+    }
+
+    /// The refusal for a response whose address the join must not reach, from
+    /// the address the browser reported connecting to.
+    fn refused_remote(&self, session_id: &str, network_id: &str) -> Option<String> {
+        let remotes = self.remotes.lock().unwrap_or_else(|e| e.into_inner());
+        let remote = remotes.get(&(session_id.to_string(), network_id.to_string()))?;
+        crate::poppy::connected_address_refused(remote, self.local).map(|ip| {
+            format!("The browser connected to the non-public address {ip} during the join")
+        })
+    }
+
+    fn response_verdict(&self, session_id: &str, network_id: &str, status: i64) -> Option<bool> {
         let spaces = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
-        let hops = spaces.get(network_id)?;
+        let hops = spaces.get(&(session_id.to_string(), network_id.to_string()))?;
         if hops.iter().any(|(_, admitted)| !admitted) {
             return Some(false);
         }
         hops.iter().any(|(s, _)| *s == status).then_some(true)
     }
 
-    pub(super) async fn admits_response(&self, network_id: &str, status: Option<i64>) -> bool {
+    pub(super) async fn admits_response(
+        &self,
+        session_id: &str,
+        network_id: &str,
+        status: Option<i64>,
+    ) -> bool {
         let Some(status) = status.filter(|_| !self.local) else {
             return true;
         };
@@ -754,11 +946,22 @@ impl JoinGuard {
             let recorded = self.recorded.notified();
             tokio::pin!(recorded);
             recorded.as_mut().enable();
-            if let Some(verdict) = self.response_verdict(network_id, status) {
+            if let Some(verdict) = self.response_verdict(session_id, network_id, status) {
                 return verdict;
             }
             if timeout_at(wait_until, recorded).await.is_err() {
-                return self.response_verdict(network_id, status) != Some(false);
+                if let Some(verdict) = self.response_verdict(session_id, network_id, status) {
+                    return verdict;
+                }
+                // No address-space report arrived. A proxy reports `Unknown`
+                // explicitly, and a cache or data URL has no network hop, but a
+                // response the browser connected to a non-public address for is
+                // refused on that evidence instead of being delivered.
+                if let Some(message) = self.refused_remote(session_id, network_id) {
+                    self.block(message);
+                    return false;
+                }
+                return true;
             }
         }
     }
@@ -782,16 +985,7 @@ impl JoinGuard {
         if params.get("resourceType").and_then(Value::as_str) != Some("Document") {
             return false;
         }
-        // Redirects and bodyless responses never carry markup to parse.
-        let status = params
-            .get("responseStatusCode")
-            .and_then(Value::as_i64)
-            .unwrap_or_default();
-        if !(200..300).contains(&status) || params.get("responseErrorReason").is_some() {
-            return false;
-        }
-        let mime = response_mime(headers);
-        if !mime.is_empty() && !mime.contains("html") {
+        if !document_body_is_scannable(params) {
             return false;
         }
         let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
@@ -923,6 +1117,10 @@ impl JoinGuard {
                         .and_then(|r| r.get("remoteIPAddress"))
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    self.record_remote_address(
+                        event.session_id.as_deref().unwrap_or_default(),
+                        &event.params,
+                    );
                     if let Err(e) = crate::poppy::check_connected_address(url, remote) {
                         self.block(e.message);
                         break;
@@ -1133,7 +1331,11 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
         .client
         .clone();
     let mut infos = client.subscribe_methods_bounded(
-        &["Network.responseReceivedExtraInfo", "Runtime.bindingCalled"],
+        &[
+            "Network.responseReceivedExtraInfo",
+            "Network.responseReceived",
+            "Runtime.bindingCalled",
+        ],
         GUARD_EVENT_CAPACITY,
     );
     let mut events = client.subscribe_methods_bounded(
@@ -1150,12 +1352,18 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
         tokio::spawn(async move {
             let mut binding_seen = 0usize;
             while let Some(event) = infos.recv().await {
-                if !event.session_id.as_deref().is_some_and(|s| guard.guards(s)) {
+                let Some(sid) = event.session_id.clone().filter(|s| guard.guards(s)) else {
                     continue;
-                }
+                };
                 match event.method.as_str() {
                     "Network.responseReceivedExtraInfo" => {
-                        guard.record_address_space(&event.params);
+                        guard.record_address_space(&sid, &event.params);
+                    }
+                    "Network.responseReceived" => {
+                        // Kept in the background so a missing address-space
+                        // report still has the connected address, even when the
+                        // checkpoint loop has not run yet.
+                        guard.record_remote_address(&sid, &event.params);
                     }
                     "Runtime.bindingCalled" => {
                         if guard.blocked().is_some()
@@ -1589,6 +1797,112 @@ mod tests {
         assert!(!html_declares_speculation(
             r#"<p>type="speculationrules" rel="prefetch"</p>"#
         ));
+    }
+
+    #[test]
+    fn a_link_uri_is_not_a_relation_and_entities_do_not_hide_one() {
+        // A `rel=prefetch` inside the URI is not a link relation.
+        assert!(!link_rel_speculates(
+            r#"<https://example.com/?rel=prefetch>; rel="canonical""#
+        ));
+        assert!(!link_rel_speculates(
+            "</https://example.com/?rel=prefetch>; rel=stylesheet"
+        ));
+        // The relation after the URI is.
+        assert!(link_rel_speculates(
+            r#"<https://example.com/a>; rel="prefetch""#
+        ));
+        assert!(link_rel_speculates(
+            r#"<https://example.com/?rel=canonical>; rel="prefetch", </b>; rel=alternate"#
+        ));
+        assert!(!link_rel_speculates(
+            r#"<https://example.com/a>; rel="dns-prefetch""#
+        ));
+
+        // Character references cannot hide a rule or a relation.
+        assert!(html_declares_speculation(
+            r#"<script type="&#115;peculationrules">"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script type="&#x73;peculationrules">"#
+        ));
+        assert!(html_declares_speculation(
+            "<script type=&quot;speculationrules&quot;>"
+        ));
+        assert!(html_declares_speculation(
+            r#"<link rel="&#112;refetch" href="/x">"#
+        ));
+        assert!(html_declares_speculation(
+            "<link rel=pre&#102;etch href=/x>"
+        ));
+        assert!(html_declares_speculation(
+            r#"<link rel="alternate&#32;prerender" href="/x">"#
+        ));
+        assert!(!html_declares_speculation(
+            r#"<link rel="&#115;tylesheet" href="/x">"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_public_join_refuses_a_response_from_a_non_public_address() {
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
+        guard.record_remote_address(
+            "s1",
+            &json!({ "requestId": "n1", "response": { "remoteIPAddress": "127.0.0.1" } }),
+        );
+        // No address-space report arrives, so the connected address decides.
+        assert!(!guard.admits_response("s1", "n1", Some(200)).await);
+        assert!(guard.blocked().is_some());
+
+        let guard = JoinGuard::new("s2", false, in_ms(5_000));
+        guard.record_remote_address(
+            "s2",
+            &json!({ "requestId": "n2", "response": { "remoteIPAddress": "93.184.216.34" } }),
+        );
+        assert!(guard.admits_response("s2", "n2", Some(200)).await);
+        assert!(guard.blocked().is_none());
+
+        // Another session's evidence never answers for this one.
+        let guard = JoinGuard::new("s3", false, in_ms(5_000));
+        guard.record_remote_address(
+            "other",
+            &json!({ "requestId": "n3", "response": { "remoteIPAddress": "127.0.0.1" } }),
+        );
+        assert!(guard.admits_response("s3", "n3", Some(200)).await);
+    }
+
+    #[test]
+    fn an_error_page_document_is_scanned_and_a_bodyless_one_is_not() {
+        let document = |status: i64| {
+            json!({
+                "resourceType": "Document",
+                "responseStatusCode": status,
+                "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+            })
+        };
+        for status in [200, 404, 500] {
+            assert!(
+                document_body_is_scannable(&document(status)),
+                "a {status} page carries markup"
+            );
+        }
+        for status in [101, 204, 205, 302, 304] {
+            assert!(
+                !document_body_is_scannable(&document(status)),
+                "a {status} response has no body to read"
+            );
+        }
+        assert!(!document_body_is_scannable(&json!({
+            "resourceType": "Document",
+            "responseStatusCode": 200,
+            "responseErrorReason": "ConnectionReset",
+        })));
+
+        // A page with no usable content type is still scanned.
+        assert!(document_body_is_scannable(&json!({
+            "resourceType": "Document",
+            "responseStatusCode": 404,
+        })));
     }
 
     #[test]
