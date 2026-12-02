@@ -20,6 +20,13 @@ pub struct RefEntry {
     loader_id: Option<String>,
 }
 
+impl RefEntry {
+    /// Loader of the document the ref was issued in, when known.
+    pub fn loader_id(&self) -> Option<&str> {
+        self.loader_id.as_deref()
+    }
+}
+
 #[derive(Clone)]
 struct DocumentRefs {
     loader: String,

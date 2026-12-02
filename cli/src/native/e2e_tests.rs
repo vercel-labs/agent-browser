@@ -1925,6 +1925,85 @@ async fn e2e_snapshot_refs_survive_dom_updates_and_never_recycle() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_snapshot_json_refs_carry_dom_identity() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "id": "1", "action": "launch", "headless": true }),
+        json!({ "id": "2", "action": "navigate", "url": "about:blank" }),
+        json!({ "id": "3", "action": "setcontent", "html": "<button id='a'>Alpha</button><iframe srcdoc='<button>Inner</button>'></iframe>" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let named = |snapshot: &Value, name: &str| -> (String, Value) {
+        get_data(snapshot)["refs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node["name"] == name)
+            .map(|(ref_id, node)| (ref_id.clone(), node.clone()))
+            .unwrap_or_else(|| panic!("no ref named {name}"))
+    };
+
+    let first = execute_command(&json!({ "id": "4", "action": "snapshot" }), &mut state).await;
+    assert_success(&first);
+    let (alpha_ref, alpha) = named(&first, "Alpha");
+    let alpha_node = alpha["backendNodeId"]
+        .as_i64()
+        .expect("a ref carries its backend node id");
+    let loader = alpha["loaderId"]
+        .as_str()
+        .expect("a ref carries the loader of its document");
+    assert!(!loader.is_empty());
+    assert!(
+        alpha.get("frameId").is_none(),
+        "main-frame refs carry no frame id"
+    );
+    let (_, inner) = named(&first, "Inner");
+    assert!(inner["backendNodeId"].is_i64());
+    assert!(inner["frameId"].as_str().is_some_and(|id| !id.is_empty()));
+
+    // The id names the node the ref acts on: it marks the same element a
+    // script reaches through the DOM.
+    assert_evaluate(
+        &mut state,
+        "5",
+        "document.getElementById('a').dataset.seen = '1'; true",
+        json!(true),
+    )
+    .await;
+    let attribute = execute_command(
+        &json!({ "id": "6", "action": "getattribute", "selector": format!("@{alpha_ref}"), "attribute": "data-seen" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&attribute);
+    assert_eq!(get_data(&attribute)["value"], "1");
+
+    // The same node keeps its id across snapshots, and a replacement gets a new one.
+    let second = execute_command(&json!({ "id": "7", "action": "snapshot" }), &mut state).await;
+    assert_success(&second);
+    assert_eq!(
+        get_data(&second)["refs"][&alpha_ref]["backendNodeId"],
+        alpha_node
+    );
+    assert_evaluate(
+        &mut state,
+        "8",
+        "const next = document.createElement('button'); next.textContent = 'Alpha'; document.getElementById('a').replaceWith(next); true",
+        json!(true),
+    )
+    .await;
+    let third = execute_command(&json!({ "id": "9", "action": "snapshot" }), &mut state).await;
+    assert_success(&third);
+    let (replaced_ref, replaced) = named(&third, "Alpha");
+    assert_ne!(replaced_ref, alpha_ref);
+    assert_ne!(replaced["backendNodeId"].as_i64(), Some(alpha_node));
+    assert_eq!(replaced["loaderId"], loader);
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_snapshot_refs_invalidate_iframe_navigation() {
     let mut state = DaemonState::new();
     for command in [

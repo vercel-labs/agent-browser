@@ -168,7 +168,22 @@ For programmatic parsing in scripts:
 
 ```bash
 agent-browser snapshot --json
-# {"success":true,"data":{"snapshot":"...","refs":{"e1":{"role":"heading","name":"Title"},...}}}
+# {"success":true,"data":{"snapshot":"...","refs":{"e1":{"backendNodeId":12,"loaderId":"A1B2...","role":"heading","name":"Title"},...}}}
 ```
+
+On a CDP session, each entry in `refs` also names the DOM node behind the ref, so a program that holds its own CDP connection to the same browser can act on exactly that node:
+
+<table>
+  <thead>
+    <tr><th>Field</th><th>Meaning</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>backendNodeId</code></td><td>CDP backend node id of the element. Pass it to <code>DOM.resolveNode</code> or <code>DOM.describeNode</code>.</td></tr>
+    <tr><td><code>frameId</code></td><td>CDP frame id of the iframe that contains the element. Omitted for elements in the main frame.</td></tr>
+    <tr><td><code>loaderId</code></td><td>CDP loader id of the document the ref was issued in. Compare it with <code>Page.getFrameTree</code> to tell whether that document is still loaded.</td></tr>
+  </tbody>
+</table>
+
+A field is omitted when it is unknown, and all three are omitted on Firefox and WebDriver sessions. A backend node id is only meaningful inside the document named by `loaderId`, so check the loader before you reuse an id after a navigation.
 
 Note: JSON uses more tokens than text output. The default text format is preferred for AI agents.
