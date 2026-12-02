@@ -11,6 +11,7 @@ Capture browser automation as video for debugging, documentation, or verificatio
 - [Recording Commands](#recording-commands)
 - [Frame Rate](#frame-rate)
 - [Visible Cursor](#visible-cursor)
+- [High-Density Video](#high-density-video)
 - [Contact Sheets](#contact-sheets)
 - [Use Cases](#use-cases)
 - [Best Practices](#best-practices)
@@ -88,7 +89,7 @@ agent-browser record stop
 agent-browser record start ./soak.webm --fps 5
 ```
 
-The video uses the requested frame rate and holds the latest Chrome frame between repaints. `record stop --json` reports `frames` (written) and `capturedFrames` (distinct frames from Chrome).
+The video uses the requested frame rate and holds the latest Chrome frame between repaints. `record stop --json` reports `frames` (written), `capturedFrames` (distinct frames from Chrome), and `lateFrames`. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and `lateFrames` counts the frames written more than 500 ms after their slot.
 
 ## Visible Cursor
 
@@ -96,6 +97,15 @@ Chrome's screencast does not include the native pointer. Pass `--cursor` to add 
 
 ```bash
 agent-browser record start ./walkthrough.webm --cursor
+```
+
+## High-Density Video
+
+Frames come from Chrome's screencast, which captures at the window's real device scale. When the page's scale is emulated with `set viewport <w> <h> <scale>`, recording switches to full-density screenshots, at up to the recording's frame rate (a busy page can capture fewer frames); `record stop` reports `"capture": "screenshots"` and `deviceScaleFactor`. To keep the screencast at full density instead, launch with a real device scale:
+
+```bash
+agent-browser --args "--force-device-scale-factor=2" open https://example.com
+agent-browser record start ./sharp.webm
 ```
 
 ## Contact Sheets

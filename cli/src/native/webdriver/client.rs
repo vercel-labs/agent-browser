@@ -1,5 +1,9 @@
+use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+/// The key a W3C WebDriver payload uses for an element reference.
+pub const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 
 pub struct WebDriverClient {
     base_url: String,
@@ -85,12 +89,14 @@ impl WebDriverClient {
                 &format!("/session/{}/element", sid),
                 &json!({ "using": using, "value": value }),
             )
-            .await?;
+            .await
+            .map_err(|error| locator_error(error, using, value))?;
 
         let element_value = response.get("value").ok_or("No element in response")?;
-        element_id_from_value(element_value, using, value)
+        element_id_from_value(element_value)
     }
 
+    /// Clicks an element with the driver's Element Click, which selects an `<option>` in a select.
     pub async fn click_element(&self, element_id: &str) -> Result<(), String> {
         let sid = self.session_id()?.to_string();
         self.post(
@@ -98,6 +104,22 @@ impl WebDriverClient {
             &json!({}),
         )
         .await?;
+        Ok(())
+    }
+
+    /// Switches to the child frame `element` of the current frame, or to the top-level frame for `None`.
+    pub async fn switch_to_frame(&self, element: Option<&str>) -> Result<(), String> {
+        let sid = self.session_id()?.to_string();
+        let id = element.map_or(Value::Null, |e| json!({ ELEMENT_KEY: e }));
+        self.post(&format!("/session/{}/frame", sid), &json!({ "id": id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn switch_to_parent_frame(&self) -> Result<(), String> {
+        let sid = self.session_id()?.to_string();
+        self.post(&format!("/session/{}/frame/parent", sid), &json!({}))
+            .await?;
         Ok(())
     }
 
@@ -203,125 +225,99 @@ impl WebDriverClient {
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
-        http_request("GET", &format!("{}{}", self.base_url, path), None).await
+        http_request(Method::GET, &format!("{}{}", self.base_url, path), None).await
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
-        http_request("POST", &format!("{}{}", self.base_url, path), Some(body)).await
+        http_request(
+            Method::POST,
+            &format!("{}{}", self.base_url, path),
+            Some(body),
+        )
+        .await
     }
 
     async fn delete(&self, path: &str) -> Result<Value, String> {
-        http_request("DELETE", &format!("{}{}", self.base_url, path), None).await
+        http_request(Method::DELETE, &format!("{}{}", self.base_url, path), None).await
     }
 }
 
-/// Extract the element id from a WebDriver find-element `value` payload.
+/// Translates a find-element failure for the CLI.
 ///
-/// A genuine locator miss arrives as a WebDriver error payload
-/// ("no such element"), not as a malformed response. It is translated to the
-/// anchored locator-miss shape the rest of the CLI produces, so it keeps the
-/// selector detail and receives the AI-friendly guidance that
-/// `to_ai_friendly_error` reserves for locator misses. A payload with
-/// neither an error nor an element id is genuinely malformed and keeps the
-/// protocol-shaped message.
-fn element_id_from_value(
-    element_value: &Value,
-    using: &str,
-    value: &str,
-) -> Result<String, String> {
-    if element_value
-        .get("error")
-        .and_then(|e| e.as_str())
-        .is_some_and(|e| e == "no such element")
-    {
-        return Err(format!("No element found by {} '{}'", using, value));
+/// A genuine locator miss arrives as a "no such element" WebDriver error. It
+/// becomes the anchored locator-miss shape the rest of the CLI produces, so it
+/// keeps the selector detail and receives the AI-friendly guidance that
+/// `to_ai_friendly_error` reserves for locator misses. Other errors pass through.
+fn locator_error(error: String, using: &str, value: &str) -> String {
+    if error.starts_with("no such element") {
+        format!("No element found by {} '{}'", using, value)
+    } else {
+        error
     }
+}
 
+/// Extracts the element id from a WebDriver find-element `value` payload. A
+/// payload without an element id is malformed and keeps the protocol-shaped message.
+fn element_id_from_value(element_value: &Value) -> Result<String, String> {
     element_value
-        .get("element-6066-11e4-a52e-4f735466cecf")
+        .get(ELEMENT_KEY)
         .or_else(|| element_value.get("ELEMENT"))
         .and_then(|v| v.as_str())
         .map(String::from)
         .ok_or("No element ID in response".to_string())
 }
 
-async fn http_request(method: &str, url: &str, body: Option<&Value>) -> Result<Value, String> {
-    let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {}", e))?;
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port().unwrap_or(80);
-    let path = parsed.path();
+async fn http_request(method: Method, url: &str, body: Option<&Value>) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-    let addr = format!("{}:{}", host, port);
-    let stream = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| format!("Connection timeout: {}", addr))?
-    .map_err(|e| format!("Connection failed: {}", e))?;
+    let mut request = client.request(method, url);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let body_str = body
-        .map(|b| serde_json::to_string(b).unwrap_or_default())
-        .unwrap_or_default();
-
-    let request = if body.is_some() {
-        format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            method, path, addr, body_str.len(), body_str
-        )
-    } else {
-        format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            method, path, addr
-        )
-    };
-
-    let mut stream = stream;
-    stream
-        .write_all(request.as_bytes())
+    let resp = request
+        .send()
         .await
-        .map_err(|e| format!("Write failed: {}", e))?;
-
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
+        .map_err(|e| format!("Connection failed: {}", e))?;
+    let status = resp.status();
+    let json_body = resp
+        .text()
         .await
         .map_err(|e| format!("Read failed: {}", e))?;
 
-    let response_str = String::from_utf8_lossy(&response);
-    let body_part = response_str.split("\r\n\r\n").nth(1).unwrap_or("").trim();
-
-    // Handle chunked encoding
-    let json_body = if body_part.contains('\n')
-        && body_part
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_hexdigit())
-            .unwrap_or(false)
-    {
-        // Chunked: skip chunk size lines
-        body_part
-            .lines()
-            .filter(|l| !l.chars().all(|c| c.is_ascii_hexdigit() || c == '\r'))
-            .collect::<Vec<&str>>()
-            .join("")
-    } else {
-        body_part.to_string()
-    };
-
-    if json_body.is_empty() {
+    if json_body.trim().is_empty() {
+        if !status.is_success() {
+            return Err(format!("WebDriver request failed with HTTP {}", status));
+        }
         return Ok(json!({}));
     }
 
-    serde_json::from_str(&json_body).map_err(|e| {
+    let response: Value = serde_json::from_str(&json_body).map_err(|e| {
+        if !status.is_success() {
+            return format!(
+                "WebDriver request failed with HTTP {}: {}",
+                status,
+                json_body.chars().take(100).collect::<String>()
+            );
+        }
         format!(
             "Invalid JSON response: {} (body: {})",
             e,
             json_body.chars().take(100).collect::<String>()
         )
-    })
+    })?;
+    if !status.is_success() {
+        if let Some(error) = response["value"]["error"].as_str() {
+            let message = response["value"]["message"].as_str().unwrap_or_default();
+            return Err(format!("{}: {}", error, message));
+        }
+        return Err(format!("WebDriver request failed with HTTP {}", status));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -350,27 +346,23 @@ mod tests {
     }
 
     /// In the WebDriver engine a genuine locator miss surfaces as a
-    /// "no such element" error payload; it must translate to the anchored
+    /// "no such element" error; it must translate to the anchored
     /// locator-miss shape (selector included) so `to_ai_friendly_error`
     /// appends its guidance, exactly as the CDP engine's misses do.
     #[test]
     fn test_find_element_miss_translates_to_locator_miss() {
-        let payload = json!({
-            "error": "no such element",
-            "message": "An element could not be located on the page using the given search parameters.",
-        });
-        let err = element_id_from_value(&payload, "css selector", ".missing")
-            .expect_err("an error payload is a miss, not an element");
+        let err = locator_error(
+            "no such element: An element could not be located on the page using the given search parameters.".to_string(),
+            "css selector",
+            ".missing",
+        );
         assert_eq!(err, "No element found by css selector '.missing'");
     }
 
     #[test]
     fn test_find_element_id_extracted_from_w3c_payload() {
         let payload = json!({ "element-6066-11e4-a52e-4f735466cecf": "abc123" });
-        assert_eq!(
-            element_id_from_value(&payload, "css selector", "#x").unwrap(),
-            "abc123"
-        );
+        assert_eq!(element_id_from_value(&payload).unwrap(), "abc123");
     }
 
     /// A payload with neither an error nor an element id is genuinely
@@ -379,8 +371,50 @@ mod tests {
     #[test]
     fn test_find_element_malformed_payload_keeps_protocol_message() {
         let payload = json!({ "unexpected": true });
-        let err = element_id_from_value(&payload, "css selector", "#x")
-            .expect_err("no id and no error is malformed");
+        let err = element_id_from_value(&payload).expect_err("no id is malformed");
         assert_eq!(err, "No element ID in response");
+    }
+
+    /// A 200 OK evaluation returning `{error: ...}` is a JS value, while a non-2xx
+    /// WebDriver error payload is an error.
+    #[tokio::test]
+    async fn test_http_200_error_property_is_value_while_non_2xx_is_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("200 OK", r#"{"value":{"error":"boom"}}"#),
+                (
+                    "404 Not Found",
+                    r#"{"value":{"error":"no such element","message":"Missing"}}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = WebDriverClient::new_with_session(port, "s1".to_string());
+        let val = client
+            .execute_script("return ({error: 'boom'})", vec![])
+            .await
+            .expect("200 OK with error field should return the JS object");
+        assert_eq!(val, json!({ "error": "boom" }));
+
+        let err = client
+            .find_element("css selector", ".missing")
+            .await
+            .expect_err("404 WebDriver error should fail");
+        assert_eq!(err, "No element found by css selector '.missing'");
+        server.await.unwrap();
     }
 }
