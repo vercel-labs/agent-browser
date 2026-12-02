@@ -14332,17 +14332,19 @@ async fn run_marked_locator_subaction(
     let located = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let top_session = mgr.active_session_id()?.to_string();
-        eval_body_in_active_frame(
+        let (located, _) = eval_in_active_frame(
             mgr,
             state.active_frame_id.as_deref(),
             &top_session,
             &state.iframe_sessions,
             &wrapped_locate,
+            true,
         )
-        .await?
+        .await?;
+        located
     };
 
-    if !located.as_bool().unwrap_or(false) {
+    if located.get("value").and_then(Value::as_bool) != Some(true) {
         return Err(not_found_err);
     }
 
@@ -14356,12 +14358,13 @@ async fn run_marked_locator_subaction(
         if let Some(mgr) = state.browser.as_ref() {
             if let Ok(top_session) = mgr.active_session_id() {
                 let top_session = top_session.to_string();
-                let _ = eval_body_in_active_frame(
+                let _ = eval_in_active_frame(
                     mgr,
                     state.active_frame_id.as_deref(),
                     &top_session,
                     &state.iframe_sessions,
                     CLEAR_LOCATED_MARKERS_JS,
+                    true,
                 )
                 .await;
             }
@@ -14369,82 +14372,6 @@ async fn run_marked_locator_subaction(
     }
 
     action_result
-}
-
-/// Evaluate a `(root) => {...}` body against the active frame's document, or the
-/// top document when no frame is selected. Runtime.evaluate cannot target a
-/// same-origin child frame, so that case runs the body against the frame owner's
-/// contentDocument (as element resolution does); an OOPIF has its own session
-/// where `document` is already the frame document.
-async fn eval_body_in_active_frame(
-    mgr: &BrowserManager,
-    frame_id: Option<&str>,
-    top_session: &str,
-    iframe_sessions: &HashMap<String, String>,
-    body: &str,
-) -> Result<Value, String> {
-    match frame_id {
-        Some(fid) => {
-            let host_session = super::element::find_frame_host_session(
-                &mgr.client,
-                top_session,
-                fid,
-                iframe_sessions,
-            )
-            .await?;
-            if iframe_sessions.get(fid).map(String::as_str) == Some(host_session.as_str()) {
-                let res: super::cdp::types::EvaluateResult = mgr
-                    .client
-                    .send_command_typed(
-                        "Runtime.evaluate",
-                        &super::cdp::types::EvaluateParams {
-                            expression: format!("({body})(document)"),
-                            return_by_value: Some(true),
-                            await_promise: Some(false),
-                        },
-                        Some(host_session.as_str()),
-                    )
-                    .await?;
-                return Ok(res.result.value.unwrap_or(Value::Null));
-            }
-            let ctx_id =
-                super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
-                    .await?;
-            let res = mgr
-                .client
-                .send_command(
-                    "Runtime.evaluate",
-                    Some(serde_json::json!({
-                        "expression": format!("({body})(document)"),
-                        "contextId": ctx_id,
-                        "returnByValue": true,
-                        "awaitPromise": false,
-                    })),
-                    Some(&host_session),
-                )
-                .await?;
-            Ok(res
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .cloned()
-                .unwrap_or(Value::Null))
-        }
-        None => {
-            let res: super::cdp::types::EvaluateResult = mgr
-                .client
-                .send_command_typed(
-                    "Runtime.evaluate",
-                    &super::cdp::types::EvaluateParams {
-                        expression: format!("({body})(document)"),
-                        return_by_value: Some(true),
-                        await_promise: Some(false),
-                    },
-                    Some(top_session),
-                )
-                .await?;
-            Ok(res.result.value.unwrap_or(Value::Null))
-        }
-    }
 }
 
 async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -14767,8 +14694,9 @@ async fn handle_semantic_locator(
 
 /// Runs the subaction on the exact node the locator matched. The node is bound
 /// to a temporary ref that carries its frame and document, so the subaction
-/// resolves that node and no other; the remote object and the ref are released
-/// on both success and error.
+/// resolves that node and no other; the remote object is released as soon as
+/// its node id is read, and the temporary ref is removed on both success and
+/// error.
 async fn run_semantic_locator_subaction(
     cmd: &Value,
     state: &mut DaemonState,
@@ -14785,36 +14713,36 @@ async fn run_semantic_locator_subaction(
             &state.iframe_sessions,
         )
         .await;
-        let found = eval_element_in_active_frame(
+        let (found, host_session) = eval_in_active_frame(
             mgr,
             state.active_frame_id.as_deref(),
             &top_session,
             &state.iframe_sessions,
             locate_body,
+            false,
         )
         .await?;
-        match found {
-            Some((object_id, host_session)) => (object_id, host_session, current_loader),
-            None => return Err(not_found_err),
-        }
+        let Some(object_id) = found
+            .get("objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+        else {
+            return Err(not_found_err);
+        };
+        (object_id, host_session, current_loader)
     };
 
-    let backend_node_id = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        super::element::object_backend_node(&mgr.client, &host_session, &object_id)
-            .await
-            .ok()
-    };
-    let Some(backend_node_id) = backend_node_id else {
-        release_locator_object(state, &host_session, &object_id).await;
-        return Err(not_found_err);
+    // Release before any subaction runs: a subaction that opens a dialog pauses
+    // the renderer, so a later Runtime call would sit until the command timeout.
+    let backend_node_id = match locator_backend_node(state, &host_session, &object_id).await {
+        Ok(backend_node_id) => backend_node_id,
+        Err(_) => return Err(not_found_err),
     };
 
     // The temporary ref must be bound to the document the match was found in.
     // Without a verified loader it could resolve a same-node-id element after a
     // navigation, so the action is refused instead.
     let Some(loader) = current_loader else {
-        release_locator_object(state, &host_session, &object_id).await;
         return Err(
             "Cannot confirm the document the matched element lives in, so the action was refused"
                 .to_string(),
@@ -14833,8 +14761,23 @@ async fn run_semantic_locator_subaction(
 
     let result = execute_subaction(cmd, state, &format!("@{}", temp_ref)).await;
     state.ref_map.remove(&temp_ref);
-    release_locator_object(state, &host_session, &object_id).await;
     result
+}
+
+/// The backend node id of a locator's matched object. The remote object is
+/// dropped as soon as the id is read, because the subaction that follows may
+/// open a dialog and pause the renderer.
+async fn locator_backend_node(
+    state: &DaemonState,
+    session: &str,
+    object_id: &str,
+) -> Result<i64, String> {
+    let node = match state.browser.as_ref() {
+        Some(mgr) => super::element::object_backend_node(&mgr.client, session, object_id).await,
+        None => Err("Browser not launched".to_string()),
+    };
+    release_locator_object(state, session, object_id).await;
+    node
 }
 
 /// Drops the remote object a locator evaluation produced.
@@ -14851,16 +14794,20 @@ async fn release_locator_object(state: &DaemonState, session: &str, object_id: &
     }
 }
 
-/// Evaluates a `(root) => Element | null` body against the active frame's
-/// document and returns the matched node's object handle and its socket
-/// session, or `None` when nothing matched.
-async fn eval_element_in_active_frame(
+/// Evaluates a `(root) => ...` body against the active frame's document and
+/// returns its `Runtime.evaluate` result object with the session that ran it.
+/// Same-origin child frames run the body against the frame owner's
+/// contentDocument in an isolated world; an OOPIF has its own session where
+/// `document` is already the frame document. A script exception is an error
+/// rather than an empty result, so a broken locator never reads as "not found".
+async fn eval_in_active_frame(
     mgr: &BrowserManager,
     frame_id: Option<&str>,
     top_session: &str,
     iframe_sessions: &HashMap<String, String>,
     body: &str,
-) -> Result<Option<(String, String)>, String> {
+    return_by_value: bool,
+) -> Result<(Value, String), String> {
     let expression = format!("({body})(document)");
     let (value, session) = match frame_id {
         Some(fid) => {
@@ -14873,7 +14820,7 @@ async fn eval_element_in_active_frame(
             .await?;
             let mut params = serde_json::json!({
                 "expression": expression,
-                "returnByValue": false,
+                "returnByValue": return_by_value,
                 "awaitPromise": false,
             });
             if iframe_sessions.get(fid).map(String::as_str) != Some(host_session.as_str()) {
@@ -14895,7 +14842,7 @@ async fn eval_element_in_active_frame(
                     "Runtime.evaluate",
                     Some(serde_json::json!({
                         "expression": expression,
-                        "returnByValue": false,
+                        "returnByValue": return_by_value,
                         "awaitPromise": false,
                     })),
                     Some(top_session),
@@ -14907,10 +14854,7 @@ async fn eval_element_in_active_frame(
     if value.get("exceptionDetails").is_some() {
         return Err("The locator script could not run on this page".to_string());
     }
-    Ok(value
-        .pointer("/result/objectId")
-        .and_then(Value::as_str)
-        .map(|object_id| (object_id.to_string(), session)))
+    Ok((value.get("result").cloned().unwrap_or(Value::Null), session))
 }
 
 async fn handle_getbytext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -33065,6 +33009,179 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 assert_eq!(reported(option)["applied"], false, "{named} {resp}");
             }
         }
+    }
+
+    /// Serves the CDP traffic one `find` click needs and records every command.
+    /// `mousePressed` is answered with a dialog event instead of a reply, the
+    /// way a page whose click handler opens a confirm() behaves.
+    async fn semantic_locator_dialog_state() -> (IsolatedEnv, DaemonState, Recorder) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let recorded: Recorder = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = recorded.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = cmd["id"].as_u64() else {
+                    continue;
+                };
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                recorded_task.lock().unwrap().push((
+                    method.clone(),
+                    session.clone(),
+                    cmd["params"]["type"].as_str().unwrap_or("").to_string(),
+                ));
+                let function = cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let reply = match method.as_str() {
+                    "Page.getFrameTree" => Some(json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "FRAME-ROOT", "loaderId": "LOADER-1" } } },
+                    })),
+                    "Runtime.evaluate" => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "objectId": "OBJ-LOCATED" } },
+                    })),
+                    "DOM.describeNode" => Some(json!({
+                        "id": id,
+                        "result": { "node": { "backendNodeId": 42, "frameId": "FRAME-ROOT", "localName": "button" } },
+                    })),
+                    "DOM.resolveNode" => Some(json!({
+                        "id": id,
+                        "result": { "object": { "type": "object", "objectId": "OBJ-PRESSED" } },
+                    })),
+                    "Runtime.callFunctionOn" if function.contains("this.isConnected") => {
+                        Some(json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": {
+                                "connected": true, "x": 10, "y": 10, "reason": null
+                            } } },
+                        }))
+                    }
+                    "Runtime.callFunctionOn" => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "boolean", "value": false } },
+                    })),
+                    "DOM.getContentQuads" => Some(json!({
+                        "id": id,
+                        "result": { "quads": [[0, 0, 20, 0, 20, 20, 0, 20]] },
+                    })),
+                    "Page.getLayoutMetrics" => Some(json!({
+                        "id": id,
+                        "result": { "visualViewport": { "pageX": 0, "pageY": 0 } },
+                    })),
+                    "DOM.getNodeForLocation" => Some(json!({
+                        "id": id,
+                        "result": { "frameId": "FRAME-ROOT", "backendNodeId": 42 },
+                    })),
+                    "Input.dispatchMouseEvent"
+                        if cmd["params"]["type"].as_str() == Some("mousePressed") =>
+                    {
+                        let _ = tx
+                            .send(Message::Text(
+                                json!({
+                                    "method": "Page.javascriptDialogOpening",
+                                    "params": {
+                                        "url": "https://page.test/",
+                                        "type": "confirm",
+                                        "message": "Sure?",
+                                        "hasBrowserHandler": false,
+                                        "defaultPrompt": "",
+                                    },
+                                    "sessionId": session,
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                        None
+                    }
+                    _ => Some(json!({ "id": id, "result": {} })),
+                };
+                if let Some(reply) = reply {
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(tab_page(1, "TAB"));
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (isolated, state, recorded)
+    }
+
+    #[tokio::test]
+    async fn campaign_semantic_locator_releases_its_object_before_the_subaction_runs() {
+        let (_isolated, mut state, recorded) = semantic_locator_dialog_state().await;
+        let result = run_semantic_locator_subaction(
+            &json!({ "action": "getbytext", "text": "Save", "subaction": "click" }),
+            &mut state,
+            "(root) => root.firstElementChild",
+            "No element found by text 'Save'".to_string(),
+        )
+        .await
+        .expect("the click must come back once the dialog opens");
+        assert_eq!(result["dialogOpened"], true, "{result}");
+
+        let commands = recorded.lock().unwrap().clone();
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|(method, _, _)| method.as_str())
+            .collect();
+        let release = names
+            .iter()
+            .rposition(|method| *method == "Runtime.releaseObject")
+            .expect("the locator object must be released");
+        assert_eq!(
+            names[release - 1],
+            "DOM.describeNode",
+            "the object must be released right after its node id is read: {names:?}"
+        );
+        let press = names
+            .iter()
+            .position(|method| *method == "Input.dispatchMouseEvent")
+            .expect("the subaction must press");
+        assert!(
+            release < press,
+            "the locator object must be released before the subaction runs: {names:?}"
+        );
+        assert_eq!(
+            names[press..]
+                .iter()
+                .filter(|method| **method == "Runtime.releaseObject")
+                .count(),
+            0,
+            "no Runtime call may follow the dialog: {names:?}"
+        );
     }
 }
 

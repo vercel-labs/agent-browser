@@ -1257,7 +1257,7 @@ pub(crate) async fn hidden_control_label_point(
                 "objectId": object_id,
                 "functionDeclaration": HIDDEN_CONTROL_LABEL_JS,
                 "returnByValue": false,
-                "awaitPromise": false,
+                "awaitPromise": true,
             })),
             Some(session_id),
         )
@@ -1314,9 +1314,12 @@ pub(super) async fn object_backend_node(
 
 /// Finds the label of a hidden native checkbox or radio: the first associated
 /// `<label>` whose `control` is this input and that takes the pointer after
-/// being scrolled into view. `null` for anything else, so the caller keeps
-/// refusing.
-const HIDDEN_CONTROL_LABEL_JS: &str = r#"function() {
+/// being scrolled into view the way a click scrolls (ancestor frames included,
+/// then a double frame wait so the hit test reads current coordinates).
+/// `sr-only` and other clipped labels are skipped: their box is a 1px stub, so
+/// a press on it would land on the wrapper instead of the control. `null` for
+/// anything else, so the caller keeps refusing.
+const HIDDEN_CONTROL_LABEL_JS: &str = r#"async function() {
     const el = this;
     if (!el || el.nodeType !== 1 || el.localName !== 'input') return null;
     const type = (el.type || '').toLowerCase();
@@ -1325,15 +1328,37 @@ const HIDDEN_CONTROL_LABEL_JS: &str = r#"function() {
     const rect = el.getBoundingClientRect();
     const zeroArea = rect.width === 0 || rect.height === 0;
     const style = getComputedStyle(el);
-    const clipped = (style.clip && style.clip !== 'auto' && style.clip !== 'none')
-        || (style.clipPath && style.clipPath !== 'none');
-    if (!zeroArea && !clipped) return null;
+    const clippedBox = (boxStyle) =>
+        (boxStyle.clip && boxStyle.clip !== 'auto' && boxStyle.clip !== 'none')
+        || (boxStyle.clipPath && boxStyle.clipPath !== 'none');
+    if (!zeroArea && !clippedBox(style)) return null;
     const visible = (label) => {
         const box = label.getBoundingClientRect();
         if (!(box.width > 0 && box.height > 0)) return false;
         const labelStyle = getComputedStyle(label);
         return labelStyle.display !== 'none' && labelStyle.visibility !== 'hidden'
-            && parseFloat(labelStyle.opacity) !== 0 && labelStyle.pointerEvents !== 'none';
+            && parseFloat(labelStyle.opacity) !== 0 && labelStyle.pointerEvents !== 'none'
+            && !clippedBox(labelStyle);
+    };
+    const settle = async () => {
+        await new Promise((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(resolve));
+            setTimeout(resolve, 100);
+        });
+    };
+    const scroll = (label) => {
+        if (label.scrollIntoViewIfNeeded) label.scrollIntoViewIfNeeded(true);
+        else if (label.scrollIntoView) label.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const doc = label.ownerDocument || document;
+        let win = doc.defaultView || window;
+        const frames = [];
+        while (win && win.frameElement) {
+            frames.push(win.frameElement);
+            win = win.parent;
+        }
+        for (const frame of frames.reverse()) {
+            if (frame.scrollIntoView) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        }
     };
     const labels = [];
     for (const label of (el.labels || [])) {
@@ -1342,8 +1367,8 @@ const HIDDEN_CONTROL_LABEL_JS: &str = r#"function() {
     }
     for (const label of labels) {
         if (!visible(label)) continue;
-        if (label.scrollIntoViewIfNeeded) label.scrollIntoViewIfNeeded(true);
-        else if (label.scrollIntoView) label.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        scroll(label);
+        await settle();
         if (visible(label)) return label;
     }
     return null;
@@ -2006,20 +2031,6 @@ async fn resolve_by_selector(
             .unwrap_or(Value::Null);
         if require_actionable {
             if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
-                if reason == "not visible" {
-                    if let Some(point) = hidden_control_label_point(
-                        client,
-                        session_id,
-                        None,
-                        backend_node_id,
-                        &object_id,
-                        selector,
-                    )
-                    .await?
-                    {
-                        return Ok((point.x, point.y));
-                    }
-                }
                 return Err(not_actionable_error(selector, reason));
             }
         }
@@ -3231,13 +3242,26 @@ mod tests {
         assert!(HIDDEN_CONTROL_LABEL_JS.contains("type !== 'checkbox' && type !== 'radio'"));
         assert!(HIDDEN_CONTROL_LABEL_JS.contains("el.disabled"));
         assert!(HIDDEN_CONTROL_LABEL_JS.contains("rect.width === 0 || rect.height === 0"));
-        assert!(HIDDEN_CONTROL_LABEL_JS.contains("style.clip"));
-        assert!(HIDDEN_CONTROL_LABEL_JS.contains("style.clipPath"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("boxStyle.clip && boxStyle.clip !== 'auto'"));
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS.contains("boxStyle.clipPath && boxStyle.clipPath !== 'none'")
+        );
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("clippedBox(style)"));
         assert!(HIDDEN_CONTROL_LABEL_JS.contains("for (const label of (el.labels || []))"));
         assert!(
             HIDDEN_CONTROL_LABEL_JS.contains("label.control !== el"),
             "only a label whose control is the input may supply geometry"
         );
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS.contains("&& !clippedBox(labelStyle)"),
+            "an sr-only label is clipped, so its box is not a press target"
+        );
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS
+                .contains("requestAnimationFrame(() => requestAnimationFrame(resolve))"),
+            "the label scroll must wait a double frame like a click does"
+        );
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("win.frameElement"));
         assert!(HIDDEN_CONTROL_LABEL_JS.contains("return label;"));
         assert!(!HIDDEN_CONTROL_LABEL_JS.contains("return el;"));
     }
