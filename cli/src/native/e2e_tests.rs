@@ -8736,6 +8736,41 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
 
     assert_evaluate(
         &mut state,
+        "disable-pointer-events-on-press",
+        r#"(() => {
+            window.__dropOverlayProbe.events.length = 0;
+            document.querySelector('#card').addEventListener('mousedown', () => {
+                document.querySelector('#column').setAttribute(
+                    'style', 'pointer-events: none !important'
+                );
+            }, { once: true });
+            return true;
+        })()"#,
+        json!(true),
+    )
+    .await;
+    let resp = execute_command(
+        &json!({
+            "id": "drag-with-passive-column", "action": "drag",
+            "source": "#card", "target": "#column",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "overlay-receives-release-and-style-is-restored",
+        "[window.__dropOverlayProbe.events, document.querySelector('#column').getAttribute('style')]",
+        json!([
+            ["mousedown on card", "mouseup on drop-overlay"],
+            "pointer-events: none !important"
+        ]),
+    )
+    .await;
+
+    assert_evaluate(
+        &mut state,
         "capture",
         "window.__dropOverlayProbe.captureOnPress = true",
         json!(true),
@@ -8783,6 +8818,10 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
             }
             #dest { position: absolute; left: 0; top: 60px; width: 100px; height: 40px; }
             #behind { position: absolute; left: 220px; top: 160px; width: 100px; height: 40px; }
+            .rounded #clip { width: 160px; height: 160px; border-radius: 80px; }
+            .rounded #dest, .rounded #behind { width: 30px; height: 30px; overflow: hidden; }
+            .rounded #dest { top: 0; }
+            .rounded #behind { top: 100px; }
         </style>
         <div id="source">Source</div>
         <div id="behind">Behind</div>
@@ -8795,6 +8834,9 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
             source.addEventListener('mousedown', event => {
                 trace.press = event.target.id;
                 clip.style.overflow = 'clip';
+                if (document.body.classList.contains('passive')) {
+                    dest.style.setProperty('pointer-events', 'none', 'important');
+                }
                 const rect = dest.getBoundingClientRect();
                 trace.hitAfterPress = document.elementFromPoint(
                     rect.x + rect.width / 2, rect.y + rect.height / 2
@@ -8812,34 +8854,47 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
     )
     .await;
     assert_success(&resp);
-    let resp = execute_command(
-        &json!({ "id": "navigate", "action": "navigate", "url": url }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-    assert_evaluate(
-        &mut state,
-        "target-initially-reachable",
-        "document.elementFromPoint(270, 180)?.id",
-        json!("dest"),
-    )
-    .await;
+    for classes in ["", "rounded", "rounded passive"] {
+        let resp = execute_command(
+            &json!({ "id": "navigate", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_evaluate(
+            &mut state,
+            "target-initially-reachable",
+            &format!(
+                r#"(() => {{
+                    document.body.className = {classes:?};
+                    const rect = document.querySelector('#dest').getBoundingClientRect();
+                    return document.elementFromPoint(
+                        rect.x + rect.width / 2, rect.y + rect.height / 2
+                    )?.id;
+                }})()"#
+            ),
+            json!("dest"),
+        )
+        .await;
 
-    let resp = execute_command(
-        &json!({ "id": "drag", "action": "drag", "source": "#source", "target": "#dest" }),
-        &mut state,
-    )
-    .await;
-    assert_eq!(resp["success"], false, "target clipped on press: {resp}");
-    assert_eq!(state.mouse_state.buttons, 0);
-    assert_evaluate(
-        &mut state,
-        "no-mouseup-on-behind-element",
-        "[dragProbe.press, dragProbe.hitAfterPress, dragProbe.mouseUps.includes('behind')]",
-        json!(["source", "behind", false]),
-    )
-    .await;
+        let resp = execute_command(
+            &json!({ "id": "drag", "action": "drag", "source": "#source", "target": "#dest" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            resp["success"], false,
+            "target clipped on press with classes {classes:?}: {resp}"
+        );
+        assert_eq!(state.mouse_state.buttons, 0);
+        assert_evaluate(
+            &mut state,
+            "no-mouseup-on-behind-element",
+            "[dragProbe.press, dragProbe.hitAfterPress, dragProbe.mouseUps.includes('behind')]",
+            json!(["source", "behind", false]),
+        )
+        .await;
+    }
 
     let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
     assert_success(&resp);

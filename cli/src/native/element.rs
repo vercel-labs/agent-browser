@@ -1441,32 +1441,28 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element') => {
         reachable = reachable && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight;
         return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
     };
-    const centerInView = async (m) => {
+    const centerInView = (m) => {
         if (!m.inView) return false;
-        const hits = el.getRootNode().elementsFromPoint?.(m.lx, m.ly);
-        if (!hits || hits.some(hit => el.contains(hit))) return true;
-        const Observer = doc.defaultView?.IntersectionObserver;
-        if (!Observer) return false;
-        // Geometry distinguishes clipping from an intentional overlay or
-        // pointer-events:none on an otherwise reachable drop target.
-        return await new Promise(resolve => {
-            const observer = new Observer(([entry]) => {
-                observer.disconnect();
-                clearTimeout(timeout);
-                const rect = entry.intersectionRect;
-                resolve(entry.isIntersecting && m.lx >= rect.left && m.lx < rect.right
-                    && m.ly >= rect.top && m.ly < rect.bottom);
-            });
-            const timeout = setTimeout(() => {
-                observer.disconnect();
-                resolve(false);
-            }, 100);
-            observer.observe(el);
-        });
+        const root = el.getRootNode();
+        if (!root.elementsFromPoint) return true;
+        const hitsTarget = () => root.elementsFromPoint(m.lx, m.ly).some(hit => el.contains(hit));
+        if (hitsTarget()) return true;
+        if (!el.style || doc.defaultView?.getComputedStyle(el).pointerEvents !== 'none') return false;
+
+        // Include passive targets in the hit test, then restore their style
+        // before dispatch so a drop overlay can still receive input.
+        const originalStyle = el.getAttribute('style');
+        try {
+            el.style.setProperty('pointer-events', 'auto', 'important');
+            return hitsTarget();
+        } finally {
+            if (originalStyle === null) el.removeAttribute('style');
+            else el.setAttribute('style', originalStyle);
+        }
     };
     let m = measure();
     if (scroll !== 'element') {
-        m.inView = await centerInView(m);
+        m.inView = centerInView(m);
         if (scroll === 'none' || m.inView) return m;
     }
     const settle = async (m) => {
@@ -1487,12 +1483,12 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element') => {
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
     }
-    if (scroll === 'center') m.inView = await centerInView(m);
+    if (scroll === 'center') m.inView = centerInView(m);
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         m = await settle(measure());
-        if (scroll === 'center') m.inView = await centerInView(m);
+        if (scroll === 'center') m.inView = centerInView(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;
