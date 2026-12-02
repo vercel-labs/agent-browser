@@ -8375,6 +8375,100 @@ async fn e2e_drag_delivers_html5_payload_when_direct_travel_is_too_short() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_delivers_html5_payload_for_short_travel_in_cross_origin_frame() {
+    let child_html = native_test_fixture_html("html5_drag_probe").replace(
+        "</head>",
+        r#"<style>
+            body { margin: 0; }
+            #source, #dest {
+                position: absolute; top: 100px; width: 2px; height: 60px;
+                margin: 0; border: 0; font-size: 0;
+            }
+            #source { left: 100px; }
+            #dest { left: 102px; }
+        </style>
+        <script>
+            document.addEventListener('drop', event => {
+                window.trustedDrop = event.target.id === 'dest' && event.isTrusted;
+            });
+        </script></head>"#,
+    );
+    let (child_origin, child_server) = start_raw_http_server(html_response(&child_html)).await;
+    let parent_html = format!(
+        r#"<!doctype html>
+        <iframe id="frame" src="{child_origin}/"
+            style="position:absolute;left:300px;top:150px;width:270px;height:260px;border:0">
+        </iframe>"#,
+    );
+    let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
+
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "launch", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for input_mode in ["instant", "human"] {
+        let resp = execute_command(
+            &json!({ "id": "navigate", "action": "navigate", "url": format!("{parent_origin}/") }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        let resp = execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert!(
+            state.iframe_sessions.is_empty(),
+            "expected an in-process frame"
+        );
+        assert_evaluate(
+            &mut state,
+            "cross-origin-adjacent-target",
+            "window.parent !== window && window.frameElement === null &&
+                dest.getBoundingClientRect().left - source.getBoundingClientRect().left === 2",
+            json!(true),
+        )
+        .await;
+
+        let resp = execute_command(
+            &json!({
+                "id": input_mode, "action": "drag", "source": "#source", "target": "#dest",
+                "inputMode": input_mode
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_evaluate(
+            &mut state,
+            input_mode,
+            "(() => {
+                const events = window.__html5DragProbe.events;
+                return [
+                    events.find(event => event.type === 'dragstart')?.target,
+                    events.find(event => event.type === 'drop' && event.target === 'dest')?.dropped,
+                    window.trustedDrop
+                ];
+            })()",
+            json!(["source", "probe", true]),
+        )
+        .await;
+    }
+
+    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+    parent_server.abort();
+    child_server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
     let mut state = DaemonState::new();
     let resp = execute_command(
@@ -8673,6 +8767,81 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
     .await;
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_cancels_when_press_clips_the_target() {
+    let html = r#"<!doctype html>
+        <style>
+            body { margin: 0; min-height: 600px; user-select: none; }
+            #source { position: absolute; left: 35px; top: 60px; width: 80px; height: 40px; }
+            #clip {
+                position: absolute; left: 220px; top: 100px; width: 100px; height: 20px;
+                overflow: visible; z-index: 1;
+            }
+            #dest { position: absolute; left: 0; top: 60px; width: 100px; height: 40px; }
+            #behind { position: absolute; left: 220px; top: 160px; width: 100px; height: 40px; }
+        </style>
+        <div id="source">Source</div>
+        <div id="behind">Behind</div>
+        <div id="clip"><div id="dest">Destination</div></div>
+        <script>
+            const source = document.getElementById('source');
+            const clip = document.getElementById('clip');
+            const dest = document.getElementById('dest');
+            const trace = window.dragProbe = { mouseUps: [] };
+            source.addEventListener('mousedown', event => {
+                trace.press = event.target.id;
+                clip.style.overflow = 'clip';
+                const rect = dest.getBoundingClientRect();
+                trace.hitAfterPress = document.elementFromPoint(
+                    rect.x + rect.width / 2, rect.y + rect.height / 2
+                )?.id;
+            });
+            document.addEventListener('mouseup', event => {
+                trace.mouseUps.push(event.target.id);
+            }, true);
+        </script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "launch", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "navigate", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_evaluate(
+        &mut state,
+        "target-initially-reachable",
+        "document.elementFromPoint(270, 180)?.id",
+        json!("dest"),
+    )
+    .await;
+
+    let resp = execute_command(
+        &json!({ "id": "drag", "action": "drag", "source": "#source", "target": "#dest" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "target clipped on press: {resp}");
+    assert_eq!(state.mouse_state.buttons, 0);
+    assert_evaluate(
+        &mut state,
+        "no-mouseup-on-behind-element",
+        "[dragProbe.press, dragProbe.hitAfterPress, dragProbe.mouseUps.includes('behind')]",
+        json!(["source", "behind", false]),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
     assert_success(&resp);
 }
 

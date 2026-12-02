@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
-use super::click_point::{place_in_dispatch_viewport, ClickPoint};
+use super::click_point::{content_quad_center, place_in_dispatch_viewport, ClickPoint};
 
 #[derive(Debug, Clone)]
 pub struct RefEntry {
@@ -1043,7 +1043,10 @@ pub(super) async fn measure_drag_target(
         resolve_element_object_id(client, session_id, ref_map, target, iframe_sessions)
             .await
             .ok()?;
-    let geometry = if target_session_id == source_session_id {
+    let geometry = async {
+        if target_session_id != source_session_id {
+            return None;
+        }
         let function = format!(
             r#"async function() {{
                 if (!this.isConnected) return null;
@@ -1068,13 +1071,37 @@ pub(super) async fn measure_drag_target(
                 Some(&target_session_id),
             )
             .await;
-        result
-            .ok()
-            .and_then(|result| result.result.value)
-            .and_then(|value| serde_json::from_value(value).ok())
-    } else {
-        None
-    };
+        let mut geometry: DragTargetGeometry =
+            serde_json::from_value(result.ok()?.result.value?).ok()?;
+        if parse_ref(target).is_some() || target_frame_id(ref_map, target).is_some() {
+            // Refs and frame selectors are pressed in the CDP viewport. A
+            // page-script frame walk can stop at a cross-origin ancestor.
+            let point = content_quad_center(
+                client,
+                &target_session_id,
+                serde_json::json!({ "objectId": object_id }),
+            )
+            .await
+            .ok()??;
+            let metrics = client
+                .send_command_no_params("Page.getLayoutMetrics", Some(&target_session_id))
+                .await
+                .ok()?;
+            let viewport = metrics
+                .get("cssLayoutViewport")
+                .or_else(|| metrics.get("layoutViewport"))?;
+            geometry.x = point.x.round();
+            geometry.y = point.y.round();
+            geometry.viewport_width = viewport.get("clientWidth")?.as_f64()?;
+            geometry.viewport_height = viewport.get("clientHeight")?.as_f64()?;
+            geometry.in_view &= geometry.x >= 0.0
+                && geometry.x < geometry.viewport_width
+                && geometry.y >= 0.0
+                && geometry.y < geometry.viewport_height;
+        }
+        Some(geometry)
+    }
+    .await;
     let _ = client
         .send_command(
             "Runtime.releaseObject",
@@ -1414,11 +1441,33 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element') => {
         reachable = reachable && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight;
         return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
     };
+    const centerInView = async (m) => {
+        if (!m.inView) return false;
+        const hits = el.getRootNode().elementsFromPoint?.(m.lx, m.ly);
+        if (!hits || hits.some(hit => el.contains(hit))) return true;
+        const Observer = doc.defaultView?.IntersectionObserver;
+        if (!Observer) return false;
+        // Geometry distinguishes clipping from an intentional overlay or
+        // pointer-events:none on an otherwise reachable drop target.
+        return await new Promise(resolve => {
+            const observer = new Observer(([entry]) => {
+                observer.disconnect();
+                clearTimeout(timeout);
+                const rect = entry.intersectionRect;
+                resolve(entry.isIntersecting && m.lx >= rect.left && m.lx < rect.right
+                    && m.ly >= rect.top && m.ly < rect.bottom);
+            });
+            const timeout = setTimeout(() => {
+                observer.disconnect();
+                resolve(false);
+            }, 100);
+            observer.observe(el);
+        });
+    };
     let m = measure();
     if (scroll !== 'element') {
-        const hits = el.getRootNode().elementsFromPoint?.(m.lx, m.ly);
-        const inView = m.inView && (!hits || hits.some(hit => el.contains(hit)));
-        if (scroll === 'none' || inView) return { ...m, inView };
+        m.inView = await centerInView(m);
+        if (scroll === 'none' || m.inView) return m;
     }
     const settle = async (m) => {
         for (let i = 0; i < 5; i++) {
@@ -1438,10 +1487,12 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element') => {
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
     }
+    if (scroll === 'center') m.inView = await centerInView(m);
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         m = await settle(measure());
+        if (scroll === 'center') m.inView = await centerInView(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;

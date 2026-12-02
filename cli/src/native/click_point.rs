@@ -171,7 +171,13 @@ async fn dispatch_point(
     in_root_frame: bool,
     target: &str,
 ) -> Result<ClickPoint, String> {
-    if let Some(center) = content_quad_center(client, dispatch_session, backend_node_id).await? {
+    if let Some(center) = content_quad_center(
+        client,
+        dispatch_session,
+        serde_json::json!({ "backendNodeId": backend_node_id }),
+    )
+    .await?
+    {
         return Ok(whole_pixels(center));
     }
     if in_root_frame {
@@ -186,17 +192,13 @@ async fn dispatch_point(
 /// Center of the largest of the element's content quads, in CSS pixels of
 /// `session`'s root viewport. A browser reports one quad per line box, so the
 /// largest is the piece a press is most likely to reach.
-async fn content_quad_center(
+pub(super) async fn content_quad_center(
     client: &CdpClient,
     session: &str,
-    backend_node_id: i64,
+    node: Value,
 ) -> Result<Option<ClickPoint>, String> {
     let response = client
-        .send_command(
-            "DOM.getContentQuads",
-            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
-            Some(session),
-        )
+        .send_command("DOM.getContentQuads", Some(node), Some(session))
         .await
         .map_err(|error| format!("Cannot read where the element sits in the page: {}", error))?;
     Ok(response
