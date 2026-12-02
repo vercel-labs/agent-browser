@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
 
 use super::cdp::chrome::{auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions};
-use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
+use super::cdp::client::{
+    is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
+};
 use super::cdp::discovery::discover_cdp_url_with_headers_and_tls;
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
@@ -16,6 +18,7 @@ use super::cdp::obscura::{
 use super::cdp::types::*;
 use super::element::{resolve_element_object_id, RefMap};
 use super::tab_binding;
+use super::webmcp;
 
 /// `navigator.maxTouchPoints` reported while touch emulation is enabled.
 pub const TOUCH_POINTS: u32 = 5;
@@ -726,6 +729,24 @@ fn remaining_budget(deadline: Instant) -> Duration {
         .max(Duration::from_millis(1))
 }
 
+/// Verdict on one liveness probe (`None` means it timed out).
+///
+/// A reply proves life only while the transport is still open: a response
+/// delivered just as the reader sees EOF must not mask a dead socket (#2108).
+/// A slow or protocol-failed probe keeps an external session attached; an owned
+/// browser that stops answering is relaunched.
+fn liveness_verdict(
+    answer: Option<Result<Value, String>>,
+    external: bool,
+    transport_open: bool,
+) -> bool {
+    match answer {
+        Some(Ok(_)) => transport_open,
+        Some(Err(error)) => external && transport_open && !is_transport_failure_error(&error),
+        None => external && transport_open,
+    }
+}
+
 pub enum BrowserProcess {
     Chrome(ChromeProcess),
     Lightpanda(LightpandaProcess),
@@ -756,6 +777,83 @@ impl BrowserProcess {
             BrowserProcess::Lightpanda(_) => false,
             BrowserProcess::Obscura(p) => p.has_exited(),
         }
+    }
+}
+
+/// A CDP socket that a preflight already dialed and probed, ready to become a
+/// [`BrowserManager`]. Attaching with it keeps the single WebSocket upgrade the
+/// preflight made instead of dialing the browser a second time (#2777).
+///
+/// Its `Debug` prints nothing about the socket, which can carry credentials.
+/// Dropping an unconsumed transport closes it in the background; callers that
+/// can await should use [`PreparedCdp::close`] instead.
+pub struct PreparedCdp {
+    ws_url: String,
+    client: Option<Arc<CdpClient>>,
+}
+
+impl PreparedCdp {
+    fn new(ws_url: String, client: CdpClient) -> Self {
+        Self {
+            ws_url,
+            client: Some(Arc::new(client)),
+        }
+    }
+
+    pub fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    /// The probed client, while the transport is still armed.
+    fn client(&self) -> &CdpClient {
+        self.client
+            .as_deref()
+            .expect("prepared CDP transport already consumed")
+    }
+
+    /// A handle to the probed socket, for a caller that has not taken ownership
+    /// yet. The transport stays armed, so a cancelled caller still closes it.
+    fn clone_client(&self) -> Arc<CdpClient> {
+        Arc::clone(
+            self.client
+                .as_ref()
+                .expect("prepared CDP transport already consumed"),
+        )
+    }
+
+    /// Closes an abandoned candidate transport without rebuilding it.
+    pub async fn close(mut self) {
+        if let Some(client) = self.client.take() {
+            client.close().await;
+        }
+    }
+
+    /// Stops `Drop` from closing a transport its new owner now holds.
+    fn disarm(mut self) {
+        self.client = None;
+    }
+}
+
+impl Drop for PreparedCdp {
+    fn drop(&mut self) {
+        // Last resort for a transport abandoned on an early return; the paths
+        // that can await close it explicitly.
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { client.close().await });
+        }
+    }
+}
+
+/// Prints nothing about the socket: not the endpoint (it can carry
+/// credentials) and not the client.
+impl std::fmt::Debug for PreparedCdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedCdp")
+            .field("consumed", &self.client.is_none())
+            .finish_non_exhaustive()
     }
 }
 
@@ -897,6 +995,8 @@ const OBSCURA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CDP_PORT_WAIT: Duration = Duration::from_secs(2);
 const CDP_PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Budget for the liveness probe. A slow reply only condemns an owned browser.
+const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl BrowserManager {
     #[cfg(test)]
@@ -1095,11 +1195,12 @@ impl BrowserManager {
     }
 
     /// Resolves and probes a CDP target without creating or attaching pages.
-    /// Reuse the returned URL to avoid repeating discovery.
+    /// The returned transport keeps the probed socket, so the attach that
+    /// follows reuses it instead of dialing the browser again (#2777).
     pub async fn resolve_cdp_target(
         input: &str,
         headers: Option<Vec<(String, String)>>,
-    ) -> Result<String, String> {
+    ) -> Result<PreparedCdp, String> {
         Self::resolve_cdp_target_with_tls(input, headers, &crate::tls::TrustOptions::default())
             .await
     }
@@ -1108,7 +1209,7 @@ impl BrowserManager {
         input: &str,
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
-    ) -> Result<String, String> {
+    ) -> Result<PreparedCdp, String> {
         wait_while_cdp_port_refuses(input, CDP_PORT_WAIT).await;
         let ws_url = resolve_cdp_url(input, headers.as_deref().unwrap_or_default(), trust).await?;
         let address = cdp_port_address(input);
@@ -1121,18 +1222,34 @@ impl BrowserManager {
             Some(address) => format!("CDP connect to {address} timed out"),
             None => "CDP connect timed out".to_string(),
         })??;
+        // Guard the socket from the upgrade on: a dropped or failed probe closes
+        // the transport instead of leaving it to the `Drop` fallback.
+        let prepared = PreparedCdp::new(ws_url, client);
         let probe = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
-            client.send_command("Browser.getVersion", None, None),
+            prepared
+                .client()
+                .send_command("Browser.getVersion", None, None),
         )
         .await;
-        client.close().await;
-        let probe = probe.map_err(|_| match &address {
-            Some(address) => format!("CDP target {address} did not answer Browser.getVersion"),
-            None => "CDP target did not answer Browser.getVersion".to_string(),
-        })?;
-        probe?;
-        Ok(ws_url)
+        match probe {
+            Ok(Ok(_)) => Ok(prepared),
+            // A rejected or unanswered probe leaves nothing to reuse, so the
+            // candidate socket is closed here.
+            Ok(Err(error)) => {
+                prepared.close().await;
+                Err(error)
+            }
+            Err(_) => {
+                prepared.close().await;
+                Err(match &address {
+                    Some(address) => {
+                        format!("CDP target {address} did not answer Browser.getVersion")
+                    }
+                    None => "CDP target did not answer Browser.getVersion".to_string(),
+                })
+            }
+        }
     }
 
     /// Connect to a provider CDP proxy where the WebSocket IS the page session.
@@ -1164,6 +1281,18 @@ impl BrowserManager {
         Self::connect_cdp_inner(url, false, headers, trust).await
     }
 
+    /// Connects with a transport that [`Self::resolve_cdp_target_with_tls`]
+    /// already dialed and probed (#2777). The transport stays armed through the
+    /// async initialization, so a cancelled or failed attach still closes it.
+    pub async fn connect_cdp_prepared(prepared: PreparedCdp) -> Result<Self, String> {
+        let ws_url = prepared.ws_url().to_string();
+        let client = prepared.clone_client();
+        let manager = Self::from_connected_client(client, ws_url, false).await?;
+        // The manager owns the socket now; only here is the guard disarmed.
+        prepared.disarm();
+        Ok(manager)
+    }
+
     async fn connect_cdp_inner(
         url: &str,
         direct_page: bool,
@@ -1173,6 +1302,14 @@ impl BrowserManager {
         let ws_url = resolve_cdp_url(url, headers.as_deref().unwrap_or_default(), trust).await?;
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
+        Self::from_connected_client(client, ws_url, direct_page).await
+    }
+
+    async fn from_connected_client(
+        client: Arc<CdpClient>,
+        ws_url: String,
+        direct_page: bool,
+    ) -> Result<Self, String> {
         let mut manager = Self {
             client,
             browser_process: None,
@@ -1393,10 +1530,14 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Network.enable", Some(session_id))
             .await?;
-        let _ = self
-            .client
-            .send_command_no_params("WebMCP.enable", Some(session_id))
-            .await;
+        let _ = webmcp::probe_page(
+            self.client.as_ref(),
+            Some(session_id),
+            false,
+            webmcp::probe_window(),
+        )
+        .await
+        .enabled;
         // Enable auto-attach for cross-origin iframe support.
         // flatten: true gives each iframe its own session_id.
         // waitForDebuggerOnStart keeps child targets paused until the daemon
@@ -1421,8 +1562,19 @@ impl BrowserManager {
     /// `timeout_ms`. A discarded tab keeps its CDP session but has no
     /// renderer to reply (#1528). A CDP error still counts as responding.
     async fn renderer_responds(&self, session_id: &str, timeout_ms: u64) -> bool {
-        let answer = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        self.renderer_responds_until(session_id, deadline).await
+    }
+
+    /// [`Self::renderer_responds`] against a deadline shared with the other
+    /// probes of the same round.
+    async fn renderer_responds_until(
+        &self,
+        session_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let answer = tokio::time::timeout_at(
+            deadline,
             self.client.send_command(
                 "Runtime.evaluate",
                 Some(json!({ "expression": "1", "returnByValue": true })),
@@ -1432,7 +1584,15 @@ impl BrowserManager {
         .await;
         match answer {
             Ok(Ok(_)) => true,
-            Ok(Err(error)) => !is_target_crashed_error(&error),
+            // A CDP error still answers for the tab unless it proves the tab or
+            // the socket is gone: a detached session, a closed transport or a
+            // crashed renderer is not a live tab.
+            Ok(Err(error)) => {
+                self.client.is_transport_open()
+                    && !is_target_crashed_error(&error)
+                    && !is_session_detached_error(&error)
+                    && !is_transport_failure_error(&error)
+            }
             Err(_) => false,
         }
     }
@@ -1634,34 +1794,52 @@ impl BrowserManager {
     }
 
     /// Index of the lowest-numbered page whose renderer answers a liveness
-    /// probe, or `None` if every tab is discarded. The conventional active tab
-    /// (index 0) is almost always live, so it is probed first to keep the
-    /// common connect instant; only when it is discarded do we probe the rest
-    /// concurrently to pick a live tab to enable domains on, instead of hanging
-    /// on the dead first one (#1036). Probing is browser-safe: a `Runtime.evaluate`
-    /// to a discarded session simply never answers (cleaned up when the probe
-    /// times out) and does not reload or focus the tab.
+    /// probe, or `None` if every tab is discarded.
+    ///
+    /// One probe round: every tab is polled concurrently under a single shared
+    /// renderer deadline and the result is returned as soon as the lowest live
+    /// index is known, dropping the remaining probes (#2431). Probing one tab
+    /// at a time paid the probe timeout once per discarded tab, which made
+    /// connect take seconds with several Memory-Saver tabs. Probing is
+    /// browser-safe: a `Runtime.evaluate` to a discarded session simply never
+    /// answers (cleaned up when the probe times out) and does not reload or
+    /// focus the tab.
     async fn find_live_page_index(&self, session_ids: &[String]) -> Option<usize> {
-        let probe_timeout_ms = renderer_probe_timeout_ms();
-        if let Some(first) = session_ids.first() {
-            if self.renderer_responds(first, probe_timeout_ms).await {
-                return Some(0);
+        let timeout = Duration::from_millis(renderer_probe_timeout_ms());
+        self.find_live_page_index_within(session_ids, timeout).await
+    }
+
+    async fn find_live_page_index_within(
+        &self,
+        session_ids: &[String],
+        timeout: Duration,
+    ) -> Option<usize> {
+        use futures_util::StreamExt;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut probes = futures_util::stream::FuturesUnordered::new();
+        for (index, session_id) in session_ids.iter().enumerate() {
+            probes.push(async move {
+                (
+                    index,
+                    self.renderer_responds_until(session_id, deadline).await,
+                )
+            });
+        }
+        let mut reported = vec![false; session_ids.len()];
+        let mut live = vec![false; session_ids.len()];
+        while let Some((index, answers)) = probes.next().await {
+            reported[index] = true;
+            live[index] = answers;
+            // The lowest live tab is known once every tab before it has
+            // reported dead; the rest of the round is dropped then.
+            if let Some(candidate) = (0..session_ids.len()).find(|&i| !reported[i] || live[i]) {
+                if reported[candidate] {
+                    return Some(candidate);
+                }
             }
         }
-        let probes = session_ids
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(index, session_id)| async move {
-                self.renderer_responds(session_id, probe_timeout_ms)
-                    .await
-                    .then_some(index)
-            });
-        futures_util::future::join_all(probes)
-            .await
-            .into_iter()
-            .flatten()
-            .min()
+        (0..session_ids.len()).find(|&index| live[index])
     }
 
     async fn resume_if_waiting(&self, session_id: &str) -> Result<(), String> {
@@ -1689,10 +1867,9 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Network.enable", None)
             .await?;
-        let _ = self
-            .client
-            .send_command_no_params("WebMCP.enable", None)
-            .await;
+        let _ = webmcp::probe_page(self.client.as_ref(), None, false, webmcp::probe_window())
+            .await
+            .enabled;
         Ok(())
     }
 
@@ -2146,20 +2323,29 @@ impl BrowserManager {
     }
 
     /// Checks if the CDP connection is alive by sending a simple command.
-    /// Returns false if the command times out or fails.
+    /// Returns false if the command times out or fails on an owned browser.
+    ///
+    /// An external browser whose slow reply outlives the probe is still
+    /// attached: only a closed socket or a transport failure condemns it
+    /// (#2108). Redialing there dropped the user's session every time the
+    /// browser stalled for a moment.
     pub async fn is_connection_alive(&self) -> bool {
-        let timeout = tokio::time::Duration::from_secs(3);
-        let result = tokio::time::timeout(
+        self.liveness_probe(LIVENESS_PROBE_TIMEOUT).await
+    }
+
+    async fn liveness_probe(&self, timeout: Duration) -> bool {
+        let answer = tokio::time::timeout(
             timeout,
             self.client
                 .send_command_no_params("Browser.getVersion", None),
         )
-        .await;
-
-        match result {
-            Ok(Ok(_)) => true,
-            Ok(Err(_)) | Err(_) => false,
-        }
+        .await
+        .ok();
+        liveness_verdict(
+            answer,
+            self.browser_process.is_none(),
+            self.client.is_transport_open(),
+        )
     }
 
     /// Non-blocking check whether the locally-launched browser process has exited
@@ -4186,7 +4372,7 @@ mod tests {
         let resolved = BrowserManager::resolve_cdp_target(&url, None)
             .await
             .unwrap();
-        assert_eq!(resolved, url);
+        assert_eq!(resolved.ws_url(), url);
         assert_eq!(*methods.lock().unwrap(), ["Browser.getVersion"]);
     }
 
@@ -4197,7 +4383,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            resolved,
+            resolved.ws_url(),
             format!("ws://127.0.0.1:{}/devtools/browser/from-http", port)
         );
         assert_eq!(*methods.lock().unwrap(), ["Browser.getVersion"]);
@@ -4257,6 +4443,355 @@ mod tests {
             .await
             .expect("a timed out probe must still close its CDP socket")
             .expect("the server should see the close frame");
+    }
+
+    /// Counts WebSocket upgrades and answers enough CDP for a full attach, so a
+    /// test can prove the attach reuses the socket the preflight opened.
+    async fn counting_cdp_server(
+        discovered_path: &'static str,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let counted = upgrades.clone();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let recorded = methods.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 128];
+                let peeked = tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        let seen = stream.peek(&mut head).await.unwrap_or(0);
+                        if seen == 0 || seen >= 17 {
+                            return seen;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or(0);
+                if peeked == 0 {
+                    continue;
+                }
+                if head.starts_with(b"GET /json/version") {
+                    let mut req = Vec::with_capacity(512);
+                    let mut buf = [0u8; 512];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let body = format!(
+                        r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{}{}"}}"#,
+                        port, discovered_path
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut tx, mut rx) = ws.split();
+                while let Some(Ok(message)) = rx.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let command: Value = serde_json::from_str(&text).unwrap();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(command["method"].as_str().unwrap_or("").to_string());
+                    let result = match command["method"].as_str().unwrap_or("") {
+                        "Target.getTargets" => json!({
+                            "targetInfos": [{
+                                "targetId": "page-1",
+                                "type": "page",
+                                "title": "",
+                                "url": "about:blank",
+                                "attached": false
+                            }]
+                        }),
+                        "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "id": command["id"], "result": result });
+                    if tx.send(Message::Text(reply.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, upgrades, methods)
+    }
+
+    /// Mocks tab liveness: `live` sessions answer `Runtime.evaluate`, `detached`
+    /// sessions answer with a detach error, and the rest keep their session but
+    /// never answer, like a Memory-Saver-discarded tab. Returns the URL and the
+    /// session ids that were probed.
+    async fn start_mock_liveness_probes(
+        live: &[&'static str],
+        detached: &[&'static str],
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = probes.clone();
+        let live: Vec<&'static str> = live.to_vec();
+        let detached: Vec<&'static str> = detached.to_vec();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(Ok(message)) = rx.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let session = command["sessionId"].as_str().unwrap_or("");
+                if command["method"].as_str() != Some("Runtime.evaluate") {
+                    let reply = json!({ "id": command["id"], "result": {} });
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                    continue;
+                }
+                recorded.lock().unwrap().push(session.to_string());
+                if detached.contains(&session) {
+                    let reply = json!({
+                        "id": command["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": format!("Target closed: CDP session {session} detached")
+                        }
+                    });
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                    continue;
+                }
+                if !live.contains(&session) {
+                    continue;
+                }
+                let reply = json!({
+                    "id": command["id"],
+                    "result": { "result": { "type": "number", "value": 1 } }
+                });
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+        (url, probes)
+    }
+
+    #[tokio::test]
+    async fn cdp_attach_uses_one_upgrade_for_ws_and_http_discovery() {
+        use std::sync::atomic::Ordering;
+
+        for bare_port in [false, true] {
+            let (port, upgrades, methods) = counting_cdp_server("/devtools/browser/probed").await;
+            let input = if bare_port {
+                port.to_string()
+            } else {
+                format!("ws://127.0.0.1:{port}/devtools/browser/direct")
+            };
+            let expected = if bare_port {
+                format!("ws://127.0.0.1:{port}/devtools/browser/probed")
+            } else {
+                input.clone()
+            };
+
+            let prepared = BrowserManager::resolve_cdp_target(&input, None)
+                .await
+                .unwrap();
+            assert_eq!(prepared.ws_url(), expected);
+            assert_eq!(
+                upgrades.load(Ordering::SeqCst),
+                1,
+                "{input}: the probe opens the only socket"
+            );
+
+            let mut mgr = tokio::time::timeout(
+                Duration::from_secs(5),
+                BrowserManager::connect_cdp_prepared(prepared),
+            )
+            .await
+            .expect("attach must not hang")
+            .expect("the probed transport must attach");
+            assert!(mgr.has_pages());
+            assert_eq!(
+                upgrades.load(Ordering::SeqCst),
+                1,
+                "{input}: the attach must reuse the probed socket, not dial again"
+            );
+            assert!(
+                methods
+                    .lock()
+                    .unwrap()
+                    .contains(&"Target.getTargets".to_string()),
+                "{input}: the attach ran on the probed socket"
+            );
+            let _ = mgr.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_discarded_tabs_use_one_probe_round() {
+        let (url, probes) = start_mock_liveness_probes(&["s-2"], &[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url.clone());
+        let sessions = vec!["s-0".to_string(), "s-1".to_string(), "s-2".to_string()];
+
+        let started = Instant::now();
+        let active = mgr
+            .find_live_page_index_within(&sessions, Duration::from_millis(300))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            active,
+            Some(2),
+            "the live tab after two discarded ones becomes active"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "one shared probe round, not one timeout per discarded tab ({elapsed:?})"
+        );
+        assert_eq!(
+            *probes.lock().unwrap(),
+            ["s-0", "s-1", "s-2"],
+            "every tab is polled in the same round"
+        );
+        mgr.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn cdp_discarded_tabs_skip_detached_lower_index() {
+        // A detached lower-index tab answers with an error, which is not a live
+        // renderer: the live higher-index tab must win (#2431).
+        let (url, probes) = start_mock_liveness_probes(&["s-1"], &["s-0"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url.clone());
+        let sessions = vec!["s-0".to_string(), "s-1".to_string()];
+
+        let active = mgr
+            .find_live_page_index_within(&sessions, Duration::from_millis(300))
+            .await;
+
+        assert_eq!(active, Some(1), "a detached session is not a live renderer");
+        assert_eq!(*probes.lock().unwrap(), ["s-0", "s-1"]);
+        mgr.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn cdp_dispatch_slow_liveness_keeps_current_socket() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let (mut tx, mut rx) = ws.split();
+                while let Some(Ok(message)) = rx.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    // A slow browser: the liveness command never answers, but
+                    // the socket stays open and serves other commands.
+                    if command["method"].as_str() == Some("Browser.getVersion") {
+                        continue;
+                    }
+                    let reply = json!({ "id": command["id"], "result": {} });
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url.clone());
+
+        assert!(
+            mgr.liveness_probe(Duration::from_millis(100)).await,
+            "a slow reply on a still-open external socket is attached, not dead"
+        );
+        mgr.client
+            .send_command_no_params("Target.getTargets", None)
+            .await
+            .expect("the same socket still serves commands");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "a slow liveness reply must not redial"
+        );
+
+        // An observed close still condemns the connection.
+        mgr.client.close().await;
+        assert!(!mgr.liveness_probe(Duration::from_millis(100)).await);
+        server.abort();
+    }
+
+    #[test]
+    fn cdp_dispatch_slow_liveness_requires_open_transport() {
+        let reply = Some(Ok(json!({ "product": "Chrome/141.0" })));
+        assert!(liveness_verdict(reply.clone(), true, true));
+        assert!(
+            !liveness_verdict(reply, true, false),
+            "a reply delivered as the reader sees EOF must not mask a dead transport"
+        );
+        // A protocol error still means the socket answered.
+        assert!(liveness_verdict(
+            Some(Err("CDP error (Browser.getVersion): busy".to_string())),
+            true,
+            true
+        ));
+        // A transport failure or a closed socket is death.
+        assert!(!liveness_verdict(
+            Some(Err("CDP connection closed".to_string())),
+            true,
+            true
+        ));
+        assert!(!liveness_verdict(None, true, false));
+        // An owned browser that stops answering is relaunched.
+        assert!(!liveness_verdict(None, false, true));
     }
 
     use tokio::time::sleep;

@@ -278,6 +278,15 @@ const WS_KEEPALIVE_INTERVAL_SECS: u64 = 30;
 const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CONNECTION_CLOSED_ERROR: &str = "CDP connection closed";
 
+/// Whether a `send_command` error reports the transport going away (closed
+/// socket, failed write, or a reader that stopped answering) rather than the
+/// browser answering with a protocol error.
+pub fn is_transport_failure_error(error: &str) -> bool {
+    error == CONNECTION_CLOSED_ERROR
+        || error == "CDP response channel closed"
+        || error.starts_with("Failed to send CDP command: ")
+}
+
 fn normalize_websocket_root_path(url: &str) -> String {
     let Some(scheme_end) = url.find("://").map(|index| index + 3) else {
         return url.to_string();
@@ -1119,6 +1128,12 @@ impl CdpClient {
         } else {
             Ok(())
         }
+    }
+
+    /// Whether the WebSocket transport is still open. A slow command reply or a
+    /// protocol error does not close it; only an observed EOF/close does.
+    pub fn is_transport_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
     }
 
     async fn abort_task(handle: &Mutex<Option<JoinHandle<()>>>) {

@@ -21,7 +21,9 @@ use super::a11y;
 use super::auth;
 use super::bidi;
 use super::bidi::attach::target_label;
-use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
+use super::browser::{
+    should_track_target, BrowserManager, PreparedCdp, TabKeep, WaitUntil, WedgeReport,
+};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, CdpClient};
 use super::cdp::types::{
@@ -2714,7 +2716,8 @@ impl DaemonState {
                                     webmcp::frame_origin(frame),
                                 ) {
                                     if frame.get("parentId").is_none() {
-                                        self.webmcp.update_page_origin(session_id, &origin);
+                                        self.webmcp
+                                            .update_main_frame(session_id, frame_id, &origin);
                                     }
                                     self.webmcp
                                         .update_frame_origin(session_id, frame_id, &origin);
@@ -4225,6 +4228,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     };
     if needs_launch && resolved_engine == Some(Engine::Firefox) {
         if let Some(error) = bidi::actions::unsupported_error(action) {
+            close_prepared(prepared.take()).await;
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4232,6 +4236,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     if no_navigate_key_switch {
+        close_prepared(prepared.take()).await;
         let mut resp = error_response(
             &id,
             "auth login --no-navigate cannot switch restore sessions; select the session containing the active login page",
@@ -4245,6 +4250,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let restore_applied = match Box::pin(apply_restore_unit(state, &restore_patch)).await {
         Ok(applied) => applied,
         Err(e) => {
+            close_prepared(prepared.take()).await;
             let mut resp = error_response(&id, &e);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4259,6 +4265,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             match Box::pin(apply_settings_patch(state, patch, SettingsPass::InPlace)).await {
                 Ok(outcome) => settings_outcome.absorb_in_place(outcome),
                 Err(e) => {
+                    close_prepared(prepared.take()).await;
                     let mut resp = error_response(&id, &e);
                     attach_settings_outcome(&mut resp, &settings_outcome);
                     return resp;
@@ -4287,6 +4294,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                             &mut settings_outcome,
                         ))
                         .await;
+                        close_prepared(prepared.take()).await;
                         let mut resp = error_response(&id, &with_rollback_error(&e, cleanup));
                         attach_settings_outcome(&mut resp, &settings_outcome);
                         return resp;
@@ -4430,7 +4438,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     ))
                     .await
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    close_prepared(prepared.take()).await;
+                    Err(e)
+                }
             };
             match result {
                 Ok(data) => {
@@ -5969,9 +5980,9 @@ async fn launch_browser_from_settings(
     let enable_features = state.settings.enable_features();
     let init_script_paths = state.settings.init_scripts();
     let contained = state.domain_filter.read().await.is_some();
-    let (prepared_firefox, prepared_cdp) = match prepared {
+    let (prepared_firefox, mut prepared_cdp) = match prepared {
         Some(AttachConnection::Firefox(target)) => (Some(target), None),
-        Some(AttachConnection::Cdp(url)) => (None, Some(url)),
+        Some(AttachConnection::Cdp(prepared)) => (None, Some(prepared)),
         None => (None, None),
     };
     let firefox_target = cdp
@@ -6023,31 +6034,35 @@ async fn launch_browser_from_settings(
     write_extensions_file(&state.session_id, &state.settings);
 
     if let Some(cdp) = cdp {
-        ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
-            contained,
-            cdp_url: Some(cdp.as_str()),
-            cdp_port: None,
-            auto_connect: false,
-            profile: options.profile.as_deref(),
-            provider_name: None,
-            args: &options.args,
-            restore_key: restore_key.as_deref(),
-            storage_state,
-        })?;
+        if let Err(error) =
+            ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+                contained,
+                cdp_url: Some(cdp.as_str()),
+                cdp_port: None,
+                auto_connect: false,
+                profile: options.profile.as_deref(),
+                provider_name: None,
+                args: &options.args,
+                restore_key: restore_key.as_deref(),
+                storage_state,
+            })
+        {
+            // The preflight already dialed the candidate transport; close it
+            // here instead of leaving the socket to the Drop fallback.
+            if let Some(prepared) = prepared_cdp.take() {
+                prepared.close().await;
+            }
+            return Err(error);
+        }
         let headers =
             cdp_headers_for(state, &cdp).or_else(|| cdp_headers_from_settings(&state.settings));
         let target = match prepared_cdp {
-            Some(url) => AttachConnection::Cdp(url),
+            Some(prepared) => AttachConnection::Cdp(prepared),
             None => detect_attach_connection(&cdp, headers.clone(), &state.trust).await?,
         };
         let mgr = match target {
-            AttachConnection::Cdp(url) => {
-                BrowserManager::connect_cdp_with_headers_and_tls(
-                    &url,
-                    headers.clone(),
-                    &state.trust,
-                )
-                .await?
+            AttachConnection::Cdp(prepared) => {
+                BrowserManager::connect_cdp_prepared(prepared).await?
             }
             AttachConnection::Firefox(target) => {
                 return Box::pin(launch_firefox_prepared(
@@ -7011,12 +7026,20 @@ fn combine_cdp_and_firefox_attach_errors(
     )
 }
 
-#[derive(Debug)]
+/// Where an attach lands: a probed CDP transport, or a Firefox BiDi target.
+/// `PreparedCdp` owns a live socket, so it prints nothing about it.
 enum AttachConnection {
-    Cdp(String),
+    Cdp(PreparedCdp),
     Firefox(bidi::attach::AttachTarget),
 }
 
+/// Closes a preflighted CDP transport the command will not use, instead of
+/// leaving the socket to the `Drop` fallback.
+async fn close_prepared(prepared: Option<AttachConnection>) {
+    if let Some(AttachConnection::Cdp(prepared)) = prepared {
+        prepared.close().await;
+    }
+}
 enum LaunchRequest {
     Planned {
         prepared: Option<AttachConnection>,
@@ -7037,7 +7060,7 @@ async fn detect_attach_connection(
     }
     let cdp_error = match BrowserManager::resolve_cdp_target_with_tls(target, headers, trust).await
     {
-        Ok(url) => return Ok(AttachConnection::Cdp(url)),
+        Ok(prepared) => return Ok(AttachConnection::Cdp(prepared)),
         Err(error) => error,
     };
     let bidi = match parsed {
@@ -8125,7 +8148,7 @@ async fn handle_launch_inner_prepared(
         .or_else(|| state.settings.engine());
     let patch = launch_envelope_patch(cmd, engine.as_deref())?;
     let had_browser_before_launch = has_active_browser_session(state);
-    let (prepared, mut outcome, planned_relaunched) = match request {
+    let (mut prepared, mut outcome, planned_relaunched) = match request {
         LaunchRequest::Planned {
             prepared,
             relaunched,
@@ -8153,6 +8176,9 @@ async fn handle_launch_inner_prepared(
             },
         };
     if reusable {
+        // The running session keeps its socket; the probe this launch prepared
+        // has nothing left to attach to.
+        close_prepared(prepared.take()).await;
         return Ok(json!({ "launched": true, "reused": true, "relaunchedBrowser": false }));
     }
 
@@ -13409,26 +13435,45 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
             }
         }
     }
+    // WebMCP is optional setup: a backend without the domain never answers it.
+    // Once the session is observed as enabled, re-running that short probe on
+    // every list or invocation would cap calls that are no longer optional.
+    let observed = matches!(state.webmcp.observations.get(&session_id), Some(Ok(())));
+    let frame_tree = if observed {
+        client
+            .send_command_no_params("Page.getFrameTree", Some(&session_id))
+            .await
+            .unwrap_or_else(|_| json!({}))
+    } else {
+        let probe = webmcp::probe_page(
+            client.as_ref(),
+            Some(&session_id),
+            true,
+            webmcp::probe_window(),
+        )
+        .await;
+        probe
+            .enabled
+            .map_err(|error| webmcp::unsupported_error(&error))?;
+        probe.frame_tree.unwrap_or_else(|| json!({}))
+    };
     let mut frame_origins = HashMap::new();
-    let frame_tree = client
-        .send_command_no_params("Page.getFrameTree", Some(&session_id))
-        .await
-        .unwrap_or_else(|_| json!({}));
     if let Some(tree) = frame_tree.get("frameTree") {
         collect_origins(tree, &mut frame_origins);
-        if let Some(origin) = webmcp::frame_origin(&tree["frame"]) {
-            state.webmcp.update_page_origin(&session_id, &origin);
+        if let (Some(frame_id), Some(origin)) = (
+            tree["frame"]["id"].as_str(),
+            webmcp::frame_origin(&tree["frame"]),
+        ) {
+            state
+                .webmcp
+                .update_main_frame(&session_id, frame_id, &origin);
         }
-    }
-    for (frame_id, frame_origin) in &frame_origins {
+        // A fresh tree replaces the cached one: a frame it dropped no longer
+        // vouches for its tools.
         state
             .webmcp
-            .update_frame_origin(&session_id, frame_id, frame_origin.as_str());
+            .replace_frame_origins(&session_id, frame_origins);
     }
-    client
-        .send_command_no_params("WebMCP.enable", Some(&session_id))
-        .await
-        .map_err(|error| webmcp::unsupported_error(&error))?;
 
     state.webmcp.observations.insert(session_id.clone(), Ok(()));
 
@@ -13461,12 +13506,23 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
     }
     let tools = state.webmcp.tools(&session_id)?;
     let domain_filter = state.domain_filter.read().await.clone();
-    if let Some(filter) = domain_filter.as_ref() {
-        for tool in &tools {
-            filter.check_url(&tool.origin)?;
+    let Some(filter) = domain_filter else {
+        return Ok(tools);
+    };
+    let mut checked = Vec::with_capacity(tools.len());
+    for tool in tools {
+        // An allowlist needs the origin of that exact frame: a tool whose frame
+        // never appeared in a frame tree must not pass as the top document.
+        if !state
+            .webmcp
+            .has_verified_origin(&session_id, &tool.frame_id, &tool.name)
+        {
+            continue;
         }
+        filter.check_url(&tool.origin)?;
+        checked.push(tool);
     }
-    Ok(tools)
+    Ok(checked)
 }
 
 /// Subscribe once per CDP page session. Ordinary actions then read the event
@@ -13491,23 +13547,33 @@ async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
         client
             .send_command_no_params("WebMCP.enable", Some(&session_id))
             .await?;
-        fn update_origins(state: &mut webmcp::RuntimeState, session: &str, tree: &Value) {
+        fn collect_origins(tree: &Value, origins: &mut HashMap<String, String>) {
             if let (Some(id), Some(origin)) = (
                 tree["frame"]["id"].as_str(),
                 webmcp::frame_origin(&tree["frame"]),
             ) {
-                state.update_frame_origin(session, id, &origin);
+                origins.insert(id.to_string(), origin);
             }
             if let Some(children) = tree["childFrames"].as_array() {
                 for child in children {
-                    update_origins(state, session, child);
+                    collect_origins(child, origins);
                 }
             }
         }
-        update_origins(&mut state.webmcp, &session_id, &tree["frameTree"]);
-        if let Some(origin) = webmcp::frame_origin(&tree["frameTree"]["frame"]) {
-            state.webmcp.update_page_origin(&session_id, &origin);
+        let mut frame_origins = HashMap::new();
+        collect_origins(&tree["frameTree"], &mut frame_origins);
+        if let (Some(frame_id), Some(origin)) = (
+            tree["frameTree"]["frame"]["id"].as_str(),
+            webmcp::frame_origin(&tree["frameTree"]["frame"]),
+        ) {
+            state
+                .webmcp
+                .update_main_frame(&session_id, frame_id, &origin);
         }
+        // The observation's tree replaces whatever was cached.
+        state
+            .webmcp
+            .replace_frame_origins(&session_id, frame_origins);
         Ok::<(), String>(())
     })
     .await
@@ -18788,7 +18854,15 @@ fn attach_webmcp_availability_from_tools(
     }
     let allowed: Vec<_> = tools
         .iter()
-        .filter(|tool| domain_filter.is_none_or(|filter| filter.check_url(&tool.origin).is_ok()))
+        .filter(|tool| {
+            let Some(filter) = domain_filter else {
+                return true;
+            };
+            // A passive advertisement follows the same rule as list and invoke:
+            // under an allowlist only a verified frame origin counts.
+            runtime.has_verified_origin(session, &tool.frame_id, &tool.name)
+                && filter.check_url(&tool.origin).is_ok()
+        })
         .cloned()
         .collect();
     if let Some(context) = runtime.context_update(session, &allowed) {
@@ -26218,17 +26292,61 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             webmcp_tool("search", "https://allowed.example"),
             webmcp_tool("secret", "https://blocked.example"),
         ];
+        let mut runtime = webmcp::RuntimeState::default();
+        runtime.update_main_frame("session", "frame-1", "https://allowed.example");
         attach_webmcp_availability_from_tools(
             &mut resp,
             "snapshot",
             &tools,
             Some(&DomainFilter::new("allowed.example")),
-            &mut webmcp::RuntimeState::default(),
+            &mut runtime,
             "session",
         );
         assert_eq!(resp["data"]["webmcp"]["toolCount"], 1);
         assert!(!resp.to_string().contains("secret"));
         assert!(!resp.to_string().contains("blocked.example"));
+    }
+
+    #[test]
+    fn test_proactive_catalog_excludes_unverified_frames_under_an_allowlist() {
+        let mut runtime = webmcp::RuntimeState::default();
+        runtime.update_main_frame("session", "frame-1", "https://allowed.example");
+        // The child frame never appears in a frame tree, so its tool only has
+        // the page origin for display.
+        runtime.apply_tools_added(
+            "session",
+            &json!({"tools": [
+                {"name": "top", "frameId": "frame-1"},
+                {"name": "child", "frameId": "child-frame"},
+            ]}),
+            "https://allowed.example",
+        );
+        let tools = runtime.tools("session").unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .find(|tool| tool.name == "child")
+                .unwrap()
+                .origin,
+            "https://allowed.example"
+        );
+
+        let mut resp = success_response("cmd", json!({}));
+        attach_webmcp_availability_from_tools(
+            &mut resp,
+            "snapshot",
+            &tools,
+            Some(&DomainFilter::new("allowed.example")),
+            &mut runtime,
+            "session",
+        );
+
+        assert_eq!(resp["data"]["webmcp"]["toolCount"], 1);
+        assert_eq!(resp["data"]["webmcp"]["tools"][0]["name"], "top");
+        assert!(
+            !resp.to_string().contains("child"),
+            "an unverified frame must not be advertised under an allowlist"
+        );
     }
 
     #[tokio::test]
@@ -27160,7 +27278,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     async fn bare_websocket_root_uses_cdp_before_firefox_detection() {
         let (target, server) = bare_cdp_server().await;
 
-        let AttachConnection::Cdp(url) =
+        let AttachConnection::Cdp(prepared) =
             detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
                 .await
                 .unwrap()
@@ -27168,7 +27286,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             panic!("a local CDP server at a bare WebSocket root must win");
         };
 
-        assert_eq!(url, target);
+        assert_eq!(prepared.ws_url(), target);
         server.abort();
     }
 
@@ -27191,7 +27309,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             &crate::tls::TrustOptions::default(),
         )
         .await;
-        let error = connection.expect_err("invalid Firefox target must fail");
+        let error = connection.err().expect("invalid Firefox target must fail");
 
         assert!(accepted.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
