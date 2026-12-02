@@ -28,6 +28,8 @@ const FROM_CONTENT = new Set(['button', 'link', 'heading', 'cell', 'gridcell', '
 const SKIP = new Set(['script', 'style', 'noscript', 'template', 'head', 'meta', 'link', 'title', 'base']);
 const LEAF = new Set(['input', 'textarea', 'select', 'iframe', 'frame', 'img', 'svg']);
 const NATIVE = new Set(['a', 'button', 'input', 'select', 'textarea', 'details', 'summary']);
+const MOUSE_BUTTON_EVENTS = ['click', 'mousedown', 'mouseup'];
+const hasMouseButtonListener = (el) => MOUSE_BUTTON_EVENTS.some((type) => el.hasAttribute('on' + type) || el['on' + type] != null);
 const ARIA_INTERACTIVE = new Set(['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'treeitem']);
 const MARKERS = { disc: '• ', circle: '◦ ', square: '▪ ' };
 const styles = new Map();
@@ -68,7 +70,8 @@ const role = (el) => {
   if (explicit) return explicit === 'presentation' || explicit === 'none' ? null : explicit;
   const t = el.localName;
   switch (t) {
-    case 'a': case 'area': return el.hasAttribute('href') ? 'link' : 'generic';
+    case 'a': return el.hasAttribute('href') || hasMouseButtonListener(el) ? 'link' : 'generic';
+    case 'area': return el.hasAttribute('href') ? 'link' : 'generic';
     case 'button': return 'button';
     case 'input': {
       const type = (el.getAttribute('type') || 'text').toLowerCase();
@@ -164,8 +167,9 @@ const value = (el, r) => {
   if (['textbox', 'searchbox', 'spinbutton', 'slider', 'combobox'].includes(r) && 'value' in el && el.type !== 'password') return el.value || null;
   return null;
 };
-const cursor = (el, s) => {
-  if (NATIVE.has(el.localName) || ARIA_INTERACTIVE.has((el.getAttribute('role') || '').toLowerCase())) return null;
+const cursor = (el, s, r) => {
+  if (NATIVE.has(el.localName) && r !== 'generic') return null;
+  if (ARIA_INTERACTIVE.has((el.getAttribute('role') || '').toLowerCase())) return null;
   const hasCursorPointer = s.cursor === 'pointer';
   const hasOnClick = el.hasAttribute('onclick') || el.onclick !== null;
   const tabIndex = el.getAttribute('tabindex');
@@ -224,7 +228,7 @@ const visit = (el, parent, depth, domDepth) => {
   let r = role(el);
   if (r === 'hidden') return;
   const visible = s.visibility !== 'hidden' && s.visibility !== 'collapse';
-  const c = visible ? cursor(el, s) : null;
+  const c = visible ? cursor(el, s, r) : null;
   const n = r && visible ? name(el, r) : '';
   if (!visible || (r === 'generic' && !n && !c && /^(inline|contents)$/.test(s.display))) r = null;
   if (!r) { if (!LEAF.has(el.localName)) walk(el, parent, depth, domDepth); return; }
