@@ -2932,7 +2932,10 @@ agent-browser scroll - Scroll the page
 
 Usage: agent-browser scroll [direction] [amount] [options]
 
-Scrolls the page or a specific element in the specified direction.
+Scrolls the page or a specific element in the specified direction. The scroll
+lands before the next command reads the page, even when the page sets CSS
+scroll-behavior: smooth. Launch with --smooth-scrolling to keep the animation.
+Without --selector it moves the frame selected by `frame`.
 
 Arguments:
   direction            up, down, left, right (default: down)
@@ -2959,7 +2962,10 @@ agent-browser scrollintoview - Scroll element into view
 
 Usage: agent-browser scrollintoview <selector>
 
-Scrolls the page until the specified element is visible in the viewport.
+Scrolls the page until the specified element is visible in the viewport. The
+scroll lands before the next command reads the page, even when the page sets CSS
+scroll-behavior: smooth; launch with --smooth-scrolling to keep the animation.
+The element is resolved in the frame selected by `frame`.
 
 Aliases: scrollinto
 

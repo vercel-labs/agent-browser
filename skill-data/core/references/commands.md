@@ -114,6 +114,8 @@ agent-browser upload @e1 file.pdf # Upload files (relative to cwd; errors: file_
 
 On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that require trusted drag events are unsupported; other pointer dragging uses native pointer input.
 
+`scroll` and `scrollintoview` pass `behavior: 'instant'`, so they land on the target before the next read even when the page sets CSS `scroll-behavior: smooth`, or when the session is attached to a browser that keeps its own smooth scrolling. Without `--selector`, `scroll` moves the frame selected by `frame`, and `scrollintoview` resolves its selector there. A session launched with `--smooth-scrolling` omits `behavior: 'instant'` and keeps the animation.
+
 Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page.
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.

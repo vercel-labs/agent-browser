@@ -86,6 +86,8 @@ A click or dblclick result includes `dialogOpened: true` when a page dialog inte
 
 Headless Chromium screenshots hide native scrollbars for consistent image output. Pass `--hide-scrollbars false` when launching to keep native scrollbars visible.
 
+`scroll` and `scrollintoview` move in one jump by default. Both pass `behavior: 'instant'`, so a page that sets CSS `scroll-behavior: smooth` still shows its new position before the next command reads the page, and that also holds on an attached browser, where the daemon cannot turn the browser's own smooth scrolling off. Without `--selector`, `scroll` moves the frame selected by `frame`, and `scrollintoview` resolves its selector in that frame. Launch with `--smooth-scrolling` to drop `behavior: 'instant'` and keep the animation.
+
 ## Get info
 
 ```bash

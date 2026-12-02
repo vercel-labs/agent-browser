@@ -1517,6 +1517,18 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         let y = ly;
         const own = doc.defaultView || window;
         let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
+        for (let cur = el; cur; cur = cur.parentElement || (cur.getRootNode ? cur.getRootNode().host : null)) {
+            const cs = own.getComputedStyle(cur);
+            if (cs.position === 'fixed') break;
+            if (cur === el || cur === el.ownerDocument.documentElement || cur === el.ownerDocument.body) continue;
+            const ar = cur.getBoundingClientRect();
+            if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight) {
+                reachable = reachable && ly >= ar.top && ly < ar.bottom;
+            }
+            if ((cs.overflowX === 'auto' || cs.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth) {
+                reachable = reachable && lx >= ar.left && lx < ar.right;
+            }
+        }
         const frames = [];
         let win = own;
         while (win && win.frameElement) {
@@ -1570,11 +1582,6 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         return m;
     };
     let m = measure();
-    if (el.scrollIntoViewIfNeeded) {
-        el.scrollIntoViewIfNeeded(true);
-        const next = measure();
-        m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
-    }
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });

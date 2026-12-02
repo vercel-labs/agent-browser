@@ -1033,7 +1033,7 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                 const multi = role === 'listbox' && this.getAttribute('aria-multiselectable') === 'true';
                 for (const opt of wanted) {
                     if (multi && opt.getAttribute('aria-selected') === 'true') continue;
-                    opt.scrollIntoView({ block: 'nearest' });
+                    opt.scrollIntoView({ block: 'nearest', behavior: 'instant' });
                     realClick(opt);
                 }
                 return { matched: wanted.size };

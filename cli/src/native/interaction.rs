@@ -560,7 +560,26 @@ async fn dispatch_single_key_event(
     Ok(())
 }
 
-pub(crate) const SCROLL_BY_JS: &str = "function(dx, dy) { this.scrollBy(dx, dy); }";
+/// Resolves pixel `(dx, dy)` deltas from a `scroll` command payload.
+pub(crate) fn scroll_delta(cmd: &Value) -> (f64, f64) {
+    let (mut dx, mut dy) = (
+        cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+        cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+    );
+    if let Some(direction) = cmd.get("direction").and_then(Value::as_str) {
+        let amount = cmd.get("amount").and_then(Value::as_f64).unwrap_or(300.0);
+        match direction {
+            "up" => dy = -amount,
+            "down" => dy = amount,
+            "left" => dx = -amount,
+            "right" => dx = amount,
+            _ => {}
+        }
+    }
+    (dx, dy)
+}
+
+pub(crate) const SCROLL_BY_JS: &str = "function(dx, dy, smooth) { const t = this === this.ownerDocument.documentElement ? this.ownerDocument.defaultView : this; const o = smooth ? { left: dx, top: dy } : { left: dx, top: dy, behavior: 'instant' }; try { t.scrollBy(o); } catch (e) { t.scrollBy(dx, dy); } }";
 
 fn single_key_event_params(
     key: &str,
@@ -601,51 +620,40 @@ pub async fn scroll(
     client: &CdpClient,
     session_id: &str,
     ref_map: &RefMap,
-    selector_or_ref: Option<&str>,
-    delta_x: f64,
-    delta_y: f64,
     iframe_sessions: &HashMap<String, String>,
+    selector_or_ref: Option<&str>,
+    delta: (f64, f64),
+    smooth: bool,
 ) -> Result<(), String> {
-    if let Some(sel) = selector_or_ref {
-        let (object_id, effective_session_id) =
-            resolve_element_object_id(client, session_id, ref_map, sel, iframe_sessions).await?;
-        let js = SCROLL_BY_JS.to_string();
-        client
-            .send_command_typed::<_, Value>(
-                "Runtime.callFunctionOn",
-                &CallFunctionOnParams {
-                    function_declaration: js,
-                    object_id: Some(object_id),
-                    arguments: Some(vec![
-                        CallArgument {
-                            value: Some(serde_json::json!(delta_x)),
-                            object_id: None,
-                        },
-                        CallArgument {
-                            value: Some(serde_json::json!(delta_y)),
-                            object_id: None,
-                        },
-                    ]),
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(&effective_session_id),
-            )
-            .await?;
-    } else {
-        let js = format!("window.scrollBy({}, {})", delta_x, delta_y);
-        client
-            .send_command_typed::<_, Value>(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: js,
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(session_id),
-            )
-            .await?;
-    }
+    let sel = selector_or_ref.unwrap_or(":root");
+    let (object_id, effective_session_id) =
+        resolve_element_object_id(client, session_id, ref_map, sel, iframe_sessions).await?;
+    client
+        .send_command_typed::<_, Value>(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: SCROLL_BY_JS.to_string(),
+                object_id: Some(object_id),
+                arguments: Some(vec![
+                    CallArgument {
+                        value: Some(serde_json::json!(delta.0)),
+                        object_id: None,
+                    },
+                    CallArgument {
+                        value: Some(serde_json::json!(delta.1)),
+                        object_id: None,
+                    },
+                    CallArgument {
+                        value: Some(serde_json::json!(smooth)),
+                        object_id: None,
+                    },
+                ]),
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(&effective_session_id),
+        )
+        .await?;
     Ok(())
 }
 
@@ -768,8 +776,7 @@ pub async fn select_all(
     Ok(())
 }
 
-pub(crate) const SCROLL_INTO_VIEW_JS: &str =
-    "function() { this.scrollIntoView({ block: 'center', inline: 'center' }); }";
+pub(crate) const SCROLL_INTO_VIEW_JS: &str = "function(smooth) { const o = smooth ? { block: 'center', inline: 'center' } : { block: 'center', inline: 'center', behavior: 'instant' }; try { this.scrollIntoView(o); } catch (e) { this.scrollIntoView({ block: 'center', inline: 'center' }); } }";
 
 pub async fn scroll_into_view(
     client: &CdpClient,
@@ -777,6 +784,7 @@ pub async fn scroll_into_view(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
+    smooth: bool,
 ) -> Result<(), String> {
     let (object_id, effective_session_id) = resolve_element_object_id(
         client,
@@ -793,7 +801,10 @@ pub async fn scroll_into_view(
             &CallFunctionOnParams {
                 function_declaration: SCROLL_INTO_VIEW_JS.to_string(),
                 object_id: Some(object_id),
-                arguments: None,
+                arguments: Some(vec![CallArgument {
+                    value: Some(serde_json::json!(smooth)),
+                    object_id: None,
+                }]),
                 return_by_value: Some(true),
                 await_promise: Some(false),
             },

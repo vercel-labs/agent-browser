@@ -9702,31 +9702,16 @@ async fn handle_scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let selector = cmd.get("selector").and_then(|v| v.as_str());
-
-    let (mut dx, mut dy) = (
-        cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
-    );
-
-    if let Some(direction) = cmd.get("direction").and_then(|v| v.as_str()) {
-        let amount = cmd.get("amount").and_then(|v| v.as_f64()).unwrap_or(300.0);
-        match direction {
-            "up" => dy = -amount,
-            "down" => dy = amount,
-            "left" => dx = -amount,
-            "right" => dx = amount,
-            _ => {}
-        }
-    }
+    let delta = interaction::scroll_delta(cmd);
 
     interaction::scroll(
         &mgr.client,
         &session_id,
         &state.ref_map,
-        selector,
-        dx,
-        dy,
         &state.iframe_sessions,
+        selector,
+        delta,
+        state.settings.smooth_scrolling(),
     )
     .await?;
     Ok(json!({ "scrolled": true }))
@@ -12318,6 +12303,7 @@ async fn handle_scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<V
         &state.ref_map,
         selector,
         &state.iframe_sessions,
+        state.settings.smooth_scrolling(),
     )
     .await?;
     Ok(json!({ "scrolled": selector }))

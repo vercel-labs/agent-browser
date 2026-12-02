@@ -10087,10 +10087,10 @@ const REF_FIXTURE_ROUTES: &[(&str, &str)] = &[
     // click point is computed.
     (
         "/trap-point.html",
-        "<title>T</title><button id='b'>Continue</button>\
+        "<title>T</title><div style='height:3000px'></div><button id='b'>Continue</button>\
          <script>window.arm = () => {\
            const b = document.getElementById('b');\
-           b.scrollIntoViewIfNeeded = () => { location.href = '/b2.html'; };\
+           b.scrollIntoView = () => { location.href = '/b2.html'; };\
            let n = 0; const orig = b.getBoundingClientRect.bind(b);\
            b.getBoundingClientRect = () => { const r = orig(); n++; return new DOMRect(r.x + n, r.y, r.width, r.height); };\
            window.setTimeout = () => 0; window.requestAnimationFrame = () => 0;\
@@ -23721,6 +23721,11 @@ fn firefox_serve(
                     "",
                     include_str!("test_fixtures/firefox_history.html").to_string(),
                 ),
+                "/scroll.html" => (
+                    "text/html; charset=utf-8",
+                    "",
+                    TALL_SMOOTH_SCROLL_PAGE.to_string(),
+                ),
                 "/slow" => {
                     slow_requests += 1;
                     (
@@ -23834,6 +23839,7 @@ fn firefox_test_environment(tmp: &std::path::Path) -> EnvGuard<'static> {
                 "TEMP",
                 "HOME",
                 "AGENT_BROWSER_ENCRYPTION_KEY",
+                "AGENT_BROWSER_SMOOTH_SCROLLING",
             ],
         ]
         .concat(),
@@ -23841,6 +23847,7 @@ fn firefox_test_environment(tmp: &std::path::Path) -> EnvGuard<'static> {
     for key in ENGINE_TEST_ENV_KEYS {
         env.remove(key);
     }
+    env.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
     // Unix reads TMPDIR for the temp dir, Windows reads TMP, then TEMP.
     for key in ["TMPDIR", "TMP", "TEMP"] {
         env.set(key, tmp.to_str().unwrap());
@@ -32725,4 +32732,357 @@ async fn e2e_default_launch_disables_smooth_scrolling() {
     );
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+}
+
+/// A tall page that animates its own scrolls, with `#deep` far below the fold.
+const TALL_SMOOTH_SCROLL_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+    "#deep{position:absolute;top:2800px;left:8px;width:120px;height:40px}",
+    "</style></head><body><button id='deep'>Deep</button></body></html>"
+);
+
+/// A scrollable iframe inside a tall page, so a frame scroll and a top scroll
+/// are told apart by their own offsets.
+const FRAME_SCROLL_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html,body{margin:0}body{height:3000px}#f{width:300px;height:200px;border:0}",
+    "</style></head><body><iframe id='f' srcdoc=\"",
+    "<!doctype html><style>html,body{margin:0}div{height:3000px}</style><div></div>",
+    "\"></iframe></body></html>"
+);
+
+/// A button clipped below an overflow container that also scrolls smoothly.
+const CLIPPED_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html,#box{scroll-behavior:smooth}body{margin:0;height:3000px}",
+    "#box{width:300px;height:200px;overflow:auto}",
+    "#deep-btn{display:block;margin-top:1200px;width:200px;height:40px}",
+    "</style></head><body><div id='box'>",
+    "<button id='deep-btn' onclick=\"window.__clicked = true\">Deep</button>",
+    "</div></body></html>"
+);
+
+/// Returns the page to the top without animating, and reports the offset it landed on.
+const RESET_SCROLL_SCRIPT: &str =
+    "window.scrollTo({ top: 0, behavior: 'instant' }), Math.round(window.scrollY)";
+
+fn scroll_page_url(html: &str) -> String {
+    format!("data:text/html;base64,{}", STANDARD.encode(html))
+}
+
+/// The process environment a scroll test needs: an isolated socket dir and no
+/// ambient smooth scrolling, CDP target, or engine choice from the shell.
+fn scroll_test_environment() -> (EnvGuard<'static>, tempfile::TempDir) {
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_SESSION",
+        "AGENT_BROWSER_SOCKET_DIR",
+        "AGENT_BROWSER_SMOOTH_SCROLLING",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_ENGINE",
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    for key in [
+        "AGENT_BROWSER_SMOOTH_SCROLLING",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_ENGINE",
+    ] {
+        guard.remove(key);
+    }
+    (guard, dir)
+}
+
+/// The active document's vertical scroll offset, in whole pixels.
+async fn scroll_offset(state: &mut DaemonState, id: &str) -> i64 {
+    let resp = execute_command(
+        &json!({ "id": id, "action": "evaluate", "script": "Math.round(window.scrollY)" }),
+        state,
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["result"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("scrollY must be a number: {resp}"))
+}
+
+/// The active Firefox tab's vertical scroll offset, in whole pixels.
+async fn firefox_scroll_offset(state: &mut DaemonState, id: &str) -> i64 {
+    let resp = firefox_command(
+        state,
+        json!({ "id": id, "action": "evaluate", "script": "Math.round(window.scrollY)" }),
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["result"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("scrollY must be a number: {resp}"))
+}
+
+/// An attached browser keeps its native smooth scrolling, and instant commands
+/// still land before the next read reads the page.
+#[tokio::test]
+#[ignore]
+async fn e2e_attached_scroll_and_scrollintoview_are_instant() {
+    let (env, _dir) = scroll_test_environment();
+    env.set("AGENT_BROWSER_SESSION", "e2e-instant-scroll-host");
+    let mut host = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "host-launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut host,
+        )
+        .await,
+    );
+    let resp = execute_command(&json!({ "id": "host-cdp", "action": "cdp_url" }), &mut host).await;
+    assert_success(&resp);
+    let ws_url = get_data(&resp)["cdpUrl"]
+        .as_str()
+        .expect("cdpUrl should be a string")
+        .to_string();
+
+    env.set("AGENT_BROWSER_SESSION", "e2e-instant-scroll-page");
+    let mut page = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "attach", "action": "launch", "settings": { "cdp": ws_url } }),
+            &mut page,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(TALL_SMOOTH_SCROLL_PAGE)
+            }),
+            &mut page,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1200 }),
+            &mut page,
+        )
+        .await,
+    );
+    assert_eq!(
+        scroll_offset(&mut page, "read-scroll").await,
+        1200,
+        "scroll must land in one jump on an attached browser whose page scrolls smoothly"
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "reset", "action": "evaluate", "script": RESET_SCROLL_SCRIPT }),
+        &mut page,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        0,
+        "the reset must land at the top: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "scrollintoview", "action": "scrollintoview", "selector": "#deep" }),
+            &mut page,
+        )
+        .await,
+    );
+    assert!(
+        scroll_offset(&mut page, "read-scrollintoview").await > 1500,
+        "scrollintoview must reach #deep in one jump on an attached browser"
+    );
+
+    let _ = execute_command(&json!({ "id": "page-close", "action": "close" }), &mut page).await;
+    let _ = execute_command(&json!({ "id": "host-close", "action": "close" }), &mut host).await;
+}
+
+/// `scroll` without a selector moves the frame the `frame` command selected,
+/// and leaves the top window where it was.
+#[tokio::test]
+#[ignore]
+async fn e2e_scroll_without_selector_honors_active_frame() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(FRAME_SCROLL_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#f" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 500 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_eq!(
+        scroll_offset(&mut state, "read-frame").await,
+        500,
+        "scroll without a selector must move the frame selected by frame"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "mainframe", "action": "mainframe" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_eq!(
+        scroll_offset(&mut state, "read-top").await,
+        0,
+        "scroll inside a frame must leave the top window at rest"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click reaches a button clipped below an overflow container, and scrolls
+/// that container to it, even when both scroll smoothly.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_scrolls_clipped_item_in_overflow_container() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true, "smoothScrolling": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(CLIPPED_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click", "action": "click", "selector": "#deep-btn" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "read",
+            "action": "evaluate",
+            "script": "({ clicked: window.__clicked === true, scrolled: document.getElementById('box').scrollTop })"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let data = &get_data(&resp)["result"];
+    assert_eq!(
+        data["clicked"], true,
+        "the click must reach the clipped button: {resp}"
+    );
+    assert!(
+        data["scrolled"].as_f64().unwrap_or(0.0) > 500.0,
+        "the click must scroll the overflow container to the button: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A Firefox the test started itself keeps Firefox's own smooth scrolling, and
+/// the attached session still lands each scroll in one jump.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_attached_scroll_is_instant() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let firefox = start_running_firefox(&["about:blank"]);
+    let target = format!(
+        "http://127.0.0.1:{}?devtools={}",
+        firefox.bidi_port, firefox.devtools_port
+    );
+    let mut state = DaemonState::new();
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "attach", "action": "launch", "cdpUrl": target }),
+        )
+        .await,
+    );
+    firefox_open(&mut state, &format!("{}scroll.html", fixture.url)).await;
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1200 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_scroll_offset(&mut state, "read-scroll").await,
+        1200,
+        "scroll must land in one jump on an attached Firefox whose page scrolls smoothly"
+    );
+
+    assert_eq!(
+        firefox_eval(&mut state, RESET_SCROLL_SCRIPT).await,
+        json!(0),
+        "the reset must land at the top"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "scrollintoview", "action": "scrollintoview", "selector": "#deep" }),
+        )
+        .await,
+    );
+    assert!(
+        firefox_scroll_offset(&mut state, "read-scrollintoview").await > 1500,
+        "scrollintoview must reach #deep in one jump on an attached Firefox"
+    );
+
+    firefox_close(&mut state).await;
 }
