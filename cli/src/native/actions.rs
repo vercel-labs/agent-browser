@@ -3888,9 +3888,21 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     state.error_data = None;
     state.pending_action_warning = None;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let id = cmd
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     // Unlike normal auth login, no-navigation mode must never launch a
     // browser or manufacture an about:blank page to satisfy the command.
     let auth_login_no_navigate = is_auth_login_no_navigate(cmd);
+    // Reject malformed page headers before trust or input mode takes effect and
+    // before a browser launches. The converter never coerces or drops a member.
+    if let Some(headers) = cmd.get("headers") {
+        if let Err(err) = crate::validation::headers_from_value(headers) {
+            return error_response(&id, &err);
+        }
+    }
     if let Some(mode @ ("instant" | "smooth" | "human")) =
         cmd.get("defaultInputMode").and_then(Value::as_str)
     {
@@ -3898,11 +3910,6 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         // for this command, including --human and MCP's human argument.
         state.input_mode = mode.to_string();
     }
-    let id = cmd
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
 
     if cmd.get("tls").is_some() {
         match crate::tls::from_command(cmd) {
@@ -8314,21 +8321,19 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     // If --headers was passed, store them keyed by origin and enable Fetch
     // interception. The background fetch_handler_task (started on launch)
     // injects them into matching requests in real-time.
-    let scoped_headers = cmd
-        .get("headers")
-        .and_then(|v| v.as_object())
-        .filter(|m| !m.is_empty());
+    let scoped_headers = match cmd.get("headers") {
+        Some(value) => {
+            let headers = crate::validation::headers_from_value(value)?;
+            (!headers.is_empty()).then_some(headers)
+        }
+        None => None,
+    };
 
-    if let Some(headers_map) = scoped_headers {
+    if let Some(headers) = scoped_headers {
         if let Some(origin) = url::Url::parse(url)
             .ok()
             .map(|u| u.origin().ascii_serialization())
         {
-            let headers: HashMap<String, String> = headers_map
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect();
-
             let first_origin_header = {
                 let mut map = state.origin_headers.write().await;
                 let first = map.is_empty();
@@ -9137,7 +9142,10 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         annotate
     );
 
-    let mut options = screenshot_options(cmd);
+    let mut options = screenshot_options(cmd)?;
+    if let Some(warning) = options.format_warning.clone() {
+        state.push_action_warning(&warning);
+    }
 
     let (session_id, result, staged_refs) = if let Some(wb) = state
         .webdriver_backend
@@ -9151,18 +9159,29 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
             );
         }
         options.path.get_or_insert_with(|| {
+            let ext = if options.format == "jpeg" {
+                "jpg"
+            } else {
+                "png"
+            };
             format!(
-                "/tmp/screenshot-{}.png",
+                "/tmp/screenshot-{}.{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
-                    .unwrap_or(0)
+                    .unwrap_or(0),
+                ext
             )
         });
+        // W3C WebDriver only returns PNG; encode JPEG when one was requested.
+        let mut base64 = wb.screenshot().await?;
+        if options.format == "jpeg" {
+            base64 = screenshot::png_screenshot_base64_to_jpeg(&base64, options.quality)?;
+        }
         (
             "webdriver-active".to_string(),
             screenshot::ScreenshotResult {
-                base64: wb.screenshot().await?,
+                base64,
                 annotations: Vec::new(),
             },
             None,
@@ -10540,14 +10559,7 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
     let headers_value = cmd.get("headers").ok_or("Missing 'headers' parameter")?;
 
-    let headers: HashMap<String, String> = headers_value
-        .as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let headers: HashMap<String, String> = crate::validation::headers_from_value(headers_value)?;
 
     network::set_extra_headers(&mgr.client, &session_id, &headers).await?;
     // A fresh target already has no extra headers, so an empty map clears the
@@ -15431,6 +15443,7 @@ async fn handle_diff_screenshot(cmd: &Value, state: &DaemonState) -> Result<Valu
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         format: "png".to_string(),
+        format_warning: None,
         quality: None,
         annotate: false,
         output_dir: None,

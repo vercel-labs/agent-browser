@@ -2282,6 +2282,44 @@ fn run_batch(
     }
 }
 
+const REDACTED_COMMAND_ARG: &str = "[redacted]";
+
+/// Replaces every operand from `start` onward, keeping `--` separators so the
+/// echoed argv still shows where the header value began.
+fn redact_command_operands(command: &mut [String], start: usize) {
+    for argument in command.iter_mut().skip(start) {
+        if argument != "--" {
+            *argument = REDACTED_COMMAND_ARG.to_string();
+        }
+    }
+}
+
+/// Header payloads can carry tokens, and batch errors echo the command array.
+/// Replace every operand after `set headers` or `--headers` before that echo.
+fn redact_batch_command(command: &[String]) -> Vec<String> {
+    let mut redacted = command.to_vec();
+    let mut index = 0;
+    while index < redacted.len() {
+        if redacted[index] == "--headers" {
+            redact_command_operands(&mut redacted, index + 1);
+            break;
+        }
+        if redacted[index]
+            .strip_prefix("--headers=")
+            .is_some_and(|value| !value.is_empty())
+        {
+            redacted[index] = format!("--headers={REDACTED_COMMAND_ARG}");
+        } else if redacted[index] == "set"
+            && redacted.get(index + 1).map(String::as_str) == Some("headers")
+        {
+            redact_command_operands(&mut redacted, index + 2);
+            break;
+        }
+        index += 1;
+    }
+    redacted
+}
+
 fn batch_result_identity(
     index: usize,
     command: &[String],
@@ -2290,7 +2328,7 @@ fn batch_result_identity(
     if omit_command {
         json!({ "index": index })
     } else {
-        json!({ "command": command })
+        json!({ "command": redact_batch_command(command) })
     }
 }
 
@@ -2323,6 +2361,68 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_header_values() {
+        let secret = "Bearer sk-live-secret";
+        let cases: &[(&[&str], usize)] = &[
+            (
+                &[
+                    "set",
+                    "headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                2,
+            ),
+            (
+                &[
+                    "open",
+                    "example.com",
+                    "--headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                3,
+            ),
+            (
+                &[r#"--headers={"Authorization":"Bearer sk-live-secret"}"#],
+                0,
+            ),
+        ];
+        for (command, redacted_index) in cases {
+            let command: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+            let result = super::batch_result_identity(0, &command, false);
+            let echoed = result["command"][*redacted_index].as_str().unwrap();
+            assert!(!echoed.contains(secret), "{result}");
+            assert!(echoed.contains("[redacted]"), "{result}");
+        }
+
+        let plain = vec!["open".to_string(), "example.com".to_string()];
+        assert_eq!(
+            super::batch_result_identity(0, &plain, false),
+            serde_json::json!({ "command": plain })
+        );
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_set_headers_after_end_of_flags() {
+        let command: Vec<String> = ["set", "headers", "--", r#"["dummy-secret"]"#]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][2], "--", "{result}");
+        assert_eq!(result["command"][3], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+
+        let command: Vec<String> = ["open", "example.com", "--headers", "--", "dummy-secret"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][3], "--", "{result}");
+        assert_eq!(result["command"][4], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
     }
 
     #[test]
