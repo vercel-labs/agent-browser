@@ -114,18 +114,24 @@ pub fn validate_firefox_settings(
 }
 
 /// Locates Firefox: `explicit`, then `AGENT_BROWSER_EXECUTABLE_PATH`, `PATH`, then standard install paths.
-/// Zen Browser, a Gecko fork, is only a PATH fallback: an installed Firefox
-/// still wins, and an explicit executable is never treated as a fallback.
+/// Zen Browser, a Gecko fork, is only a fallback: an installed Firefox still
+/// wins, and an explicit executable is never treated as a fallback.
 pub fn find_firefox(explicit: Option<&str>) -> Result<PathBuf, String> {
     let env = std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok();
     let explicit = explicit.or(env.as_deref()).filter(|p| !p.is_empty());
-    find_firefox_with(explicit, std::env::var_os("PATH"), FIXED_PATHS)
+    find_firefox_with(
+        explicit,
+        std::env::var_os("PATH"),
+        FIXED_PATHS,
+        &zen_fixed_paths(),
+    )
 }
 
 fn find_firefox_with(
     explicit: Option<&str>,
     path: Option<OsString>,
     fixed: &[&str],
+    zen_fixed: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let exe = if cfg!(windows) {
         "firefox.exe"
@@ -141,11 +147,7 @@ fn find_firefox_with(
             .map(|d| d.join(exe))
             .chain(fixed.iter().map(PathBuf::from))
             .find(|p| p.is_file())
-            .or_else(|| {
-                path.iter()
-                    .flat_map(std::env::split_paths)
-                    .find_map(|dir| zen_on_path(&dir))
-            })
+            .or_else(|| zen_executable(path, zen_fixed))
             .ok_or_else(|| {
                 format!("Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
             })?,
@@ -156,6 +158,51 @@ fn find_firefox_with(
         ));
     }
     Ok(found)
+}
+
+/// A Zen Browser install: PATH first, then its standard GUI locations.
+fn zen_executable(path: Option<OsString>, fixed: &[PathBuf]) -> Option<PathBuf> {
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .find_map(|dir| zen_on_path(&dir))
+        .or_else(|| fixed.iter().find(|p| p.is_file()).cloned())
+}
+
+/// Where GUI installers put Zen Browser on each platform.
+fn zen_fixed_paths() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut paths: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let mut apps = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            apps.push(PathBuf::from(home).join("Applications"));
+        }
+        for app in apps {
+            paths.push(app.join("Zen Browser.app/Contents/MacOS/zen"));
+            paths.push(app.join("Zen.app/Contents/MacOS/zen"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        paths.extend(
+            [
+                "/usr/bin/zen-browser",
+                "/usr/bin/zen",
+                "/opt/zen/zen",
+                "/var/lib/flatpak/exports/bin/app.zen_browser.zen",
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    #[cfg(windows)]
+    {
+        paths.push(PathBuf::from(r"C:\Program Files\Zen Browser\zen.exe"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join(r"Zen Browser\zen.exe"));
+        }
+    }
+    paths
 }
 
 /// A Zen Browser install next to the PATH entries Firefox was looked up in.
@@ -778,15 +825,15 @@ mod tests {
             .path()
             .join(format!("firefox{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&bin, "").unwrap();
-        let on_path = find_firefox_with(None, Some(dir.path().into()), &[]).unwrap();
+        let on_path = find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap();
         assert_eq!(on_path, bin);
         let other = dir.path().join("other");
         std::fs::write(&other, "").unwrap();
-        let got = find_firefox_with(other.to_str(), Some(dir.path().into()), &[]).unwrap();
+        let got = find_firefox_with(other.to_str(), Some(dir.path().into()), &[], &[]).unwrap();
         assert_eq!(got, other);
-        let e = find_firefox_with(Some("/snap/bin/firefox"), None, &[]).unwrap_err();
+        let e = find_firefox_with(Some("/snap/bin/firefox"), None, &[], &[]).unwrap_err();
         assert!(e.contains("Snap") && e.contains(DOWNLOAD_LINK), "{e}");
-        assert!(find_firefox_with(None, None, &[])
+        assert!(find_firefox_with(None, None, &[], &[])
             .unwrap_err()
             .contains(DOWNLOAD_LINK));
     }
@@ -804,14 +851,14 @@ mod tests {
 
         let zen = exe("zen");
         assert_eq!(
-            find_firefox_with(None, Some(dir.path().into()), &[]).unwrap(),
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
             zen,
             "Zen is used when no Firefox is installed"
         );
 
         let firefox = exe("firefox");
         assert_eq!(
-            find_firefox_with(None, Some(dir.path().into()), &[]).unwrap(),
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
             firefox,
             "an installed Firefox still wins over Zen"
         );
@@ -821,18 +868,53 @@ mod tests {
             exe("zen-beta")
         };
         assert_eq!(
-            find_firefox_with(None, Some(dir.path().into()), &[]).unwrap(),
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
             firefox
         );
         std::fs::remove_file(&firefox).unwrap();
         assert_eq!(
-            find_firefox_with(None, Some(dir.path().into()), &[]).unwrap(),
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
             beta,
             "zen-beta is the last PATH fallback"
         );
         assert!(
-            find_firefox_with(Some("/nonexistent/zen"), Some(dir.path().into()), &[]).is_err(),
+            find_firefox_with(Some("/nonexistent/zen"), Some(dir.path().into()), &[], &[]).is_err(),
             "an explicit executable never falls back to Zen"
+        );
+    }
+
+    #[test]
+    fn zen_gui_install_paths_only_fall_back_behind_firefox() {
+        let dir = tempfile::tempdir().unwrap();
+        let firefox_fixed = dir.path().join("fixed/firefox");
+        let zen_path_dir = dir.path().join("path");
+        let zen_fixed_dir = dir.path().join("zen-fixed");
+        std::fs::create_dir_all(firefox_fixed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&zen_path_dir).unwrap();
+        std::fs::create_dir_all(&zen_fixed_dir).unwrap();
+        std::fs::write(&firefox_fixed, "").unwrap();
+        let zen_fixed = zen_fixed_dir.join("zen");
+        std::fs::write(&zen_fixed, "").unwrap();
+        let zen_on_path = zen_path_dir.join("zen");
+        std::fs::write(&zen_on_path, "").unwrap();
+
+        let fixed = [firefox_fixed.to_str().unwrap()];
+        assert_eq!(
+            find_firefox_with(None, None, &fixed, &[zen_fixed.clone()]).unwrap(),
+            firefox_fixed,
+            "a standard Firefox install still wins over a Zen GUI install"
+        );
+
+        std::fs::remove_file(&firefox_fixed).unwrap();
+        assert_eq!(
+            find_firefox_with(None, None, &fixed, &[zen_fixed.clone()]).unwrap(),
+            zen_fixed,
+            "Zen's GUI install location is found without --executable-path"
+        );
+        assert_eq!(
+            find_firefox_with(None, Some(zen_path_dir.into()), &fixed, &[zen_fixed]).unwrap(),
+            zen_on_path,
+            "PATH order still comes before the fixed Zen locations"
         );
     }
 

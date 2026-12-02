@@ -733,8 +733,9 @@ fn remaining_budget(deadline: Instant) -> Duration {
 ///
 /// A reply proves life only while the transport is still open: a response
 /// delivered just as the reader sees EOF must not mask a dead socket (#2108).
-/// A slow or protocol-failed probe keeps an external session attached; an owned
-/// browser that stops answering is relaunched.
+/// A protocol error on an external session keeps it attached; an owned browser
+/// that stops answering is relaunched. A timeout is not a verdict: the caller
+/// probes the transport with a Ping/Pong before it decides.
 fn liveness_verdict(
     answer: Option<Result<Value, String>>,
     external: bool,
@@ -743,7 +744,7 @@ fn liveness_verdict(
     match answer {
         Some(Ok(_)) => transport_open,
         Some(Err(error)) => external && transport_open && !is_transport_failure_error(&error),
-        None => external && transport_open,
+        None => false,
     }
 }
 
@@ -997,6 +998,8 @@ const CDP_PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget for the liveness probe. A slow reply only condemns an owned browser.
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Budget for the Ping/Pong check that decides a timed-out external probe.
+const LIVENESS_PING_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl BrowserManager {
     #[cfg(test)]
@@ -2334,6 +2337,7 @@ impl BrowserManager {
     }
 
     async fn liveness_probe(&self, timeout: Duration) -> bool {
+        let external = self.browser_process.is_none();
         let answer = tokio::time::timeout(
             timeout,
             self.client
@@ -2341,11 +2345,18 @@ impl BrowserManager {
         )
         .await
         .ok();
-        liveness_verdict(
-            answer,
-            self.browser_process.is_none(),
-            self.client.is_transport_open(),
-        )
+        if answer.is_none() && external && self.client.is_transport_open() {
+            // A stalled reply says nothing about the socket: an external
+            // browser can be busy while its transport is fine, and a silently
+            // dropped socket leaves `closed` false. Only a transport-level Pong
+            // separates the two, so a dead socket redials instead of paying the
+            // command timeout on every call.
+            return self
+                .client
+                .probe_transport_ping(LIVENESS_PING_PROBE_TIMEOUT)
+                .await;
+        }
+        liveness_verdict(answer, external, self.client.is_transport_open())
     }
 
     /// Non-blocking check whether the locally-launched browser process has exited
@@ -4729,8 +4740,15 @@ mod tests {
                 };
                 let (mut tx, mut rx) = ws.split();
                 while let Some(Ok(message)) = rx.next().await {
-                    let Message::Text(text) = message else {
-                        continue;
+                    let text = match message {
+                        Message::Text(text) => text,
+                        // The transport-level probe must be answered even while
+                        // the browser is too busy to reply to a command.
+                        Message::Ping(payload) => {
+                            let _ = tx.send(Message::Pong(payload)).await;
+                            continue;
+                        }
+                        _ => continue,
                     };
                     let Ok(command) = serde_json::from_str::<Value>(&text) else {
                         continue;
@@ -4794,7 +4812,100 @@ mod tests {
         assert!(!liveness_verdict(None, false, true));
     }
 
+    /// A mock external browser that answers Ping with Pong and never replies to
+    /// `Browser.getVersion`, the way a busy browser behaves.
+    #[tokio::test]
+    async fn cdp_attach_liveness_pings_a_stalled_external_socket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(Ok(message)) = rx.next().await {
+                match message {
+                    Message::Ping(payload) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
+                    }
+                    // The liveness command never answers.
+                    Message::Text(_) => {}
+                    _ => {}
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url.clone());
+
+        assert!(
+            mgr.liveness_probe(Duration::from_millis(100)).await,
+            "a Pong proves the socket is alive while the command reply stalls"
+        );
+        mgr.client.close().await;
+        server.abort();
+    }
+
+    /// A socket that stops answering without a TCP FIN: the reader never flips
+    /// `closed`, so only a missing Pong catches it.
+    #[tokio::test]
+    async fn cdp_attach_liveness_redials_a_silently_dropped_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            // Hold the socket open without reading or writing: no Pong, no FIN.
+            let _held = ws;
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url.clone());
+
+        assert!(
+            !mgr.liveness_probe(Duration::from_millis(100)).await,
+            "a socket that never answers a Ping is dead even without EOF"
+        );
+        mgr.client.close().await;
+        server.abort();
+    }
+
     use tokio::time::sleep;
+
+    #[tokio::test]
+    async fn cdp_attach_live_low_index_returns_before_a_silent_high_index() {
+        // Index 0 answers at once, index 1 never replies. The lowest live tab is
+        // known as soon as index 0 reports, so the probe must not wait for the
+        // silent tab's timeout.
+        let (url, _probes) = start_mock_liveness_probes(&["s-0"], &[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url.clone());
+        let sessions = vec!["s-0".to_string(), "s-1".to_string()];
+
+        let started = Instant::now();
+        let active = mgr
+            .find_live_page_index_within(&sessions, Duration::from_secs(5))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(active, Some(0), "the live low index wins");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "the round must end without the silent tab's 5s timeout ({elapsed:?})"
+        );
+        mgr.client.close().await;
+    }
 
     #[tokio::test]
     async fn test_obscura_rejects_unsupported_options_before_spawn() {

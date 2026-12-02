@@ -13458,21 +13458,29 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
         probe.frame_tree.unwrap_or_else(|| json!({}))
     };
     let mut frame_origins = HashMap::new();
-    if let Some(tree) = frame_tree.get("frameTree") {
-        collect_origins(tree, &mut frame_origins);
-        if let (Some(frame_id), Some(origin)) = (
-            tree["frame"]["id"].as_str(),
-            webmcp::frame_origin(&tree["frame"]),
-        ) {
+    match frame_tree.get("frameTree") {
+        Some(tree) => {
+            collect_origins(tree, &mut frame_origins);
+            if let (Some(frame_id), Some(origin)) = (
+                tree["frame"]["id"].as_str(),
+                webmcp::frame_origin(&tree["frame"]),
+            ) {
+                state
+                    .webmcp
+                    .update_main_frame(&session_id, frame_id, &origin);
+            }
+            // A fresh tree replaces the cached one: a frame it dropped no longer
+            // vouches for its tools.
             state
                 .webmcp
-                .update_main_frame(&session_id, frame_id, &origin);
+                .replace_frame_origins(&session_id, frame_origins);
         }
-        // A fresh tree replaces the cached one: a frame it dropped no longer
-        // vouches for its tools.
-        state
+        // No fresh tree, so nothing confirms a cached frame origin. Fail closed:
+        // with `--allowed-domains` a frame that changed origin in between must
+        // not keep answering as verified.
+        None => state
             .webmcp
-            .replace_frame_origins(&session_id, frame_origins);
+            .replace_frame_origins(&session_id, HashMap::new()),
     }
 
     state.webmcp.observations.insert(session_id.clone(), Ok(()));
@@ -26346,6 +26354,196 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(
             !resp.to_string().contains("child"),
             "an unverified frame must not be advertised under an allowlist"
+        );
+    }
+
+    /// A mock external browser that serves the `collect_webmcp_tools` path:
+    /// page context, an optional frame tree, and the WebMCP handshake.
+    struct WebmcpMock {
+        /// When false, `Page.getFrameTree` fails.
+        frame_tree_ok: std::sync::Arc<std::sync::Mutex<bool>>,
+        methods: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl WebmcpMock {
+        fn count(&self, method: &str) -> usize {
+            self.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.as_str() == method)
+                .count()
+        }
+
+        fn fail_frame_tree(&self) {
+            *self.frame_tree_ok.lock().unwrap() = false;
+        }
+    }
+
+    async fn webmcp_collect_state() -> (IsolatedEnv, DaemonState, WebmcpMock) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let frame_tree_ok = Arc::new(Mutex::new(true));
+        let recorded = methods.clone();
+        let tree_ok = frame_tree_ok.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(message) = rx.next().await {
+                let text = match message {
+                    Ok(Message::Text(text)) => text,
+                    Ok(Message::Ping(payload)) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = command["id"].as_u64() else {
+                    continue;
+                };
+                let method = command["method"].as_str().unwrap_or("").to_string();
+                let session = command["sessionId"].as_str().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(method.clone());
+                let reply = match method.as_str() {
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": { "targetInfos": [{
+                            "targetId": "T1",
+                            "type": "page",
+                            "title": "T1",
+                            "url": "https://example.test/",
+                            "attached": true,
+                        }]},
+                    }),
+                    "Target.attachToTarget" => {
+                        json!({ "id": id, "result": { "sessionId": "S-T1" } })
+                    }
+                    "Runtime.evaluate" => json!({
+                        "id": id,
+                        "result": { "result": { "type": "string", "value": "https://example.test/" } },
+                    }),
+                    "Page.getFrameTree" => {
+                        if *tree_ok.lock().unwrap() {
+                            json!({
+                                "id": id,
+                                "result": { "frameTree": {
+                                    "frame": { "id": "F-TOP", "url": "https://example.test/" },
+                                }},
+                            })
+                        } else {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "frame tree unavailable" },
+                            })
+                        }
+                    }
+                    "WebMCP.enable" => {
+                        // Announce one tool in the page frame and one in a child
+                        // frame no frame tree confirms, then answer the handshake.
+                        for frame_id in ["F-TOP", "F-CHILD"] {
+                            let event = json!({
+                                "method": "WebMCP.toolsAdded",
+                                "params": { "tools": [{ "name": frame_id.to_ascii_lowercase(), "frameId": frame_id }] },
+                                "sessionId": session,
+                            });
+                            let _ = tx.send(Message::Text(event.to_string())).await;
+                        }
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(tab_page(1, "T1"));
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (
+            isolated,
+            state,
+            WebmcpMock {
+                frame_tree_ok,
+                methods,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn collect_webmcp_tools_probes_once_then_fails_closed() {
+        let (_isolated, mut state, mock) = webmcp_collect_state().await;
+
+        // (a) The first call runs the probe: frame tree plus handshake.
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-child", "f-top"],
+            "the probe path collects both tools"
+        );
+        assert_eq!(mock.count("WebMCP.enable"), 1, "the probe enables WebMCP");
+        assert_eq!(mock.count("Page.getFrameTree"), 1);
+        assert_eq!(
+            state.webmcp.observations.get("S-T1"),
+            Some(&Ok(())),
+            "the session is observed as enabled"
+        );
+
+        // (b) An observed session skips the handshake and only refreshes the tree.
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            mock.count("WebMCP.enable"),
+            1,
+            "an enabled session must not re-run the short probe"
+        );
+        assert_eq!(mock.count("Page.getFrameTree"), 2);
+
+        // (c) An allowlist trusts only a frame origin a tree confirmed. The child
+        // tool's displayed origin is the page origin, but no tree lists it.
+        *state.domain_filter.write().await = Some(DomainFilter::new("example.test"));
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-top"],
+            "an unverified child frame is dropped from list and invoke"
+        );
+
+        // (d) No fresh tree means nothing is verified: fail closed.
+        mock.fail_frame_tree();
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert!(
+            tools.is_empty(),
+            "a failed frame tree must not keep stale verified origins trusted: {tools:?}"
+        );
+        assert!(
+            !state.webmcp.has_verified_origin("S-T1", "F-TOP", "f-top"),
+            "the cached frame origin is cleared"
         );
     }
 

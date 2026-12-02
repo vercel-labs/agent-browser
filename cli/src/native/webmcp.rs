@@ -839,8 +839,9 @@ pub fn probe_window() -> Duration {
 
 /// Runs the optional WebMCP setup for one page under a single short deadline.
 ///
-/// `WebMCP.enable` and, when asked, `Page.getFrameTree` share one window, so a
-/// browser without WebMCP cannot hang browser init or explicit discovery. Only
+/// `WebMCP.enable` and, when asked, `Page.getFrameTree` share one window and run
+/// concurrently, so a slow frame tree cannot eat the budget the handshake needs
+/// and a browser without WebMCP cannot hang browser init or bare discovery. Only
 /// optional setup is bounded here: tool invocations keep their own budget, and
 /// required `Page`/`Network` commands stay outside.
 pub async fn probe_page(
@@ -850,7 +851,10 @@ pub async fn probe_page(
     window: Duration,
 ) -> ProbeReport {
     let deadline = tokio::time::Instant::now() + window;
-    let frame_tree = if with_frame_tree {
+    let frame_tree = async {
+        if !with_frame_tree {
+            return None;
+        }
         match tokio::time::timeout_at(
             deadline,
             client.send_command_no_params("Page.getFrameTree", session_id),
@@ -860,21 +864,22 @@ pub async fn probe_page(
             Ok(Ok(tree)) => Some(tree),
             Ok(Err(_)) | Err(_) => None,
         }
-    } else {
-        None
     };
-    let enabled = match tokio::time::timeout_at(
-        deadline,
-        client.send_command_no_params("WebMCP.enable", session_id),
-    )
-    .await
-    {
-        Ok(result) => result.map(|_| ()),
-        Err(_) => Err(format!(
-            "WebMCP.enable did not answer within {}ms",
-            window.as_millis()
-        )),
+    let enabled = async {
+        match tokio::time::timeout_at(
+            deadline,
+            client.send_command_no_params("WebMCP.enable", session_id),
+        )
+        .await
+        {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => Err(format!(
+                "WebMCP.enable did not answer within {}ms",
+                window.as_millis()
+            )),
+        }
     };
+    let (frame_tree, enabled) = tokio::join!(frame_tree, enabled);
     ProbeReport {
         frame_tree,
         enabled,
@@ -1177,6 +1182,67 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(200),
             "one shared 150ms deadline, not 100ms + 150ms: took {elapsed:?}"
+        );
+
+        client.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn webmcp_probe_enables_while_a_frame_tree_stalls() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(message) = rx.next().await {
+                let text = match message {
+                    Ok(Message::Text(text)) => text,
+                    Ok(Message::Ping(payload)) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                // A stalled frame tree must not spend the handshake's budget.
+                if command["method"].as_str() == Some("Page.getFrameTree") {
+                    continue;
+                }
+                let reply = serde_json::json!({ "id": command["id"], "result": {} });
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let report = probe_page(&client, Some("session-1"), true, probe_window()).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            report.enabled.is_ok(),
+            "a fast WebMCP.enable still answers behind a stalled frame tree: {:?}",
+            report.enabled
+        );
+        assert!(
+            report.frame_tree.is_none(),
+            "the stalled frame tree stays bounded by the shared window"
+        );
+        assert!(
+            elapsed < probe_window() * 2,
+            "one shared window: took {elapsed:?}"
         );
 
         client.close().await;
