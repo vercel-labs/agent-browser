@@ -587,7 +587,6 @@ mod tests {
     #[test]
     fn windows_launch_fails_before_spawning_in_headless_and_headed_modes() {
         let dir = tempfile::tempdir().unwrap();
-        // A missing binary would produce a spawn error if the transport gate were bypassed.
         let bin = dir.path().join("missing-firefox.exe");
         for headless in [true, false] {
             let error = FirefoxProcess::launch(&bin, headless, None, false, Duration::from_secs(1))

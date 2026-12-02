@@ -6821,9 +6821,9 @@ mod tests {
         .unwrap();
         let flags = crate::flags::parse_flags(&args);
         assert_eq!(flags.engine.as_deref(), Some("firefox"));
-        let command = crate::commands::parse_command(&args, &flags).unwrap();
+        let clean = crate::flags::clean_args(&args);
+        let command = crate::commands::parse_command(&clean, &flags).unwrap();
         assert_eq!(command["action"], "navigate");
-        // MCP dispatches the canonical CLI invocation, so it shares the owned-launch gate.
         use crate::session_settings::{Key, Patch};
         assert_eq!(
             Patch::from_flags(&flags).value(Key::Engine),
