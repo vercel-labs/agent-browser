@@ -250,7 +250,7 @@ fn boundary_origin_for_url(url: &str) -> String {
 
 /// One request from `network request <id>`: page-controlled values are escaped
 /// and credential headers are redacted in text output only.
-fn format_request_detail_text(data: &serde_json::Value) -> Option<String> {
+pub(crate) fn format_request_detail_text(data: &serde_json::Value) -> Option<String> {
     let method = data.get("method").and_then(|v| v.as_str())?;
     let url = data.get("url").and_then(|v| v.as_str())?;
     let mut lines = vec![format!("{} {}", escape_inline(method), escape_inline(url))];

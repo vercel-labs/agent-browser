@@ -549,6 +549,18 @@ fn escape_control_chars(value: &str) -> String {
     out
 }
 
+/// Drops the value from a header flag token, so a diagnostic never echoes a
+/// payload that can carry session tokens. The argument itself stays usable.
+fn display_flag_token(arg: &str) -> &str {
+    let is_header_flag = |name: &str| {
+        name.eq_ignore_ascii_case("--headers") || name.eq_ignore_ascii_case("--cdp-headers")
+    };
+    match arg.split_once('=') {
+        Some((name, _)) if is_header_flag(name) => name,
+        _ => arg,
+    }
+}
+
 /// Classifies command arguments as known flags or positional data, treating `--` as the end of options.
 struct ArgScanner<'a> {
     args: &'a [&'a str],
@@ -627,7 +639,11 @@ impl<'a> ArgScanner<'a> {
                         return Ok(Some(ScannedArg::Data(arg)));
                     }
                     return Err(ParseError::InvalidValue {
-                        message: format!("unknown flag '{}' for {}", arg, self.command),
+                        message: format!(
+                            "unknown flag '{}' for {}",
+                            display_flag_token(arg),
+                            self.command
+                        ),
                         usage: self.usage,
                     });
                 }
@@ -1427,23 +1443,25 @@ fn parse_command_inner(
                 }
                 _ => (None, None),
             };
-            let resolved_format = crate::native::screenshot::resolve_screenshot_format(
-                path,
-                flags.screenshot_format.as_deref(),
-            )
-            .map_err(|message| ParseError::InvalidValue {
-                message,
-                usage: USAGE,
-            })?;
-            if let Some(warning) = resolved_format.warning {
-                eprintln!("{} {}", color::warning_indicator(), warning);
-            }
+            let requested_format = flags.screenshot_format.as_deref();
+            // Validate the path suffix and the requested format before dispatch,
+            // so a `.webp` path never starts a browser. The daemon resolves the
+            // pair again and reports a suffix conflict in `Response.warning`.
+            let resolved_format =
+                crate::native::screenshot::resolve_screenshot_format(path, requested_format)
+                    .map_err(|message| ParseError::InvalidValue {
+                        message,
+                        usage: USAGE,
+                    })?;
             let mut cmd = json!({
                 "id": id, "action": "screenshot",
                 "path": path, "selector": selector,
                 "fullPage": full_page, "annotate": flags.annotate
             });
-            cmd["format"] = json!(resolved_format.format);
+            // Forward the requested format, not the resolved one: the daemon
+            // then warns about the conflict in the response, which text,
+            // --json, batch, and MCP callers all surface.
+            cmd["format"] = json!(requested_format.unwrap_or(&resolved_format.format));
             if let Some(q) = flags.screenshot_quality {
                 cmd["quality"] = json!(q);
                 if resolved_format.format != "jpeg" {
@@ -6768,6 +6786,33 @@ mod tests {
 
         let err = parse_command(&args("screenshot shot.WEBP"), &default_flags()).unwrap_err();
         assert!(err.format().contains("WebP"), "{}", err.format());
+    }
+
+    #[test]
+    fn screenshot_format_conflict_is_forwarded_for_the_daemon_to_warn() {
+        let flags = Flags {
+            screenshot_format: Some("jpeg".to_string()),
+            ..default_flags()
+        };
+        let cmd = parse_command(&args("screenshot out.png"), &flags).unwrap();
+        assert_eq!(cmd["path"], "out.png");
+        assert_eq!(cmd["format"], "jpeg");
+
+        let options = crate::native::screenshot::screenshot_options(&cmd).unwrap();
+        assert_eq!(options.format, "png");
+        let warning = options.format_warning.unwrap();
+        assert!(warning.contains("conflicts"), "{warning}");
+
+        let flags = Flags {
+            screenshot_format: Some("jpeg".to_string()),
+            ..default_flags()
+        };
+        let cmd = parse_command(&args("screenshot out.jpeg"), &flags).unwrap();
+        assert_eq!(cmd["format"], "jpeg");
+        assert!(crate::native::screenshot::screenshot_options(&cmd)
+            .unwrap()
+            .format_warning
+            .is_none());
     }
 
     #[test]

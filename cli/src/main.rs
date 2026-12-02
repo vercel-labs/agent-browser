@@ -2172,10 +2172,7 @@ fn run_batch(
             Err(e) => {
                 had_error = true;
                 if flags.json {
-                    let mut result = batch_result_identity(i, cmd_args, omit_command);
-                    result["success"] = json!(false);
-                    result["error"] = json!(e.format());
-                    results.push(result);
+                    results.push(batch_parse_error_result(i, cmd_args, &e, omit_command));
                     if bail {
                         break;
                     }
@@ -2184,7 +2181,7 @@ fn run_batch(
                         "{} Command {}: {}",
                         color::error_indicator(),
                         i + 1,
-                        e.format()
+                        batch_error_text(&e.format())
                     );
                     if bail {
                         exit(1);
@@ -2255,13 +2252,18 @@ fn run_batch(
                 if flags.json {
                     let mut result = batch_result_identity(i, cmd_args, omit_command);
                     result["success"] = json!(false);
-                    result["error"] = json!(e.to_string());
+                    result["error"] = json!(batch_error_text(&e));
                     results.push(result);
                     if bail {
                         break;
                     }
                 } else {
-                    eprintln!("{} Command {}: {}", color::error_indicator(), i + 1, e);
+                    eprintln!(
+                        "{} Command {}: {}",
+                        color::error_indicator(),
+                        i + 1,
+                        batch_error_text(&e)
+                    );
                     if bail {
                         exit(1);
                     }
@@ -2330,6 +2332,80 @@ fn batch_result_identity(
     } else {
         json!({ "command": redact_batch_command(command) })
     }
+}
+
+/// Header payloads can carry tokens, so a diagnostic copied into a batch
+/// result must not echo a `--headers=` or `--cdp-headers=` value either.
+fn redact_header_payloads(message: &str) -> String {
+    const FLAGS: [&str; 2] = ["--headers=", "--cdp-headers="];
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let next = FLAGS
+            .iter()
+            .filter_map(|flag| rest.find(flag).map(|at| (at, flag.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, flag_len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at + flag_len]);
+        let payload = &rest[at + flag_len..];
+        // A JSON object payload can hold quotes and braces, so skip a balanced
+        // object whole; any other payload ends at its delimiter.
+        let end = if payload.starts_with('{') {
+            balanced_object_len(payload)
+        } else {
+            payload
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '\'' | '"' | ')' | ']' | '}' | '\n')
+                })
+                .unwrap_or(payload.len())
+        };
+        out.push_str(REDACTED_COMMAND_ARG);
+        rest = &payload[end..];
+    }
+}
+
+/// Length of the balanced `{...}` at the start of `payload`, or all of it when
+/// the object never closes.
+fn balanced_object_len(payload: &str) -> usize {
+    let mut depth = 0_i64;
+    let mut quote = None;
+    for (index, ch) in payload.char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '{' => depth += 1,
+            None if ch == '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            None => {}
+        }
+    }
+    payload.len()
+}
+
+/// The diagnostic recorded for a batch item, with header payloads redacted.
+fn batch_error_text(message: &str) -> String {
+    redact_header_payloads(message)
+}
+
+/// The JSON failure record for a batch item that failed to parse.
+fn batch_parse_error_result(
+    index: usize,
+    command: &[String],
+    error: &ParseError,
+    omit_command: bool,
+) -> serde_json::Value {
+    let mut result = batch_result_identity(index, command, omit_command);
+    result["success"] = json!(false);
+    result["error"] = json!(batch_error_text(&error.format()));
+    result
 }
 
 #[cfg(test)]
@@ -2423,6 +2499,61 @@ mod tests {
         assert_eq!(result["command"][3], "--", "{result}");
         assert_eq!(result["command"][4], "[redacted]", "{result}");
         assert!(!result.to_string().contains("dummy-secret"), "{result}");
+    }
+
+    #[test]
+    fn batch_headers_equals_form_never_echoes_the_payload() {
+        let flags = super::parse_flags(&[]);
+        for (argument, sentinel) in [
+            (
+                r#"--headers={"Authorization":"Bearer super-secret-sentinel"}"#,
+                "super-secret-sentinel",
+            ),
+            ("--headers=secret-sentinel", "secret-sentinel"),
+        ] {
+            let command: Vec<String> = ["open", argument, "https://example.com"]
+                .iter()
+                .map(|part| part.to_string())
+                .collect();
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+
+            assert!(!output.contains(sentinel), "{output}");
+            assert!(!error.format().contains(sentinel), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+            assert!(
+                result["command"][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("[redacted]"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_error_text_redacts_header_payloads() {
+        for (message, sentinel) in [
+            (
+                r#"unknown flag '--headers={"Authorization":"Bearer super-secret-sentinel"}' for open"#,
+                "super-secret-sentinel",
+            ),
+            (
+                "unknown flag '--headers=secret-sentinel' for open",
+                "secret-sentinel",
+            ),
+            (
+                "unknown flag '--cdp-headers=cdp-sentinel' for connect",
+                "cdp-sentinel",
+            ),
+        ] {
+            let redacted = super::redact_header_payloads(message);
+            assert!(!redacted.contains(sentinel), "{redacted}");
+            assert!(redacted.contains("[redacted]"), "{redacted}");
+            assert!(redacted.contains("unknown flag"), "{redacted}");
+        }
     }
 
     #[test]

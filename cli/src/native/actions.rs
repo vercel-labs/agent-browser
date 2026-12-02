@@ -19538,6 +19538,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_page_headers_are_rejected_before_any_browser_launch() {
+        for cmd in [
+            json!({
+                "id": "navigate",
+                "action": "navigate",
+                "url": "https://example.com",
+                "headers": { "X-Num": 123 }
+            }),
+            json!({
+                "id": "headers",
+                "action": "headers",
+                "headers": { "X-Num": 123 }
+            }),
+        ] {
+            let mut state = super::DaemonState::new();
+            let response = super::execute_command(&cmd, &mut state).await;
+
+            assert_eq!(response["success"], false, "{cmd}");
+            assert_eq!(
+                response["error"],
+                "Invalid headers value: expected a JSON object whose values are strings",
+                "{cmd}"
+            );
+            assert!(!response.to_string().contains("123"), "{response}");
+            assert!(state.browser.is_none(), "{cmd} launched a browser");
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_format_conflict_becomes_a_response_warning() {
+        let mut state = super::DaemonState::new();
+        let error = super::handle_screenshot(
+            &json!({"id": "shot", "action": "screenshot", "path": "out.png", "format": "jpeg"}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Browser not launched");
+
+        let mut response = super::success_response("shot", json!({}));
+        super::attach_action_warning(&mut response, &mut state);
+        let warning = response["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("conflicts"), "{response}");
+        assert!(warning.contains("writing png"), "{response}");
+    }
+
+    #[tokio::test]
     async fn cdp_url_without_browser_does_not_launch() {
         let mut state = super::DaemonState::new();
         state.policy = None;

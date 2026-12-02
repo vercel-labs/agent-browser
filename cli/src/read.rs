@@ -1029,12 +1029,24 @@ fn decode_read_body(bytes: &[u8], content_type: &str) -> String {
     if is_html_content_type(content_type) {
         if let Some(encoding) = charset_from_html_meta(bytes)
             .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            .map(html_meta_encoding)
         {
             let (text, _) = encoding.decode_without_bom_handling(bytes);
             return text.into_owned();
         }
     }
     String::from_utf8_lossy(bytes).to_string()
+}
+
+/// The `<meta>` prescan can only match bytes that are ASCII-compatible, so a
+/// UTF-16 declaration cannot describe the stream it appears in. The HTML5
+/// prescan rule maps it to UTF-8 instead of decoding the page as mojibake.
+fn html_meta_encoding(encoding: &'static encoding_rs::Encoding) -> &'static encoding_rs::Encoding {
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        encoding_rs::UTF_8
+    } else {
+        encoding
+    }
 }
 
 /// Splits on `separator` while ignoring separators inside quoted values.
@@ -1091,8 +1103,8 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Scans the start of the document for a complete `<meta>` tag declaring a
 /// charset. A quote-aware tokenizer skips comments and quoted attribute values
-/// of other tags, and a `<meta>` tag only counts when its `>` closes inside the
-/// window.
+/// of other tags, `<script>` and `<style>` bodies are skipped as raw text, and
+/// a `<meta>` tag only counts when its `>` closes inside the window.
 fn charset_from_html_meta(bytes: &[u8]) -> Option<String> {
     let window = &bytes[..bytes.len().min(META_PRESCAN_LIMIT)];
     let mut cursor = 0;
@@ -1120,13 +1132,44 @@ fn charset_from_html_meta(bytes: &[u8]) -> Option<String> {
             cursor += 1;
             continue;
         }
+        let name = &after[..name_len];
+        // Script and style bodies are raw text, not markup: a `<meta>` string
+        // inside one must not win, and an unbalanced `<` or quote inside one
+        // must not end the prescan.
+        if name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style") {
+            cursor += 1 + name_len + skip_raw_text_element(&after[name_len..], name)?;
+            continue;
+        }
         let (tag, consumed) = read_tag(&after[name_len..])?;
-        if after[..name_len].eq_ignore_ascii_case(b"meta") {
+        if name.eq_ignore_ascii_case(b"meta") {
             if let Some(label) = charset_from_meta_tag(tag) {
                 return Some(label);
             }
         }
         cursor += 1 + name_len + consumed;
+    }
+    None
+}
+
+/// Advances past a `<script>` or `<style>` body to just after its closing tag,
+/// or `None` when the raw-text element does not close inside the slice.
+fn skip_raw_text_element(after_name: &[u8], name: &[u8]) -> Option<usize> {
+    let mut needle = Vec::with_capacity(name.len() + 2);
+    needle.extend_from_slice(b"</");
+    needle.extend_from_slice(name);
+    let mut from = 0;
+    while let Some(at) = find_subslice(&after_name[from..], &needle) {
+        let after_needle = from + at + needle.len();
+        match after_name.get(after_needle) {
+            None => return None,
+            Some(byte) if byte.is_ascii_whitespace() || *byte == b'/' || *byte == b'>' => {
+                let close = after_name[after_needle..]
+                    .iter()
+                    .position(|byte| *byte == b'>')?;
+                return Some(after_needle + close + 1);
+            }
+            Some(_) => from = after_needle,
+        }
     }
     None
 }
@@ -1523,6 +1566,60 @@ mod tests {
         let mut inside = vec![b' '; META_PRESCAN_LIMIT - 40];
         inside.extend_from_slice(b"<meta charset=windows-1252><p>\x93Hi\x94</p>");
         assert!(decode_read_body(&inside, "text/html").contains('\u{201c}'));
+    }
+
+    #[test]
+    fn utf16_meta_declarations_decode_ascii_html_as_utf8() {
+        for label in ["utf-16", "utf-16le", "utf-16be", "UTF-16"] {
+            let html = format!(
+                "<html><head><meta charset=\"{label}\"></head><body><p>hello</p></body></html>"
+            );
+            let decoded = decode_read_body(html.as_bytes(), "text/html");
+            assert!(decoded.contains("hello"), "{label}: {decoded}");
+            assert!(!decoded.contains('\u{fffd}'), "{label}: {decoded}");
+        }
+
+        // A real BOM still selects UTF-16 decoding over the label rule.
+        let mut little_endian = vec![0xFF, 0xFE];
+        for unit in "hello".encode_utf16() {
+            little_endian.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(decode_read_body(&little_endian, "text/html; charset=utf-16").contains("hello"));
+
+        let mut big_endian = vec![0xFE, 0xFF];
+        for unit in "hello".encode_utf16() {
+            big_endian.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert!(decode_read_body(&big_endian, "text/html").contains("hello"));
+    }
+
+    #[test]
+    fn meta_prescan_skips_script_and_style_bodies() {
+        let script = br#"<head><script>const s = '<meta charset="iso-8859-1">'; if (a < b) {}</script><meta charset="shift_jis"></head>"#;
+        assert_eq!(
+            charset_from_html_meta(script),
+            Some("shift_jis".to_string())
+        );
+
+        let style = br#"<style>/* <meta charset="latin1"> */</style><meta charset="windows-1252">"#;
+        assert_eq!(
+            charset_from_html_meta(style),
+            Some("windows-1252".to_string())
+        );
+
+        let with_attributes =
+            br#"<script type="module" src="/app.js"></script><meta charset=utf-8>"#;
+        assert_eq!(
+            charset_from_html_meta(with_attributes),
+            Some("utf-8".to_string())
+        );
+
+        // An unclosed raw-text element aborts the prescan instead of reading
+        // its body as markup.
+        assert_eq!(
+            charset_from_html_meta(br#"<script><meta charset="shift_jis">"#),
+            None
+        );
     }
 
     #[test]

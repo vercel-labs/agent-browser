@@ -5169,6 +5169,14 @@ fn response_text(value: &Value) -> Option<String> {
             {
                 return Some(crate::output::format_a11y_text(data));
             }
+            // `network request <id>` carries a full request record. Format it
+            // the same way the CLI does, before the generic key list below
+            // turns the text content into only the bare `url`.
+            if data.get("requestId").is_some() && data.get("method").is_some() {
+                if let Some(text) = crate::output::format_request_detail_text(data) {
+                    return Some(text);
+                }
+            }
             if data.get("verified").is_some() && data.get("steps").is_some() {
                 return crate::output::format_flow_text(Some("flow_run"), data);
             }
@@ -6099,6 +6107,35 @@ mod tests {
         assert!(text.contains("[critical] image-alt"));
         assert!(text.contains("  - #hero"));
         assert_ne!(text, "https://example.com");
+    }
+
+    #[test]
+    fn response_text_formats_network_request_details() {
+        let text = response_text(&json!({
+            "success": true,
+            "data": {
+                "method": "GET",
+                "url": "https://example.com/api",
+                "requestId": "42",
+                "resourceType": "Fetch",
+                "status": 200,
+                "mimeType": "application/json",
+                "headers": {
+                    "Authorization": "Bearer secret-token",
+                    "Accept": "application/json"
+                },
+                "responseBody": "{\"ok\":true}"
+            }
+        }))
+        .unwrap();
+
+        assert!(text.starts_with("GET https://example.com/api"), "{text}");
+        assert!(text.contains("request id: 42"), "{text}");
+        assert!(text.contains("status: 200"), "{text}");
+        assert!(text.contains("Accept: application/json"), "{text}");
+        assert!(text.contains("Authorization: [redacted]"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+        assert_ne!(text, "https://example.com/api");
     }
 
     #[test]
