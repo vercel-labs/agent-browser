@@ -33120,6 +33120,86 @@ async fn e2e_click_reaches_absolute_target_escaping_overflow_ancestor() {
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
 }
 
+/// A click inside an iframe whose target sits within the window viewport but is
+/// clipped by an outer scroll container scrolls that container into view first.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_scrolls_iframe_clipped_by_outer_scroll_container() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let page = concat!(
+        "<!doctype html><html><body style='margin:0'>",
+        "<div id='outer' style='width:400px;height:200px;overflow:auto;border:1px solid #000'>",
+        "<iframe id='f' style='width:360px;height:800px;border:0;display:block' srcdoc=\"",
+        "<!doctype html><html><body style='margin:0;height:800px'>",
+        "<button id='mid' style='position:absolute;top:400px;left:20px' onclick='window.__mid=true'>Mid</button>",
+        "<button id='low' style='position:absolute;top:700px;left:20px' onclick='window.__low=true'>Low</button>",
+        "</body></html>\"></iframe>",
+        "</div></body></html>"
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": scroll_page_url(page) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#f" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-mid", "action": "click", "selector": "#mid" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-mid", "action": "evaluate", "script": "window.__mid === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a clipped iframe target within the viewport must scroll the outer container: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-low", "action": "click", "selector": "#low" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-low", "action": "evaluate", "script": "window.__low === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a target near the bottom of a tall clipped iframe must reach it: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
 /// A Firefox the test started itself keeps Firefox's own smooth scrolling, and
 /// the attached session still lands each scroll in one jump.
 #[tokio::test]

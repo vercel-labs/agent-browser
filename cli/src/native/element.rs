@@ -1516,7 +1516,6 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         let x = lx;
         let y = ly;
         const own = doc.defaultView || window;
-        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
         const nextAncestor = (node) => node.parentElement || (node.getRootNode ? node.getRootNode().host : null);
         const establishesBlock = (cs, fixedOnly) =>
             (!fixedOnly && cs.position !== 'static')
@@ -1526,29 +1525,33 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
             || (cs.backdropFilter && cs.backdropFilter !== 'none')
             || /layout|paint|strict|content/.test(cs.contain || '')
             || (cs.willChange && /\b(transform|filter|perspective|backdrop-filter)\b/.test(cs.willChange));
-        const docEl = el.ownerDocument.documentElement;
-        const body = el.ownerDocument.body;
-        let skipping = null;
-        for (let cur = el; cur; cur = nextAncestor(cur)) {
-            const cs = own.getComputedStyle(cur);
-            if (cur !== el) {
-                if (skipping) {
-                    if (!establishesBlock(cs, skipping === 'fixed')) continue;
-                    skipping = null;
-                }
-                if (cur !== docEl && cur !== body) {
-                    const ar = cur.getBoundingClientRect();
-                    if (cs.overflowY !== 'visible' && cs.overflowY !== 'clip' && cur.scrollHeight > cur.clientHeight) {
-                        reachable = reachable && ly >= ar.top && ly < ar.bottom;
+        const unclipped = (target, px, py, view) => {
+            const docEl = target.ownerDocument.documentElement;
+            const body = target.ownerDocument.body;
+            let skipping = null;
+            for (let cur = target; cur; cur = nextAncestor(cur)) {
+                const cs = view.getComputedStyle(cur);
+                if (cur !== target) {
+                    if (skipping) {
+                        if (!establishesBlock(cs, skipping === 'fixed')) continue;
+                        skipping = null;
                     }
-                    if (cs.overflowX !== 'visible' && cs.overflowX !== 'clip' && cur.scrollWidth > cur.clientWidth) {
-                        reachable = reachable && lx >= ar.left && lx < ar.right;
+                    if (cur !== docEl && cur !== body) {
+                        const ar = cur.getBoundingClientRect();
+                        if (cs.overflowY !== 'visible' && cs.overflowY !== 'clip' && cur.scrollHeight > cur.clientHeight) {
+                            if (py < ar.top || py >= ar.bottom) return false;
+                        }
+                        if (cs.overflowX !== 'visible' && cs.overflowX !== 'clip' && cur.scrollWidth > cur.clientWidth) {
+                            if (px < ar.left || px >= ar.right) return false;
+                        }
                     }
                 }
+                if (cs.position === 'fixed') skipping = 'fixed';
+                else if (cs.position === 'absolute') skipping = 'abs';
             }
-            if (cs.position === 'fixed') skipping = 'fixed';
-            else if (cs.position === 'absolute') skipping = 'abs';
-        }
+            return true;
+        };
+        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight && unclipped(el, lx, ly, own);
         const frames = [];
         let win = own;
         while (win && win.frameElement) {
@@ -1580,7 +1583,8 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
                 && x >= contentLeft && x < contentLeft + renderedWidth
                 && y >= contentTop && y < contentTop + renderedHeight
                 && x >= 0 && y >= 0
-                && x < parentWin.innerWidth && y < parentWin.innerHeight;
+                && x < parentWin.innerWidth && y < parentWin.innerHeight
+                && unclipped(fe, x, y, ownerWin);
             frames.push(fe);
             win = parentWin;
         }
@@ -1604,8 +1608,12 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
     let m = measure();
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        m = await settle(measure());
+        m = measure();
+        if (!m.inView) {
+            for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            m = measure();
+        }
+        m = await settle(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;
