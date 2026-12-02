@@ -13996,6 +13996,39 @@ async fn start_delayed_login_server(
     (base_url, handle)
 }
 
+async fn start_auth_login_redirect_server(
+    redirect_url: String,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+
+    let handle = tokio::spawn(async move {
+        for _ in 0..100 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+
+            let redirect_url = redirect_url.clone();
+
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    redirect_url,
+                );
+
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
 /// Starts a stateful login page whose form appears only after an in-page
 /// action. The counter covers top-level documents so tests can prove that
 /// no-navigation login did not reload or replace the page.
@@ -14015,13 +14048,34 @@ async fn start_stateful_auth_login_server(
             let counter = counter.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let n = match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    stream.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) | Err(_) => return,
+                };
+
+                if n == 0 {
+                    return;
+                }
                 let request = String::from_utf8_lossy(&buf[..n]);
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
+                let Some(path) = request.lines().next().and_then(|line| {
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next()?;
+                    let path = parts.next()?;
+
+                    if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
+                        return None;
+                    }
+
+                    Some(path)
+                }) else {
+                    return;
+                };
+
                 if !path.starts_with("/favicon") {
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
@@ -14510,6 +14564,89 @@ async fn e2e_auth_login_rejects_cross_origin_no_navigate() {
         &mut state,
     )
     .await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_auth_login_rejects_cross_origin_redirect() {
+    let (destination_origin, _, _destination_server) = start_stateful_auth_login_server().await;
+
+    let (credential_origin, _redirect_server) =
+        start_auth_login_redirect_server(format!("{}/redirected-login", destination_origin)).await;
+
+    let mut state = DaemonState::new();
+    let profile_name = unique_auth_profile_name("cross-origin-redirect");
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "2",
+                "action": "auth_save",
+                "name": profile_name.clone(),
+                "url": format!("{}/login", credential_origin),
+                "username": "redirect-user-secret",
+                "password": "redirect-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let login = execute_command(
+        &json!({
+            "id": "3",
+            "action": "auth_login",
+            "name": profile_name.clone(),
+        }),
+        &mut state,
+    )
+    .await;
+
+    assert_eq!(login["success"], false);
+
+    let error = login["error"].as_str().unwrap_or_default();
+    assert!(error.contains("does not match credential origin"));
+
+    assert!(!error.contains("redirect-user-secret"));
+    assert!(!error.contains("redirect-password-secret"));
+
+    let verify = execute_command(
+        &json!({
+            "id": "4",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+
+    assert_success(&verify);
+
+    let result = &get_data(&verify)["result"];
+
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+
+    let _ = execute_command(
+        &json!({
+            "id": "5",
+            "action": "auth_delete",
+            "name": profile_name,
+        }),
+        &mut state,
+    )
+    .await;
+
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
 }
 

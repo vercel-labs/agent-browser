@@ -17524,36 +17524,43 @@ fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, Stri
     Ok(AuthLoginOrigin(parsed.origin().ascii_serialization()))
 }
 
-/// Bind no-navigation login to the current top-level page before any external
-/// credential provider is invoked. This rejects missing, blank, opaque, and
-/// otherwise unusable pages without reading a secret unnecessarily.
-async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
-    let mgr = state
-        .browser
-        .as_ref()
-        .ok_or(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR)?;
+/// Capture the identity of the currently active browser page.
+fn capture_auth_login_active_page(mgr: &BrowserManager) -> Result<AuthLoginBoundPage, String> {
     if mgr.page_count() == 0 {
         return Err(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string());
     }
+
     let target_id = mgr
         .active_target_id()
         .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
         .to_string();
+
     let session_id = mgr
         .active_session_id()
         .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
         .to_string();
-    let current_url = mgr
-        .get_url()
-        .await
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
-    auth_login_origin(&current_url, "current page")
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
 
     Ok(AuthLoginBoundPage {
         target_id,
         session_id,
     })
+}
+
+/// Bind no-navigation login to the current top-level page before any external
+/// credential provider is invoked. This rejects missing, blank, opaque, and
+/// otherwise unusable pages without reading a secret unnecessarily.
+async fn bind_auth_login_active_page(mgr: &BrowserManager) -> Result<AuthLoginBoundPage, String> {
+    let bound_page = capture_auth_login_active_page(mgr)?;
+
+    let current_url = mgr
+        .get_url()
+        .await
+        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
+
+    auth_login_origin(&current_url, "current page")
+        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
+
+    Ok(bound_page)
 }
 
 /// Ensure credential-bearing work still targets the page that was active
@@ -17566,22 +17573,22 @@ async fn validate_auth_login_active_page(
     expected_origin: &AuthLoginOrigin,
 ) -> Result<(), String> {
     let active_target_id = mgr.active_target_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
+        "Active browser page changed during auth login; retry on the intended login page"
             .to_string()
     })?;
     let active_session_id = mgr.active_session_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
+        "Active browser page changed during auth login; retry on the intended login page"
             .to_string()
     })?;
     if active_target_id != bound_page.target_id || active_session_id != bound_page.session_id {
         return Err(
-            "Active browser page changed during auth login --no-navigate; retry on the intended login page"
+            "Active browser page changed during auth login; retry on the intended login page"
                 .to_string(),
         );
     }
 
     let current_url = mgr.get_url().await.map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
+        "Active browser page changed during auth login; retry on the intended login page"
             .to_string()
     })?;
     let current_origin = auth_login_origin(&current_url, "current page")?;
@@ -17610,8 +17617,13 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .get("noNavigate")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let bound_page = if no_navigate {
-        Some(bind_auth_login_active_page(state).await?)
+    let mut bound_page = if no_navigate {
+        let mgr = state
+            .browser
+            .as_ref()
+            .ok_or(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR)?;
+
+        Some(bind_auth_login_active_page(mgr).await?)
     } else {
         None
     };
@@ -17690,6 +17702,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
     let expected_origin = if no_navigate {
         let origin = auth_login_origin(&url, "credential")?;
+
         validate_auth_login_active_page(
             mgr,
             bound_page
@@ -17698,14 +17711,27 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
             &origin,
         )
         .await?;
-        // Auth login always locates its form in the top-level document. Ignore
-        // a prior `frame` selection for this command without mutating the
-        // caller's persistent frame selection.
+
+        // Auth login always locates its form in the top-level document.
         super::element::set_active_frame(None);
+
         Some(origin)
     } else {
+        let origin = auth_login_origin(&url, "credential")?;
+
+        // Capture the original page before navigation.
+        let page = capture_auth_login_active_page(mgr)?;
+
         mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
-        None
+
+        // Verify the same page and check the final URL origin.
+        validate_auth_login_active_page(mgr, &page, &origin).await?;
+
+        bound_page = Some(page);
+
+        super::element::set_active_frame(None);
+
+        Some(origin)
     };
 
     let session_id = mgr.active_session_id()?.to_string();
