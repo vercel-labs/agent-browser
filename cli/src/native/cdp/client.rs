@@ -21,6 +21,22 @@ use tokio_tungstenite::Connector;
 
 use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
+pub(crate) const DEFAULT_CDP_COMMAND_TIMEOUT_SECS: u64 = 30;
+
+/// Returns the timeout for a single CDP command, honoring the test-only
+/// `AGENT_BROWSER_TEST_CDP_TIMEOUT_MS` override when running tests.
+pub(crate) fn cdp_command_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    Duration::from_secs(DEFAULT_CDP_COMMAND_TIMEOUT_SECS)
+}
+
 struct CommandRoute {
     session_id: Option<String>,
     needs_renderer: bool,
@@ -557,8 +573,6 @@ impl Drop for ScreenshotGateLease {
         }
     }
 }
-
-const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum ScreenshotGateGuard {
     None,
@@ -1191,7 +1205,7 @@ impl CdpClient {
                 }
                 guard.done = true;
                 flight.id = id;
-                flight.deadline = tokio::time::Instant::now() + CDP_COMMAND_TIMEOUT;
+                flight.deadline = tokio::time::Instant::now() + cdp_command_timeout();
                 flight.rx = command_rx.take();
                 if let Err(error) = ws_tx.start_send_unpin(Message::Text(json)) {
                     self.pending.lock().await.remove(&id);
@@ -1235,7 +1249,7 @@ impl CdpClient {
             }
         } else {
             let rx = command_rx.take().expect("command response waiter");
-            match tokio::time::timeout(CDP_COMMAND_TIMEOUT, rx).await {
+            match tokio::time::timeout(cdp_command_timeout(), rx).await {
                 Ok(Ok(resp)) => {
                     guard.done = true;
                     resp
@@ -1396,7 +1410,7 @@ impl CdpClient {
             }
         }
 
-        let text = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        let text = match tokio::time::timeout(cdp_command_timeout(), rx).await {
             Ok(Ok(text)) => {
                 guard.done = true;
                 text
