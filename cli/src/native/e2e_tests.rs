@@ -33397,6 +33397,16 @@ const SMOOTH_SCROLL_CONFIRM_CLICK_PAGE: &str = concat!(
     "</body></html>"
 );
 
+/// A page whose click starts a smooth scroll and opens `confirm()` from a timer,
+/// so the click returns before the dialog exists.
+const SMOOTH_SCROLL_DEFERRED_CONFIRM_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+    "</style></head><body>",
+    "<button id='go' onclick=\"window.scrollBy(0, 1500); setTimeout(() => confirm('Later?'), 50)\">Go</button>",
+    "</body></html>"
+);
+
 /// A page whose click never stops scrolling: every animation frame moves it.
 const ENDLESS_SCROLL_CLICK_PAGE: &str = concat!(
     "<!doctype html><html><head><style>",
@@ -33820,6 +33830,73 @@ async fn e2e_click_starting_scroll_and_confirm_dialog_returns_promptly() {
             .unwrap_or_default()
             .contains("still scrolling"),
         "an open dialog must not be reported as a still-scrolling warning: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "dismiss", "action": "dialog", "response": "dismiss" }),
+            &mut state,
+        )
+        .await,
+    );
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click that starts a smooth scroll and opens `confirm()` from a timer
+/// returns before the dialog exists, so the settle wait has to notice the
+/// dialog opening and end the wait without a still-scrolling warning.
+#[tokio::test]
+#[ignore]
+async fn e2e_async_confirm_dialog_during_scroll_ends_settle_promptly() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true,
+                "settings": { "no-auto-dialog": true }
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(SMOOTH_SCROLL_DEFERRED_CONFIRM_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert!(
+        get_data(&resp)["dialogOpened"].is_null(),
+        "the click must return before the timer opens the dialog: {resp}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "the dialog that opens during the scroll must end the wait, which took {elapsed:?}: {resp}"
+    );
+    assert!(
+        !resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still scrolling"),
+        "a dialog that opens during the settle must not be reported as still scrolling: {resp}"
     );
 
     assert_success(

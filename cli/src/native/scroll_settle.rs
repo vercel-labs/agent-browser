@@ -1,4 +1,6 @@
 //! Waits out scrolling caused by an input command before its response is built.
+//! Scrollers inside shadow roots are not tracked, because `scroll` events are
+//! not composed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -37,7 +39,7 @@ const SETTLED: &[&str] = &[
 
 const CAP: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(150);
-const DEADLINE: Duration = Duration::from_millis(3500);
+const DEADLINE: Duration = CAP.saturating_add(Duration::from_millis(500));
 const WORLD: &str = "agent-browser-scroll";
 const SETTLE_JS: &str = include_str!("scroll-settle.js");
 const STILL_SCROLLING: &str = "The page was still scrolling 3s after this command, so positions, refs and screenshots may change. Run `snapshot` again before acting on them.";
@@ -62,24 +64,26 @@ pub(crate) async fn after_input(
     action: &str,
     result: &Result<Value, String>,
 ) {
-    after_input_with_budget(state, action, result, CAP, QUIET, DEADLINE).await;
-}
-
-async fn after_input_with_budget(
-    state: &mut DaemonState,
-    action: &str,
-    result: &Result<Value, String>,
-    cap: Duration,
-    quiet: Duration,
-    deadline: Duration,
-) {
     if !should_settle(state, action, result) {
         return;
     }
-    let Some(target) = settle_target(state) else {
-        return;
+    let settled: Option<Result<Settle, tokio::time::error::Elapsed>> = match state.engine.as_str() {
+        "chrome" => match settle_target(state) {
+            Some(target) => Some(tokio::time::timeout(DEADLINE, settle_chrome(&target)).await),
+            None => None,
+        },
+        _ => None,
     };
-    settle_and_warn(state, &target, cap, quiet, deadline).await;
+    match settled {
+        Some(Ok(Settle::Done)) | None => {}
+        Some(Ok(Settle::Moving)) => state.push_action_warning(STILL_SCROLLING),
+        Some(Err(_)) => {
+            let _ = state.drain_cdp_events_background().await;
+            if state.pending_dialog.is_none() {
+                state.push_action_warning(STILL_SCROLLING);
+            }
+        }
+    }
 }
 
 /// Whether this command can move the page and nothing has already claimed the
@@ -106,12 +110,9 @@ fn should_settle(state: &DaemonState, action: &str, result: &Result<Value, Strin
     matches!(state.engine.as_str(), "chrome" | "firefox")
 }
 
-/// Collects what a Chrome settle run needs, or `None` when there is nothing to
-/// wait on for this engine or connection.
+/// Collects what a Chrome settle run needs, or `None` when there is no active
+/// page to wait on.
 fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
-    if state.engine != "chrome" {
-        return None;
-    }
     let manager = state.browser.as_ref()?;
     let top_session = manager.active_session_id().ok()?.to_string();
     Some(SettleTarget {
@@ -121,28 +122,9 @@ fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
     })
 }
 
-async fn settle_and_warn(
-    state: &mut DaemonState,
-    target: &SettleTarget,
-    cap: Duration,
-    quiet: Duration,
-    deadline: Duration,
-) {
-    match tokio::time::timeout(deadline, settle_chrome(target, cap, quiet)).await {
-        Ok(Settle::Done) => {}
-        Ok(Settle::Moving) => state.push_action_warning(STILL_SCROLLING),
-        Err(_) => {
-            let _ = state.drain_cdp_events_background().await;
-            if state.pending_dialog.is_none() {
-                state.push_action_warning(STILL_SCROLLING);
-            }
-        }
-    }
-}
-
 /// Waits on every frame of the active tab, returning early if a dialog opens
 /// because a modal stops the page from reaching a quiet state.
-async fn settle_chrome(target: &SettleTarget, cap: Duration, quiet: Duration) -> Settle {
+async fn settle_chrome(target: &SettleTarget) -> Settle {
     let client = target.client.as_ref();
     let mut dialog_rx = client.subscribe_methods(&["Page.javascriptDialogOpening"]);
     let frames = match super::a11y::active_frame_sessions(
@@ -158,9 +140,7 @@ async fn settle_chrome(target: &SettleTarget, cap: Duration, quiet: Duration) ->
     let mut sessions: HashSet<String> = HashSet::from([target.top_session.clone()]);
     sessions.extend(frames.values().cloned());
     let pending = futures_util::future::join_all(frames.into_iter().map(
-        |(frame_id, session_id)| async move {
-            settle_frame(client, &frame_id, &session_id, cap, quiet).await
-        },
+        |(frame_id, session_id)| async move { settle_frame(client, &frame_id, &session_id).await },
     ));
     tokio::pin!(pending);
     loop {
@@ -183,13 +163,7 @@ async fn settle_chrome(target: &SettleTarget, cap: Duration, quiet: Duration) ->
     verdict(pending.await)
 }
 
-async fn settle_frame(
-    client: &CdpClient,
-    frame_id: &str,
-    session_id: &str,
-    cap: Duration,
-    quiet: Duration,
-) -> Settle {
+async fn settle_frame(client: &CdpClient, frame_id: &str, session_id: &str) -> Settle {
     let context_id = client
         .send_command(
             "Page.createIsolatedWorld",
@@ -213,8 +187,8 @@ async fn settle_frame(
                 "functionDeclaration": SETTLE_JS,
                 "executionContextId": context_id,
                 "arguments": [
-                    { "value": cap.as_millis() as u64 },
-                    { "value": quiet.as_millis() as u64 },
+                    { "value": CAP.as_millis() as u64 },
+                    { "value": QUIET.as_millis() as u64 },
                 ],
                 "awaitPromise": true,
                 "returnByValue": true,
@@ -346,12 +320,16 @@ mod tests {
         }
     }
 
-    async fn target(mock: &MockCdp) -> SettleTarget {
-        SettleTarget {
-            client: Arc::new(CdpClient::connect(&mock.url).await.unwrap()),
-            top_session: "S1".to_string(),
-            iframe_sessions: HashMap::new(),
-        }
+    /// A daemon state whose Chrome connection answers from the mock and reports
+    /// one active page, so `after_input` takes the settle path.
+    async fn chrome_state(mock: &MockCdp) -> DaemonState {
+        let client = CdpClient::connect(&mock.url).await.unwrap();
+        let mut manager = super::super::browser::BrowserManager::for_test(client, mock.url.clone());
+        manager.seed_page("S1");
+        let mut state = DaemonState::new();
+        state.engine = "chrome".to_string();
+        state.browser = Some(manager);
+        state
     }
 
     fn ok_result() -> Result<Value, String> {
@@ -361,12 +339,10 @@ mod tests {
     #[tokio::test]
     async fn dialog_event_during_settle_returns_promptly_without_warning() {
         let mock = spawn_mock(Call::HangAfterDialog, "S1").await;
-        let target = target(&mock).await;
-        let mut state = DaemonState::new();
-        state.engine = "chrome".to_string();
+        let mut state = chrome_state(&mock).await;
 
         let started = std::time::Instant::now();
-        settle_and_warn(&mut state, &target, CAP, QUIET, Duration::from_secs(5)).await;
+        after_input(&mut state, "click", &ok_result()).await;
 
         assert!(mock.saw("Runtime.callFunctionOn"));
         assert!(
@@ -379,30 +355,27 @@ mod tests {
     #[tokio::test]
     async fn stalled_evaluate_warns_at_deadline_without_error_or_wedge() {
         let mock = spawn_mock(Call::Hang, "S1").await;
-        let target = target(&mock).await;
-        let mut state = DaemonState::new();
-        state.engine = "chrome".to_string();
+        let mut state = chrome_state(&mock).await;
 
-        let started = std::time::Instant::now();
-        settle_and_warn(&mut state, &target, CAP, QUIET, Duration::from_millis(200)).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        after_input(&mut state, "click", &ok_result()).await;
         let elapsed = started.elapsed();
+        tokio::time::resume();
 
-        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
         assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
         assert!(state.pending_dialog.is_none());
-        assert!(state.browser.is_none());
+        assert!(state.browser.is_some());
     }
 
     #[tokio::test]
     async fn destroyed_context_error_returns_silently_without_warning() {
         let mock = spawn_mock(Call::Error("Cannot find context with specified id"), "S1").await;
-        let target = target(&mock).await;
-        let mut state = DaemonState::new();
-        state.engine = "chrome".to_string();
+        let mut state = chrome_state(&mock).await;
 
         let started = std::time::Instant::now();
-        settle_and_warn(&mut state, &target, CAP, QUIET, Duration::from_secs(2)).await;
+        after_input(&mut state, "click", &ok_result()).await;
 
         assert!(mock.saw("Runtime.callFunctionOn"));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -412,29 +385,13 @@ mod tests {
     #[tokio::test]
     async fn moving_verdict_pushes_warning_and_settled_stays_quiet() {
         let moving = spawn_mock(Call::Value("moving"), "S1").await;
-        let mut state = DaemonState::new();
-        state.engine = "chrome".to_string();
-        settle_and_warn(
-            &mut state,
-            &target(&moving).await,
-            CAP,
-            QUIET,
-            Duration::from_secs(2),
-        )
-        .await;
+        let mut state = chrome_state(&moving).await;
+        after_input(&mut state, "click", &ok_result()).await;
         assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
 
         let settled = spawn_mock(Call::Value("settled"), "S1").await;
-        let mut state = DaemonState::new();
-        state.engine = "chrome".to_string();
-        settle_and_warn(
-            &mut state,
-            &target(&settled).await,
-            CAP,
-            QUIET,
-            Duration::from_secs(2),
-        )
-        .await;
+        let mut state = chrome_state(&settled).await;
+        after_input(&mut state, "click", &ok_result()).await;
         assert!(state.pending_action_warning().is_none());
     }
 

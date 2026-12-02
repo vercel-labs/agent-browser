@@ -42,13 +42,14 @@ async function (capMs, quietMs) {
       for (const t of active.keys()) {
         if (t !== document && t.isConnected === false) active.delete(t);
       }
-      if (ticks >= 2 && active.size === 0) return 'idle';
       const now = performance.now();
+      const observed = ticks >= 2 && now - start >= 32;
+      if (observed && active.size === 0) return 'idle';
       const current = [...active.keys()].map(position).join(';');
       still = current === previous ? still + 1 : 0;
       previous = current;
       const quiet = [...active.values()].every((s) => s.ended || now - s.last >= quietMs);
-      if (ticks >= 2 && still >= 2 && quiet) {
+      if (observed && still >= 2 && quiet) {
         active.clear();
         return 'settled';
       }
