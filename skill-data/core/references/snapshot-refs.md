@@ -105,6 +105,8 @@ A ref keeps pointing at its DOM node while that node exists. If the node was rep
 
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
 
+On a CDP session, `snapshot --json` also names the DOM node behind each ref: `refs.<id>.backendNodeId`, `frameId` for elements inside an iframe, and `loaderId` for the document the ref was issued in. A program with its own CDP connection to the same browser can pass them to `DOM.resolveNode`. A backend node id is only meaningful inside the document named by `loaderId`. Firefox and WebDriver sessions omit these fields.
+
 ```bash
 # Get initial snapshot
 agent-browser snapshot -i

@@ -8858,12 +8858,26 @@ pub(crate) fn snapshot_response(
         scope: SnapshotScope::of(options),
         text: tree.clone(),
     });
+    // Node ids are CDP backend node ids only on a CDP session. The Firefox and
+    // WebDriver backends keep their own counters in the same field.
+    let cdp_identity = state.browser.is_some() && state.firefox.is_none();
     let refs: serde_json::Map<String, Value> = state
         .ref_map
         .entries_sorted()
         .into_iter()
         .map(|(ref_id, entry)| {
             let mut obj = serde_json::Map::new();
+            if cdp_identity {
+                if let Some(id) = entry.backend_node_id {
+                    obj.insert("backendNodeId".into(), json!(id));
+                }
+                if let Some(frame) = entry.frame_id.as_deref() {
+                    obj.insert("frameId".into(), json!(frame));
+                }
+                if let Some(loader) = entry.loader_id() {
+                    obj.insert("loaderId".into(), json!(loader));
+                }
+            }
             obj.insert("role".into(), Value::String(entry.role));
             obj.insert("name".into(), Value::String(entry.name));
             (ref_id, Value::Object(obj))
