@@ -248,11 +248,27 @@ fn poppy_join_guard_script(release_token: &str) -> String {
         function _guardMethod(target, name, check) {{
             if (!target || typeof target[name] !== 'function') return;
             const orig = target[name];
-            _restorers.push(function() {{ target[name] = orig; }});
-            target[name] = function() {{
+            const desc = Object.getOwnPropertyDescriptor(target, name);
+            _restorers.push(function() {{
+                if (desc) {{
+                    Object.defineProperty(target, name, desc);
+                }} else {{
+                    delete target[name];
+                }}
+            }});
+            const wrapped = function() {{
                 check(arguments, this);
                 return orig.apply(this, arguments);
             }};
+            try {{
+                Object.defineProperty(target, name, {{
+                    value: wrapped,
+                    writable: false,
+                    configurable: true,
+                }});
+            }} catch (_) {{
+                target[name] = wrapped;
+            }}
         }}
         function _checkNodeArgs(args) {{
             for (let i = 0; i < args.length; i += 1) {{
@@ -466,45 +482,84 @@ fn response_body_text(body: &Value) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The text of one start tag, bounded so a malformed document cannot make the
-/// scan walk a whole page twice.
-fn tag_text(rest: &str) -> Option<&str> {
-    let end = rest.find('>').filter(|end| *end <= 1024)?;
-    rest.get(..=end)
-}
-
-/// The value of `name="..."` (or `name=value`) in one start tag.
-fn attribute_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = tag;
-    while let Some(pos) = rest.find(name) {
-        let before = rest.get(..pos).unwrap_or_default();
-        let boundary = !before
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':');
-        let after = &rest[pos + name.len()..];
-        let trimmed = after.trim_start();
-        if let Some(value) = trimmed.strip_prefix('=') {
-            if boundary {
-                let value = value.trim_start();
-                return Some(match value.chars().next() {
-                    Some(quote @ ('"' | '\'')) => {
-                        value[1..].split(quote).next().unwrap_or_default()
-                    }
-                    _ => value
-                        .split(|c: char| c.is_whitespace() || c == '>')
-                        .next()
-                        .unwrap_or_default(),
-                });
+/// Scans one HTML start tag (after its tag name) respecting single- and
+/// double-quoted attribute values so `>` inside quotes does not end the tag
+/// and arbitrarily long tags are scanned in linear time.
+/// Returns `(bytes_consumed_in_rest, target_attr_matches)`.
+fn scan_start_tag_for_attr(
+    rest: &str,
+    name_len: usize,
+    attr: &str,
+    values: &[&str],
+) -> (usize, bool) {
+    let bytes = rest.as_bytes();
+    let mut i = name_len;
+    let mut matched = false;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return (bytes.len(), matched);
+        }
+        if bytes[i] == b'>' {
+            return (i + 1, matched);
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let attr_name = &rest[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let raw_value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &rest[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(val)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(&rest[val_start..i])
+            }
+        } else {
+            None
+        };
+        if !matched && attr_name.eq_ignore_ascii_case(attr) {
+            if let Some(raw) = raw_value {
+                let decoded = decode_html_entities(raw).to_ascii_lowercase();
+                if decoded
+                    .split_ascii_whitespace()
+                    .any(|token| values.contains(&token))
+                {
+                    matched = true;
+                }
             }
         }
-        rest = after;
     }
-    None
+    (bytes.len(), matched)
 }
 
-/// Decodes the character references a document can use to hide a tag or an
-/// attribute value, so `&#115;peculationrules` scans as `speculationrules`.
+/// Decodes the character references a document can use to hide an attribute
+/// value, so `&#115;peculationrules` scans as `speculationrules`.
 fn decode_html_entities(text: &str) -> String {
     if !text.contains('&') {
         return text.to_string();
@@ -547,8 +602,9 @@ fn decode_entity(entity: &str) -> Option<(char, usize)> {
                 ("gt", '>'),
             ] {
                 if body
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with(';'))
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                    && body.as_bytes().get(name.len()) == Some(&b';')
                 {
                     return Some((value, 1 + name.len() + 1));
                 }
@@ -565,38 +621,49 @@ fn decode_entity(entity: &str) -> Option<(char, usize)> {
     Some((char::from_u32(value)?, 1 + prefix + end + 1))
 }
 
+fn tag_name_matches(rest: &str, name: &str) -> bool {
+    let prefix_len = 1 + name.len();
+    rest.get(1..prefix_len)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+        && rest
+            .as_bytes()
+            .get(prefix_len)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+}
+
 /// Whether a document's own markup declares speculation rules or a prefetch or
 /// prerender link, which Chrome starts without a Fetch pause.
 fn html_declares_speculation(body: &str) -> bool {
-    let decoded = decode_html_entities(body);
-    let lower = decoded.to_ascii_lowercase();
     let mut index = 0;
-    while index < lower.len() {
-        let Some(offset) = lower[index..].find('<') else {
+    while index < body.len() {
+        let Some(offset) = body[index..].find('<') else {
             return false;
         };
         index += offset;
-        let rest = &lower[index..];
-        let (attribute, values): (&str, &[&str]) = if rest.starts_with("<script") {
-            ("type", &["speculationrules"])
-        } else if rest.starts_with("<link") {
-            ("rel", &["prefetch", "prerender"])
-        } else {
-            index += 1;
-            continue;
-        };
-        let Some(tag) = tag_text(rest) else {
-            index += 1;
-            continue;
-        };
-        if attribute_value(tag, attribute).is_some_and(|value| {
-            value
-                .split_ascii_whitespace()
-                .any(|token| values.contains(&token))
-        }) {
+        let rest = &body[index..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            match after_comment.find("-->") {
+                Some(end) => {
+                    index += 4 + end + 3;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let (name_len, attribute, values): (usize, &str, &[&str]) =
+            if tag_name_matches(rest, "script") {
+                (7, "type", &["speculationrules"])
+            } else if tag_name_matches(rest, "link") {
+                (5, "rel", &["prefetch", "prerender"])
+            } else {
+                index += 1;
+                continue;
+            };
+        let (consumed, matched) = scan_start_tag_for_attr(rest, name_len, attribute, values);
+        if matched {
             return true;
         }
-        index += tag.len();
+        index += consumed.max(1);
     }
     false
 }
@@ -1827,7 +1894,7 @@ mod tests {
             r#"<script type="&#x73;peculationrules">"#
         ));
         assert!(html_declares_speculation(
-            "<script type=&quot;speculationrules&quot;>"
+            r#"<script data-x="&quot;>" type="&#x73;peculationrules">"#
         ));
         assert!(html_declares_speculation(
             r#"<link rel="&#112;refetch" href="/x">"#
@@ -2086,6 +2153,32 @@ mod tests {
             "the guard stays while the process is not confirmed dead"
         );
         assert!(err.contains("the process would not die"), "{err}");
+    }
+
+    #[test]
+    fn long_quoted_and_commented_speculation_tags_are_tokenized_cleanly() {
+        let padding = "a".repeat(2048);
+        let long_tag =
+            format!("<script data-pad=\"{padding}\" type=\"speculationrules\">{{}}</script>");
+        assert!(html_declares_speculation(&long_tag));
+        assert!(html_declares_speculation(
+            r#"<script data-x=">" type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script data-x="&quot;>" type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script data-x='type="text/javascript"' type="speculationrules">{}</script>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<script/type="&#115;peculationrules">{}</script>"#
+        ));
+        assert!(!html_declares_speculation(
+            r#"<!-- <script type="speculationrules">{}</script> --><p>ok</p>"#
+        ));
+        assert!(html_declares_speculation(
+            r#"<!-- comment --><link data-a=">" rel="&#112;refetch" href="http://127.0.0.1/">"#
+        ));
     }
 
     #[cfg(unix)]
