@@ -1731,7 +1731,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_STATE_CLEAR,
             "State clear",
-            "Clear saved state.",
+            "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
             json!({ "name": { "type": "string" }, "all": { "type": "boolean" } }),
             &[],
         ),
@@ -7483,6 +7483,24 @@ mod tests {
     fn required_string_reads_present_field() {
         let value = required_string(&json!({ "selector": "@e1" }), "selector").unwrap();
         assert_eq!(value, "@e1");
+    }
+
+    #[test]
+    fn state_clear_arguments_match_cli_parser() {
+        let parse = |arguments: Value| {
+            let (args, literal_start) = state_clear_args(&arguments).unwrap();
+            let cli = cli_tool_args_at(&arguments, args, literal_start, None).unwrap();
+            let flags = crate::flags::parse_flags(&cli);
+            crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap()
+        };
+        assert_eq!(parse(json!({"name": "auth"}))["sessionName"], "auth");
+        assert_eq!(parse(json!({"all": true}))["all"], true);
+        let bare = parse(json!({}));
+        assert!(bare.get("sessionName").is_none() && bare.get("all").is_none());
+        let err = crate::native::state::dispatch_state_command(&bare)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("needs a session name or --all"));
     }
 
     #[test]
