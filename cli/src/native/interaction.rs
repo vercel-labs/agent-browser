@@ -782,8 +782,8 @@ pub async fn scroll_into_view(
     client: &CdpClient,
     session_id: &str,
     ref_map: &RefMap,
-    selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
+    selector_or_ref: &str,
     smooth: bool,
 ) -> Result<(), String> {
     let (object_id, effective_session_id) = resolve_element_object_id(

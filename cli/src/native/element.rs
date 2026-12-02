@@ -1522,10 +1522,10 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
             if (cs.position === 'fixed') break;
             if (cur === el || cur === el.ownerDocument.documentElement || cur === el.ownerDocument.body) continue;
             const ar = cur.getBoundingClientRect();
-            if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight) {
+            if (cs.overflowY !== 'visible' && cs.overflowY !== 'clip' && cur.scrollHeight > cur.clientHeight) {
                 reachable = reachable && ly >= ar.top && ly < ar.bottom;
             }
-            if ((cs.overflowX === 'auto' || cs.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth) {
+            if (cs.overflowX !== 'visible' && cs.overflowX !== 'clip' && cur.scrollWidth > cur.clientWidth) {
                 reachable = reachable && lx >= ar.left && lx < ar.right;
             }
         }

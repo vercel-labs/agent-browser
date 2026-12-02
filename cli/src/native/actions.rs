@@ -12301,8 +12301,8 @@ async fn handle_scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<V
         &mgr.client,
         &session_id,
         &state.ref_map,
-        selector,
         &state.iframe_sessions,
+        selector,
         state.settings.smooth_scrolling(),
     )
     .await?;
