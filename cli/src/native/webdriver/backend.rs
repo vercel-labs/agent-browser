@@ -687,6 +687,57 @@ mod tests {
         assert_eq!(script(8), "return (\nmissing()\n);");
     }
 
+    /// Each frame is walked after the driver switched to it, so walking a child frame must not
+    /// send the session back to the top and read the main document twice.
+    #[tokio::test]
+    async fn test_snapshot_walks_a_child_frame_without_returning_to_the_top() {
+        const KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
+        let (port, server) = mock_webdriver_server(vec![
+            ("200 OK", r#"{"value":null}"#),
+            ("200 OK", r#"{"value":{"nodes":[[-1,"RootWebArea","",{"element-6066-11e4-a52e-4f735466cecf":"doc-top"}],[0,"Iframe","",{"element-6066-11e4-a52e-4f735466cecf":"frame-1"}]],"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-top"}}}"#),
+            ("200 OK", r#"{"value":null}"#),
+            ("200 OK", r#"{"value":{"nodes":[[-1,"RootWebArea","",{"element-6066-11e4-a52e-4f735466cecf":"doc-child"}],[0,"button","Go",{"element-6066-11e4-a52e-4f735466cecf":"btn-1"}]],"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-child"}}}"#),
+            ("200 OK", r#"{"value":null}"#),
+            ("200 OK", r#"{"value":null}"#),
+            ("200 OK", r#"{"value":{"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-top"},"url":"https://example.test/"}}"#),
+        ])
+        .await;
+
+        let mut backend =
+            WebDriverBackend::new(WebDriverClient::new_with_session(port, "s1".into()));
+        let options = crate::native::snapshot::SnapshotOptions {
+            selector: None,
+            interactive: false,
+            compact: false,
+            depth: None,
+            urls: false,
+        };
+        let (tree, url) = backend
+            .snapshot(&options, &mut RefMap::new())
+            .await
+            .unwrap();
+
+        assert_eq!(url, "https://example.test/");
+        assert!(tree.contains("Go"), "got: {tree}");
+
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 7);
+        assert!(reqs[0].0.contains("/frame"));
+        assert_eq!(reqs[0].1["id"], Value::Null);
+        assert!(reqs[2].0.contains("/frame"));
+        assert_eq!(reqs[2].1["id"][KEY], "frame-1");
+        assert!(
+            reqs[3].0.contains("/execute/sync"),
+            "the walker must run in the frame the driver entered, not after a reset: {:?}",
+            reqs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>()
+        );
+        assert!(reqs[4].0.contains("/frame/parent"));
+        assert!(reqs[6].1["script"]
+            .as_str()
+            .unwrap()
+            .contains("location.href"));
+    }
+
     /// Covered elements return an intercepted-click error instead of dispatching pointer actions.
     #[tokio::test]
     async fn test_click_rejects_covered_element_before_actions() {

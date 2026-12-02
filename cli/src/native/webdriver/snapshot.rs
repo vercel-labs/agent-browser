@@ -305,6 +305,7 @@ impl WebDriverBackend {
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
     ) -> Result<(String, String), String> {
+        self.client.switch_to_frame(None).await?;
         let (mut walked, document) = self.walk_frame(&[], options).await?;
         let mut frames = 0;
         let result = self
@@ -424,7 +425,6 @@ impl WebDriverBackend {
         } else {
             None
         };
-        self.client.switch_to_frame(None).await?;
         let result = self
             .client
             .execute_script(
