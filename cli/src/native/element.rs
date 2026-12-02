@@ -843,12 +843,16 @@ async fn node_click_point(
 ) -> Result<Option<ClickPoint>, String> {
     let check_disabled = check.rejects_disabled();
     let scroll = check.scroll_target();
+    let point = match check {
+        PressCheck::ReleaseDrop(Some(point)) => serde_json::json!({ "x": point.x, "y": point.y }),
+        _ => Value::Null,
+    };
     let function = format!(
         r#"async function() {{
             if (!this.isConnected) return {{ connected: false }};
             const doc = this.ownerDocument || document;
             const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(this, doc, '{scroll}');
+            const point = await clickPoint(this, doc, '{scroll}', {point});
             const notActionable = {ACTIONABILITY_JS};
             return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView, {check_disabled}) }};
         }}"#,
@@ -1019,6 +1023,76 @@ pub async fn resolve_element_object_id(
         .object_id
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
     Ok((object_id, session_id.to_string()))
+}
+
+/// Confirm the drop still reaches the intended element after the held move.
+pub(super) async fn validate_drop_release(
+    client: &CdpClient,
+    page_session: &str,
+    ref_map: &RefMap,
+    target: &str,
+    iframe_sessions: &HashMap<String, String>,
+    release: (f64, f64, &str),
+) -> Result<(), String> {
+    let (x, y, dispatch_session) = release;
+    if let Some(frame) = target_frame_id(ref_map, target) {
+        if iframe_sessions.get(&frame).map(String::as_str) != Some(dispatch_session) {
+            let tree = client
+                .send_command_no_params("Page.getFrameTree", Some(dispatch_session))
+                .await?;
+            if tree.pointer("/frameTree/frame/id").and_then(Value::as_str) != Some(frame.as_str()) {
+                // A same-process frame's local point differs from the CDP point.
+                // Reuse the browser's frame geometry and confirm the same point.
+                let (tx, ty, session) = resolve_element_center(
+                    client,
+                    page_session,
+                    ref_map,
+                    target,
+                    iframe_sessions,
+                    PressCheck::ReleaseDrop(None),
+                )
+                .await?;
+                if session != dispatch_session || x != tx || y != ty {
+                    return Err(format!(
+                        "The drop point for '{}' changed during the drag",
+                        target
+                    ));
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let (object_id, target_session) =
+        resolve_element_object_id(client, page_session, ref_map, target, iframe_sessions).await?;
+    let result = if target_session == dispatch_session {
+        node_click_point(
+            client,
+            &target_session,
+            &object_id,
+            target,
+            PressCheck::ReleaseDrop(Some(ClickPoint { x, y })),
+        )
+        .await
+        .and_then(|point| {
+            point
+                .map(|_| ())
+                .ok_or_else(|| format!("Element not found: {}", target))
+        })
+    } else {
+        Err(format!(
+            "The drop point for '{}' changed during the drag",
+            target
+        ))
+    };
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(&target_session),
+        )
+        .await;
+    result
 }
 
 #[derive(serde::Deserialize)]
@@ -1393,11 +1467,11 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     return desc;
 }"#;
 
-const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element') => {
+const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = null) => {
     const measure = () => {
         const r = el.getBoundingClientRect();
-        const lx = r.x + r.width / 2;
-        const ly = r.y + r.height / 2;
+        const lx = point?.x ?? r.x + r.width / 2;
+        const ly = point?.y ?? r.y + r.height / 2;
         let x = lx;
         let y = ly;
         const own = doc.defaultView || window;
@@ -1576,12 +1650,14 @@ pub enum PressCheck {
     Click,
     Drag,
     DropTarget,
+    ReleaseDrop(Option<ClickPoint>),
 }
 
 impl PressCheck {
     fn scroll_target(self) -> &'static str {
         match self {
             Self::DropTarget => "center",
+            Self::ReleaseDrop(_) => "none",
             _ => "element",
         }
     }
@@ -1591,14 +1667,14 @@ impl PressCheck {
     }
 
     pub(super) fn checks_blocker(self) -> bool {
-        !matches!(self, PressCheck::DropTarget)
+        !matches!(self, PressCheck::DropTarget | PressCheck::ReleaseDrop(_))
     }
 
     fn rejection(self, target: &str, point: Option<&Value>) -> Option<String> {
         let action = match self {
             PressCheck::Unobscured => None,
             PressCheck::Click => Some("click"),
-            PressCheck::Drag | PressCheck::DropTarget => Some("drag"),
+            PressCheck::Drag | PressCheck::DropTarget | PressCheck::ReleaseDrop(_) => Some("drag"),
         };
         let point = point?;
         let reason = point.get("reason").and_then(|v| v.as_str());

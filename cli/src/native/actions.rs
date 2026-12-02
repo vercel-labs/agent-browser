@@ -14639,6 +14639,16 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         )
         .await?;
 
+        super::element::validate_drop_release(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            target,
+            &state.iframe_sessions,
+            (tx, ty, &target_session_id),
+        )
+        .await?;
+
         mgr.client
             .send_command(
                 "Input.dispatchMouseEvent",

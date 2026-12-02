@@ -8900,6 +8900,99 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
     assert_success(&resp);
 }
 
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_rechecks_the_drop_point_after_moving() {
+    let html = r#"<!doctype html>
+        <style>
+            body { margin: 0; user-select: none; }
+            #source { position: absolute; left: 35px; top: 130px; width: 80px; height: 40px; }
+            #clip {
+                position: absolute; left: 340px; top: 100px; width: 130px; height: 20px;
+                overflow: visible; z-index: 1;
+            }
+            #dest, #behind { position: absolute; width: 130px; height: 60px; }
+            #dest { left: 0; top: 60px; }
+            #behind { left: 340px; top: 160px; }
+        </style>
+        <div id="source" draggable="true">Source</div>
+        <div id="behind">Behind</div>
+        <div id="clip"><div id="dest">Destination</div></div>
+        <script>
+            const source = document.querySelector('#source');
+            const dest = document.querySelector('#dest');
+            const behind = document.querySelector('#behind');
+            const trace = window.dragProbe = { entered: false, drops: [] };
+            source.addEventListener('dragstart', event => {
+                event.dataTransfer.setData('text/plain', 'probe');
+            });
+            dest.addEventListener('dragenter', () => {
+                trace.entered = true;
+                if ('DRAG_VARIANT' === 'clip') {
+                    document.querySelector('#clip').style.overflow = 'clip';
+                } else {
+                    dest.style.left = '5px';
+                }
+            });
+            for (const target of [dest, behind]) {
+                target.addEventListener('dragover', event => event.preventDefault());
+                target.addEventListener('drop', event => {
+                    event.preventDefault();
+                    trace.drops.push([event.target.id, event.dataTransfer.getData('text/plain')]);
+                });
+            }
+        </script>"#;
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "launch", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for input_mode in ["instant", "human"] {
+        for clip in [true, false] {
+            let variant = if clip { "clip" } else { "shift" };
+            let url = format!(
+                "data:text/html;base64,{}",
+                STANDARD.encode(html.replace("DRAG_VARIANT", variant))
+            );
+            let resp = execute_command(
+                &json!({ "id": "navigate", "action": "navigate", "url": url }),
+                &mut state,
+            )
+            .await;
+            assert_success(&resp);
+            let resp = execute_command(
+                &json!({
+                    "id": "drag", "action": "drag", "source": "#source", "target": "#dest",
+                    "inputMode": input_mode,
+                }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(resp["success"], !clip, "{input_mode} {variant}: {resp}");
+            assert_eq!(state.mouse_state.buttons, 0);
+            let drops = if clip {
+                json!([])
+            } else {
+                json!([["dest", "probe"]])
+            };
+            let hit = if clip { "behind" } else { "dest" };
+            assert_evaluate(
+                &mut state,
+                "drop-after-dragenter",
+                "[dragProbe.entered, document.elementFromPoint(405, 190)?.id, dragProbe.drops]",
+                json!([true, hit, drops]),
+            )
+            .await;
+        }
+    }
+
+    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 // ---------------------------------------------------------------------------
 // State save/load, state management
 // ---------------------------------------------------------------------------
