@@ -1072,6 +1072,21 @@ impl BrowserManager {
         Self::connect_cdp_with_headers(url, headers).await
     }
 
+    /// True when `input` already names a concrete browser WebSocket endpoint,
+    /// so it needs no HTTP discovery to turn it into a CDP URL.
+    fn is_browser_websocket_url(input: &str) -> bool {
+        if !(input.starts_with("ws://") || input.starts_with("wss://")) {
+            return false;
+        }
+        // A browser-level endpoint looks like ws://host:port/devtools/browser/<id>.
+        // Page and provider endpoints (/devtools/page/<id>, opaque paths) are
+        // left to the probe because they need a real connection to classify.
+        match url::Url::parse(input) {
+            Ok(parsed) => parsed.path().starts_with("/devtools/browser/"),
+            Err(_) => false,
+        }
+    }
+
     /// Resolves and probes a CDP target without creating or attaching pages.
     /// Reuse the returned URL to avoid repeating discovery.
     pub async fn resolve_cdp_target(
@@ -1088,6 +1103,14 @@ impl BrowserManager {
         trust: &crate::tls::TrustOptions,
     ) -> Result<String, String> {
         wait_while_cdp_port_refuses(input, CDP_PORT_WAIT).await;
+        if Self::is_browser_websocket_url(input) {
+            // The caller already holds a browser endpoint. Probing it would open
+            // a second WebSocket to the same browser, which browsers that gate
+            // attach behind a user prompt ("Allow remote debugging?") then ask
+            // about twice (#2777). connect_cdp_inner still validates the target
+            // through Target.getTargets, so a dead endpoint is not silent.
+            return Ok(input.to_string());
+        }
         let ws_url = resolve_cdp_url(input, headers.as_deref().unwrap_or_default(), trust).await?;
         let address = cdp_port_address(input);
         let client = tokio::time::timeout(
@@ -3859,10 +3882,30 @@ mod tests {
         (port, methods)
     }
 
+    /// A browser-level WebSocket URL is already the answer. Probing it would
+    /// open a second connection to the browser, and browsers that prompt before
+    /// allowing remote debugging then prompt twice (#2777).
     #[tokio::test]
-    async fn resolve_cdp_target_keeps_a_websocket_url_and_probes_read_only() {
+    async fn resolve_cdp_target_returns_a_browser_websocket_url_without_probing() {
         let (port, methods) = cdp_probe_server("/devtools/browser/from-http", false).await;
         let url = format!("ws://127.0.0.1:{}/devtools/browser/direct", port);
+        let resolved = BrowserManager::resolve_cdp_target(&url, None)
+            .await
+            .unwrap();
+        assert_eq!(resolved, url);
+        assert!(
+            methods.lock().unwrap().is_empty(),
+            "a concrete browser endpoint must not be probed: {:?}",
+            methods.lock().unwrap()
+        );
+    }
+
+    /// A page-level WebSocket endpoint is not a browser endpoint, so it still
+    /// needs the probe to be classified before use.
+    #[tokio::test]
+    async fn resolve_cdp_target_still_probes_a_page_websocket_url() {
+        let (port, methods) = cdp_probe_server("/devtools/browser/from-http", false).await;
+        let url = format!("ws://127.0.0.1:{}/devtools/page/abc", port);
         let resolved = BrowserManager::resolve_cdp_target(&url, None)
             .await
             .unwrap();
@@ -3917,10 +3960,9 @@ mod tests {
             }
         });
 
-        let url = format!(
-            "ws://127.0.0.1:{}/devtools/browser/quiet?token=s3cret",
-            port
-        );
+        // A page endpoint still takes the probe path, which is the one that has
+        // to keep credentials out of its timeout message.
+        let url = format!("ws://127.0.0.1:{}/devtools/page/quiet?token=s3cret", port);
         let error = BrowserManager::resolve_cdp_target(&url, None)
             .await
             .unwrap_err();
@@ -3932,7 +3974,7 @@ mod tests {
             )
         );
         assert!(!error.contains("s3cret"), "{error}");
-        assert!(!error.contains("/devtools/browser"), "{error}");
+        assert!(!error.contains("/devtools/page"), "{error}");
         tokio::time::timeout(Duration::from_secs(1), observed_close)
             .await
             .expect("a timed out probe must still close its CDP socket")
