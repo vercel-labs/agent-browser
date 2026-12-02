@@ -820,6 +820,31 @@ async fn test_pin_tab_false_disables_pin_in_running_daemon() {
 }
 
 #[tokio::test]
+async fn test_strict_refs_false_turns_it_off_in_running_daemon() {
+    let (_guard, _dir) = pin_tab_env("parity-strict-refs-off-live");
+    let mut state = DaemonState::new();
+    let fallback = |state: &mut DaemonState, id: &str| {
+        state
+            .ref_map
+            .add(id.to_string(), Some(1), "button", "Pay", None);
+        state.ref_map.get(id).unwrap().allows_role_fallback()
+    };
+
+    let cmd = json!({ "action": "state_list", "id": "on", "settings": { "strict-refs": true } });
+    assert_eq!(execute_command(&cmd, &mut state).await["success"], true);
+    assert!(state.settings.strict_refs());
+    assert!(!fallback(&mut state, "e1"));
+
+    let cmd = json!({ "action": "state_list", "id": "off", "settings": { "strict-refs": false } });
+    assert_eq!(execute_command(&cmd, &mut state).await["success"], true);
+    assert!(!state.settings.strict_refs());
+    assert!(
+        fallback(&mut state, "e2"),
+        "refs issued after strict-refs false fall back again"
+    );
+}
+
+#[tokio::test]
 async fn test_pin_tab_false_disables_persisted_pin_across_restart() {
     use super::tab_binding::{load, save, TabBinding};
     let (_guard, _dir) = pin_tab_env("parity-pin-disable-sticky");

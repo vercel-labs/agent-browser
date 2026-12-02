@@ -103,6 +103,8 @@ Same-document updates preserve refs for surviving DOM elements. Replaced element
 
 A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
 
+Pass `--strict-refs` (or set `AGENT_BROWSER_STRICT_REFS=1`) to turn that fallback off. A ref then acts only on the element it was issued for, and fails as stale once that element is gone, even when another element has the same role and name. Use it when the element was chosen deliberately, for example after a person approved one specific button, and acting on a look-alike would be wrong. The setting applies to Chrome and Firefox sessions. Turning it on covers the refs you already hold; turning it off applies from the next snapshot.
+
 If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
 
 ```bash

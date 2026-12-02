@@ -70,7 +70,8 @@ pub(crate) async fn target_document_id(ff: &FirefoxSession, target: &Target) -> 
 
 /// Resolves `@eN`, `eN`, `ref=eN`, a CSS selector or `xpath=...` to a live node.
 /// A ref whose node is gone is recovered by role and name only when exactly one element matches,
-/// the ref had no `nth`, and the match is in the document the ref was taken from.
+/// the ref had no `nth`, and the match is in the document the ref was taken from. With
+/// `--strict-refs` it is not recovered at all.
 pub async fn resolve_target(
     state: &mut DaemonState,
     selector_or_ref: &str,
@@ -112,6 +113,9 @@ pub async fn resolve_target(
             return Ok(target.0);
         }
         return Err(format!("Stale ref for role={role} name={name}: the page changed since the snapshot. Run snapshot again and use a fresh ref."));
+    }
+    if !entry.allows_role_fallback() {
+        return Err(format!("Stale ref for role={role} name={name}: the element is gone and the ref does not fall back by role and name. Run snapshot again and use a fresh ref."));
     }
     recover(ff, &entry, &target.0.context, &target.1).await
 }
@@ -227,6 +231,18 @@ mod tests {
             e.contains("the snapshot had several matching elements"),
             "{e}"
         );
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .contains(&"browsingContext.locateNodes".to_string()));
+    }
+
+    #[tokio::test]
+    async fn recovery_is_refused_for_strict_refs() {
+        let (mut state, calls) = state_with_ref(None).await;
+        state.ref_map.set_strict(true);
+        let e = resolve_target(&mut state, "@e1").await.unwrap_err();
+        assert!(e.contains("does not fall back by role and name"), "{e}");
         assert!(!calls
             .lock()
             .unwrap()

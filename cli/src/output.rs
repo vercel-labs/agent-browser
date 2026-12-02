@@ -5166,6 +5166,8 @@ Options:
                              and rejects https:// proxies instead of connecting to them without TLS.
                              Obscura has accessibility, iframe, and screenshot fidelity gaps.
   --no-auto-dialog           Disable automatic dismissal of alert/beforeunload dialogs (or AGENT_BROWSER_NO_AUTO_DIALOG)
+  --strict-refs              Fail when a ref's element is gone instead of matching another
+                             element by role and name (or AGENT_BROWSER_STRICT_REFS)
   --relaunch                 Relaunch the session's browser even when no setting changed
   --model <name>             AI model for chat (or AI_GATEWAY_MODEL env)
   -v, --verbose              Show tool commands and their raw output
@@ -5275,6 +5277,7 @@ Environment:
   AGENT_BROWSER_CONFIRM_ACTIONS  Action categories requiring confirmation
   AGENT_BROWSER_CONFIRM_INTERACTIVE Enable interactive confirmation prompts
   AGENT_BROWSER_NO_AUTO_DIALOG   Disable automatic dismissal of alert/beforeunload dialogs
+  AGENT_BROWSER_STRICT_REFS      Fail when a ref's element is gone instead of matching by role and name
   AGENT_BROWSER_PLUGINS          JSON plugin registry override
   AGENT_BROWSER_ENGINE           Browser engine: chrome (default), lightpanda, firefox, obscura (experimental)
   OBSCURA_BIN                   Source E2E tests only: required executable path when explicitly

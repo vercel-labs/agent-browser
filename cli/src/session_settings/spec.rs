@@ -38,7 +38,7 @@ keys! {
     // Security.
     AllowedDomains, ActionPolicy, ConfirmActions,
     // Lifetimes and per-session behaviour.
-    IdleTimeout, DefaultTimeout, NoAutoDialog, PinTab, Debug,
+    IdleTimeout, DefaultTimeout, NoAutoDialog, StrictRefs, PinTab, Debug,
     RestoreKey, RestoreSave, RestoreCheckUrl, RestoreCheckText, RestoreCheckFn,
 }
 
@@ -358,6 +358,10 @@ fn read_default_timeout(f: &Flags) -> Option<Requested> {
 }
 fn read_no_auto_dialog(f: &Flags) -> Option<Requested> {
     on(f.no_auto_dialog)
+}
+fn read_strict_refs(f: &Flags) -> Option<Requested> {
+    // An explicit disable has to reach a session that turned it on earlier.
+    (f.strict_refs || f.cli_strict_refs).then_some(Requested::Set(Value::Bool(f.strict_refs)))
 }
 fn read_pin_tab(f: &Flags) -> Option<Requested> {
     // An explicit disable has to reach a session that was pinned earlier.
@@ -754,6 +758,16 @@ pub static SPECS: &[Spec] = &[
         false,
         Bool,
         read_no_auto_dialog
+    ),
+    row!(
+        StrictRefs,
+        "strict-refs",
+        "--strict-refs",
+        Live,
+        Memory,
+        false,
+        Bool,
+        read_strict_refs
     ),
     row!(
         PinTab,

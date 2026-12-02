@@ -153,6 +153,7 @@ fn default_value(key: Key) -> Option<Value> {
         | Key::Webgpu
         | Key::NoXvfb
         | Key::NoAutoDialog
+        | Key::StrictRefs
         | Key::PinTab
         | Key::Debug => Some(Value::Bool(false)),
         Key::RestoreSave => Some(Value::from("auto")),

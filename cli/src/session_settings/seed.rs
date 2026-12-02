@@ -111,6 +111,9 @@ impl Running {
         if let Some(v) = lookup("AGENT_BROWSER_NO_AUTO_DIALOG") {
             r.set(Key::NoAutoDialog, Value::Bool(is_one_true_or_yes(&v)));
         }
+        if let Some(v) = lookup("AGENT_BROWSER_STRICT_REFS") {
+            r.set(Key::StrictRefs, Value::Bool(is_one_true_or_yes(&v)));
+        }
         if let Some(v) = lookup("AGENT_BROWSER_NO_WEBMCP") {
             r.set(Key::Webmcp, Value::Bool(!is_one_true_or_yes(&v)));
         }

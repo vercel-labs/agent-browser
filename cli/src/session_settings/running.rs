@@ -303,6 +303,11 @@ impl Running {
         self.bool(Key::NoAutoDialog).unwrap_or(false)
     }
 
+    /// A ref whose element is gone fails instead of matching another by role and name.
+    pub fn strict_refs(&self) -> bool {
+        self.bool(Key::StrictRefs).unwrap_or(false)
+    }
+
     /// Built-in init scripts such as `react-devtools`.
     pub fn enable_features(&self) -> Vec<String> {
         self.list(Key::Enable).unwrap_or_default()

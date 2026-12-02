@@ -89,6 +89,7 @@ pub(crate) fn full_flags() -> Flags {
     f.idle_timeout = Some("120000".to_string());
     f.default_timeout = Some(7000);
     f.no_auto_dialog = true;
+    f.strict_refs = true;
     f.plugins = vec![serde_json::from_value(json!({"name": "p", "path": "/p"})).unwrap()];
     f
 }
@@ -157,6 +158,7 @@ fn launch_class_is_what_changes_the_browser() {
         Key::IdleTimeout,
         Key::PinTab,
         Key::NoAutoDialog,
+        Key::StrictRefs,
     ] {
         assert_eq!(spec(key).effect, Effect::Live, "{:?}", key);
     }
@@ -251,6 +253,7 @@ fn patch_carries_every_daemon_options_field() {
         json!(r#"{"Authorization":"Bearer x"}"#)
     ); // cdp_headers
     assert_eq!(set(&p, Key::NoAutoDialog), json!(true)); // no_auto_dialog
+    assert_eq!(set(&p, Key::StrictRefs), json!(true)); // strict_refs
     assert_eq!(
         set(&p, Key::Plugins),
         serde_json::to_value(&f.plugins).unwrap()
@@ -457,6 +460,11 @@ fn only_explicit_booleans_are_sent() {
     g.cli_pin_tab = true;
     assert_eq!(set(&Patch::from_flags(&g), Key::PinTab), json!(false));
 
+    // An explicit --strict-refs false reaches a session that turned it on before.
+    let mut s = blank_flags();
+    s.cli_strict_refs = true;
+    assert_eq!(set(&Patch::from_flags(&s), Key::StrictRefs), json!(false));
+
     // A bare false flag is absence, not a request.
     let mut h = blank_flags();
     h.ignore_https_errors = false;
@@ -543,6 +551,7 @@ fn defaults_view() {
     assert_eq!(r.engine(), None);
     assert!(!r.pin_tab());
     assert!(!r.no_auto_dialog());
+    assert!(!r.strict_refs());
     assert_eq!(r.security(), SecurityView::default());
     assert_eq!(r.restore().save, "auto");
     assert_eq!(r.restore().key, None);
@@ -632,6 +641,8 @@ fn boolean_spellings_match_each_variable() {
     assert!(seeded(&[("AGENT_BROWSER_PIN_TAB", "yes")]).pin_tab());
     assert!(!seeded(&[("AGENT_BROWSER_PIN_TAB", "on")]).pin_tab());
     assert!(seeded(&[("AGENT_BROWSER_NO_AUTO_DIALOG", "true")]).no_auto_dialog());
+    assert!(seeded(&[("AGENT_BROWSER_STRICT_REFS", "1")]).strict_refs());
+    assert!(!seeded(&[("AGENT_BROWSER_STRICT_REFS", "on")]).strict_refs());
     assert!(seeded(&[("AGENT_BROWSER_NO_WEBMCP", "0")]).webmcp());
     // Hiding scrollbars turns off for `0`, `false`, `no` and empty, any case.
     for off in ["0", "false", "No", "FALSE", ""] {
