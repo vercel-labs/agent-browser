@@ -857,15 +857,18 @@ fn parse_command_inner(
             Ok(json!({ "id": id, "action": "fill", "selector": sel, "value": text.join(" ") }))
         }
         "type" => {
+            const USAGE: &str =
+                "type <selector> [--clear] [--delay <ms>] [--key-events] [--] <text>";
             let sel = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "type".to_string(),
-                usage: "type <selector> <text> [--clear] [--delay <ms>]",
+                usage: USAGE,
             })?;
             // The daemon has always supported clear/delay, but the CLI used
             // to join every remaining arg into the text, so `--clear` was
             // literally typed into the field with a success response.
             let mut clear = false;
             let mut delay: Option<u64> = None;
+            let mut key_events = false;
             let mut text_parts: Vec<&str> = Vec::new();
             let mut i = 1;
             while i < rest.len() {
@@ -875,6 +878,7 @@ fn parse_command_inner(
                         break;
                     }
                     "--clear" => clear = true,
+                    "--key-events" => key_events = true,
                     "--delay" => {
                         // Error rather than silently drop a malformed value;
                         // a dropped flag would type its argument into the field.
@@ -882,11 +886,11 @@ fn parse_command_inner(
                             .get(i + 1)
                             .ok_or_else(|| ParseError::MissingArguments {
                                 context: "type --delay".to_string(),
-                                usage: "type <selector> <text> [--clear] [--delay <ms>]",
+                                usage: USAGE,
                             })?;
                         delay = Some(raw.parse::<u64>().map_err(|_| ParseError::InvalidValue {
                             message: format!("--delay expects a number in ms, got '{}'", raw),
-                            usage: "type <selector> <text> [--clear] [--delay <ms>]",
+                            usage: USAGE,
                         })?);
                         i += 1;
                     }
@@ -900,6 +904,10 @@ fn parse_command_inner(
             }
             if let Some(ms) = delay {
                 cmd["delay"] = json!(ms);
+            }
+            // Browser key events are opt-in; omitted keeps literal insertion.
+            if key_events {
+                cmd["keyEvents"] = json!(true);
             }
             Ok(cmd)
         }
@@ -6222,6 +6230,52 @@ mod tests {
         assert_eq!(cmd["action"], "type");
         assert_eq!(cmd["selector"], "#input");
         assert_eq!(cmd["text"], "some text");
+        assert!(cmd.get("keyEvents").is_none());
+    }
+
+    #[test]
+    fn test_type_key_events_combines_with_clear_and_delay() {
+        for command in [
+            "type #input --key-events --clear --delay 7 hello world",
+            "type #input hello --delay 7 world --clear --key-events",
+        ] {
+            let cli_args = args(command);
+            let flags = crate::flags::parse_flags(&cli_args);
+            let cmd = parse_command(&crate::flags::clean_args(&cli_args), &flags).unwrap();
+            assert_eq!(cmd["action"], "type");
+            assert_eq!(cmd["selector"], "#input");
+            assert_eq!(cmd["keyEvents"], true);
+            assert_eq!(cmd["clear"], true);
+            assert_eq!(cmd["delay"], 7);
+            assert_eq!(cmd["text"], "hello world");
+        }
+    }
+
+    #[test]
+    fn test_type_key_events_respects_literal_boundary() {
+        for enabled in [false, true] {
+            let option = if enabled { "--key-events " } else { "" };
+            let cli_args = args(&format!(
+                "type #input {option}-- --key-events --clear --delay 99 --json --"
+            ));
+            let flags = default_flags();
+            let cmd = parse_command(&crate::flags::clean_args(&cli_args), &flags).unwrap();
+            assert_eq!(cmd["keyEvents"].as_bool().unwrap_or(false), enabled);
+            assert_eq!(cmd["text"], "--key-events --clear --delay 99 --json --");
+            assert!(cmd.get("clear").is_none());
+            assert!(cmd.get("delay").is_none());
+        }
+    }
+
+    #[test]
+    fn test_type_key_events_does_not_change_keyboard_type() {
+        let cli_args = args("keyboard type --key-events hello");
+        let flags = crate::flags::parse_flags(&cli_args);
+        let cmd = parse_command(&crate::flags::clean_args(&cli_args), &flags).unwrap();
+        assert_eq!(cmd["action"], "keyboard");
+        assert_eq!(cmd["subaction"], "type");
+        assert_eq!(cmd["text"], "--key-events hello");
+        assert!(cmd.get("keyEvents").is_none());
     }
 
     #[test]

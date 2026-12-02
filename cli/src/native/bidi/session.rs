@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -94,6 +94,8 @@ pub struct FirefoxSession {
     pub next_node_id: i64,
     pub frames: Option<super::snapshot::FrameWatch>,
     pub touches: HashMap<String, usize>,
+    /// Modifiers held by the shared `key` source in each supplied BiDi context.
+    key_modifiers: Mutex<HashMap<String, i32>>,
     /// Durable ids of nodes inside open shadow roots, which a stale ref must never recover by role and name.
     pub shadow_ids: std::collections::HashSet<i64>,
     /// Emulation applied to the active tab and replayed onto new tabs.
@@ -504,6 +506,7 @@ impl FirefoxSession {
             next_node_id: 0,
             frames: None,
             touches: HashMap::new(),
+            key_modifiers: Mutex::default(),
             shadow_ids: Default::default(),
             emulation,
             permissions,
@@ -842,6 +845,34 @@ impl FirefoxSession {
         self.contexts.tab_of(context) == Some(self.contexts.active_tab())
     }
 
+    /// Modifiers held by source `key` in the context an input command targets.
+    /// Firefox currently keys input state by the supplied context, including
+    /// frames, rather than by its top-level tab (Mozilla bug 1821460).
+    pub(super) fn key_modifiers(&self, context: &str) -> i32 {
+        self.key_modifiers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(context)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Records an accepted chain's final keyboard state. A prompt pauses the
+    /// server's remaining actions; they resume before the next queued input.
+    pub(super) fn record_key_actions(&self, context: &str, actions: &Value) {
+        let mut held = self
+            .key_modifiers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let modifiers =
+            super::input::key_modifiers_after(actions, held.get(context).copied().unwrap_or(0));
+        if modifiers == 0 {
+            held.remove(context);
+        } else {
+            held.insert(context.to_string(), modifiers);
+        }
+    }
+
     /// Records the frame tree under the active tab, so frames created since the last drain can be
     /// placed, and returns it.
     pub(crate) async fn refresh_frame_tree(&mut self) -> Result<Value, String> {
@@ -891,6 +922,10 @@ impl FirefoxSession {
         self.inflight
             .retain(|_, owner| !owner.as_ref().is_some_and(|owner| gone.contains(owner)));
         self.touches.retain(|context, _| !gone.contains(context));
+        self.key_modifiers
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|context, _| !gone.contains(context));
         if dialog.as_ref().is_some_and(|d| {
             [&d.owner_context, &d.session_id]
                 .into_iter()
@@ -1487,6 +1522,7 @@ pub(crate) mod tests {
             next_node_id: 0,
             frames: None,
             touches: HashMap::new(),
+            key_modifiers: Mutex::default(),
             shadow_ids: Default::default(),
             emulation: Arc::default(),
             permissions: Arc::default(),

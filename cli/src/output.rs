@@ -2581,9 +2581,11 @@ Examples:
             r##"
 agent-browser type - Type text into an element
 
-Usage: agent-browser type <selector> [--clear] [--delay <ms>] [--] <text>
+Usage: agent-browser type <selector> [--clear] [--delay <ms>] [--key-events] [--] <text>
 
 Types text into the specified element character by character.
+By default, inserts literal text. Use --key-events to send browser key events in
+Chrome and Firefox, allowing page handlers to cancel or transform input.
 Disabled fields, and elements that can never take text (select, option, button, a label without a control, checkbox,
 radio, file, hidden, image, button, submit, reset, and the color, range and date-type inputs) are
 refused before any text is typed (disabled, not_editable); use fill for date, time,
@@ -2595,7 +2597,9 @@ custom element) is refused too (not_editable), since the text would go to whatev
 focused before. Text made only of newline, carriage return and tab is
 sent as key events to any focused target. If the page does not show the text afterwards,
 the command still succeeds and prints a warning.
-Use --clear to clear existing content first. Use --delay to set the delay between keystrokes in milliseconds.
+Use --clear to clear existing content first. Clearing retains its existing behavior
+and may emit a synthetic input event even with --key-events.
+Use --delay to set the delay between keystrokes in milliseconds, including with --key-events.
 Use -- before text that looks like a flag to pass it literally. Put options before --.
 
 Global Options:
@@ -2605,6 +2609,8 @@ Global Options:
 Examples:
   agent-browser type "#search" "hello"
   agent-browser type @e2 "additional text"
+  agent-browser type "#search" --key-events --delay 10 "hello"
+  agent-browser type "#search" -- --key-events
   agent-browser --json type "#search" --clear --delay 10 -- --clear
 
 See Also:
@@ -4866,7 +4872,7 @@ Core Commands:
   read [url]                 Fetch agent-readable text
   click <sel>                Click element (or @ref)
   dblclick <sel>             Double-click element
-  type <sel> <text>          Type into element
+  type <sel> <text>          Type into element (--key-events for browser keys)
   fill <sel> <text>          Clear and fill
   press <key>                Press key (Enter, Tab, Control+a)
   keyboard type <text>       Type at current focus (no selector)

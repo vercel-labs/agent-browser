@@ -1007,8 +1007,9 @@ fn tools() -> Vec<Value> {
             json!({
                 "selector": selector_schema(),
                 "text": { "type": "string", "description": "Text to type." },
-                "clear": { "type": "boolean", "default": false, "description": "Clear the field before typing." },
-                "delayMs": { "type": "integer", "minimum": 0, "description": "Delay between keystrokes." }
+                "clear": { "type": "boolean", "default": false, "description": "Clear the field before typing. Clearing may emit a synthetic input event even with keyEvents." },
+                "delayMs": { "type": "integer", "minimum": 0, "description": "Delay between keystrokes, including with keyEvents." },
+                "keyEvents": { "type": "boolean", "default": false, "description": "Send browser key events in Chrome and Firefox, allowing page handlers to cancel or transform input. Omit or set false to keep literal text insertion." }
             }),
             &["selector", "text"],
         ),
@@ -3434,7 +3435,11 @@ fn text_command_args(arguments: &Value, command: &str) -> Result<Vec<String>, Pr
             args.push("--delay".to_string());
             args.push(delay.to_string());
         }
+        if optional_bool(arguments, "keyEvents")?.unwrap_or(false) {
+            args.push("--key-events".to_string());
+        }
     }
+    // Keep flag-shaped text literal, including the opt-in --key-events flag.
     args.push("--".to_string());
     args.push(text);
     Ok(args)
@@ -6158,7 +6163,14 @@ mod tests {
         guard.remove("AGENT_BROWSER_CONFIG");
 
         for command in ["fill", "type"] {
-            for text in ["--config", "--session", "--help", "--clear", "--json"] {
+            for text in [
+                "--config",
+                "--session",
+                "--help",
+                "--clear",
+                "--json",
+                "--key-events",
+            ] {
                 let mut extra_args = vec![
                     "--session",
                     "work",
@@ -6196,6 +6208,7 @@ mod tests {
                     assert_eq!(parsed["text"], text);
                     assert_eq!(parsed["clear"], true);
                     assert_eq!(parsed["delay"], 17);
+                    assert!(parsed.get("keyEvents").is_none());
                 }
             }
             for extra in [
@@ -6213,6 +6226,87 @@ mod tests {
             let args = text_command_args(&arguments, command).unwrap();
             assert!(cli_tool_args(&arguments, args, None).is_err());
         }
+    }
+
+    #[test]
+    fn type_key_events_preserves_cli_parity_and_literal_text() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+            "AGENT_BROWSER_CONFIG",
+        ]);
+        guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+        guard.remove("AGENT_BROWSER_CONFIG");
+
+        for enabled in [None, Some(false), Some(true)] {
+            let mut arguments = json!({
+                "selector": "#input",
+                "text": "--key-events",
+                "clear": true,
+                "delayMs": 17,
+                "session": "type-keys",
+            });
+            if let Some(enabled) = enabled {
+                arguments["keyEvents"] = json!(enabled);
+            }
+            let command_args = text_command_args(&arguments, "type").unwrap();
+            let mut expected = vec!["type", "#input", "--clear", "--delay", "17"];
+            if enabled == Some(true) {
+                expected.push("--key-events");
+            }
+            expected.extend(["--", "--key-events"]);
+            assert_eq!(command_args, expected);
+
+            let cli_args = cli_tool_args(&arguments, command_args, Some("type-keys")).unwrap();
+            let flags = crate::flags::parse_flags(&cli_args);
+            let parsed =
+                crate::commands::parse_command(&crate::flags::clean_args(&cli_args), &flags)
+                    .unwrap();
+            assert_eq!(flags.session, "type-keys");
+            assert_eq!(parsed["action"], "type");
+            assert_eq!(parsed["selector"], "#input");
+            assert_eq!(parsed["text"], "--key-events");
+            assert_eq!(parsed["clear"], true);
+            assert_eq!(parsed["delay"], 17);
+            if enabled == Some(true) {
+                assert_eq!(parsed["keyEvents"], true);
+            } else {
+                assert!(parsed.get("keyEvents").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn type_key_events_requires_a_boolean() {
+        for value in [
+            json!("true"),
+            json!("false"),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
+            let err = text_command_args(
+                &json!({"selector": "#input", "text": "hello", "keyEvents": value}),
+                "type",
+            )
+            .unwrap_err();
+            assert_eq!(err.code, -32602);
+            assert_eq!(err.message, "keyEvents must be a boolean");
+        }
+    }
+
+    #[test]
+    fn type_key_events_schema_is_optional_and_defaults_to_false() {
+        let type_tool = tools()
+            .into_iter()
+            .find(|tool| tool["name"] == TOOL_TYPE)
+            .unwrap();
+        let schema = &type_tool["inputSchema"];
+        assert_eq!(schema["properties"]["keyEvents"]["type"], "boolean");
+        assert_eq!(schema["properties"]["keyEvents"]["default"], false);
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("keyEvents")));
     }
 
     #[test]
