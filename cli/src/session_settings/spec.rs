@@ -360,7 +360,8 @@ fn read_no_auto_dialog(f: &Flags) -> Option<Requested> {
     on(f.no_auto_dialog)
 }
 fn read_strict_refs(f: &Flags) -> Option<Requested> {
-    on(f.strict_refs)
+    // An explicit disable has to reach a session that turned it on earlier.
+    (f.strict_refs || f.cli_strict_refs).then_some(Requested::Set(Value::Bool(f.strict_refs)))
 }
 fn read_pin_tab(f: &Flags) -> Option<Requested> {
     // An explicit disable has to reach a session that was pinned earlier.

@@ -460,6 +460,11 @@ fn only_explicit_booleans_are_sent() {
     g.cli_pin_tab = true;
     assert_eq!(set(&Patch::from_flags(&g), Key::PinTab), json!(false));
 
+    // An explicit --strict-refs false reaches a session that turned it on before.
+    let mut s = blank_flags();
+    s.cli_strict_refs = true;
+    assert_eq!(set(&Patch::from_flags(&s), Key::StrictRefs), json!(false));
+
     // A bare false flag is absence, not a request.
     let mut h = blank_flags();
     h.ignore_https_errors = false;

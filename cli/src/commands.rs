@@ -5076,6 +5076,7 @@ mod tests {
             no_auto_connect: false,
             cli_restore: false,
             cli_pin_tab: false,
+            cli_strict_refs: false,
             cli_input_mode: false,
             annotate: false,
             color_scheme: None,

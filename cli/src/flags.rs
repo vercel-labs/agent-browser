@@ -749,6 +749,9 @@ pub struct Flags {
     /// an explicit disable can be sent to the daemon (a bare `pin_tab: false`
     /// just means "absent" and must not override a sticky pin).
     pub cli_pin_tab: bool,
+    /// True when --strict-refs was passed on the command line, so
+    /// `--strict-refs false` can turn the setting off in a running session.
+    pub cli_strict_refs: bool,
     /// True when `--input-mode` was explicitly passed, including `instant`.
     pub cli_input_mode: bool,
 }
@@ -1065,6 +1068,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         no_auto_connect: false,
         cli_restore: false,
         cli_pin_tab: false,
+        cli_strict_refs: false,
         cli_input_mode: false,
     };
 
@@ -1543,6 +1547,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--strict-refs" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.strict_refs = val;
+                flags.cli_strict_refs = true;
                 if consumed {
                     i += 1;
                 }
@@ -3087,6 +3092,16 @@ mod tests {
     fn test_strict_refs_flag() {
         let flags = parse_flags(&args("click @e1 --strict-refs"));
         assert!(flags.strict_refs);
+        assert!(flags.cli_strict_refs);
+    }
+
+    #[test]
+    fn test_strict_refs_false_is_an_explicit_request() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_STRICT_REFS"]);
+        guard.set("AGENT_BROWSER_STRICT_REFS", "1");
+        let flags = parse_flags(&args("click @e1 --strict-refs false"));
+        assert!(!flags.strict_refs);
+        assert!(flags.cli_strict_refs);
     }
 
     #[test]
@@ -3095,6 +3110,7 @@ mod tests {
         guard.remove("AGENT_BROWSER_STRICT_REFS");
         let flags = parse_flags(&args("click @e1"));
         assert!(!flags.strict_refs);
+        assert!(!flags.cli_strict_refs);
     }
 
     #[test]
