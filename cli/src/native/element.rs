@@ -301,6 +301,21 @@ impl RefMap {
         }
     }
 
+    /// Drops durable refs whose node id no longer resolves, keeping the ref counter.
+    pub fn retain_durable_refs(
+        &mut self,
+        page_session: &str,
+        frame: Option<&str>,
+        keep: impl Fn(i64) -> bool,
+    ) {
+        if let Some(document) = self
+            .documents
+            .get_mut(&(page_session.to_string(), frame.map(str::to_string)))
+        {
+            document.refs.retain(|id, _| keep(*id));
+        }
+    }
+
     fn archive_document_into(
         &self,
         page_session: &str,

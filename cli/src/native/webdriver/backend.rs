@@ -20,11 +20,19 @@ pub struct WebDriverBackend {
     /// Durable ids of the elements snapshots have seen, which refs record as their node id.
     pub(super) elements: HashMap<ElementHandle, i64>,
     /// The element behind each durable id, so a ref resolves without a scan.
-    pub(super) handles: HashMap<i64, ElementHandle>,
+    pub(super) handles: HashMap<i64, RetainedElement>,
     /// The next id to hand out. Ids are never reused, so a pruned id can only read as stale.
     pub(super) next_id: i64,
+    /// Counts snapshots, so pruning can tell which ids the current one saw.
+    pub(super) generation: u64,
     /// The document root the retained ids belong to.
     pub(super) document: Option<String>,
+}
+
+/// An element kept for id stability, with the snapshot that last saw it.
+pub(super) struct RetainedElement {
+    pub(super) handle: ElementHandle,
+    pub(super) seen: u64,
 }
 
 /// Elements kept for id stability. A page that churns past this starts over rather than
@@ -38,6 +46,7 @@ impl WebDriverBackend {
             elements: HashMap::new(),
             handles: HashMap::new(),
             next_id: 1,
+            generation: 0,
             document: None,
         }
     }
@@ -51,12 +60,21 @@ impl WebDriverBackend {
     }
 
     pub(super) fn durable_id(&mut self, handle: &ElementHandle) -> i64 {
-        if let Some(id) = self.elements.get(handle) {
-            return *id;
+        if let Some(id) = self.elements.get(handle).copied() {
+            if let Some(entry) = self.handles.get_mut(&id) {
+                entry.seen = self.generation;
+            }
+            return id;
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.handles.insert(id, handle.clone());
+        self.handles.insert(
+            id,
+            RetainedElement {
+                handle: handle.clone(),
+                seen: self.generation,
+            },
+        );
         self.elements.insert(handle.clone(), id);
         id
     }
@@ -65,6 +83,7 @@ impl WebDriverBackend {
     pub(super) fn element_for_id(&self, id: i64) -> Option<&ElementHandle> {
         self.handles
             .get(&id)
+            .map(|entry| &entry.handle)
             .filter(|handle| self.elements.get(*handle) == Some(&id))
     }
 
@@ -75,8 +94,31 @@ impl WebDriverBackend {
         self.handles.clear();
     }
 
-    /// Switches from the top-level frame into the frame at the end of `frames`.
+    /// Drops handles the current snapshot did not see once the retained set passes `cap`, and
+    /// forgets their durable refs. Ids for elements still on the page survive, so refs stay put.
+    pub(super) fn prune_elements(&mut self, ref_map: &mut RefMap, session: &str, cap: usize) {
+        if self.handles.len() <= cap {
+            return;
+        }
+        let generation = self.generation;
+        let stale: Vec<i64> = self
+            .handles
+            .iter()
+            .filter(|(_, entry)| entry.seen != generation)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            if let Some(entry) = self.handles.remove(&id) {
+                self.elements.remove(&entry.handle);
+            }
+        }
+        ref_map.retain_durable_refs(session, None, |id| self.handles.contains_key(&id));
+    }
+
+    /// Returns to the top-level frame, then descends into the frame at the end of `frames`, so a
+    /// command that could not switch back cannot leave later work in a stale frame.
     pub(super) async fn enter(client: &WebDriverClient, frames: &[String]) -> Result<(), String> {
+        client.switch_to_frame(None).await?;
         for frame in frames {
             client.switch_to_frame(Some(frame)).await?;
         }
@@ -122,6 +164,9 @@ impl WebDriverBackend {
                     .client
                     .execute_script(&click_preflight_js(), vec![element.clone()])
                     .await?;
+                if preflight["elementClick"].as_bool() == Some(true) {
+                    return self.client.click_element(&handle.id).await;
+                }
                 if let Some(reason) = preflight["reason"].as_str() {
                     return Err(not_actionable_error(selector, reason));
                 }
@@ -213,24 +258,24 @@ impl WebDriverBackend {
             return self.client.execute_script(script, vec![]).await;
         }
         let expr = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-        let wrapped = format!("return (\n{expr}\n);");
-        match self.client.execute_script(&wrapped, vec![]).await {
-            Ok(value) => Ok(value),
-            Err(err) => {
-                if self.compiles_as_expression(expr).await {
-                    Err(err)
-                } else {
-                    self.client.execute_script(script, vec![]).await
-                }
-            }
+        if self.compiles_as_expression(expr).await {
+            self.client
+                .execute_script(&format!("return (\n{expr}\n);"), vec![])
+                .await
+        } else {
+            self.client.execute_script(script, vec![]).await
         }
     }
 
-    /// Reports whether `expr` compiles as an expression, without running it, so a compile failure
-    /// is detected from any driver instead of from the wording of its syntax error.
+    /// Reports whether `expr` compiles as an expression, without running it. The probe answers
+    /// `true` only when it compiled, because the WebDriver algorithm lets a driver report an
+    /// unparseable function body as a plain `null`, and other drivers report it as an error.
     async fn compiles_as_expression(&self, expr: &str) -> bool {
         let probe = format!("void (function () {{\nreturn (\n{expr}\n);\n}});\nreturn true;");
-        self.client.execute_script(&probe, vec![]).await.is_ok()
+        matches!(
+            self.client.execute_script(&probe, vec![]).await,
+            Ok(Value::Bool(true))
+        )
     }
 
     pub async fn screenshot(&self) -> Result<String, String> {
@@ -319,6 +364,7 @@ fn click_preflight_js() -> String {
     format!(
         r#"
 const el = arguments[0];
+if (el.localName === 'option') return {{ elementClick: true }};
 el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
 const rect = el.getClientRects()[0] || el.getBoundingClientRect();
 const vw = window.innerWidth || document.documentElement.clientWidth;
@@ -477,6 +523,42 @@ mod tests {
         assert_eq!(backend.element_for_id(reassigned), Some(&first));
     }
 
+    /// Pruning drops handles the current snapshot did not see and their refs with them, while
+    /// elements still on the page keep their ids so their refs survive.
+    #[test]
+    fn test_pruning_keeps_live_ids_and_forgets_pruned_refs() {
+        let mut backend = WebDriverBackend::new(WebDriverClient::new(4444));
+        let mut ref_map = RefMap::new();
+        ref_map.observe_document("s", None, Some("loader"));
+        let old = ElementHandle {
+            frames: Vec::new(),
+            id: "old".to_string(),
+        };
+        let live = ElementHandle {
+            frames: Vec::new(),
+            id: "live".to_string(),
+        };
+
+        backend.generation = 1;
+        let old_id = backend.durable_id(&old);
+        ref_map.remember_durable_ref("s", None, old_id, "e1");
+
+        backend.generation = 2;
+        let live_id = backend.durable_id(&live);
+        ref_map.remember_durable_ref("s", None, live_id, "e2");
+
+        backend.prune_elements(&mut ref_map, "s", 1);
+
+        assert_eq!(backend.element_for_id(old_id), None);
+        assert_eq!(backend.element_for_id(live_id), Some(&live));
+        assert_eq!(ref_map.durable_ref("s", None, old_id), None);
+        assert_eq!(ref_map.durable_ref("s", None, live_id), Some("e2"));
+        assert!(
+            backend.durable_id(&old) > live_id,
+            "a pruned id must not be reused"
+        );
+    }
+
     /// Two refs that resolved to the same id would target the wrong element on every action.
     #[test]
     fn test_durable_ids_are_stable_and_distinct() {
@@ -548,27 +630,27 @@ mod tests {
         (port, handle)
     }
 
-    /// Evaluates expressions without JS `eval()` so CSP pages succeed, falling back to the raw
-    /// script when it does not compile as an expression, whatever wording the driver reports.
+    /// The compile probe decides the form, so a driver that reports an unparseable body as `null`
+    /// and one that reports it as an error both run the script as a function body, while a runtime
+    /// error from a real expression is returned instead of being retried.
     #[tokio::test]
-    async fn test_evaluate_avoids_eval_and_falls_back_only_when_the_wrapper_does_not_compile() {
+    async fn test_evaluate_probes_the_script_before_choosing_a_form() {
         let (port, server) = mock_webdriver_server(vec![
+            ("200 OK", r#"{"value":true}"#),
             ("200 OK", r#"{"value":2}"#),
             ("200 OK", r#"{"value":"Title"}"#),
-            (
-                "500 Internal Server Error",
-                r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
-            ),
-            (
-                "500 Internal Server Error",
-                r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
-            ),
+            ("200 OK", r#"{"value":null}"#),
             ("200 OK", r#"{"value":42}"#),
+            (
+                "500 Internal Server Error",
+                r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
+            ),
+            ("200 OK", r#"{"value":1}"#),
+            ("200 OK", r#"{"value":true}"#),
             (
                 "500 Internal Server Error",
                 r#"{"value":{"error":"javascript error","message":"ReferenceError: missing is not defined"}}"#,
             ),
-            ("200 OK", r#"{"value":true}"#),
         ])
         .await;
 
@@ -583,25 +665,26 @@ mod tests {
             backend.evaluate("const x = 42; return x").await.unwrap(),
             json!(42)
         );
+        assert_eq!(
+            backend.evaluate("const y = 1; return y").await.unwrap(),
+            json!(1)
+        );
         let runtime_err = backend.evaluate("missing()").await.unwrap_err();
         assert!(runtime_err.contains("ReferenceError"));
 
         let reqs = server.await.unwrap();
-        assert_eq!(reqs.len(), 7);
-        assert_eq!(reqs[0].1["script"], "return (\n1 + 1\n);");
-        assert!(!reqs[0].1["script"].as_str().unwrap().contains("eval"));
-        assert_eq!(reqs[1].1["script"], "return document.title");
-        assert_eq!(reqs[2].1["script"], "return (\nconst x = 42; return x\n);");
-        assert!(reqs[3].1["script"]
-            .as_str()
-            .unwrap()
-            .starts_with("void (function () {\nreturn (\nconst x = 42; return x\n);\n});"));
-        assert_eq!(reqs[4].1["script"], "const x = 42; return x");
-        assert_eq!(reqs[5].1["script"], "return (\nmissing()\n);");
-        assert!(reqs[6].1["script"]
-            .as_str()
-            .unwrap()
-            .starts_with("void (function () {\nreturn (\nmissing()\n);\n});"));
+        assert_eq!(reqs.len(), 9);
+        let script = |index: usize| reqs[index].1["script"].as_str().unwrap().to_string();
+        assert!(script(0).starts_with("void (function () {\nreturn (\n1 + 1\n);\n});"));
+        assert_eq!(script(1), "return (\n1 + 1\n);");
+        assert!(!script(1).contains("eval"));
+        assert_eq!(script(2), "return document.title");
+        assert!(script(3).starts_with("void (function () {\nreturn (\nconst x = 42; return x\n);"));
+        assert_eq!(script(4), "const x = 42; return x");
+        assert!(script(5).starts_with("void (function () {\nreturn (\nconst y = 1; return y\n);"));
+        assert_eq!(script(6), "const y = 1; return y");
+        assert!(script(7).starts_with("void (function () {\nreturn (\nmissing()\n);"));
+        assert_eq!(script(8), "return (\nmissing()\n);");
     }
 
     /// Covered elements return an intercepted-click error instead of dispatching pointer actions.
@@ -612,6 +695,7 @@ mod tests {
                 "200 OK",
                 r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"el-1"}}"#,
             ),
+            ("200 OK", r#"{"value":null}"#),
             ("200 OK", r#"{"value":{"blocker":"div#modal"}}"#),
         ])
         .await;
@@ -624,7 +708,11 @@ mod tests {
         assert!(err.contains("covered by <div#modal>"), "got: {err}");
 
         let reqs = server.await.unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert!(reqs[1].0.contains("/execute/sync"));
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[1].0.contains("/frame"),
+            "enter must start from the top"
+        );
+        assert!(reqs[2].0.contains("/execute/sync"));
     }
 }

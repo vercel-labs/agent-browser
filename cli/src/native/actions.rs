@@ -8792,9 +8792,8 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         let options = snapshot_options(cmd);
         let previous_refs = state.ref_map.ref_ids();
         let mut staged = state.ref_map.for_snapshot();
-        let tree = wb.snapshot(&options, &mut staged).await?;
+        let (tree, url) = wb.snapshot(&options, &mut staged).await?;
         let session_id = wb.session_key()?;
-        let url = wb.get_url().await.unwrap_or_default();
         state.ref_map = staged;
         return snapshot_response(cmd, state, session_id, &options, previous_refs, tree, url);
     }

@@ -40,22 +40,25 @@ const kids = (n) => {
   if (n.localName === 'slot') { const a = n.assignedNodes({ flatten: true }); if (a.length) return a; }
   return [...n.childNodes];
 };
-const hidden = (el) => el.hidden || el.getAttribute('aria-hidden') === 'true' || style(el).display === 'none' || /^(hidden|collapse)$/.test(style(el).visibility);
+const hidden = (el) => el.hidden || el.getAttribute('aria-hidden') === 'true' || style(el).display === 'none';
+const invisible = (el) => /^(hidden|collapse)$/.test(style(el).visibility);
 const text = (n, skip, depth = 0) => {
   if (depth > 512) return '';
   let out = '';
+  const own = n.nodeType !== 1 || !invisible(n);
   for (const c of kids(n)) {
     if (c === skip) continue;
-    if (c.nodeType === 3) { out += c.data; continue; }
+    if (c.nodeType === 3) { if (own) out += c.data; continue; }
     if (c.nodeType !== 1 || SKIP.has(c.localName) || hidden(c)) continue;
+    const here = !invisible(c);
     const t = c.localName;
-    if (t === 'textarea' || (t === 'input' && !['checkbox', 'radio', 'image'].includes(c.type))) { if (!['hidden', 'password'].includes(c.type)) out += c.value; continue; }
-    if (t === 'select') { out += (c.selectedOptions[0] || {}).text || ''; continue; }
+    if (t === 'textarea' || (t === 'input' && !['checkbox', 'radio', 'image'].includes(c.type))) { if (here && !['hidden', 'password'].includes(c.type)) out += c.value; continue; }
+    if (t === 'select') { if (here) out += (c.selectedOptions[0] || {}).text || ''; continue; }
     const label = c.getAttribute('aria-label');
-    if (label && label.trim()) { out += ' ' + label + ' '; continue; }
-    if (t === 'img' || t === 'input') { out += c.getAttribute('alt') || ''; continue; }
-    if (t === 'svg') { const title = c.querySelector(':scope > title'); out += title ? ws(title.textContent) : ''; continue; }
-    if (t === 'br') { out += ' '; continue; }
+    if (label && label.trim()) { if (here) out += ' ' + label + ' '; continue; }
+    if (t === 'img' || t === 'input') { if (here) out += c.getAttribute('alt') || ''; continue; }
+    if (t === 'svg') { const title = c.querySelector(':scope > title'); if (here) out += title ? ws(title.textContent) : ''; continue; }
+    if (t === 'br') { if (here) out += ' '; continue; }
     const inner = text(c, skip, depth + 1);
     out += /^inline/.test(style(c).display) ? inner : ' ' + inner + ' ';
   }
@@ -265,8 +268,15 @@ const visit = (el, parent, depth, domDepth) => {
 };
 const root = push(-1, 'RootWebArea', ws(document.title), document.documentElement, null, null, null, null);
 if (selector) {
-  const all = [...document.querySelectorAll(selector)];
-  const outer = all.filter((m) => !all.some((o) => o !== m && o.contains(m)));
+  const all = [...document.querySelectorAll(selector)].slice(0, MAX_NODES);
+  const matched = new Set(all);
+  const within = (el) => {
+    for (let n = el.parentNode || el.host; n; n = n.parentNode || n.host) {
+      if (n.nodeType === 1 && matched.has(n)) return true;
+    }
+    return false;
+  };
+  const outer = all.filter((m) => !within(m));
   if (!outer.length) return null;
   for (const m of outer) visit(m, root, 0, 1);
 } else {
@@ -294,7 +304,7 @@ impl WebDriverBackend {
         &mut self,
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
-    ) -> Result<String, String> {
+    ) -> Result<(String, String), String> {
         let (mut walked, document) = self.walk_frame(&[], options).await?;
         let mut frames = 0;
         let result = self
@@ -305,9 +315,8 @@ impl WebDriverBackend {
         }
         result?;
         validate_walked_graph(&walked)?;
-        if self.document.as_deref() != Some(document.as_str())
-            || self.elements.len() >= MAX_RETAINED_ELEMENTS
-        {
+        self.generation += 1;
+        if self.document.as_deref() != Some(document.as_str()) {
             self.reset_elements();
             self.document = Some(document.clone());
         }
@@ -336,7 +345,7 @@ impl WebDriverBackend {
         let known = ref_map.observe_document(&session, None, Some(&document));
         let handles = &self.handles;
         let client = &self.client;
-        Ok(snapshot_from_ax_nodes(
+        let tree = snapshot_from_ax_nodes(
             &nodes,
             &urls,
             &cursor_elements,
@@ -351,7 +360,8 @@ impl WebDriverBackend {
             |targets| async move {
                 let mut by_frame: HashMap<&[String], Vec<(usize, &str)>> = HashMap::new();
                 for (idx, id) in targets {
-                    if let Some(handle) = handles.get(&id) {
+                    if let Some(retained) = handles.get(&id) {
+                        let handle = &retained.handle;
                         by_frame
                             .entry(handle.frames.as_slice())
                             .or_default()
@@ -387,7 +397,19 @@ impl WebDriverBackend {
                 hints
             },
         )
-        .await)
+        .await;
+        let root = self
+            .client
+            .execute_script(
+                "return { doc: document.documentElement, url: location.href };",
+                vec![],
+            )
+            .await?;
+        if root["doc"][ELEMENT_KEY].as_str() != Some(document.as_str()) {
+            return Err("The page changed during the snapshot. Run snapshot again.".to_string());
+        }
+        self.prune_elements(ref_map, &session, MAX_RETAINED_ELEMENTS);
+        Ok((tree, root["url"].as_str().unwrap_or_default().to_string()))
     }
 
     /// Runs the walker in the frame the session is switched to and returns its nodes and the
@@ -402,6 +424,7 @@ impl WebDriverBackend {
         } else {
             None
         };
+        self.client.switch_to_frame(None).await?;
         let result = self
             .client
             .execute_script(

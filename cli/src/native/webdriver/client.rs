@@ -96,6 +96,17 @@ impl WebDriverClient {
         element_id_from_value(element_value)
     }
 
+    /// Clicks an element with the driver's Element Click, which selects an `<option>` in a select.
+    pub async fn click_element(&self, element_id: &str) -> Result<(), String> {
+        let sid = self.session_id()?.to_string();
+        self.post(
+            &format!("/session/{}/element/{}/click", sid, element_id),
+            &json!({}),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Switches to the child frame `element` of the current frame, or to the top-level frame for `None`.
     pub async fn switch_to_frame(&self, element: Option<&str>) -> Result<(), String> {
         let sid = self.session_id()?.to_string();
