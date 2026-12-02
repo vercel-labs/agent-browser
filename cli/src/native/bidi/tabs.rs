@@ -172,9 +172,8 @@ pub async fn tab_list(state: &mut DaemonState) -> Result<Value, String> {
             let missing: Vec<String> = ff
                 .contexts
                 .tabs()
-                .filter_map(|(context, _)| {
-                    (!live_ids.contains(context)).then(|| context.to_string())
-                })
+                .filter(|&(context, _)| !live_ids.contains(context))
+                .map(|(context, _)| context.to_string())
                 .collect();
             if !missing.is_empty() {
                 let mut active_changed = false;
