@@ -61,7 +61,12 @@
   </div>
   <div id="vanishing">vanishing</div>
   <script>
-    window.__dropOverlayProbe = { events: [], cardClicks: 0 };
+    const probe = window.__dropOverlayProbe = {
+      events: [],
+      captureOnPress: false,
+      captureEvents: [],
+      cardClicks: 0,
+    };
     const card = document.getElementById("card");
     const overlay = document.getElementById("drop-overlay");
     const vanishing = document.getElementById("vanishing");
@@ -69,12 +74,19 @@
     for (const type of ["mousedown", "mouseup"]) {
       document.addEventListener(type, (event) => {
         const target = event.target.id || event.target.tagName;
-        window.__dropOverlayProbe.events.push(`${type} on ${target}`);
+        probe.events.push(`${type} on ${target}`);
       }, true);
     }
 
+    card.addEventListener("pointerdown", (event) => {
+      if (probe.captureOnPress) card.setPointerCapture(event.pointerId);
+    });
+    for (const type of ["gotpointercapture", "lostpointercapture"]) {
+      card.addEventListener(type, () => probe.captureEvents.push(type));
+    }
+
     card.addEventListener("click", () => {
-      window.__dropOverlayProbe.cardClicks += 1;
+      probe.cardClicks += 1;
     });
 
     card.addEventListener("mousedown", () => {

@@ -8404,6 +8404,14 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
     )
     .await;
 
+    assert_evaluate(
+        &mut state,
+        "capture",
+        "window.__dropOverlayProbe.captureOnPress = true",
+        json!(true),
+    )
+    .await;
+
     let resp = execute_command(
         &json!({ "id": "5", "action": "drag", "source": "#card", "target": "#vanishing" }),
         &mut state,
@@ -8423,8 +8431,8 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
     assert_evaluate(
         &mut state,
         "6",
-        "window.__dropOverlayProbe.cardClicks",
-        json!(0),
+        "[window.__dropOverlayProbe.captureEvents, window.__dropOverlayProbe.cardClicks]",
+        json!([["gotpointercapture", "lostpointercapture"], 0]),
     )
     .await;
 

@@ -14472,10 +14472,12 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.recording_state.shared_cursor,
     )
     .await?;
+    // Blink uses the press count to decide whether to synthesize a click,
+    // even when pointer capture routes an offscreen release to the source.
     mgr.client
         .send_command(
             "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1 })),
+            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 0 })),
             Some(&source_session_id),
         )
         .await?;
@@ -14556,7 +14558,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         mgr.client
             .send_command(
                 "Input.dispatchMouseEvent",
-                Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1 })),
+                Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 0 })),
                 Some(&target_session_id),
             )
             .await?;
@@ -14569,8 +14571,6 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     .await;
 
     if let Err(err) = held_result {
-        // Blink synthesizes a click when mouseReleased hits the pressed
-        // element, even with clickCount 0.
         let _ = mgr
             .client
             .send_command(
