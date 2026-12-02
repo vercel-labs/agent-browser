@@ -1374,12 +1374,7 @@ impl DaemonState {
                                         .params
                                         .get("responseStatusCode")
                                         .and_then(|v| v.as_i64());
-                                    let admitted =
-                                        guard.admits_response(&sid, network_id, status).await;
-                                    admitted
-                                        && !guard
-                                            .blocks_speculation(&client, &sid, &event.params)
-                                            .await
+                                    guard.admits_response(&sid, network_id, status).await
                                 }
                                 None => true,
                             };
@@ -1441,8 +1436,26 @@ impl DaemonState {
                         };
 
                         let guard = poppy_guard.read().await.clone();
-                        if let Some(guard) = guard.filter(|g| g.guards(&paused.session_id)) {
-                            if !guard.admits(&paused.url).await {
+                        if let Some(guard) = guard {
+                            if guard.is_blocked_other_session(&paused.session_id) {
+                                guard.block(
+                                    "The join page tried to start a background prerender during join"
+                                        .to_string(),
+                                );
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            if guard.guards(&paused.session_id) && !guard.admits(&paused.url).await
+                            {
                                 let _ = client
                                     .send_command(
                                         "Fetch.failRequest",
@@ -5512,17 +5525,51 @@ async fn setup_auto_attached_session(
         },
         None => false,
     };
-    // A dedicated or shared worker cannot be held to the join's request rules the
-    // way a service worker can, so while a join is running it stays paused and
-    // never issues a request.
+    // A dedicated or shared worker (or an attachment with no target metadata)
+    // cannot be held to the join's request rules the way a page or service
+    // worker can, so while a join is running it stays paused and blocks the
+    // join so Chrome is killed rather than resuming it later. Ignore already-
+    // running browser extension workers (`waiting_for_debugger == false` and
+    // `chrome-extension://`).
     if join_controls
-        && target_info.is_some_and(|target| {
-            target_is_worker_like(target) && !target_supports_worker_fetch_controls(target)
-        })
+        && (target_info.is_none()
+            || target_info.is_some_and(|target| {
+                target_is_worker_like(target)
+                    && !target_supports_worker_fetch_controls(target)
+                    && (waiting_for_debugger || !target.url.starts_with("chrome-extension://"))
+            }))
     {
+        if let Some(guard) = poppy_guard {
+            guard.block(
+                "The join page tried to start an unguarded background target during join"
+                    .to_string(),
+            );
+        }
         return AutoAttachedSetup::Held;
     }
+    let is_join_other_target =
+        join_controls && target_info.is_some_and(|target| target.target_type == "other");
     let controls_result = match target_info {
+        Some(target) if is_join_other_target => {
+            // `<link rel="prerender">` (NoStatePrefetch) attaches as `type:
+            // "other"` and does not answer `Network.enable` while paused, but
+            // browser-process `Fetch.enable` succeeds immediately and lets the
+            // Fetch loop fail any request it attempts before any socket opens.
+            bounded_auto_attached_setup("session", sid, async {
+                if let Some(guard) = poppy_guard {
+                    guard.mark_blocked_other_session(sid, &target.target_id);
+                }
+                client
+                    .send_command(
+                        "Fetch.enable",
+                        Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                        Some(sid),
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
                 if join_controls && target_supports_worker_fetch_controls(target) {
@@ -5589,6 +5636,13 @@ async fn setup_auto_attached_session(
             AutoAttachedSetup::Detached
         }
         Err(error) => {
+            if is_join_other_target {
+                if let Some(guard) = poppy_guard {
+                    guard.block(
+                        "Failed to guard a background prerender target during join".to_string(),
+                    );
+                }
+            }
             eprintln!(
                 "Failed to apply browser network controls to auto-attached target: {}",
                 error
@@ -21917,12 +21971,106 @@ mod tests {
             )
             .await;
             assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_some(),
+                "{target_type}: held unguardable target must block the join"
+            );
             let seen = seen.lock().unwrap().clone();
             assert!(
                 seen.is_empty(),
-                "{target_type}: a paused worker is never prepared or resumed: {seen:?}"
+                "{target_type}: an uncontrolled target is never prepared or resumed: {seen:?}"
             );
         }
+
+        // An attachment without target metadata is also held and blocks the join.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-UNKNOWN",
+            None,
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // `other` targets (NoStatePrefetch from `<link rel="prerender">`) get
+        // Network.enable + Fetch.enable before resume so forbidden URLs fail
+        // closed through the Fetch guard.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| m.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other target should resume after Fetch.enable");
+        let methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        let fetch_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Fetch.enable"))
+            .expect("Fetch.enable must run on other target");
+        let resume_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Runtime.runIfWaitingForDebugger"))
+            .expect("resume must follow Fetch.enable");
+        assert!(fetch_pos < resume_pos, "{methods:?}");
+        assert!(guard.is_blocked_other_session("S-OTHER"));
+
+        // If Fetch.enable fails on an `other` target (even when it attached
+        // already running), the join fails closed instead of only logging.
+        let (url, _seen) = spawn_recording_cdp_server(&["Fetch.enable"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER-FAIL", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER-FAIL",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Failed);
+        assert!(
+            guard.blocked().is_some(),
+            "failed Fetch.enable on an other target must block the join"
+        );
 
         // A service worker answers Fetch, so the join can keep it running.
         let (url, seen) = spawn_recording_cdp_server(&[]).await;

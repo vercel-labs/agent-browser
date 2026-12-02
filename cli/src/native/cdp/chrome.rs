@@ -986,11 +986,15 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
             })?;
             let resolved = resolve_chrome_profile(&user_data_dir, profile)?;
             let temp_path = copy_chrome_profile(&user_data_dir, &resolved)?;
+            // `temp_path` is a launcher-owned copy, so seeding its copied
+            // Preferences never touches the user's real Chrome profile.
+            let profile_arg = format!("--profile-directory={}", resolved);
+            prepare_profile_preferences(&temp_path, std::slice::from_ref(&profile_arg));
 
             let mut opts = options.clone();
             opts.profile = Some(temp_path.display().to_string());
             opts.use_real_keychain = true;
-            opts.args.push(format!("--profile-directory={}", resolved));
+            opts.args.push(profile_arg);
             profile_temp_dir = Some(temp_path);
             resolved_options = Some(opts);
         }
@@ -1063,6 +1067,15 @@ fn try_launch_chrome_with_seed(
             cleanup_temp_dir(&temp_user_data_dir);
             return Err(error);
         }
+    }
+
+    // Disable Chrome's speculative preloading (`NETWORK_PREDICTION_NEVER`) on
+    // launcher-owned temporary profiles so speculation-rules prefetch/prerender
+    // cannot bypass `Fetch.enable` network guards during Poppy joins. Named
+    // Chrome profiles copied to a temp dir are seeded when copied; persistent
+    // user `--profile` directories are never mutated.
+    if temp_user_data_dir.is_some() && !args_override_user_data_dir(&options.args) {
+        prepare_profile_preferences(&user_data_dir, &args);
     }
 
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
@@ -1867,6 +1880,99 @@ fn prepare_profile_local_state(user_data_dir: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(format!("Failed to initialize Windows Chrome profile: {e}")),
     }
+}
+
+/// Extracts the active profile subdirectory from `--profile-directory=...` as a
+/// single normalized path component (no trailing slashes or traversal);
+/// defaults to `"Default"`.
+fn profile_directory_name(args: &[String]) -> &std::ffi::OsStr {
+    let mut selected: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--profile-directory=") {
+            selected = Some(val);
+        } else if arg == "--profile-directory" {
+            if let Some(val) = iter.next() {
+                selected = Some(val.as_str());
+            }
+        }
+    }
+    selected
+        .and_then(|name| {
+            let mut comps = Path::new(name).components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(segment)), None) => Some(segment),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| std::ffi::OsStr::new("Default"))
+}
+
+fn args_override_user_data_dir(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="))
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Seeds `net.network_prediction_options = 2` (`NETWORK_PREDICTION_NEVER`) in
+/// a launcher-owned temporary Chrome profile's `Preferences` file while
+/// preserving any existing keys. Refuses to follow symlinks on the root,
+/// profile directory, or `Preferences` file. Poppy joins independently verify
+/// `disabledByPreference: true` via CDP `Preload.enable` before navigating.
+fn prepare_profile_preferences(user_data_dir: &Path, args: &[String]) {
+    if path_is_symlink(user_data_dir) {
+        return;
+    }
+    let profile_dir = user_data_dir.join(profile_directory_name(args));
+    if path_is_symlink(&profile_dir) {
+        return;
+    }
+    if std::fs::create_dir_all(&profile_dir).is_err() {
+        return;
+    }
+    if path_is_symlink(&profile_dir) {
+        return;
+    }
+    let preferences_path = profile_dir.join("Preferences");
+    if path_is_symlink(&preferences_path) {
+        return;
+    }
+    let mut preferences = match std::fs::read(&preferences_path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+            _ => return,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return,
+    };
+    let Some(root) = preferences.as_object_mut() else {
+        return;
+    };
+    let net = root
+        .entry("net".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !net.is_object() {
+        *net = serde_json::json!({});
+    }
+    if let Some(net_map) = net.as_object_mut() {
+        net_map.insert(
+            "network_prediction_options".to_string(),
+            serde_json::json!(2),
+        );
+    }
+    let Ok(bytes) = serde_json::to_vec(&preferences) else {
+        return;
+    };
+    let candidate = profile_dir.join(format!(".Preferences-{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&candidate, bytes).is_ok() {
+        let _ = std::fs::rename(&candidate, &preferences_path);
+    }
+    let _ = std::fs::remove_file(&candidate);
 }
 
 /// Directories to exclude when copying a Chrome profile. These are large
@@ -3932,6 +4038,57 @@ exec sleep 60
 
             assert!(!stale.exists(), "stale profile should be swept");
             assert!(live.exists(), "live profile must survive the sweep");
+        }
+
+        #[test]
+        fn prepare_profile_preferences_sets_network_prediction_never_and_preserves_keys() {
+            let root = tempfile::tempdir().unwrap();
+            prepare_profile_preferences(root.path(), &[]);
+            let fresh: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("Default/Preferences")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(fresh["net"]["network_prediction_options"], 2);
+
+            let custom_dir = root.path().join("Profile 1");
+            std::fs::create_dir_all(&custom_dir).unwrap();
+            std::fs::write(
+                custom_dir.join("Preferences"),
+                r#"{"browser":{"existing":true},"net":{"other":1}}"#,
+            )
+            .unwrap();
+            prepare_profile_preferences(
+                root.path(),
+                &["--profile-directory=Profile 1".to_string()],
+            );
+            let merged: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(custom_dir.join("Preferences")).unwrap())
+                    .unwrap();
+            assert_eq!(merged["browser"]["existing"], true);
+            assert_eq!(merged["net"]["other"], 1);
+            assert_eq!(merged["net"]["network_prediction_options"], 2);
+
+            // Path-traversal arguments fall back to Default instead of escaping.
+            let traversal = tempfile::tempdir().unwrap();
+            prepare_profile_preferences(
+                traversal.path(),
+                &["--profile-directory=../escape".to_string()],
+            );
+            assert!(traversal.path().join("Default/Preferences").is_file());
+
+            // Symlinked profile directories (even with a trailing slash in
+            // `--profile-directory`) are never followed.
+            #[cfg(unix)]
+            {
+                let sym_root = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                std::os::unix::fs::symlink(outside.path(), sym_root.path().join("Linked")).unwrap();
+                prepare_profile_preferences(
+                    sym_root.path(),
+                    &["--profile-directory=Linked/".to_string()],
+                );
+                assert!(!outside.path().join("Preferences").exists());
+            }
         }
     }
 }

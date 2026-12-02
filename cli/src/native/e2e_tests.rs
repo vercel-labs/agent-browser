@@ -31685,6 +31685,7 @@ async fn poppy_forbidden_target() -> ForbiddenTarget {
 enum PoppyJoinPage {
     Redirect(String),
     Html(String),
+    HtmlWithSpeculationRules { html: String, rules_json: String },
 }
 
 const POPPY_FORM: &str =
@@ -31721,6 +31722,23 @@ async fn poppy_site(
                     PoppyJoinPage::Html(html) => {
                         http_response("200 OK", "Content-Type: text/html\r\n", html)
                     }
+                    PoppyJoinPage::HtmlWithSpeculationRules { html, .. } => http_response(
+                        "200 OK",
+                        "Content-Type: text/html\r\nSpeculation-Rules: \"/rules.json\"\r\n",
+                        html,
+                    ),
+                }
+            } else if request.starts_with("GET /rules.json ") {
+                if let PoppyJoinPage::HtmlWithSpeculationRules { rules_json, .. } =
+                    join_page.as_ref()
+                {
+                    http_response(
+                        "200 OK",
+                        "Content-Type: application/speculationrules+json\r\n",
+                        rules_json,
+                    )
+                } else {
+                    http_response("404 Not Found", "Content-Type: text/plain\r\n", "missing")
                 }
             } else if request.starts_with("POST /join ") {
                 http_response("302 Found", &format!("Location: {submit_location}\r\n"), "")
@@ -31865,62 +31883,107 @@ async fn e2e_poppy_join_holds_popups_to_the_address_rules() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
-async fn e2e_poppy_join_blocks_speculation_rules_prefetch() {
+async fn e2e_poppy_join_disables_speculation_rules_across_html_svg_shadow_root_and_headers() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
     let target = poppy_forbidden_target().await;
-    // Inline speculation rules are parsed by Chrome before any page script runs,
-    // and the prefetch they start is never paused by Fetch.
+    // Owned Chrome starts with `net.network_prediction_options = 2` (verified
+    // via CDP `Preload.enable` before navigation). Exercise every speculative
+    // vector at once: Speculation-Rules HTTP header, inline prefetch/prerender,
+    // semicolon-less numeric entities after abrupt comment close, SVG breakout
+    // with quoted `>`, open and closed ShadowRoot insertion, and
+    // `<link rel="preconnect">`. None may reach the forbidden origin, and the
+    // join itself still completes cleanly.
     let page = format!(
-        r#"{POPPY_FORM}<script type="speculationrules">{{"prefetch":[{{"source":"list","urls":["{}/leak"]}}]}}</script>"#,
-        target.origin
+        r#"<!doctype html><html><head>
+        <link rel="preconnect" href="{t}/link-preconnect">
+        </head><body>
+        {POPPY_FORM}
+        <script type="speculationrules">{{"prefetch":[{{"source":"list","urls":["{t}/inline-prefetch"]}}],"prerender":[{{"source":"list","urls":["{t}/inline-prerender"]}}]}}</script>
+        <!--><script type="&#00000000000000000000115&#112&#101&#99&#117&#108&#97&#116&#105&#111&#110&#114&#117&#108&#101&#115">{{"prefetch":[{{"source":"list","urls":["{t}/encoded"]}}]}}</script>
+        <svg><script><div><script data-x=">" type="speculationrules">{{"prefetch":[{{"source":"list","urls":["{t}/svg-breakout"]}}]}}</script>
+        <div id="h1"></div><div id="h2"></div>
+        <script>
+          for (const [id, mode, fn] of [['h1','open','append'], ['h2','closed','replaceChildren']]) {{
+            const r = document.getElementById(id).attachShadow({{mode}});
+            const s = document.createElement('script');
+            s.type = 'speculationrules';
+            s.textContent = JSON.stringify({{prefetch:[{{source:'list',urls:['{t}/shadow-' + mode]}}]}});
+            r[fn](s);
+          }}
+        </script>
+        </body></html>"#,
+        t = target.origin
     );
-    let (origin, site) =
-        poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
+    let rules_json = json!({
+        "prefetch": [{ "source": "list", "urls": [format!("{}/from-header", target.origin)] }],
+        "prerender": [{ "source": "list", "urls": [format!("{}/prerender-header", target.origin)] }],
+    })
+    .to_string();
+    let (origin, site) = poppy_site(
+        "[::1]:0",
+        PoppyJoinPage::HtmlWithSpeculationRules {
+            html: page,
+            rules_json,
+        },
+        "/done".to_string(),
+    )
+    .await;
     let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
     site.abort();
     target.server.abort();
     assert_eq!(
         target.connections.load(Ordering::SeqCst),
         0,
-        "a speculative prefetch must never reach the forbidden origin: {resp}"
+        "no speculative request may ever reach the forbidden origin: {resp}"
     );
     assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
-    assert_error_code(&resp, "request_blocked");
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["joined"], true, "{resp}");
+    assert_eq!(get_data(&resp)["signed_in"], true, "{resp}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
-async fn e2e_poppy_join_blocks_encoded_and_comment_recovery_speculation_prefetch() {
+async fn e2e_poppy_join_blocks_link_prefetch_and_prerender_to_forbidden_origin() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
-    let target = poppy_forbidden_target().await;
-    // Semicolon-less numeric character references with leading zeros after an
-    // HTML5 abrupt comment closing (`<!-->`) are accepted by Chrome and must
-    // still be blocked before any speculative connection starts.
-    let page = format!(
-        r#"{POPPY_FORM}<!--><script type="&#00000000000000000000115&#112&#101&#99&#117&#108&#97&#116&#105&#111&#110&#114&#117&#108&#101&#115">{{"prefetch":[{{"source":"list","urls":["{}/leak"]}}]}}</script>"#,
-        target.origin
-    );
-    let (origin, site) =
-        poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
-    let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
-    site.abort();
-    target.server.abort();
-    assert_eq!(
-        target.connections.load(Ordering::SeqCst),
-        0,
-        "encoded speculation prefetch must never reach the forbidden origin: {resp}"
-    );
-    assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
-    assert_error_code(&resp, "request_blocked");
-    let err = resp
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert!(
-        err.contains("tried to start a speculative prefetch"),
-        "expected speculation scanner block, got: {resp}"
-    );
+    // Both `<link rel="prefetch">` (page Fetch) and `<link rel="prerender">`
+    // (NoStatePrefetch `other` target Fetch) must be blocked before opening a
+    // connection to a forbidden origin.
+    for rel in ["prefetch", "prerender"] {
+        let target = poppy_forbidden_target().await;
+        let page = format!(
+            r#"{POPPY_FORM}<link rel="{rel}" href="{}/link-{rel}">"#,
+            target.origin
+        );
+        let (origin, site) =
+            poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
+        let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
+        site.abort();
+        target.server.abort();
+        assert_eq!(
+            target.connections.load(Ordering::SeqCst),
+            0,
+            "link rel={rel} must not reach the forbidden origin: {resp}"
+        );
+        assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
+        assert_error_code(&resp, "request_blocked");
+        let err = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if rel == "prerender" {
+            assert!(
+                err.contains("tried to start a background prerender"),
+                "expected Fetch-intercepted prerender block, got: {resp}"
+            );
+        } else {
+            assert!(
+                !err.contains("background prerender"),
+                "expected address-guard block for prefetch, got: {resp}"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
