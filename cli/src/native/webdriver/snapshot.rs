@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::backend::{ElementHandle, WebDriverBackend};
+use super::backend::{ElementHandle, WebDriverBackend, MAX_RETAINED_ELEMENTS};
 use super::client::ELEMENT_KEY;
 use crate::native::cdp::types::{AXNode, AXProperty, AXValue};
 use crate::native::element::RefMap;
@@ -299,6 +299,12 @@ impl WebDriverBackend {
         }
         result?;
         validate_walked_graph(&walked)?;
+        if self.document.as_deref() != Some(document.as_str())
+            || self.elements.len() >= MAX_RETAINED_ELEMENTS
+        {
+            self.reset_elements();
+            self.document = Some(document.clone());
+        }
 
         let session = self.session_key()?;
         let mut urls = HashMap::new();
@@ -322,7 +328,7 @@ impl WebDriverBackend {
         }
         let nodes = ax_nodes(&walked, &ids);
         let known = ref_map.observe_document(&session, None, Some(&document));
-        let elements = &self.elements;
+        let handles = &self.handles;
         let client = &self.client;
         Ok(snapshot_from_ax_nodes(
             &nodes,
@@ -339,7 +345,11 @@ impl WebDriverBackend {
             |targets| async move {
                 let mut by_frame: HashMap<&[String], Vec<(usize, &str)>> = HashMap::new();
                 for (idx, id) in targets {
-                    if let Some(handle) = elements.iter().find(|(_, v)| **v == id).map(|(h, _)| h) {
+                    let handle = usize::try_from(id)
+                        .ok()
+                        .and_then(|id| id.checked_sub(1))
+                        .and_then(|index| handles.get(index));
+                    if let Some(handle) = handle {
                         by_frame
                             .entry(handle.frames.as_slice())
                             .or_default()

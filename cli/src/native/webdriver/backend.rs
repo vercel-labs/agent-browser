@@ -19,13 +19,23 @@ pub struct WebDriverBackend {
     pub(super) client: WebDriverClient,
     /// Durable ids of the elements snapshots have seen, which refs record as their node id.
     pub(super) elements: HashMap<ElementHandle, i64>,
+    /// The element behind each durable id, at `id - 1`, so a ref resolves without a scan.
+    pub(super) handles: Vec<ElementHandle>,
+    /// The document root the retained ids belong to.
+    pub(super) document: Option<String>,
 }
+
+/// Elements kept for id stability. A page that churns past this starts over rather than
+/// letting the retained handles grow without bound.
+pub(super) const MAX_RETAINED_ELEMENTS: usize = 100_000;
 
 impl WebDriverBackend {
     pub fn new(client: WebDriverClient) -> Self {
         Self {
             client,
             elements: HashMap::new(),
+            handles: Vec::new(),
+            document: None,
         }
     }
 
@@ -38,8 +48,27 @@ impl WebDriverBackend {
     }
 
     pub(super) fn durable_id(&mut self, handle: &ElementHandle) -> i64 {
-        let next = self.elements.len() as i64 + 1;
-        *self.elements.entry(handle.clone()).or_insert(next)
+        if let Some(id) = self.elements.get(handle) {
+            return *id;
+        }
+        let id = self.handles.len() as i64 + 1;
+        self.handles.push(handle.clone());
+        self.elements.insert(handle.clone(), id);
+        id
+    }
+
+    /// The element behind a durable id, or `None` once ids were reset for a new document.
+    pub(super) fn element_for_id(&self, id: i64) -> Option<&ElementHandle> {
+        let index = usize::try_from(id).ok()?.checked_sub(1)?;
+        self.handles
+            .get(index)
+            .filter(|handle| self.elements.get(*handle) == Some(&id))
+    }
+
+    /// Starts ids over, which is safe between snapshots because refs are rebuilt with them.
+    pub(super) fn reset_elements(&mut self) {
+        self.elements.clear();
+        self.handles.clear();
     }
 
     /// Switches from the top-level frame into the frame at the end of `frames`.
@@ -64,8 +93,7 @@ impl WebDriverBackend {
             .ok_or_else(|| format!("Unknown ref: {ref_id}"))?;
         entry
             .backend_node_id
-            .and_then(|id| self.elements.iter().find(|(_, v)| **v == id))
-            .map(|(handle, _)| handle.clone())
+            .and_then(|id| self.element_for_id(id).cloned())
             .ok_or_else(|| stale_ref(&ref_id))
     }
 
@@ -413,6 +441,30 @@ mod tests {
         assert!(!is_stale(
             "move target out of bounds: coordinates are out of bounds"
         ));
+    }
+
+    /// Refs resolve through the id index, and a reset leaves old ids unresolvable rather than
+    /// pointing at whichever element took their place.
+    #[test]
+    fn test_element_ids_resolve_until_they_are_reset() {
+        let mut backend = WebDriverBackend::new(WebDriverClient::new(4444));
+        let first = ElementHandle {
+            frames: Vec::new(),
+            id: "a".to_string(),
+        };
+        let second = ElementHandle {
+            frames: vec!["frame".to_string()],
+            id: "b".to_string(),
+        };
+        let first_id = backend.durable_id(&first);
+        let second_id = backend.durable_id(&second);
+        assert_eq!(backend.element_for_id(first_id), Some(&first));
+        assert_eq!(backend.element_for_id(second_id), Some(&second));
+        assert_eq!(backend.element_for_id(second_id + 1), None);
+
+        backend.reset_elements();
+        assert_eq!(backend.element_for_id(first_id), None);
+        assert_eq!(backend.durable_id(&first), 1);
     }
 
     /// Two refs that resolved to the same id would target the wrong element on every action.
