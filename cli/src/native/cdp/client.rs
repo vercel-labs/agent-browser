@@ -3123,6 +3123,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (path_tx, path_rx) = oneshot::channel();
 
+        #[allow(clippy::result_large_err)]
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut path_tx = Some(path_tx);
