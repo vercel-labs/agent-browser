@@ -9,8 +9,8 @@ use super::client::ELEMENT_KEY;
 use crate::native::cdp::types::{AXNode, AXProperty, AXValue};
 use crate::native::element::RefMap;
 use crate::native::snapshot::{
-    cursor_info_from_value, snapshot_from_ax_nodes, SnapshotOptions, SnapshotRefContext,
-    CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH,
+    cursor_info_from_value, snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput,
+    SnapshotRefContext, CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH,
     MAX_SNAPSHOT_TREE_DEPTH, TABLE_CELL_ROLES,
 };
 
@@ -215,6 +215,15 @@ const push = (parent, r, n, el, props, val, c, href) => {
   return idx;
 };
 const inline = (n) => !!n && (n.nodeType === 3 ? /\S/.test(n.data) : n.nodeType === 1 && !SKIP.has(n.localName) && /^inline/.test(style(n).display));
+let matched = null;
+const scoped = [];
+const withinMatch = (el) => {
+  if (!matched) return false;
+  for (let n = el.parentNode || el.host; n; n = n.parentNode || n.host) {
+    if (n.nodeType === 1 && matched.has(n)) return true;
+  }
+  return false;
+};
 const walk = (n, parent, depth, domDepth) => {
   if (nodes.length >= MAX_NODES || domDepth > MAX_DEPTH) return;
   const list = kids(n);
@@ -240,11 +249,12 @@ const visit = (el, parent, depth, domDepth) => {
   const c = visible ? cursor(el, s, r) : null;
   const n = r && visible ? name(el, r) : '';
   if (!visible || (r === 'generic' && !n && !c && /^(inline|contents)$/.test(s.display))) r = null;
-  if (!r) { if (!LEAF.has(el.localName)) walk(el, parent, depth, domDepth); return; }
+  if (!r) { if (!LEAF.has(el.localName)) { const before = nodes.length; walk(el, parent, depth, domDepth); if (matched && matched.has(el) && !withinMatch(el)) { for (let i = before; i < nodes.length; i++) if (nodes[i][0] === parent) scoped.push(i); } } return; }
   const wantsRef = REF.has(r) || !!c || (CONTENT.has(r) && !!n);
   const href = withUrls && r === 'link' ? el.href || null : null;
   const idx = push(parent, r, n, wantsRef ? el : null, properties(el, r, depth), value(el, r), c, href);
   if (idx < 0) return;
+  if (matched && matched.has(el) && !withinMatch(el)) scoped.push(idx);
   if (r === 'listitem') {
     const type = s.listStyleType;
     const marker = MARKERS[type] || (type === 'decimal' ? ([...el.parentElement.children].filter((k) => k.localName === 'li').indexOf(el) + (el.parentElement.start || 1)) + '. ' : null);
@@ -268,21 +278,11 @@ const visit = (el, parent, depth, domDepth) => {
 };
 const root = push(-1, 'RootWebArea', ws(document.title), document.documentElement, null, null, null, null);
 if (selector) {
-  const all = [...document.querySelectorAll(selector)].slice(0, MAX_NODES);
-  const matched = new Set(all);
-  const within = (el) => {
-    for (let n = el.parentNode || el.host; n; n = n.parentNode || n.host) {
-      if (n.nodeType === 1 && matched.has(n)) return true;
-    }
-    return false;
-  };
-  const outer = all.filter((m) => !within(m));
-  if (!outer.length) return null;
-  for (const m of outer) visit(m, root, 0, 1);
-} else {
-  walk(document.body || document.documentElement, root, 0, 1);
+  matched = new Set([...document.querySelectorAll(selector)].slice(0, MAX_NODES));
+  if (!matched.size) return null;
 }
-return { nodes, doc: document.documentElement };
+walk(document.body || document.documentElement, root, 0, 1);
+return { nodes, doc: document.documentElement, scoped };
 "#;
 
 /// One walked node, with the element it came from when it can take a ref.
@@ -304,9 +304,9 @@ impl WebDriverBackend {
         &mut self,
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(SnapshotOutput, String), String> {
         self.client.switch_to_frame(None).await?;
-        let (mut walked, document) = self.walk_frame(&[], options).await?;
+        let (mut walked, document, scoped) = self.walk_frame(&[], options).await?;
         let mut frames = 0;
         let result = self
             .walk_child_frames(&mut walked, 0, 0, &mut frames, options)
@@ -343,10 +343,12 @@ impl WebDriverBackend {
             ids.push(id);
         }
         let nodes = ax_nodes(&walked, &ids);
+        let scope_ids: Option<Vec<String>> =
+            scoped.map(|indices| indices.into_iter().map(|index| index.to_string()).collect());
         let known = ref_map.observe_document(&session, None, Some(&document));
         let handles = &self.handles;
         let client = &self.client;
-        let tree = snapshot_from_ax_nodes(
+        let tree = snapshot_from_ax_nodes_scoped(
             &nodes,
             &urls,
             &cursor_elements,
@@ -358,6 +360,7 @@ impl WebDriverBackend {
                 frame_id: None,
                 document_is_known: known,
             },
+            scope_ids.as_deref(),
             |targets| async move {
                 let mut by_frame: HashMap<&[String], Vec<(usize, &str)>> = HashMap::new();
                 for (idx, id) in targets {
@@ -385,8 +388,8 @@ impl WebDriverBackend {
                             .await
                         {
                             for ((idx, _), hint) in targets.iter().zip(values) {
-                                if let Some(hint) = hint.as_str().filter(|h| !h.is_empty()) {
-                                    hints.push((*idx, hint.to_string()));
+                                if hint.is_object() {
+                                    hints.push((*idx, hint));
                                 }
                             }
                         }
@@ -413,13 +416,13 @@ impl WebDriverBackend {
         Ok((tree, root["url"].as_str().unwrap_or_default().to_string()))
     }
 
-    /// Runs the walker in the frame the session is switched to and returns its nodes and the
-    /// element id of its document root.
+    /// Runs the walker in the frame the session is switched to and returns its nodes, the
+    /// element id of its document root, and the node indices the selector matched.
     async fn walk_frame(
         &self,
         frames: &[String],
         options: &SnapshotOptions,
-    ) -> Result<(Vec<WalkedNode>, String), String> {
+    ) -> Result<(Vec<WalkedNode>, String, Option<Vec<usize>>), String> {
         let selector = if frames.is_empty() {
             options.selector.as_deref()
         } else {
@@ -449,7 +452,21 @@ impl WebDriverBackend {
             .as_array()
             .ok_or("The snapshot returned no nodes")?;
         let nodes = parse_walked_nodes(raw_nodes, frames)?;
-        Ok((nodes, document))
+        // The walker always captures the whole frame; `scoped` names the nodes the selector
+        // matched so rendering can narrow without shrinking the ref table.
+        let scoped = selector.map(|_| {
+            result["scoped"]
+                .as_array()
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|index| index as usize)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        Ok((nodes, document, scoped))
     }
 
     /// Walks every iframe found from `start` on, at most `MAX_IFRAME_SNAPSHOT_DEPTH` levels down,
@@ -481,7 +498,7 @@ impl WebDriverBackend {
             }
             let mut path = frame.frames.clone();
             path.push(frame.id.clone());
-            if let Ok((child, _)) = self.walk_frame(&path, options).await {
+            if let Ok((child, _, _)) = self.walk_frame(&path, options).await {
                 if walked.len() + child.len() <= MAX_WALKED_NODES {
                     let offset = walked.len();
                     walked.extend(child.into_iter().map(|mut node| {

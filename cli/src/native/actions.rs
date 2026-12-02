@@ -44,7 +44,7 @@ use super::providers;
 use super::react;
 use super::recording::{self, RecordingState};
 use super::screenshot::{self, screenshot_options, ScreenshotOptions};
-use super::snapshot::{self, SnapshotOptions};
+use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
 use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
@@ -8817,10 +8817,10 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         let options = snapshot_options(cmd);
         let previous_refs = state.ref_map.ref_ids();
         let mut staged = state.ref_map.for_snapshot();
-        let (tree, url) = wb.snapshot(&options, &mut staged).await?;
+        let (output, url) = wb.snapshot(&options, &mut staged).await?;
         let session_id = wb.session_key()?;
         state.ref_map = staged;
-        return snapshot_response(cmd, state, session_id, &options, previous_refs, tree, url);
+        return snapshot_response(cmd, state, session_id, &options, previous_refs, output, url);
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -8828,7 +8828,7 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let options = snapshot_options(cmd);
 
     let previous_refs = state.ref_map.ref_ids();
-    let (tree, refs) = snapshot::stage_snapshot(
+    let (output, refs) = snapshot::stage_snapshot(
         &mgr.client,
         &session_id,
         &options,
@@ -8839,29 +8839,37 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     .await?;
     state.ref_map.commit_snapshot(refs, &session_id);
     let url = mgr.get_url().await.unwrap_or_default();
-    snapshot_response(cmd, state, session_id, &options, previous_refs, tree, url)
+    snapshot_response(cmd, state, session_id, &options, previous_refs, output, url)
 }
 
 /// Builds the `snapshot` reply (refs, removed refs and the optional delta) from a rendered tree.
+/// Only refs the rendered text shows are reported; the ref map keeps every page-wide assignment
+/// so refs first issued outside the current scope keep resolving.
 pub(crate) fn snapshot_response(
     cmd: &Value,
     state: &mut DaemonState,
     session_id: String,
     options: &SnapshotOptions,
     previous_refs: std::collections::HashSet<String>,
-    tree: String,
+    output: SnapshotOutput,
     url: String,
 ) -> Result<Value, String> {
+    let SnapshotOutput {
+        tree,
+        refs: visible,
+    } = output;
     state.remember_snapshot(LastSnapshot {
         session_id: session_id.clone(),
         frame_id: state.active_frame_id.clone(),
         scope: SnapshotScope::of(options),
         text: tree.clone(),
     });
+    let visible: std::collections::HashSet<String> = visible.into_iter().collect();
     let refs: serde_json::Map<String, Value> = state
         .ref_map
         .entries_sorted()
         .into_iter()
+        .filter(|(ref_id, _)| visible.contains(ref_id))
         .map(|(ref_id, entry)| {
             let mut obj = serde_json::Map::new();
             obj.insert("role".into(), Value::String(entry.role));
@@ -8870,6 +8878,8 @@ pub(crate) fn snapshot_response(
         })
         .collect();
 
+    // Removed refs come from the page-wide table, not the scoped view: a ref that this view
+    // filtered out is still live and must not be reported as removed.
     let current_refs = state.ref_map.ref_ids();
     let mut removed_refs = previous_refs
         .difference(&current_refs)
@@ -8941,7 +8951,7 @@ fn snapshot_delta_response(
     refs: &serde_json::Map<String, Value>,
     origin: &str,
 ) -> Value {
-    if previous.tree == tree {
+    if previous.tree == tree && previous.refs == *refs {
         return json!({
             "snapshot": { "kind": "unchanged", "baseRevision": previous.revision, "revision": revision },
             "origin": origin,
@@ -10831,7 +10841,7 @@ pub(crate) fn diff_snapshot_response(
     state: &mut DaemonState,
     session_id: String,
     scope: SnapshotScope,
-    current: String,
+    current: SnapshotOutput,
     current_ref_map: RefMap,
 ) -> Result<Value, String> {
     let baseline = cmd.get("baseline").and_then(|v| v.as_str());
@@ -10858,6 +10868,7 @@ pub(crate) fn diff_snapshot_response(
             .unwrap_or_default(),
     };
 
+    let current = current.tree;
     let result = diff::diff_snapshots(
         &diff::snapshot_comparison_text(&baseline_text),
         &diff::snapshot_comparison_text(&current),
@@ -11014,8 +11025,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         (snap2, shot2, snap2_ref_map)
     };
 
-    let before = diff::snapshot_comparison_text(&snap1);
-    let after = diff::snapshot_comparison_text(&snap2);
+    let before = diff::snapshot_comparison_text(&snap1.tree);
+    let after = diff::snapshot_comparison_text(&snap2.tree);
     let result = diff::diff_text(&before, &after);
     let snapshot_diff = diff::diff_snapshots(&before, &after);
     state.ref_map.commit_snapshot(snap2_ref_map, &session_id);
@@ -11030,8 +11041,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         },
         "url1": url1,
         "url2": url2,
-        "snapshot1": snap1,
-        "snapshot2": snap2,
+        "snapshot1": snap1.tree,
+        "snapshot2": snap2.tree,
     });
     if let (Some(a), Some(b)) = (shot1, shot2) {
         // Same default tolerance as `diff screenshot`.
@@ -18931,6 +18942,148 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
+        use crate::native::cdp::types::{AXNode, AXValue};
+        use crate::native::element::RefMap;
+        use crate::native::snapshot::{
+            snapshot_from_ax_nodes, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
+        };
+        use std::collections::HashMap;
+
+        let ax = |id: &str, role: &str, name: &str, children: Vec<&str>, backend: i64| AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(json!(role)),
+            }),
+            name: Some(AXValue {
+                value_type: "name".to_string(),
+                value: Some(json!(name)),
+            }),
+            value: None,
+            description: None,
+            properties: None,
+            child_ids: Some(children.into_iter().map(str::to_string).collect()),
+            backend_d_o_m_node_id: Some(backend),
+            ignored: None,
+        };
+        let long = "Save".to_string() + &" detail".repeat(60);
+        let nodes = vec![
+            ax("0", "RootWebArea", "", vec!["1"], 0),
+            ax("1", "heading", &long, vec!["2"], 1),
+            ax("2", "button", &long, vec![], 2),
+        ];
+        let node_contexts: HashMap<i64, String> = HashMap::new();
+        let urls = HashMap::new();
+        let cursors = HashMap::new();
+        let context = || SnapshotRefContext {
+            node_contexts: &node_contexts,
+            session_id: "s",
+            frame_id: None,
+            document_is_known: true,
+        };
+        let hints = || |_| async { Vec::new() };
+
+        let mut ref_map = RefMap::new();
+        ref_map.observe_document("s", None, Some("loader-1"));
+
+        let full = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        assert_eq!(full.refs.len(), 2, "{}", full.tree);
+
+        let depth_zero = SnapshotOptions {
+            depth: Some(0),
+            ..SnapshotOptions::default()
+        };
+        let scoped = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &depth_zero,
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        let kept = scoped.refs.clone();
+        let dropped = full
+            .refs
+            .iter()
+            .find(|ref_id| !kept.contains(ref_id))
+            .expect("depth 0 hides the nested button")
+            .clone();
+        assert_eq!(kept, vec![full.refs[0].clone()]);
+        assert!(
+            ref_map.resolve_entry("s", &dropped).is_ok(),
+            "an out-of-scope ref must keep resolving"
+        );
+
+        let again = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        assert_eq!(again.refs, full.refs, "refs keep their identity and order");
+
+        let revision_refs = |output: &SnapshotOutput, ref_map: &RefMap| {
+            let visible: std::collections::HashSet<String> = output.refs.iter().cloned().collect();
+            ref_map
+                .entries_sorted()
+                .into_iter()
+                .filter(|(ref_id, _)| visible.contains(ref_id))
+                .map(|(ref_id, entry)| (ref_id, json!({ "role": entry.role, "name": entry.name })))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+        };
+        let previous = SnapshotRevision {
+            revision: 1,
+            url: "u".to_string(),
+            options: "o".to_string(),
+            tree: full.tree.clone(),
+            refs: revision_refs(&full, &ref_map),
+        };
+        let scoped_refs = revision_refs(&scoped, &ref_map);
+        let delta = snapshot_delta_response(&previous, 2, &scoped.tree, &scoped_refs, "u");
+        assert_eq!(delta["snapshot"]["kind"], "delta", "{delta}");
+        let changes = delta["snapshot"]["changes"].as_array().unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["op"] == "remove"
+                    && change["ref"] == json!(format!("@{dropped}"))),
+            "{delta}"
+        );
+        assert!(
+            !changes.iter().any(|change| change["op"] == "remove"
+                && change["ref"] == json!(format!("@{}", kept[0]))),
+            "{delta}"
+        );
+
+        // `unchanged` needs both the tree text and the ref metadata to match.
+        let mut renamed = previous.refs.clone();
+        renamed.get_mut(&kept[0]).unwrap()["name"] = json!("Renamed");
+        let same = snapshot_delta_response(&previous, 3, &previous.tree, &previous.refs, "u");
+        assert_eq!(same["snapshot"]["kind"], "unchanged", "{same}");
+        let refs_differ = snapshot_delta_response(&previous, 4, &previous.tree, &renamed, "u");
+        assert_ne!(
+            refs_differ["snapshot"]["kind"], "unchanged",
+            "{refs_differ}"
+        );
+    }
+
     #[tokio::test]
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();
