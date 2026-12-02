@@ -40,7 +40,7 @@ const kids = (n) => {
   if (n.localName === 'slot') { const a = n.assignedNodes({ flatten: true }); if (a.length) return a; }
   return [...n.childNodes];
 };
-const hidden = (el) => el.hidden || el.getAttribute('aria-hidden') === 'true' || style(el).display === 'none';
+const hidden = (el) => el.hidden || el.getAttribute('aria-hidden') === 'true' || style(el).display === 'none' || /^(hidden|collapse)$/.test(style(el).visibility);
 const text = (n, skip, depth = 0) => {
   if (depth > 512) return '';
   let out = '';
@@ -54,6 +54,7 @@ const text = (n, skip, depth = 0) => {
     const label = c.getAttribute('aria-label');
     if (label && label.trim()) { out += ' ' + label + ' '; continue; }
     if (t === 'img' || t === 'input') { out += c.getAttribute('alt') || ''; continue; }
+    if (t === 'svg') { const title = c.querySelector(':scope > title'); out += title ? ws(title.textContent) : ''; continue; }
     if (t === 'br') { out += ' '; continue; }
     const inner = text(c, skip, depth + 1);
     out += /^inline/.test(style(c).display) ? inner : ' ' + inner + ' ';
@@ -107,7 +108,12 @@ const role = (el) => {
     case 'thead': case 'tfoot': return 'rowgroup';
     case 'tbody': return null;
     case 'td': return el.closest('table') && el.closest('table').getAttribute('role') === 'grid' ? 'gridcell' : 'cell';
-    case 'th': return el.getAttribute('scope') === 'row' ? 'rowheader' : 'columnheader';
+    case 'th': {
+      const scope = (el.getAttribute('scope') || '').toLowerCase();
+      if (scope === 'row' || scope === 'rowgroup') return 'rowheader';
+      if (scope === 'col' || scope === 'colgroup') return 'columnheader';
+      return el.parentElement && el.parentElement.querySelector(':scope > td') ? 'rowheader' : 'columnheader';
+    }
     case 'img': return el.getAttribute('alt') === '' ? null : 'image';
     case 'svg': return 'image';
     case 'iframe': case 'frame': return 'Iframe';
