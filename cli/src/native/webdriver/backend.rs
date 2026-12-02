@@ -19,8 +19,10 @@ pub struct WebDriverBackend {
     pub(super) client: WebDriverClient,
     /// Durable ids of the elements snapshots have seen, which refs record as their node id.
     pub(super) elements: HashMap<ElementHandle, i64>,
-    /// The element behind each durable id, at `id - 1`, so a ref resolves without a scan.
-    pub(super) handles: Vec<ElementHandle>,
+    /// The element behind each durable id, so a ref resolves without a scan.
+    pub(super) handles: HashMap<i64, ElementHandle>,
+    /// The next id to hand out. Ids are never reused, so a pruned id can only read as stale.
+    pub(super) next_id: i64,
     /// The document root the retained ids belong to.
     pub(super) document: Option<String>,
 }
@@ -34,7 +36,8 @@ impl WebDriverBackend {
         Self {
             client,
             elements: HashMap::new(),
-            handles: Vec::new(),
+            handles: HashMap::new(),
+            next_id: 1,
             document: None,
         }
     }
@@ -51,21 +54,22 @@ impl WebDriverBackend {
         if let Some(id) = self.elements.get(handle) {
             return *id;
         }
-        let id = self.handles.len() as i64 + 1;
-        self.handles.push(handle.clone());
+        let id = self.next_id;
+        self.next_id += 1;
+        self.handles.insert(id, handle.clone());
         self.elements.insert(handle.clone(), id);
         id
     }
 
-    /// The element behind a durable id, or `None` once ids were reset for a new document.
+    /// The element behind a durable id, or `None` once its handle was pruned.
     pub(super) fn element_for_id(&self, id: i64) -> Option<&ElementHandle> {
-        let index = usize::try_from(id).ok()?.checked_sub(1)?;
         self.handles
-            .get(index)
+            .get(&id)
             .filter(|handle| self.elements.get(*handle) == Some(&id))
     }
 
-    /// Starts ids over, which is safe between snapshots because refs are rebuilt with them.
+    /// Drops retained handles. Ids keep counting up, so a ref into a pruned id reads as stale
+    /// instead of resolving to whichever element took the number.
     pub(super) fn reset_elements(&mut self) {
         self.elements.clear();
         self.handles.clear();
@@ -464,7 +468,13 @@ mod tests {
 
         backend.reset_elements();
         assert_eq!(backend.element_for_id(first_id), None);
-        assert_eq!(backend.durable_id(&first), 1);
+        assert_eq!(backend.element_for_id(second_id), None);
+        let reassigned = backend.durable_id(&first);
+        assert!(
+            reassigned > second_id,
+            "ids must not be reused: {reassigned}"
+        );
+        assert_eq!(backend.element_for_id(reassigned), Some(&first));
     }
 
     /// Two refs that resolved to the same id would target the wrong element on every action.

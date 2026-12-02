@@ -351,11 +351,7 @@ impl WebDriverBackend {
             |targets| async move {
                 let mut by_frame: HashMap<&[String], Vec<(usize, &str)>> = HashMap::new();
                 for (idx, id) in targets {
-                    let handle = usize::try_from(id)
-                        .ok()
-                        .and_then(|id| id.checked_sub(1))
-                        .and_then(|index| handles.get(index));
-                    if let Some(handle) = handle {
+                    if let Some(handle) = handles.get(&id) {
                         by_frame
                             .entry(handle.frames.as_slice())
                             .or_default()
