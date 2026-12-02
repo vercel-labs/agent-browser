@@ -863,4 +863,12 @@ mod tests {
         };
         assert!(element_rect(&bidi, &target).await.unwrap().is_none());
     }
+
+    #[test]
+    fn campaign_bidi_is_enabled_uses_the_shared_predicate() {
+        // `isenabled` above runs this exact constant in the BiDi session.
+        assert!(ELEMENT_ENABLED_JS.contains("aria-disabled"));
+        assert!(ELEMENT_ENABLED_JS.contains("toLowerCase() !== 'true'"));
+        assert!(ELEMENT_ENABLED_JS.contains(":disabled"));
+    }
 }

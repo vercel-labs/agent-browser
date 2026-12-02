@@ -3006,11 +3006,21 @@ async fn e2e_semantic_find_honors_selected_frame() {
         assert_eq!(get_data(&resp)["text"], expected);
     }
 
+    // The page's own forged marker stays exactly as seeded: semantic locators
+    // hand the matched node to the subaction by ref and never touch page
+    // attributes, so only the fixture's marker exists.
     assert_evaluate(
         &mut state,
         "11",
         "document.querySelectorAll('[data-agent-browser-located]').length",
-        json!(0),
+        json!(1),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "11b",
+        "document.getElementById('next').hasAttribute('data-agent-browser-located')",
+        json!(false),
     )
     .await;
 
@@ -32474,4 +32484,498 @@ async fn e2e_profiler_stop_does_not_consume_active_trace() {
     );
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+}
+
+// ---------------------------------------------------------------------------
+// Campaign: click and element resolution
+// ---------------------------------------------------------------------------
+
+/// Serves one static page for every request on an ephemeral loopback port.
+async fn campaign_serve(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().unwrap().port()
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (url, server)
+}
+
+async fn campaign_open(state: &mut DaemonState, url: &str) {
+    assert_success(
+        &execute_command(
+            &json!({"id": "launch", "action": "launch", "headless": true}),
+            state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "nav", "action": "navigate", "url": url}),
+            state,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_pseudo_element_own_and_foreign_overlay() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        "#own{position:relative;width:120px;height:40px;margin:20px;border:0}",
+        "#own::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "#covered{position:relative;width:120px;height:40px;margin:20px}",
+        "#cover{position:absolute;inset:0}",
+        "#cover::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "</style><body style='margin:0'>",
+        "<button id='own' onclick=\"window.__own=(window.__own||0)+1\">Own</button>",
+        "<div id='covered'><button id='under' onclick=\"window.__under=(window.__under||0)+1\">Under</button>",
+        "<div id='cover'></div></div>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // The element's own ::after covers its center: the press still reaches it.
+    assert_success(
+        &execute_command(
+            &json!({"id": "own", "action": "click", "selector": "#own"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "own-count", "window.__own || 0", json!(1)).await;
+
+    // The same presses through snapshot refs: the ref path resolves the node
+    // with DOM.resolveNode and runs the receiver relation in the isolated world.
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let ref_for = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| metadata["name"].as_str() == Some(name))
+            .map(|(reference, _)| reference.clone())
+            .unwrap_or_else(|| panic!("no ref named {name}: {snapshot}"))
+    };
+    let own_ref = ref_for("Own");
+    let under_ref = ref_for("Under");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-ref", "action": "click", "selector": format!("@{own_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "own-ref-count", "window.__own || 0", json!(2)).await;
+
+    // Another element's ::after covers the button: the press is refused.
+    let covered = execute_command(
+        &json!({"id": "under", "action": "click", "selector": "#under"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        covered["success"], false,
+        "expected a covered button to be refused: {covered}"
+    );
+    assert!(
+        covered["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div#cover>"),
+        "expected the cover in the refusal: {covered}"
+    );
+    assert_evaluate(&mut state, "under-count", "window.__under || 0", json!(0)).await;
+
+    let covered_ref = execute_command(
+        &json!({"id": "under-ref", "action": "click", "selector": format!("@{under_ref}")}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        covered_ref["success"], false,
+        "expected the ref press to be refused: {covered_ref}"
+    );
+    // The ref path hit-tests through CDP, which reports the covering
+    // pseudo-element itself; the refusal names it and never presses it.
+    assert!(
+        covered_ref["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <::after>"),
+        "expected the pseudo overlay in the ref refusal: {covered_ref}"
+    );
+    assert_evaluate(
+        &mut state,
+        "under-ref-count",
+        "window.__under || 0",
+        json!(0),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_clipped_checkbox_wrapper_and_canceled_label_press() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='wrapped' style='position:absolute;left:20px;top:20px;width:120px;height:40px;background:#ddd'>",
+        "<input id='clip' type='checkbox' style='position:absolute;left:0;top:0;width:40px;height:40px;clip:rect(0,0,0,0);margin:0'>",
+        "</div>",
+        "<label id='vislabel' for='vis' style='position:absolute;left:20px;top:100px;display:block;width:160px;height:40px;background:#eee'>",
+        "<input id='vis' type='checkbox' onclick=\"if (!window.__vis) { window.__vis = 1; event.preventDefault(); }\" ",
+        "style='position:absolute;left:20px;top:100px;width:40px;height:40px;margin:0'>",
+        "<span style='position:absolute;left:20px;top:100px;width:160px;height:40px;display:block'>Covered label</span>",
+        "</label>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // A clipped nonzero-size checkbox takes no pointer press, and the wrapper
+    // around it must never become the press target.
+    let clipped = execute_command(
+        &json!({"id": "clip", "action": "click", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        clipped["success"], false,
+        "expected the wrapper press to be refused: {clipped}"
+    );
+    assert!(
+        clipped["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div#wrapped>"),
+        "expected the wrapper in the refusal: {clipped}"
+    );
+    let clip_state = execute_command(
+        &json!({"id": "clip-state", "action": "ischecked", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&clip_state);
+    assert_eq!(get_data(&clip_state)["checked"], false);
+
+    // A visible checkbox whose press point lands on its label: the label
+    // activates it once, so a page that cancels that click must not get a
+    // second, DOM-level click.
+    let canceled = execute_command(
+        &json!({"id": "vis", "action": "check", "selector": "#vis"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled);
+    assert!(
+        canceled
+            .get("warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("effect_not_observed")),
+        "expected an effect warning: {canceled}"
+    );
+    let vis_state = execute_command(
+        &json!({"id": "vis-state", "action": "ischecked", "selector": "#vis"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&vis_state);
+    assert_eq!(get_data(&vis_state)["checked"], false);
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_hidden_checkbox_label_geometry() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<label id='lbl' for='hid' style='position:absolute;left:20px;top:20px;display:block;width:160px;height:32px;background:#eee'>Accept terms</label>",
+        "<input id='hid' type='checkbox' style='position:absolute;left:20px;top:20px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<div style='height:3000px'></div>",
+        "<label id='lbl2' for='hid2' style='position:absolute;left:20px;top:3200px;display:block;width:160px;height:32px;background:#eee'>Far terms</label>",
+        "<input id='hid2' type='checkbox' style='position:absolute;left:20px;top:3200px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label id='lbl3' for='hid3' style='position:absolute;left:200px;top:20px;display:block;width:160px;height:32px;background:#eee'>",
+        "<a id='nav' href='/nav' style='display:block;width:160px;height:32px;background:#ddd'>Go</a></label>",
+        "<input id='hid3' type='checkbox' style='position:absolute;left:200px;top:20px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label id='lbl4' for='hid4' style='position:absolute;left:200px;top:80px;display:block;width:160px;height:32px;background:#eee'>Canceled</label>",
+        "<input id='hid4' type='checkbox' onclick=\"if (!window.__first) { window.__first = 1; event.preventDefault(); }\" style='position:absolute;left:200px;top:80px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // A 0x0 checkbox is checked through its visible label.
+    assert_success(
+        &execute_command(
+            &json!({"id": "check1", "action": "check", "selector": "#hid"}),
+            &mut state,
+        )
+        .await,
+    );
+    let checked = execute_command(
+        &json!({"id": "state1", "action": "ischecked", "selector": "#hid"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&checked);
+    assert_eq!(get_data(&checked)["checked"], true);
+
+    // A label below the fold is scrolled into view before its quads are read.
+    assert_success(
+        &execute_command(
+            &json!({"id": "check2", "action": "check", "selector": "#hid2"}),
+            &mut state,
+        )
+        .await,
+    );
+    let far = execute_command(
+        &json!({"id": "state2", "action": "ischecked", "selector": "#hid2"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&far);
+    assert_eq!(get_data(&far)["checked"], true);
+
+    // An interactive child inside the label at the press point is refused.
+    let blocked = execute_command(
+        &json!({"id": "check3", "action": "check", "selector": "#hid3"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        blocked["success"], false,
+        "expected the label's link to block the press: {blocked}"
+    );
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <a#nav>"),
+        "expected the link in the refusal: {blocked}"
+    );
+    assert_evaluate(&mut state, "path", "location.pathname", json!("/")).await;
+
+    // A label press the page cancels with preventDefault() is not retried as a
+    // DOM click: the checkbox stays unchecked with an effect warning.
+    let canceled = execute_command(
+        &json!({"id": "check4", "action": "check", "selector": "#hid4"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled);
+    assert!(
+        canceled
+            .get("warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("effect_not_observed")),
+        "expected an effect warning: {canceled}"
+    );
+    let canceled_state = execute_command(
+        &json!({"id": "state4", "action": "ischecked", "selector": "#hid4"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled_state);
+    assert_eq!(get_data(&canceled_state)["checked"], false);
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_semantic_locator_shadow_preorder() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='host' style='display:block;height:40px'></div>",
+        "<button id='late' style='display:block;height:40px'>Dup</button>",
+        "<script>",
+        "const host = document.getElementById('host');",
+        "const shadow = host.attachShadow({mode:'open'});",
+        "const inner = document.createElement('button');",
+        "inner.id = 'inner';",
+        "inner.textContent = 'Dup';",
+        "inner.onclick = () => { inner.textContent = 'Inner clicked'; };",
+        "shadow.appendChild(inner);",
+        "document.getElementById('late').onclick = () => { document.getElementById('late').textContent = 'Late clicked'; };",
+        "</script>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "text", "action": "getbytext", "text": "Dup", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "inner",
+        "document.getElementById('host').shadowRoot.getElementById('inner').textContent",
+        json!("Inner clicked"),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "late",
+        "document.getElementById('late').textContent",
+        json!("Dup"),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_text_selector_and_scoped_count() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<span class='item'>top</span>",
+        "<iframe id='f' srcdoc=\"<span class='item'>one</span><span class='item'>two</span><span>Inner only</span>\"></iframe>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let top = execute_command(
+        &json!({"id": "top", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&top);
+    assert_eq!(get_data(&top)["count"], 1);
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "frame", "action": "frame", "selector": "#f"}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // Count, lookup and wait share the selected frame's document.
+    let scoped = execute_command(
+        &json!({"id": "scoped", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&scoped);
+    assert_eq!(get_data(&scoped)["count"], 2, "{scoped}");
+
+    let text_count = execute_command(
+        &json!({"id": "text-count", "action": "count", "selector": "text=Inner only"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&text_count);
+    assert_eq!(get_data(&text_count)["count"], 1, "{text_count}");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "wait", "action": "wait", "selector": "text=Inner only", "state": "visible", "timeout": 2000}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A blank text= needle matches nothing and never becomes a CSS query.
+    let blank = execute_command(
+        &json!({"id": "blank", "action": "wait", "selector": "text=   ", "state": "visible", "timeout": 300}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(blank["success"], false, "{blank}");
+    let blank_error = blank["error"].as_str().unwrap_or("");
+    assert!(
+        blank_error.contains("Wait timed out"),
+        "expected a plain timeout: {blank_error}"
+    );
+    assert!(
+        !blank_error.to_lowercase().contains("evaluation error"),
+        "blank text= must not reach CSS evaluation: {blank_error}"
+    );
+
+    assert_success(
+        &execute_command(&json!({"id": "main", "action": "mainframe"}), &mut state).await,
+    );
+    let restored = execute_command(
+        &json!({"id": "restored", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&restored);
+    assert_eq!(get_data(&restored)["count"], 1, "{restored}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_aria_disabled_is_enabled() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<button id='ok'>OK</button>",
+        "<div id='m1' role='menuitem' aria-disabled='true'>Save</div>",
+        "<div id='m2' role='menuitem' aria-disabled='FALSE'>Edit</div>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    for (id, selector, expected) in [
+        ("disabled", "#m1", false),
+        ("enabled", "#m2", true),
+        ("native", "#ok", true),
+    ] {
+        let resp = execute_command(
+            &json!({"id": id, "action": "isenabled", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["enabled"], expected, "{selector}: {resp}");
+    }
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
 }
