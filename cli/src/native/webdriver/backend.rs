@@ -138,7 +138,7 @@ impl WebDriverBackend {
             } else {
                 self.client
                     .execute_script(
-                        "arguments[0].scrollIntoView({ block: 'center', inline: 'center' });",
+                        "arguments[0].scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });",
                         vec![element.clone()],
                     )
                     .await?;
@@ -315,7 +315,7 @@ fn click_preflight_js() -> String {
     format!(
         r#"
 const el = arguments[0];
-el.scrollIntoView({{ block: 'center', inline: 'center' }});
+el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
 const rect = el.getClientRects()[0] || el.getBoundingClientRect();
 const vw = window.innerWidth || document.documentElement.clientWidth;
 const vh = window.innerHeight || document.documentElement.clientHeight;
