@@ -14404,6 +14404,55 @@ async fn handle_evalhandle(cmd: &Value, state: &DaemonState) -> Result<Value, St
 // Advanced interaction handlers
 // ---------------------------------------------------------------------------
 
+const MIN_DRAG_TRAVEL: f64 = 10.0;
+
+fn drag_start_waypoint(
+    sx: f64,
+    sy: f64,
+    target: &super::element::DragTargetGeometry,
+) -> Option<(f64, f64)> {
+    let dx = target.x - sx;
+    let dy = target.y - sy;
+    let distance = dx.abs().max(dy.abs());
+    if target.in_view && distance >= MIN_DRAG_TRAVEL {
+        return None;
+    }
+
+    let max_x = (target.viewport_width - 1.0).max(sx);
+    let max_y = (target.viewport_height - 1.0).max(sy);
+    let bounded = |x: f64, y: f64| (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+    let travel = |(x, y): (f64, f64)| (x - sx).abs().max((y - sy).abs());
+    let scale = if distance > 0.0 {
+        MIN_DRAG_TRAVEL / distance
+    } else {
+        0.0
+    };
+    let (x, y) = bounded(sx + dx * scale, sy + dy * scale);
+    if travel((x, y)).round() >= MIN_DRAG_TRAVEL {
+        return Some((x, y));
+    }
+
+    // At a viewport edge, use the axis with room while keeping as much of
+    // the target-directed motion as possible.
+    let alternatives = [
+        bounded(sx - MIN_DRAG_TRAVEL, y),
+        bounded(sx + MIN_DRAG_TRAVEL, y),
+        bounded(x, sy - MIN_DRAG_TRAVEL),
+        bounded(x, sy + MIN_DRAG_TRAVEL),
+    ];
+    let progress = |(x, y): (f64, f64)| (x - sx) * dx + (y - sy) * dy;
+    alternatives
+        .into_iter()
+        .filter(|&point| travel(point).round() >= MIN_DRAG_TRAVEL)
+        .max_by(|&a, &b| progress(a).total_cmp(&progress(b)))
+        .or_else(|| {
+            alternatives
+                .into_iter()
+                .max_by(|&a, &b| travel(a).total_cmp(&travel(b)))
+        })
+        .filter(|&point| travel(point) > 0.0)
+}
+
 async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -14489,18 +14538,11 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     state.mouse_state.y = sy + source_offset.1;
     state.mouse_state.buttons = 1;
 
-    const MIN_DRAG_TRAVEL: f64 = 10.0;
-    let waypoint_x = |x: f64| {
-        if x >= MIN_DRAG_TRAVEL {
-            x - MIN_DRAG_TRAVEL
-        } else {
-            x.max(0.0) + MIN_DRAG_TRAVEL
-        }
-    };
+    // Keep the initial movement on the planned line even in human mode.
     let start_options = PointerMoveOptions {
-        duration_ms: 0,
-        steps: (!human).then_some(2),
-        seed: options.seed.wrapping_add(1),
+        mode: "instant".to_string(),
+        duration_ms: if human { 100 } else { 0 },
+        steps: Some(2),
         ..options.clone()
     };
     let held_result: Result<(), String> = async {
@@ -14517,23 +14559,9 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         } else {
             None
         };
-        // Start native dragging while the source is in view if reaching the
-        // target requires scrolling. Use its direction in the current viewport.
         let initial_move = target_geometry
             .as_ref()
-            .filter(|point| !point.in_view)
-            .and_then(|point| {
-                let dx = point.x - sx;
-                let dy = point.y - sy;
-                let distance = dx.hypot(dy);
-                if distance == 0.0 {
-                    return None;
-                }
-                let scale = MIN_DRAG_TRAVEL / distance;
-                let x = (sx + dx * scale).clamp(0.0, (point.viewport_width - 1.0).max(sx));
-                let y = (sy + dy * scale).clamp(0.0, (point.viewport_height - 1.0).max(sy));
-                (x != sx || y != sy).then_some((x, y))
-            });
+            .and_then(|point| drag_start_waypoint(sx, sy, point));
         if let Some((x, y)) = initial_move {
             move_mouse_interpolated(
                 &mgr.client,
@@ -14574,11 +14602,16 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             && target_geometry.is_none_or(|point| !point.in_view)
             && (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL
         {
+            let waypoint_x = if start_x >= MIN_DRAG_TRAVEL {
+                start_x - MIN_DRAG_TRAVEL
+            } else {
+                start_x.max(0.0) + MIN_DRAG_TRAVEL
+            };
             move_mouse_interpolated(
                 &mgr.client,
                 &target_session_id,
                 &mut state.mouse_state,
-                waypoint_x(start_x),
+                waypoint_x,
                 ty,
                 &start_options,
                 1,
@@ -14613,15 +14646,11 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
                 Some(&target_session_id),
             )
             .await?;
-        state.mouse_state.buttons = 0;
-        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-            cursor.record(tx + target_offset.0, ty + target_offset.1, 0);
-        }
         Ok(())
     }
     .await;
 
-    if let Err(err) = held_result {
+    if held_result.is_err() {
         let _ = mgr
             .client
             .send_command_no_params("Input.cancelDragging", Some(&source_session_id))
@@ -14634,12 +14663,12 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
                 Some(&source_session_id),
             )
             .await;
-        state.mouse_state.buttons = 0;
-        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-            cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
-        }
-        return Err(err);
     }
+    state.mouse_state.buttons = 0;
+    if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
+        cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
+    }
+    held_result?;
 
     Ok(json!({ "dragged": true, "source": source, "target": target }))
 }

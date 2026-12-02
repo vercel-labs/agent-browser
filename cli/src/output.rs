@@ -2715,8 +2715,7 @@ agent-browser drag - Drag and drop
 
 Usage: agent-browser drag <source> <target> [--human]
 
-Drags an element from source to target location. The source is pressed
-before the target is scrolled into view, so the two can be far apart.
+Drags an element to a target, including targets outside the current viewport.
 
 Drag fails, instead of reporting success, when the source or target is
 hidden or cannot be scrolled into the viewport.

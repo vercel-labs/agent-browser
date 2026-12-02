@@ -8272,6 +8272,109 @@ async fn e2e_drag_delivers_html5_payload_to_far_target() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_delivers_html5_payload_when_direct_travel_is_too_short() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "launch", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    for (name, layout, setup, gesture) in [
+        (
+            "adjacent",
+            r#"<style>
+                body { margin: 0; }
+                #source, #dest { position: absolute; top: 100px; width: 2px; height: 60px; }
+                #source { left: 100px; }
+                #dest { left: 102px; }
+            </style>
+            <div id="source" draggable="true"></div><div id="dest"></div>"#,
+            "dest.getBoundingClientRect().left - source.getBoundingClientRect().left === 2",
+            "dragProbe.firstMove?.x > dragProbe.press?.x",
+        ),
+        (
+            "viewport-edge",
+            r#"<style>
+                html { scroll-snap-type: y mandatory; }
+                body { margin: 0; }
+                section { height: 100vh; scroll-snap-align: start; position: relative; }
+                #source, #dest { position: absolute; left: 40px; width: 120px; }
+                #source { bottom: 0; height: 4px; }
+                #dest { top: 40px; height: 80px; }
+            </style>
+            <section><div id="source" draggable="true"></div></section>
+            <section></section><section></section><section></section><section></section>
+            <section><div id="dest"></div></section>"#,
+            "source.getBoundingClientRect().bottom === innerHeight && dest.getBoundingClientRect().top > innerHeight",
+            "dragProbe.press?.room >= 0 && dragProbe.press.room < 4",
+        ),
+    ] {
+        let html = [
+            "<!doctype html>",
+            layout,
+            r#"<script>
+                const source = document.getElementById('source');
+                const dest = document.getElementById('dest');
+                const dragProbe = window.dragProbe = {};
+                source.addEventListener('mousedown', e => {
+                    dragProbe.press = { x: e.clientX, y: e.clientY, room: innerHeight - 1 - e.clientY };
+                });
+                document.addEventListener('mousemove', e => {
+                    if (e.buttons !== 1 || !dragProbe.press || dragProbe.firstMove) return;
+                    if (e.clientX !== dragProbe.press.x || e.clientY !== dragProbe.press.y) {
+                        dragProbe.firstMove = { x: e.clientX, y: e.clientY };
+                    }
+                }, true);
+                source.addEventListener('dragstart', e => {
+                    dragProbe.started = e.target.id;
+                    e.dataTransfer.setData('text/plain', 'probe');
+                });
+                dest.addEventListener('dragover', e => e.preventDefault());
+                dest.addEventListener('drop', e => {
+                    e.preventDefault();
+                    dragProbe.drop = [e.target.id, e.isTrusted, e.dataTransfer.getData('text/plain')];
+                });
+            </script>"#,
+        ]
+        .concat();
+        let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+        for input_mode in ["instant", "human"] {
+            let id = format!("{name}-{input_mode}");
+            let resp = execute_command(
+                &json!({ "id": id, "action": "navigate", "url": url }),
+                &mut state,
+            )
+            .await;
+            assert_success(&resp);
+            assert_evaluate(&mut state, &id, setup, json!(true)).await;
+
+            let resp = execute_command(
+                &json!({
+                    "id": id, "action": "drag", "source": "#source", "target": "#dest",
+                    "inputMode": input_mode
+                }),
+                &mut state,
+            )
+            .await;
+            assert_success(&resp);
+            assert_evaluate(
+                &mut state,
+                &id,
+                &format!("[dragProbe.started, dragProbe.drop, {gesture}]"),
+                json!(["source", ["dest", true, "probe"], true]),
+            )
+            .await;
+        }
+    }
+
+    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
     let mut state = DaemonState::new();
     let resp = execute_command(
