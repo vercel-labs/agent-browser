@@ -14028,59 +14028,38 @@ fn validate_find_subaction(action: &str, cmd: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the command sends input or script to the page. A tab the active
-/// tab opens while such a command runs is followed, whoever opened it.
+/// Whether the command activates a control, sends a key press, or runs script.
+/// A tab the active tab opens while one of these commands runs is followed.
 fn should_follow_opened_tabs(action: &str, cmd: &Value) -> bool {
-    if matches!(
-        action,
-        "click"
-            | "dblclick"
-            | "tap"
-            | "press"
-            | "keyboard"
-            | "type"
-            | "fill"
-            | "check"
-            | "uncheck"
-            | "select"
-            | "hover"
-            | "scroll"
-            | "scrollintoview"
-            | "focus"
-            | "clear"
-            | "selectall"
-            | "dispatch"
-            | "setvalue"
-            | "upload"
-            | "evaluate"
-            | "evalhandle"
-            | "mouse"
-            | "input_mouse"
-            | "mousemove"
-            | "mousedown"
-            | "mouseup"
-            | "drag"
-            | "swipe"
-            | "wheel"
-            | "input_keyboard"
-            | "input_touch"
-            | "keydown"
-            | "keyup"
-            | "inserttext"
-            | "multiselect"
-    ) {
-        return true;
-    }
-    if action == "clipboard" {
-        return cmd.get("operation").and_then(Value::as_str) == Some("paste");
-    }
-    FIND_SUBACTION_COMMANDS.contains(&action)
-        && matches!(
+    match action {
+        "click" | "dblclick" | "tap" | "press" | "keydown" | "keyup" | "mousedown" | "mouseup"
+        | "dispatch" | "evaluate" | "evalhandle" | "input_keyboard" => true,
+        "mouse" => matches!(
+            cmd.get("eventType").and_then(Value::as_str),
+            Some("mousePressed" | "mouseReleased")
+        ),
+        "input_mouse" => matches!(
+            cmd.get("type").and_then(Value::as_str),
+            Some("mousePressed" | "mouseReleased")
+        ),
+        "input_touch" => matches!(
+            cmd.get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("touchStart"),
+            "touchStart" | "touchEnd"
+        ),
+        "keyboard" => !matches!(
+            cmd.get("subaction").and_then(Value::as_str),
+            Some("type" | "insertText")
+        ),
+        _ if FIND_SUBACTION_COMMANDS.contains(&action) => {
             cmd.get("subaction")
                 .and_then(Value::as_str)
-                .unwrap_or("click"),
-            "click" | "fill" | "check" | "hover"
-        )
+                .unwrap_or("click")
+                == "click"
+        }
+        _ => false,
+    }
 }
 
 async fn execute_subaction(
@@ -20436,6 +20415,89 @@ mod tests {
 
         // Commands outside the find family carry no subaction contract.
         assert!(validate_find_subaction("click", &json!({ "subaction": "type" })).is_ok());
+    }
+
+    #[test]
+    fn should_follow_opened_tabs_limits_follow_to_activating_commands() {
+        for (action, cmd) in [
+            ("click", json!({})),
+            ("dblclick", json!({})),
+            ("tap", json!({})),
+            ("press", json!({ "key": "Enter" })),
+            ("keydown", json!({ "key": "Enter" })),
+            ("keyup", json!({ "key": "Enter" })),
+            ("mousedown", json!({})),
+            ("mouseup", json!({})),
+            ("mouse", json!({ "eventType": "mousePressed" })),
+            ("mouse", json!({ "eventType": "mouseReleased" })),
+            ("input_mouse", json!({ "type": "mousePressed" })),
+            ("input_mouse", json!({ "type": "mouseReleased" })),
+            ("input_touch", json!({})),
+            ("input_touch", json!({ "type": "touchEnd" })),
+            ("input_keyboard", json!({ "type": "keyDown" })),
+            ("keyboard", json!({ "eventType": "keyDown" })),
+            ("dispatch", json!({ "event": "click" })),
+            ("evaluate", json!({ "script": "window.open('/x')" })),
+            ("evalhandle", json!({ "script": "window.open('/x')" })),
+            ("getbyrole", json!({})),
+            ("getbytext", json!({ "subaction": "click" })),
+        ] {
+            assert!(
+                should_follow_opened_tabs(action, &cmd),
+                "{action} {cmd} should follow tabs"
+            );
+        }
+
+        for (action, cmd) in [
+            (
+                "type",
+                json!({ "selector": "#name", "text": "hello", "delay": 100 }),
+            ),
+            ("fill", json!({ "selector": "#name", "value": "hello" })),
+            ("hover", json!({ "selector": "#name" })),
+            ("scroll", json!({ "direction": "down" })),
+            ("scrollintoview", json!({ "selector": "#name" })),
+            ("focus", json!({ "selector": "#name" })),
+            ("clear", json!({ "selector": "#name" })),
+            ("selectall", json!({ "selector": "#name" })),
+            ("setvalue", json!({ "selector": "#name", "value": "hello" })),
+            ("inserttext", json!({ "text": "hello" })),
+            ("upload", json!({ "selector": "input", "files": [] })),
+            ("check", json!({ "selector": "#agree" })),
+            ("uncheck", json!({ "selector": "#agree" })),
+            (
+                "select",
+                json!({ "selector": "#country", "values": ["us"] }),
+            ),
+            (
+                "multiselect",
+                json!({ "selector": "#tags", "values": ["a"] }),
+            ),
+            ("mousemove", json!({ "x": 10, "y": 10 })),
+            ("wheel", json!({ "deltaY": 100 })),
+            ("drag", json!({})),
+            ("swipe", json!({})),
+            ("clipboard", json!({ "operation": "paste" })),
+            ("mouse", json!({ "eventType": "mouseMoved" })),
+            ("input_mouse", json!({ "type": "mouseMoved" })),
+            ("input_mouse", json!({ "type": "mouseWheel" })),
+            ("input_touch", json!({ "type": "touchMove" })),
+            ("keyboard", json!({ "subaction": "type", "text": "hello" })),
+            (
+                "keyboard",
+                json!({ "subaction": "insertText", "text": "hello" }),
+            ),
+            ("getbyrole", json!({ "subaction": "fill" })),
+            ("getbyrole", json!({ "subaction": "check" })),
+            ("getbyrole", json!({ "subaction": "hover" })),
+            ("getbyrole", json!({ "subaction": "text" })),
+            ("wait", json!({ "timeout": 1000 })),
+        ] {
+            assert!(
+                !should_follow_opened_tabs(action, &cmd),
+                "{action} {cmd} must not follow tabs"
+            );
+        }
     }
 
     /// Every entry in `FIND_ACTIONS` must actually dispatch in
