@@ -8193,6 +8193,77 @@ async fn e2e_drag_action_sends_buttons_during_move() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_delivers_html5_payload_to_far_target() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = native_test_fixture_html("html5_drag_probe").replace(
+        "<div id=\"dest\">",
+        "<div style=\"height: 3500px\"></div><div id=\"dest\">",
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    assert_evaluate(
+        &mut state,
+        "offscreen",
+        "dest.getBoundingClientRect().top > innerHeight",
+        json!(true),
+    )
+    .await;
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "drag", "source": "#source", "target": "#dest" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    assert_evaluate(
+        &mut state,
+        "4",
+        "(() => { const events = window.__html5DragProbe.events; return [events.find(e => e.type === 'dragstart')?.target, events.find(e => e.type === 'drop' && e.target === 'dest')?.dropped]; })()",
+        json!(["source", "probe"]),
+    )
+    .await;
+
+    assert_evaluate(
+        &mut state,
+        "hide-on-dragstart",
+        "window.__html5DragProbe.events.length = 0; source.addEventListener('dragstart', () => { dest.style.display = 'none'; }, { once: true }); true",
+        json!(true),
+    )
+    .await;
+    let resp = execute_command(
+        &json!({ "id": "cancel", "action": "drag", "source": "#source", "target": "#dest" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "target hidden on dragstart: {resp}");
+    assert_evaluate(
+        &mut state,
+        "cancelled-events",
+        "window.__html5DragProbe.events.map(e => e.type).filter(type => ['dragstart', 'drop', 'dragend'].includes(type))",
+        json!(["dragstart", "dragend"]),
+    )
+    .await;
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_presses_source_and_rejects_unreachable_ends() {
     let mut state = DaemonState::new();
 

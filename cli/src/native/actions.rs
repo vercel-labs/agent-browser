@@ -14426,7 +14426,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         PressCheck::Drag,
     )
     .await?;
-    let _ = super::element::resolve_element_center(
+    let (_, _, checked_target_session_id) = super::element::resolve_element_center(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -14489,7 +14489,39 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     state.mouse_state.y = sy + source_offset.1;
     state.mouse_state.buttons = 1;
 
+    const MIN_DRAG_TRAVEL: f64 = 10.0;
+    let waypoint_x = |x: f64| {
+        if x >= MIN_DRAG_TRAVEL {
+            x - MIN_DRAG_TRAVEL
+        } else {
+            x.max(0.0) + MIN_DRAG_TRAVEL
+        }
+    };
+    let start_options = PointerMoveOptions {
+        duration_ms: 0,
+        steps: (!human).then_some(2),
+        seed: options.seed.wrapping_add(1),
+        ..options.clone()
+    };
     let held_result: Result<(), String> = async {
+        // A held move starts native HTML5 dragging while the source is still
+        // in view. The CDP session that starts the drag must also finish it.
+        let start_before_scroll = source_session_id == checked_target_session_id;
+        if start_before_scroll {
+            move_mouse_interpolated(
+                &mgr.client,
+                &source_session_id,
+                &mut state.mouse_state,
+                waypoint_x(sx),
+                sy,
+                &start_options,
+                1,
+                source_offset,
+                &state.recording_state.shared_cursor,
+            )
+            .await?;
+        }
+
         let (tx, ty, target_session_id) = super::element::resolve_element_center(
             &mgr.client,
             &session_id,
@@ -14509,27 +14541,16 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
         // Scrolling both ends to the center of the viewport can leave zero
         // pointer travel for drag listeners with a movement threshold.
-        const MIN_DRAG_TRAVEL: f64 = 10.0;
         let start_x = state.mouse_state.x - target_offset.0;
         let start_y = state.mouse_state.y - target_offset.1;
-        if (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL {
-            let waypoint_x = if start_x >= MIN_DRAG_TRAVEL {
-                start_x - MIN_DRAG_TRAVEL
-            } else {
-                start_x.max(0.0) + MIN_DRAG_TRAVEL
-            };
+        if !start_before_scroll && (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL {
             move_mouse_interpolated(
                 &mgr.client,
                 &target_session_id,
                 &mut state.mouse_state,
-                waypoint_x,
+                waypoint_x(start_x),
                 ty,
-                &PointerMoveOptions {
-                    duration_ms: 0,
-                    steps: (!human).then_some(2),
-                    seed: options.seed.wrapping_add(1),
-                    ..options.clone()
-                },
+                &start_options,
                 1,
                 target_offset,
                 &state.recording_state.shared_cursor,
@@ -14571,6 +14592,10 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     .await;
 
     if let Err(err) = held_result {
+        let _ = mgr
+            .client
+            .send_command_no_params("Input.cancelDragging", Some(&source_session_id))
+            .await;
         let _ = mgr
             .client
             .send_command(
