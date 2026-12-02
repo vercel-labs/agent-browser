@@ -842,12 +842,13 @@ async fn node_click_point(
     check: PressCheck,
 ) -> Result<Option<ClickPoint>, String> {
     let check_disabled = check.rejects_disabled();
+    let scroll = check.scroll_target();
     let function = format!(
         r#"async function() {{
             if (!this.isConnected) return {{ connected: false }};
             const doc = this.ownerDocument || document;
             const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(this, doc);
+            const point = await clickPoint(this, doc, '{scroll}');
             const notActionable = {ACTIONABILITY_JS};
             return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView, {check_disabled}) }};
         }}"#,
@@ -1018,6 +1019,70 @@ pub async fn resolve_element_object_id(
         .object_id
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
     Ok((object_id, session_id.to_string()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DragTargetGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub in_view: bool,
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+}
+
+pub(super) async fn measure_drag_target(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    target: &str,
+    iframe_sessions: &HashMap<String, String>,
+    source_session_id: &str,
+) -> Option<DragTargetGeometry> {
+    let (object_id, target_session_id) =
+        resolve_element_object_id(client, session_id, ref_map, target, iframe_sessions)
+            .await
+            .ok()?;
+    let geometry = if target_session_id == source_session_id {
+        let function = format!(
+            r#"async function() {{
+                if (!this.isConnected) return null;
+                const point = await ({CLICK_POINT_JS})(this, this.ownerDocument, 'none');
+                if (({ACTIONABILITY_JS})(this, true, false)) return null;
+                return {{
+                    x: point.x, y: point.y, inView: point.inView,
+                    viewportWidth: point.view.innerWidth, viewportHeight: point.view.innerHeight,
+                }};
+            }}"#
+        );
+        let result: Result<EvaluateResult, String> = client
+            .send_command_typed(
+                "Runtime.callFunctionOn",
+                &CallFunctionOnParams {
+                    function_declaration: function,
+                    object_id: Some(object_id.clone()),
+                    arguments: None,
+                    return_by_value: Some(true),
+                    await_promise: Some(true),
+                },
+                Some(&target_session_id),
+            )
+            .await;
+        result
+            .ok()
+            .and_then(|result| result.result.value)
+            .and_then(|value| serde_json::from_value(value).ok())
+    } else {
+        None
+    };
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(&target_session_id),
+        )
+        .await;
+    geometry
 }
 
 pub(crate) const IS_CONNECTED_JS: &str = "function() { return this.isConnected; }";
@@ -1301,7 +1366,7 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     return desc;
 }"#;
 
-const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
+const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element') => {
     const measure = () => {
         const r = el.getBoundingClientRect();
         const lx = r.x + r.width / 2;
@@ -1349,6 +1414,12 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         reachable = reachable && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight;
         return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
     };
+    let m = measure();
+    if (scroll !== 'element') {
+        const hits = el.getRootNode().elementsFromPoint?.(m.lx, m.ly);
+        const inView = m.inView && (!hits || hits.some(hit => el.contains(hit)));
+        if (scroll === 'none' || inView) return { ...m, inView };
+    }
     const settle = async (m) => {
         for (let i = 0; i < 5; i++) {
             await new Promise((resolve) => {
@@ -1362,7 +1433,6 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         return m;
     };
-    let m = measure();
     if (el.scrollIntoViewIfNeeded) {
         el.scrollIntoViewIfNeeded(true);
         const next = measure();
@@ -1391,12 +1461,13 @@ fn build_selector_js(selector: &str, check: PressCheck) -> String {
     let find_expr = build_find_element_js(selector);
     let check_disabled = check.rejects_disabled();
     let check_blocker = check.checks_blocker();
+    let scroll = check.scroll_target();
     format!(
         r#"(async () => {{
             const el = {find_expr};
             if (!el) return null;
             const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(el, document);
+            const point = await clickPoint(el, document, '{scroll}');
             const blockerAt = {BLOCKER_AT_JS};
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
@@ -1461,6 +1532,13 @@ pub enum PressCheck {
 }
 
 impl PressCheck {
+    fn scroll_target(self) -> &'static str {
+        match self {
+            Self::DropTarget => "center",
+            _ => "element",
+        }
+    }
+
     fn rejects_disabled(self) -> bool {
         matches!(self, PressCheck::Click)
     }

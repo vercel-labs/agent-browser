@@ -76,20 +76,22 @@
 
     document.addEventListener("mousedown", (event) => {
       const target = event.target.id || event.target.tagName;
-      activeDrag = { from: target, x: event.clientX, y: event.clientY, moved: false };
+      activeDrag = { from: target, x: event.clientX, y: event.clientY, firstDeltaX: null };
     }, true);
 
     document.addEventListener("mousemove", (event) => {
-      if (activeDrag && event.buttons === 1) {
-        if (Math.hypot(event.clientX - activeDrag.x, event.clientY - activeDrag.y) >= 5) {
-          activeDrag.moved = true;
+      if (activeDrag && activeDrag.firstDeltaX === null && event.buttons === 1) {
+        const dx = event.clientX - activeDrag.x;
+        if (Math.hypot(dx, event.clientY - activeDrag.y) >= 5) {
+          activeDrag.firstDeltaX = dx;
         }
       }
     }, true);
 
     document.addEventListener("mouseup", (event) => {
       const target = event.target.id || event.target.tagName;
-      if (activeDrag && activeDrag.moved) {
+      if (activeDrag && activeDrag.firstDeltaX !== null &&
+          (target !== "near" || activeDrag.firstDeltaX > 0)) {
         window.__dragFarProbe.thresholdDrops.push(`${activeDrag.from}->${target}`);
       }
       activeDrag = null;

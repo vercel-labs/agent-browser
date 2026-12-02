@@ -14504,16 +14504,43 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         ..options.clone()
     };
     let held_result: Result<(), String> = async {
-        // A held move starts native HTML5 dragging while the source is still
-        // in view. The CDP session that starts the drag must also finish it.
-        let start_before_scroll = source_session_id == checked_target_session_id;
-        if start_before_scroll {
+        let target_geometry = if source_session_id == checked_target_session_id {
+            super::element::measure_drag_target(
+                &mgr.client,
+                &session_id,
+                &state.ref_map,
+                target,
+                &state.iframe_sessions,
+                &source_session_id,
+            )
+            .await
+        } else {
+            None
+        };
+        // Start native dragging while the source is in view if reaching the
+        // target requires scrolling. Use its direction in the current viewport.
+        let initial_move = target_geometry
+            .as_ref()
+            .filter(|point| !point.in_view)
+            .and_then(|point| {
+                let dx = point.x - sx;
+                let dy = point.y - sy;
+                let distance = dx.hypot(dy);
+                if distance == 0.0 {
+                    return None;
+                }
+                let scale = MIN_DRAG_TRAVEL / distance;
+                let x = (sx + dx * scale).clamp(0.0, (point.viewport_width - 1.0).max(sx));
+                let y = (sy + dy * scale).clamp(0.0, (point.viewport_height - 1.0).max(sy));
+                (x != sx || y != sy).then_some((x, y))
+            });
+        if let Some((x, y)) = initial_move {
             move_mouse_interpolated(
                 &mgr.client,
                 &source_session_id,
                 &mut state.mouse_state,
-                waypoint_x(sx),
-                sy,
+                x,
+                y,
                 &start_options,
                 1,
                 source_offset,
@@ -14543,7 +14570,10 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         // pointer travel for drag listeners with a movement threshold.
         let start_x = state.mouse_state.x - target_offset.0;
         let start_y = state.mouse_state.y - target_offset.1;
-        if !start_before_scroll && (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL {
+        if initial_move.is_none()
+            && target_geometry.is_none_or(|point| !point.in_view)
+            && (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL
+        {
             move_mouse_interpolated(
                 &mgr.client,
                 &target_session_id,
