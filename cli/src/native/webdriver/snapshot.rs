@@ -277,11 +277,16 @@ const visit = (el, parent, depth, domDepth) => {
   walk(el, idx, r === 'list' ? depth + 1 : depth, domDepth);
 };
 const root = push(-1, 'RootWebArea', ws(document.title), document.documentElement, null, null, null, null);
+const rootEl = document.body || document.documentElement;
 if (selector) {
   matched = new Set([...document.querySelectorAll(selector)].slice(0, MAX_NODES));
   if (!matched.size) return null;
+  if (matched.has(document.documentElement) || (rootEl && matched.has(rootEl))) {
+    scoped.push(root);
+    matched = null;
+  }
 }
-walk(document.body || document.documentElement, root, 0, 1);
+walk(rootEl, root, 0, 1);
 return { nodes, doc: document.documentElement, scoped };
 "#;
 
@@ -697,5 +702,14 @@ mod tests {
             json!(["bad", "button", "Ok"]),
         ];
         assert!(parse_walked_nodes(&raw, &[]).is_err());
+    }
+
+    #[test]
+    fn test_walker_js_handles_root_body_html_selectors() {
+        assert!(
+            WALKER_JS.contains("matched.has(document.documentElement)")
+                && WALKER_JS.contains("scoped.push(root)"),
+            "WALKER_JS must promote root matches for html/body/* selectors"
+        );
     }
 }

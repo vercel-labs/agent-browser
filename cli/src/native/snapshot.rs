@@ -266,32 +266,40 @@ fn apply_hint_displays(nodes: &mut [TreeNode]) {
     }
 
     // Every hint a (role, name) already prints stays reserved, so a rewritten window can never
-    // land on a row that was distinct before this pass.
-    let mut base_hints: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    // land on a row that was distinct before this pass. Mutate each bucket's set in place (never
+    // cloning the set per collision group) and skip groups whose samples are all identical so
+    // adversarial pages with many colliding pairs stay strictly O(N).
+    let mut bucket_hints: HashMap<(String, String), HashSet<String>> = HashMap::new();
     for &idx in &hinted {
         let node = &nodes[idx];
         if let Some(hint) = node.hint.as_ref() {
-            base_hints
+            bucket_hints
                 .entry((node.role.clone(), node.name.clone()))
                 .or_default()
                 .insert(hint.clone());
         }
     }
-    let mut claimed: HashMap<(String, String), HashSet<String>> = HashMap::new();
     for group in &hint_collision_groups(nodes, &hinted) {
-        let role = nodes[group[0]].role.clone();
-        let name = nodes[group[0]].name.clone();
-        let own_hint = nodes[group[0]].hint.clone().unwrap_or_default();
-        let mut used = base_hints
-            .get(&(role.clone(), name.clone()))
-            .cloned()
+        let first_row = nodes[group[0]]
+            .hint_parts
+            .as_ref()
+            .map(|parts| parts.row.as_str())
             .unwrap_or_default();
-        used.remove(&own_hint);
-        if let Some(previous) = claimed.get(&(role.clone(), name.clone())) {
-            used.extend(previous.iter().cloned());
+        if group.iter().skip(1).all(|&idx| {
+            nodes[idx]
+                .hint_parts
+                .as_ref()
+                .map(|parts| parts.row.as_str())
+                .unwrap_or_default()
+                == first_row
+        }) {
+            continue;
         }
-        disambiguate_hint_group(nodes, group, &mut used);
-        claimed.entry((role, name)).or_default().extend(used);
+        let key = (nodes[group[0]].role.clone(), nodes[group[0]].name.clone());
+        let own_hint = nodes[group[0]].hint.clone().unwrap_or_default();
+        let used = bucket_hints.entry(key).or_default();
+        used.remove(&own_hint);
+        disambiguate_hint_group(nodes, group, used);
     }
 }
 
@@ -419,8 +427,9 @@ fn row_window(row: &[char], start: usize) -> String {
         .to_string()
 }
 
-/// A window for `row` whose printed hint is not already in use. Starts that keep the differing
-/// scalar in view are tried first, so distinct rows cannot end up with the same hint.
+/// A window for `row` whose printed hint is not already in use. Tries the preferred start first,
+/// then expands outward in a bounded neighborhood around it before falling back to a short
+/// hashed window, avoiding per-sample sorting of every offset on adversarial pages.
 fn unique_window(
     parts: &HintParts,
     row: &[char],
@@ -432,15 +441,25 @@ fn unique_window(
     }
     let preferred = differing_window_start(row, differing);
     let last_start = row.len().saturating_sub(HINT_ROW_WINDOW_MAX);
-    let mut candidates: Vec<usize> = (0..=last_start).collect();
-    candidates.sort_by_key(|&start| {
-        let covers = start <= differing && differing < start + HINT_ROW_WINDOW_MAX;
-        (!covers, start.abs_diff(preferred))
-    });
-    for start in candidates {
+    let try_start = |start: usize| -> Option<String> {
         let window = row_window(row, start);
-        if !used.contains(&hint_display(parts, &window)) {
-            return window;
+        (!used.contains(&hint_display(parts, &window))).then_some(window)
+    };
+    if let Some(window) = try_start(preferred) {
+        return window;
+    }
+    const MAX_NEIGHBOR_STEPS: usize = 48;
+    for delta in 1..=MAX_NEIGHBOR_STEPS {
+        if let Some(left) = preferred.checked_sub(delta) {
+            if let Some(window) = try_start(left) {
+                return window;
+            }
+        }
+        let right = preferred + delta;
+        if right <= last_start {
+            if let Some(window) = try_start(right) {
+                return window;
+            }
         }
     }
     hashed_window(parts, row, preferred, used)
@@ -1182,14 +1201,16 @@ pub async fn snapshot_from_ax_nodes_scoped<F: std::future::Future<Output = Vec<(
     scope_node_ids: Option<&[String]>,
     hints: impl FnOnce(Vec<(usize, i64)>) -> F,
 ) -> SnapshotOutput {
-    let (mut tree_nodes, roots) = build_tree(nodes);
-    let roots = match scope_node_ids {
-        Some(ids) => ids
-            .iter()
+    let scope_indices: Option<Vec<usize>> = scope_node_ids.map(|ids| {
+        ids.iter()
             .filter_map(|id| nodes.iter().position(|node| &node.node_id == id))
-            .collect::<Vec<usize>>(),
-        None => roots,
-    };
+            .collect()
+    });
+    let protected: Option<HashSet<usize>> = scope_indices
+        .as_ref()
+        .map(|indices| indices.iter().copied().collect());
+    let (mut tree_nodes, default_roots) = build_tree_scoped(nodes, protected.as_ref());
+    let roots = scope_indices.unwrap_or(default_roots);
     promote_hidden_inputs(&mut tree_nodes, cursor_elements);
     assign_refs(
         &mut tree_nodes,
@@ -1915,6 +1936,13 @@ fn promote_hidden_inputs(
 }
 
 fn build_tree(nodes: &[AXNode]) -> (Vec<TreeNode>, Vec<usize>) {
+    build_tree_scoped(nodes, None)
+}
+
+fn build_tree_scoped(
+    nodes: &[AXNode],
+    protected: Option<&HashSet<usize>>,
+) -> (Vec<TreeNode>, Vec<usize>) {
     let mut tree_nodes: Vec<TreeNode> = Vec::with_capacity(nodes.len());
     let mut id_to_idx: HashMap<String, usize> = HashMap::new();
 
@@ -1979,11 +2007,18 @@ fn build_tree(nodes: &[AXNode]) -> (Vec<TreeNode>, Vec<usize>) {
 
         // Continuous StaticText nodes at the same level are an artifact of HTML structure rather than semantic meaning.
         // They typically represent a single continuous piece of text on the page that was split due to inline elements, formatting tags, or other structural reasons.
-        // Thus, continuous StaticText children are aggregated into the first one.
+        // Thus, continuous StaticText children are aggregated into the first one, without merging across
+        // explicit selector scope boundaries (`protected`) so selecting an inline text wrapper never
+        // clears it or absorbs neighboring text.
+        let is_protected = |idx: usize| protected.is_some_and(|set| set.contains(&idx));
         let mut start = 0;
         while start < children_indices.len() {
             // Skip non-StaticText nodes
             if tree_nodes[children_indices[start]].role != "StaticText" {
+                start += 1;
+                continue;
+            }
+            if is_protected(children_indices[start]) {
                 start += 1;
                 continue;
             }
@@ -1992,6 +2027,7 @@ fn build_tree(nodes: &[AXNode]) -> (Vec<TreeNode>, Vec<usize>) {
             let mut end = start + 1;
             while end < children_indices.len()
                 && tree_nodes[children_indices[end]].role == "StaticText"
+                && !is_protected(children_indices[end])
             {
                 end += 1;
             }
@@ -2015,6 +2051,7 @@ fn build_tree(nodes: &[AXNode]) -> (Vec<TreeNode>, Vec<usize>) {
         // Deduplicate redundant StaticText
         if children_indices.len() == 1
             && tree_nodes[children_indices[0]].role == "StaticText"
+            && !is_protected(children_indices[0])
             && tree_nodes[i].name == tree_nodes[children_indices[0]].name
         {
             tree_nodes[children_indices[0]].clear();
@@ -3378,5 +3415,123 @@ mod tests {
         )
         .await;
         assert_eq!(again.refs, full.refs, "ref ids stay stable across scopes");
+    }
+
+    #[tokio::test]
+    async fn campaign_scoped_inline_text_does_not_merge_across_scope_boundary() {
+        let node = |id: &str, role: &str, name: &str, children: Vec<&str>, backend: i64| AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(Value::String(role.to_string())),
+            }),
+            name: Some(AXValue {
+                value_type: "computedString".to_string(),
+                value: Some(Value::String(name.to_string())),
+            }),
+            description: None,
+            value: None,
+            properties: None,
+            child_ids: Some(children.into_iter().map(String::from).collect()),
+            backend_d_o_m_node_id: Some(backend),
+            ignored: None,
+        };
+        // <div><span>Hello </span><span id="target">World</span></div>
+        let nodes = vec![
+            node("0", "RootWebArea", "", vec!["1"], 0),
+            node("1", "generic", "", vec!["2", "3"], 10),
+            node("2", "StaticText", "Hello ", vec![], 20),
+            node("3", "StaticText", "World", vec![], 30),
+        ];
+        let urls = HashMap::new();
+        let cursors = HashMap::new();
+        let node_contexts: HashMap<i64, String> = HashMap::new();
+        let context = || SnapshotRefContext {
+            node_contexts: &node_contexts,
+            session_id: "s",
+            frame_id: None,
+            document_is_known: true,
+        };
+        let options = SnapshotOptions::default();
+
+        let mut ref_map = RefMap::new();
+        let second = snapshot_from_ax_nodes_scoped(
+            &nodes,
+            &urls,
+            &cursors,
+            &options,
+            &mut ref_map,
+            context(),
+            Some(&["3".to_string()]),
+            |_| async { Vec::new() },
+        )
+        .await;
+        assert!(
+            second.tree.contains("World") && !second.tree.contains("Hello"),
+            "selecting second inline span must keep only its text: {:?}",
+            second.tree
+        );
+
+        let first = snapshot_from_ax_nodes_scoped(
+            &nodes,
+            &urls,
+            &cursors,
+            &options,
+            &mut ref_map,
+            context(),
+            Some(&["2".to_string()]),
+            |_| async { Vec::new() },
+        )
+        .await;
+        assert!(
+            first.tree.contains("Hello") && !first.tree.contains("World"),
+            "selecting first inline span must not absorb neighbor text: {:?}",
+            first.tree
+        );
+    }
+
+    #[test]
+    fn campaign_many_same_label_hint_collision_groups_stay_linear_and_distinct() {
+        let mut nodes: Vec<TreeNode> = Vec::new();
+        for group in 0..400usize {
+            let shared_prefix = format!("group-{group:04}-{}", "a".repeat(52));
+            for variant in ["alpha", "beta"] {
+                let row = format!("{shared_prefix} {variant}");
+                let mut tree_node = TreeNode::empty();
+                tree_node.role = "button".to_string();
+                tree_node.name = "Edit".to_string();
+                tree_node.hint_parts = Some(HintParts {
+                    icon: String::new(),
+                    img: String::new(),
+                    key: String::new(),
+                    row,
+                });
+                nodes.push(tree_node);
+            }
+            // Identical-row colliding pair should be skipped without extra work.
+            let identical = format!("ident-{group:04}-{}", "b".repeat(52));
+            for _ in 0..2 {
+                let mut tree_node = TreeNode::empty();
+                tree_node.role = "button".to_string();
+                tree_node.name = "Edit".to_string();
+                tree_node.hint_parts = Some(HintParts {
+                    icon: String::new(),
+                    img: String::new(),
+                    key: String::new(),
+                    row: identical.clone(),
+                });
+                nodes.push(tree_node);
+            }
+        }
+        apply_hint_displays(&mut nodes);
+        let mut distinct_hints: HashSet<String> = HashSet::new();
+        for chunk in nodes.chunks(4) {
+            let a = chunk[0].hint.clone().expect("alpha hint");
+            let b = chunk[1].hint.clone().expect("beta hint");
+            assert_ne!(a, b);
+            assert!(distinct_hints.insert(a));
+            assert!(distinct_hints.insert(b));
+            assert_eq!(chunk[2].hint, chunk[3].hint);
+        }
     }
 }
