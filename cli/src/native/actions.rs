@@ -952,6 +952,11 @@ impl DaemonState {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_action_warning(&self) -> Option<&str> {
+        self.pending_action_warning.as_deref()
+    }
+
     /// The client received the `page_wedged` response to request `id`, so it
     /// is not replayed. A newer report from another request stays pending.
     pub fn wedge_report_delivered(&mut self, id: &str) {
@@ -4725,6 +4730,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "mouseup" => handle_mouseup(cmd, state).await,
         _ => Err(format!("Not yet implemented: {}", action)),
     };
+
+    Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
 
     if result.is_ok() && should_validate_restore_after_action(action) {
         validate_restore_if_pending(state).await;
