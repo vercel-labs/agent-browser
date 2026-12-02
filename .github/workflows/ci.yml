@@ -290,7 +290,7 @@ jobs:
       - name: Run Firefox e2e tests
         env:
           RUST_MIN_STACK: 8388608
-        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --run-ignored only --test-threads 4 --no-fail-fast e2e_firefox
+        run: cargo nextest run --cargo-profile ci-test --manifest-path cli/Cargo.toml --run-ignored only --test-threads 1 --no-fail-fast e2e_firefox
 
   windows-integration:
     name: Windows Integration Test
