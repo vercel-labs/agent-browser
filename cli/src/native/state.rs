@@ -1491,6 +1491,7 @@ mod tests {
             url: url.to_string(),
             attached: Some(false),
             browser_context_id: None,
+            opener_id: None,
         };
         let targets = vec![
             mk("p1", "page", "http://127.0.0.1:8001/a"),

@@ -15751,18 +15751,16 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
         .expect("background tab should navigate");
     expect_no_stream_url(&mut ws, tokio::time::Duration::from_millis(500)).await;
 
-    state
-        .browser
-        .as_ref()
-        .expect("browser should exist")
-        .client
-        .send_command(
-            "Target.createTarget",
-            Some(json!({ "url": format!("{base_url}/external") })),
-            None,
-        )
-        .await
-        .expect("external tab should open");
+    let resp = execute_command(
+        &json!({
+            "id": "popup-open",
+            "action": "evaluate",
+            "script": format!("window.open('{base_url}/external'); 1")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
     let resp = execute_command(&json!({ "id": "10", "action": "url" }), &mut state).await;
@@ -21686,22 +21684,28 @@ async fn e2e_a11y_preserves_nested_frame_sessions_across_tab_switches() {
     .await;
     assert_frame_violations(&resp);
 
-    // Simulate a popup created outside the tab commands. Target lifecycle
-    // events must move active iframe scoping to the popup and back when it is
-    // externally closed.
+    // Open a popup from the active page without a tab command. Target
+    // lifecycle events must move active iframe scoping to the popup and back
+    // when it is externally closed.
     let browser_client = state.browser.as_ref().unwrap().client.clone();
-    let created = browser_client
-        .send_command(
-            "Target.createTarget",
-            Some(json!({
-                "url": format!("http://localhost:{port}/background")
-            })),
-            None,
-        )
-        .await
-        .unwrap();
-    let external_target_id = created["targetId"].as_str().unwrap().to_string();
+    let resp = execute_command(
+        &json!({
+            "id": "popup-open",
+            "action": "evaluate",
+            "script": format!("window.open('http://localhost:{port}/background'); 1")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let external_target_id = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .active_target_id()
+        .unwrap()
+        .to_string();
     let resp = execute_command(
         &json!({ "id": "external-open", "action": "tab_list" }),
         &mut state,
@@ -22196,6 +22200,75 @@ async fn e2e_auto_attached_foreign_tab_does_not_steal_pinned_tab() {
     );
 
     let resp = execute_command(&json!({ "id": "host-99", "action": "close" }), &mut host).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_discovered_popup_following_resets_old_refs() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let page = concat!(
+        "data:text/html,<html><body>",
+        "<input id='name' aria-label='Name' />",
+        "<a href='data:text/html,click-popup' target='_blank'>Open tab</a>",
+        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 400)</script>",
+        "</body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": page }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let initial_url = get_data(&resp)["url"].clone();
+
+    let resp = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&resp);
+    let snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
+    assert!(snapshot.contains("ref=e1"));
+    assert!(snapshot.contains("ref=e2"));
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world", "delay": 100 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let warning = resp["warning"].as_str().unwrap_or_default();
+    assert_eq!(
+        warning,
+        "New tab t2 opened in the background. Switch to it with `tab t2`."
+    );
+
+    let resp = execute_command(&json!({ "id": "5", "action": "url" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["url"], initial_url);
+
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "click", "selector": "e2" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "7", "action": "url" }), &mut state).await;
+    assert_success(&resp);
+    assert_ne!(get_data(&resp)["url"], initial_url);
+
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "click", "selector": "e1" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false);
+
+    let resp = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
     assert_success(&resp);
 }
 
@@ -32242,26 +32315,35 @@ async fn e2e_eval_popup_clears_active_frame_and_rejects_foreign_frame() {
         .to_string();
 
     state.active_frame_id = Some(oopif_fid.clone());
-    let mgr = state.browser.as_ref().unwrap();
-    let _ = mgr
-        .evaluate_remote_object_in(
-            &format!("window.open('http://127.0.0.1:{p1}/popup.html', '_blank')"),
-            &tab1_sid,
-        )
-        .await;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        let _ = state.drain_cdp_events_background().await;
-        if state
+    let resp = execute_command(
+        &json!({
+            "id": "open-popup",
+            "action": "evaluate",
+            "script": format!("window.open('http://127.0.0.1:{p1}/popup.html', '_blank'); 1")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_ne!(
+        state
             .browser
             .as_ref()
-            .and_then(|b| b.active_session_id().ok())
-            != Some(tab1_sid.as_str())
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+            .and_then(|b| b.active_session_id().ok()),
+        Some(tab1_sid.as_str()),
+        "eval-opened popup must become the active tab"
+    );
+    let wait_resp = execute_command(
+        &json!({
+            "id": "wait-popup",
+            "action": "wait",
+            "function": "window.__frameTag === 'popup'",
+            "timeout": 5000
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&wait_resp);
 
     let resp = execute_command(
         &json!({ "id": "3", "action": "evaluate", "script": "window.__frameTag" }),
