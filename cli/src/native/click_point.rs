@@ -24,6 +24,13 @@ pub struct ClickPoint {
     pub y: f64,
 }
 
+/// A saved drop point expressed in the target's own document.
+#[derive(Debug, Clone, Copy)]
+pub enum DropPoint {
+    ViewportPixels(ClickPoint),
+    FrameFraction { x: f64, y: f64 },
+}
+
 /// The node and frame the browser says would receive a press at a point.
 struct Receiver {
     backend_node_id: i64,
@@ -255,6 +262,121 @@ fn whole_pixels(point: ClickPoint) -> ClickPoint {
     }
 }
 
+/// Localize a saved dispatch point using the current iframe content quad.
+/// Hit-test the dispatch point too, since an ancestor can cover the frame.
+pub(super) async fn drop_point_in_document(
+    client: &CdpClient,
+    session: &str,
+    frame_id: Option<&str>,
+    target_object: &str,
+    target: &str,
+    point: ClickPoint,
+) -> Result<DropPoint, String> {
+    let tree = frame_tree(client, session).await?;
+    let root_frame = root_frame_id(&tree)
+        .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?;
+    let frame_id = frame_id.unwrap_or(root_frame);
+    // CDP hit tests take integers. The document's hit test can use the exact
+    // fractional coordinates of a selector-based drop in the session root.
+    if frame_id == root_frame && (point.x.fract() != 0.0 || point.y.fract() != 0.0) {
+        return Ok(DropPoint::ViewportPixels(point));
+    }
+
+    let (origin_x, origin_y) = viewport_origin(client, session).await?;
+    let receiver = hit_test(client, session, point, origin_x, origin_y, target).await?;
+    let described = client
+        .send_command(
+            "DOM.describeNode",
+            Some(serde_json::json!({ "backendNodeId": receiver.backend_node_id, "depth": 0 })),
+            Some(session),
+        )
+        .await?;
+    let receiver_node = &described["node"];
+    // An out-of-process frame reports its owner node in the containing document.
+    let receiver_owns_frame = receiver_node["frameId"].is_string();
+    if receiver.frame_id != frame_id || receiver_owns_frame {
+        // A target iframe can receive input through the document it embeds.
+        let frame_owner = if receiver_owns_frame {
+            (receiver.frame_id == frame_id).then_some(receiver.backend_node_id)
+        } else if frame_subtree_contains(&tree, frame_id, &receiver.frame_id) {
+            frame_owner_backend_node_id(client, session, &receiver.frame_id).await
+        } else {
+            None
+        };
+        let owns_receiver = if let Some(owner) = frame_owner {
+            let node = client
+                .send_command(
+                    "DOM.describeNode",
+                    Some(serde_json::json!({ "objectId": target_object, "depth": 0 })),
+                    Some(session),
+                )
+                .await?;
+            node.pointer("/node/backendNodeId").and_then(Value::as_i64) == Some(owner)
+        } else {
+            false
+        };
+        if !owns_receiver {
+            return Err(intercepted_error(target, &node_description(receiver_node)));
+        }
+    }
+
+    if frame_id == root_frame {
+        return Ok(DropPoint::ViewportPixels(point));
+    }
+
+    let unknown_point =
+        || format!("Cannot locate the saved drop point in the frame for '{target}'");
+    let backend_node_id = frame_owner_backend_node_id(client, session, frame_id)
+        .await
+        .ok_or_else(unknown_point)?;
+    let model = client
+        .send_command(
+            "DOM.getBoxModel",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            Some(session),
+        )
+        .await?;
+    let content = model
+        .pointer("/model/content")
+        .and_then(quad)
+        .ok_or_else(unknown_point)?;
+    let (x, y) = frame_fraction(content, point).ok_or_else(unknown_point)?;
+    Ok(DropPoint::FrameFraction { x, y })
+}
+
+/// Invert the projection from the unit square to a frame's four content
+/// corners. Use all four corners so CSS perspective also maps to local pixels.
+fn frame_fraction(
+    [x0, y0, x1, y1, x2, y2, x3, y3]: [f64; 8],
+    point: ClickPoint,
+) -> Option<(f64, f64)> {
+    // Use coordinates relative to the top-left corner to keep the determinant
+    // independent of the frame's distance from the document origin.
+    let (x1, y1, x2, y2, x3, y3) = (x1 - x0, y1 - y0, x2 - x0, y2 - y0, x3 - x0, y3 - y0);
+    let (dx1, dy1) = (x1 - x2, y1 - y2);
+    let (dx2, dy2) = (x3 - x2, y3 - y2);
+    let (dx3, dy3) = (x2 - x1 - x3, y2 - y1 - y3);
+    let det = dx1 * dy2 - dx2 * dy1;
+    if det == 0.0 {
+        return None;
+    }
+    let perspective_x = (dx3 * dy2 - dx2 * dy3) / det;
+    let perspective_y = (dx1 * dy3 - dx3 * dy1) / det;
+
+    let (px, py) = (point.x - x0, point.y - y0);
+    let a = x1 + (x1 - px) * perspective_x;
+    let b = x3 + (x3 - px) * perspective_y;
+    let c = y1 + (y1 - py) * perspective_x;
+    let d = y3 + (y3 - py) * perspective_y;
+    let det = a * d - b * c;
+    if det == 0.0 {
+        return None;
+    }
+    let x = (px * d - b * py) / det;
+    let y = (a * py - px * c) / det;
+    ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some((x, y))
+}
+
 /// Document coordinates of the dispatch session's viewport origin. Box geometry
 /// and input events are viewport-relative, while `DOM.getNodeForLocation` takes
 /// document coordinates, so a scrolled page differs by this offset.
@@ -452,6 +574,14 @@ async fn frame_owner_is(
     frame_id: &str,
     backend_node_id: i64,
 ) -> bool {
+    frame_owner_backend_node_id(client, session, frame_id).await == Some(backend_node_id)
+}
+
+async fn frame_owner_backend_node_id(
+    client: &CdpClient,
+    session: &str,
+    frame_id: &str,
+) -> Option<i64> {
     client
         .send_command(
             "DOM.getFrameOwner",
@@ -461,7 +591,6 @@ async fn frame_owner_is(
         .await
         .ok()
         .and_then(|owner| owner.get("backendNodeId").and_then(Value::as_i64))
-        == Some(backend_node_id)
 }
 
 /// Short browser-side description of the node that would take the press, for
@@ -477,13 +606,16 @@ async fn describe_node(client: &CdpClient, session: &str, backend_node_id: i64) 
     else {
         return "element".to_string();
     };
-    let node = described.get("node");
+    node_description(&described["node"])
+}
+
+fn node_description(node: &Value) -> String {
     let name = node
-        .and_then(|node| node.get("localName"))
+        .get("localName")
         .and_then(Value::as_str)
         .unwrap_or("element");
     let attributes = node
-        .and_then(|node| node.get("attributes"))
+        .get("attributes")
         .and_then(Value::as_array)
         .map(|values| values.as_slice())
         .unwrap_or(&[]);
@@ -565,6 +697,33 @@ mod tests {
         assert!(
             (actual.x - expected.x).abs() < 0.001 && (actual.y - expected.y).abs() < 0.001,
             "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn test_frame_fraction_inverts_a_projected_content_quad() {
+        for (perspective_x, perspective_y) in [(0.0, 0.0), (0.2, -0.15)] {
+            let project = |x: f64, y: f64| {
+                let scale = 1.0 + perspective_x * x + perspective_y * y;
+                ClickPoint {
+                    x: 202.0 + (320.0 * x - 42.0 * y) / scale,
+                    y: 387.0 + (68.0 * x + 224.0 * y) / scale,
+                }
+            };
+            let [tl, tr, br, bl] = [
+                project(0.0, 0.0),
+                project(1.0, 0.0),
+                project(1.0, 1.0),
+                project(0.0, 1.0),
+            ];
+            let content = [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y];
+            let (x, y) = frame_fraction(content, project(0.42, 0.68)).unwrap();
+            close(ClickPoint { x, y }, ClickPoint { x: 0.42, y: 0.68 });
+            assert_eq!(frame_fraction(content, project(-0.1, 0.5)), None);
+        }
+        assert_eq!(
+            frame_fraction([0.0; 8], ClickPoint { x: 0.0, y: 0.0 }),
+            None
         );
     }
 

@@ -4,7 +4,9 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
-use super::click_point::{content_quad_center, place_in_dispatch_viewport, ClickPoint};
+use super::click_point::{
+    content_quad_center, drop_point_in_document, place_in_dispatch_viewport, ClickPoint, DropPoint,
+};
 
 #[derive(Debug, Clone)]
 pub struct RefEntry {
@@ -844,7 +846,12 @@ async fn node_click_point(
     let check_disabled = check.rejects_disabled();
     let scroll = check.scroll_target();
     let point = match check {
-        PressCheck::ReleaseDrop(Some(point)) => serde_json::json!({ "x": point.x, "y": point.y }),
+        PressCheck::ReleaseDrop(DropPoint::ViewportPixels(point)) => {
+            serde_json::json!({ "x": point.x, "y": point.y })
+        }
+        PressCheck::ReleaseDrop(DropPoint::FrameFraction { x, y }) => {
+            serde_json::json!({ "x": x, "y": y, "frameRelative": true })
+        }
         _ => Value::Null,
     };
     let function = format!(
@@ -1035,56 +1042,39 @@ pub(super) async fn validate_drop_release(
     release: (f64, f64, &str),
 ) -> Result<(), String> {
     let (x, y, dispatch_session) = release;
-    if let Some(frame) = target_frame_id(ref_map, target) {
-        if iframe_sessions.get(&frame).map(String::as_str) != Some(dispatch_session) {
-            let tree = client
-                .send_command_no_params("Page.getFrameTree", Some(dispatch_session))
-                .await?;
-            if tree.pointer("/frameTree/frame/id").and_then(Value::as_str) != Some(frame.as_str()) {
-                // A same-process frame's local point differs from the CDP point.
-                // Reuse the browser's frame geometry and confirm the same point.
-                let (tx, ty, session) = resolve_element_center(
-                    client,
-                    page_session,
-                    ref_map,
-                    target,
-                    iframe_sessions,
-                    PressCheck::ReleaseDrop(None),
-                )
-                .await?;
-                if session != dispatch_session || x != tx || y != ty {
-                    return Err(format!(
-                        "The drop point for '{}' changed during the drag",
-                        target
-                    ));
-                }
-                return Ok(());
-            }
-        }
-    }
-
     let (object_id, target_session) =
         resolve_element_object_id(client, page_session, ref_map, target, iframe_sessions).await?;
-    let result = if target_session == dispatch_session {
+    let result = async {
+        if target_session != dispatch_session {
+            return Err(format!(
+                "The drop point for '{}' changed during the drag",
+                target
+            ));
+        }
+        let frame_id = target_frame_id(ref_map, target).filter(|frame| {
+            iframe_sessions.get(frame).map(String::as_str) != Some(dispatch_session)
+        });
+        let point = drop_point_in_document(
+            client,
+            dispatch_session,
+            frame_id.as_deref(),
+            &object_id,
+            target,
+            ClickPoint { x, y },
+        )
+        .await?;
         node_click_point(
             client,
             &target_session,
             &object_id,
             target,
-            PressCheck::ReleaseDrop(Some(ClickPoint { x, y })),
+            PressCheck::ReleaseDrop(point),
         )
-        .await
-        .and_then(|point| {
-            point
-                .map(|_| ())
-                .ok_or_else(|| format!("Element not found: {}", target))
-        })
-    } else {
-        Err(format!(
-            "The drop point for '{}' changed during the drag",
-            target
-        ))
-    };
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| format!("Element not found: {}", target))
+    }
+    .await;
     let _ = client
         .send_command(
             "Runtime.releaseObject",
@@ -1469,13 +1459,15 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
 
 const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = null) => {
     const measure = () => {
+        const own = doc.defaultView || window;
         const r = el.getBoundingClientRect();
-        const lx = point?.x ?? r.x + r.width / 2;
-        const ly = point?.y ?? r.y + r.height / 2;
+        const lx = point ? point.x * (point.frameRelative ? own.innerWidth : 1) : r.x + r.width / 2;
+        const ly = point ? point.y * (point.frameRelative ? own.innerHeight : 1) : r.y + r.height / 2;
+        const box = r.width > 0 || r.height > 0;
+        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
+        if (point) return { x: lx, y: ly, lx: lx, ly: ly, frames: [], view: own, inView: reachable, box: box };
         let x = lx;
         let y = ly;
-        const own = doc.defaultView || window;
-        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
         const frames = [];
         let win = own;
         while (win && win.frameElement) {
@@ -1513,10 +1505,21 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = nul
         }
         const view = win || own;
         reachable = reachable && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight;
-        return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
+        return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: box };
     };
-    const centerInView = (m) => {
+    const pointInView = (m) => {
         if (!m.inView) return false;
+        if (point && !point.frameRelative && (!Number.isInteger(m.lx) || !Number.isInteger(m.ly))) {
+            let receiver = doc.elementFromPoint(m.lx, m.ly);
+            while (receiver?.shadowRoot) {
+                const inner = receiver.shadowRoot.elementFromPoint(m.lx, m.ly);
+                if (!inner || inner === receiver) break;
+                receiver = inner;
+            }
+            if (receiver !== el && (receiver?.localName === 'iframe' || receiver?.localName === 'frame')) {
+                return false;
+            }
+        }
         const root = el.getRootNode();
         if (!root.elementsFromPoint) return true;
         const hitsTarget = () => root.elementsFromPoint(m.lx, m.ly).some(hit => el.contains(hit));
@@ -1536,7 +1539,7 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = nul
     };
     let m = measure();
     if (scroll !== 'element') {
-        m.inView = centerInView(m);
+        m.inView = pointInView(m);
         if (scroll === 'none' || m.inView) return m;
     }
     const settle = async (m) => {
@@ -1557,12 +1560,12 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = nul
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
     }
-    if (scroll === 'center') m.inView = centerInView(m);
+    if (scroll === 'center') m.inView = pointInView(m);
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         m = await settle(measure());
-        if (scroll === 'center') m.inView = centerInView(m);
+        if (scroll === 'center') m.inView = pointInView(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;
@@ -1650,7 +1653,7 @@ pub enum PressCheck {
     Click,
     Drag,
     DropTarget,
-    ReleaseDrop(Option<ClickPoint>),
+    ReleaseDrop(DropPoint),
 }
 
 impl PressCheck {
