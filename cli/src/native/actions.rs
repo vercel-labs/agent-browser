@@ -23,7 +23,7 @@ use super::bidi;
 use super::bidi::attach::target_label;
 use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
-use super::cdp::client::{is_session_detached_error, CdpClient};
+use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
     DispatchMouseEventParams, ExceptionThrownEvent, GetFullAXTreeResult,
@@ -99,6 +99,10 @@ const AUTH_LOGIN_SUBMIT_ERROR: &str =
     "Could not submit the login form; it may have changed or lost focus";
 const AUTH_LOGIN_SUBMIT_DISABLED_ERROR: &str =
     "Could not submit the login form; the submit control is disabled";
+/// Terminal failure for a CDP transport, target, or session that went away
+/// mid-login. A fixed string keeps transport and page text out of the caller.
+const AUTH_LOGIN_SESSION_CLOSED_ERROR: &str =
+    "Browser session closed during auth login; reconnect and retry";
 
 pub struct PendingConfirmation {
     pub action: String,
@@ -17725,11 +17729,18 @@ async fn wait_for_any_selector(
             .map_err(|_| timed_out())?;
             let result = match evaluated {
                 Ok(result) => result,
-                Err(error) if auth_login_session_gone(&error) => return Err(error),
-                // A navigation can destroy the execution context mid-poll. Keep
-                // polling within the deadline: the live document guard rejects
-                // any document swap before credentials are written.
-                Err(_) => continue,
+                // A dead transport, target, or session cannot recover by
+                // polling, and a field-level diagnostic would hide the cause.
+                Err(error) if auth_login_session_gone(&error) => {
+                    return Err(AUTH_LOGIN_SESSION_CLOSED_ERROR.to_string());
+                }
+                // A navigation can destroy the execution context mid-poll.
+                // Retry only those transient errors: the live document guard
+                // rejects any document swap before credentials are written.
+                Err(error) if auth_login_transient_navigation_error(&error) => continue,
+                // Anything else stops the wait instead of polling to the
+                // deadline and reporting a missing field.
+                Err(error) => return Err(error),
             };
 
             if result.exception_details.is_some()
@@ -17781,8 +17792,11 @@ async fn wait_for_any_selector(
             .await;
             let describe = match described {
                 Ok(describe) => describe,
-                Err(error) if auth_login_session_gone(&error) => return Err(error),
-                Err(_) => continue,
+                Err(error) if auth_login_session_gone(&error) => {
+                    return Err(AUTH_LOGIN_SESSION_CLOSED_ERROR.to_string());
+                }
+                Err(error) if auth_login_transient_navigation_error(&error) => continue,
+                Err(error) => return Err(error),
             };
             let Some(backend_node_id) = describe
                 .pointer("/node/backendNodeId")
@@ -17801,20 +17815,80 @@ async fn wait_for_any_selector(
     }
 }
 
-/// Terminal browser or session failures that polling cannot recover from.
+/// Terminal browser, transport, or session failures that polling cannot
+/// recover from, including the strings `CdpClient` emits when the connection or
+/// a session goes away mid-command.
 fn auth_login_session_gone(error: &str) -> bool {
+    if is_session_detached_error(error) || is_target_crashed_error(error) {
+        return true;
+    }
     let error = error.to_ascii_lowercase();
     [
+        "cdp connection closed",
+        "cdp response channel closed",
+        "cdp websocket",
+        "failed to send cdp command",
         "target closed",
+        "target crashed",
         "session closed",
         "browser closed",
-        "target crashed",
         "inspector detached",
         "not attached to an active page",
         "no active page",
     ]
     .iter()
     .any(|needle| error.contains(needle))
+}
+
+/// CDP errors a document swap can raise while a selector poll is pending. The
+/// wait retries only these until the deadline.
+fn auth_login_transient_navigation_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "inspected target navigated or closed",
+        "execution context was destroyed",
+        "cannot find context with specified id",
+        "cannot find default execution context",
+        "execution context does not exist",
+        "frame was detached",
+        "frame with the given id was not found",
+        "node with given id does not belong",
+        "no node with given id found",
+        "could not find node with given id",
+        "no frame for given id",
+        "cdp command timed out",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// Navigate to the login page, folding transport and URL details into one fixed
+/// diagnostic.
+async fn auth_login_navigate(mgr: &mut BrowserManager, url: &str) -> Result<(), String> {
+    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL)
+        .await
+        .map(|_| ())
+        .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())
+}
+
+/// Wait for a login field and keep a dead session distinct from a missing
+/// field, so a mid-login disconnect is not reported as a layout problem.
+async fn auth_login_locate(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    selectors: &[&str],
+    timeout_ms: u64,
+    field_error: &str,
+) -> Result<AuthLoginElement, String> {
+    wait_for_any_selector(client, session_id, selectors, timeout_ms)
+        .await
+        .map_err(|error| {
+            if error == AUTH_LOGIN_SESSION_CLOSED_ERROR {
+                error
+            } else {
+                field_error.to_string()
+            }
+        })
 }
 
 async fn handle_auth_save(cmd: &Value) -> Result<Value, String> {
@@ -18176,9 +18250,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         validate_auth_login_live_page(mgr, &bound_page, &expected_origin, bound_live_page.as_ref())
             .await?
     } else {
-        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL)
-            .await
-            .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())?;
+        auth_login_navigate(mgr, &url).await?;
         validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?
     };
 
@@ -18231,35 +18303,42 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
     // Find and fill username
     let user_element = if let Some(s) = username_sel {
-        wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
-            .await
-            .map_err(|_| AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string())?
+        auth_login_locate(
+            &mgr.client,
+            &session_id,
+            &[s.as_str()],
+            auth_timeout_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        )
+        .await?
     } else {
         let preferred_window_ms = auth_timeout_ms.min(AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS);
         let fallback_window_ms = auth_timeout_ms.saturating_sub(preferred_window_ms);
 
-        match wait_for_any_selector(
+        match auth_login_locate(
             &mgr.client,
             &session_id,
             &preferred_user_selectors,
             preferred_window_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
         )
         .await
         {
             Ok(element) => element,
+            Err(error) if error == AUTH_LOGIN_SESSION_CLOSED_ERROR => return Err(error),
             Err(_) => {
                 if fallback_window_ms == 0 {
                     return Err(AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string());
                 }
 
-                wait_for_any_selector(
+                auth_login_locate(
                     &mgr.client,
                     &session_id,
                     &fallback_user_selectors,
                     fallback_window_ms,
+                    AUTH_LOGIN_USERNAME_FIELD_ERROR,
                 )
-                .await
-                .map_err(|_| AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string())?
+                .await?
             }
         }
     };
@@ -18279,14 +18358,14 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
     // Find and fill password
     let pass_sel = password_sel.unwrap_or_else(|| "input[type=password]".to_string());
-    let pass_element = wait_for_any_selector(
+    let pass_element = auth_login_locate(
         &mgr.client,
         &session_id,
         &[pass_sel.as_str()],
         auth_timeout_ms,
+        AUTH_LOGIN_PASSWORD_FIELD_ERROR,
     )
-    .await
-    .map_err(|_| AUTH_LOGIN_PASSWORD_FIELD_ERROR.to_string())?;
+    .await?;
     validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
         .await?;
     let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
@@ -18303,18 +18382,23 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
     // Find and submit
     let submit_element = if let Some(s) = submit_sel {
-        wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
-            .await
-            .map_err(|_| AUTH_LOGIN_SUBMIT_BUTTON_ERROR.to_string())?
+        auth_login_locate(
+            &mgr.client,
+            &session_id,
+            &[s.as_str()],
+            auth_timeout_ms,
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR,
+        )
+        .await?
     } else {
-        wait_for_any_selector(
+        auth_login_locate(
             &mgr.client,
             &session_id,
             &auto_submit_selectors,
             auth_timeout_ms,
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR,
         )
-        .await
-        .map_err(|_| AUTH_LOGIN_SUBMIT_BUTTON_ERROR.to_string())?
+        .await?
     };
     validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
         .await?;
@@ -20468,7 +20552,7 @@ mod tests {
                             if failure == "describe-transient" && evaluations == 1 =>
                         {
                             response["error"] =
-                                json!({ "code": -32000, "message": "Node unavailable" });
+                                json!({ "code": -32000, "message": "No node with given id found" });
                             Value::Null
                         }
                         "DOM.describeNode" => json!({ "node": { "backendNodeId": 42 } }),
@@ -20544,6 +20628,231 @@ mod tests {
             issued.sort();
             releases.sort();
             assert_eq!(releases, issued, "{failure}");
+        }
+    }
+
+    /// Serves one mock CDP connection, replies to every request from `handler`,
+    /// and records each request. `Err(message)` becomes a CDP protocol error.
+    async fn mock_cdp(
+        handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(request.clone());
+                let mut response = json!({ "id": request["id"] });
+                match handler(&request) {
+                    Ok(result) => response["result"] = result,
+                    Err(message) => {
+                        response["error"] = json!({ "code": -32000, "message": message });
+                    }
+                }
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        (client, calls)
+    }
+
+    /// A mid-login CDP disconnect must stop the selector wait immediately with a
+    /// fixed diagnostic, not poll every selector to the deadline and then report
+    /// a missing field.
+    #[tokio::test]
+    async fn test_auth_login_wait_stops_on_dead_cdp_session() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let session_not_found = "Session with given id not found.";
+        let target_closed = "Target closed";
+        for (label, message) in [
+            ("channel-closed", None),
+            ("session-not-found", Some(session_not_found)),
+            ("target-closed", Some(target_closed)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let Some(message) = message else {
+                    // Drop the socket the way a crashed browser would.
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let response = json!({
+                        "id": request["id"],
+                        "error": { "code": -32000, "message": message },
+                    });
+                    if ws.send(Message::Text(response.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let error = super::wait_for_any_selector(&client, "session", &["input"], 5_000)
+                .await
+                .err()
+                .expect("a dead session should stop the wait");
+            let elapsed = started.elapsed();
+            assert_eq!(error, AUTH_LOGIN_SESSION_CLOSED_ERROR, "{label}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(1_500),
+                "{label} polled for {elapsed:?}"
+            );
+        }
+    }
+
+    /// A destroyed execution context is transient: the wait keeps polling.
+    #[tokio::test]
+    async fn test_auth_login_wait_retries_transient_navigation_errors() {
+        let (client, calls) =
+            mock_cdp(|_| Err("Execution context was destroyed.".to_string())).await;
+        let started = tokio::time::Instant::now();
+        let error = super::wait_for_any_selector(&client, "session", &["input"], 400)
+            .await
+            .err()
+            .expect("the wait should time out");
+        assert_eq!(error, "Wait timed out after 400ms");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        assert!(
+            calls.lock().unwrap().len() > 1,
+            "the wait should poll again after a transient navigation error"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auth_login_submit_outcomes_are_sanitized_and_release_objects() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (outcome, expected_error) in [
+            ("submitted", None),
+            ("disabled", Some(AUTH_LOGIN_SUBMIT_DISABLED_ERROR)),
+            ("document-changed", Some(AUTH_LOGIN_PAGE_CHANGED_ERROR)),
+            (
+                "origin-mismatch",
+                Some(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR),
+            ),
+            ("unusable", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+            ("exception", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+            ("protocol-error", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut releases = Vec::new();
+                let mut resolve_params = None;
+                let mut call_params = None;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let mut response = json!({ "id": request["id"] });
+                    response["result"] = match request["method"].as_str().unwrap() {
+                        "DOM.resolveNode" => {
+                            resolve_params = Some(request["params"].clone());
+                            json!({ "object": { "type": "object", "objectId": "auth-submit" } })
+                        }
+                        "Runtime.callFunctionOn" => {
+                            call_params = Some(request["params"].clone());
+                            match outcome {
+                                "exception" => json!({
+                                    "result": { "type": "object", "objectId": "submit-result" },
+                                    "exceptionDetails": {
+                                        "text": "Page exception",
+                                        "exception": { "type": "object", "objectId": "submit-exception" }
+                                    }
+                                }),
+                                "protocol-error" => {
+                                    response["error"] = json!({
+                                        "code": -32000,
+                                        "message": "submit failed: https://example.com/secret-path-sentinel?credential-query-sentinel#credential-fragment-sentinel"
+                                    });
+                                    Value::Null
+                                }
+                                other => json!({ "result": { "type": "string", "value": other } }),
+                            }
+                        }
+                        "Runtime.releaseObject" => {
+                            releases
+                                .push(request["params"]["objectId"].as_str().unwrap().to_string());
+                            json!({})
+                        }
+                        other => panic!("Unexpected command: {other}"),
+                    };
+                    ws.send(Message::Text(response.to_string())).await.unwrap();
+                }
+                (resolve_params, call_params, releases)
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let origin =
+                super::auth_login_origin("https://example.com/login", "credential").unwrap();
+            let world = super::AuthLoginPinnedWorld {
+                execution_context_id: 7,
+                loader_id: "loader-1".to_string(),
+            };
+            let element = super::AuthLoginElement {
+                backend_node_id: 42,
+            };
+            let submitted = element.submit(&client, "session", &origin, &world).await;
+            client.close().await;
+            let (resolve_params, call_params, releases) = server.await.unwrap();
+
+            let error = submitted.as_ref().err().map(String::as_str);
+            assert_eq!(error, expected_error, "{outcome}");
+            for sentinel in [
+                "secret-path-sentinel",
+                "credential-query-sentinel",
+                "credential-fragment-sentinel",
+                "submit-exception",
+                "CDP error",
+            ] {
+                if let Some(error) = error {
+                    assert!(
+                        !error.contains(sentinel),
+                        "{outcome} leaked {sentinel}: {error}"
+                    );
+                }
+            }
+
+            let resolve_params = resolve_params.expect("submit should resolve the node");
+            assert_eq!(resolve_params["backendNodeId"], 42, "{outcome}");
+            assert_eq!(resolve_params["executionContextId"], 7, "{outcome}");
+            let call_params = call_params.expect("submit should call the pinned node");
+            assert_eq!(
+                call_params["functionDeclaration"], AUTH_LOGIN_SUBMIT_JS,
+                "{outcome}"
+            );
+            assert_eq!(call_params["objectId"], "auth-submit", "{outcome}");
+            assert_eq!(call_params["arguments"][0]["value"], origin.0, "{outcome}");
+            assert!(releases.contains(&"auth-submit".to_string()), "{outcome}");
+            if outcome == "exception" {
+                assert!(
+                    releases.contains(&"submit-exception".to_string()),
+                    "{outcome}"
+                );
+            }
         }
     }
 
@@ -30553,70 +30862,200 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         );
     }
 
-    #[test]
-    fn test_auth_login_live_page_errors_are_sanitized() {
+    /// Every stage diagnostic comes from the function that produces it, driven
+    /// by CDP errors that carry URL, selector, and credential sentinels. None of
+    /// those sentinels may reach the caller.
+    #[tokio::test]
+    async fn test_auth_login_live_page_errors_are_sanitized() {
+        const SENTINELS: [&str; 8] = [
+            "credential-path-sentinel",
+            "credential-query-sentinel",
+            "credential-fragment-sentinel",
+            "current-path-sentinel",
+            "current-query-sentinel",
+            "username-secret-sentinel",
+            "password-secret-sentinel",
+            "selector-sentinel",
+        ];
+        fn assert_sanitized(error: &str, expected: &str) {
+            assert_eq!(error, expected);
+            for sentinel in SENTINELS {
+                assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+            }
+        }
+
         let expected = auth_login_origin(
             "https://example.com/credential-path-sentinel?credential-query-sentinel#credential-fragment-sentinel",
             "credential",
         )
         .unwrap();
-        let unverifiable = check_auth_login_live_page(None, &expected, None).unwrap_err();
-        let mismatch = check_auth_login_live_page(
-            Some(&auth_login_test_live_page(
-                "https://login.example.com",
-                "loader-2",
-            )),
-            &expected,
-            None,
-        )
-        .unwrap_err();
-        let changed = check_auth_login_live_page(
-            Some(&auth_login_test_live_page(
-                "https://example.com",
-                "loader-2",
-            )),
-            &expected,
-            Some(&auth_login_test_live_page(
-                "https://example.com",
-                "loader-1",
-            )),
-        )
-        .unwrap_err();
-        let frame_error = auth_login_live_page(
-            &auth_login_test_bound_page(),
-            &auth_login_test_frame(
-                "https://example.com/current-path-sentinel?current-query-sentinel",
-                "null",
-                "loader-2",
-            ),
-        )
-        .map(|_| ())
-        .unwrap_err();
+        assert_sanitized(
+            &check_auth_login_live_page(None, &expected, None).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        assert_sanitized(
+            &check_auth_login_live_page(
+                Some(&auth_login_test_live_page(
+                    "https://login.example.com",
+                    "loader-2",
+                )),
+                &expected,
+                None,
+            )
+            .unwrap_err(),
+            "Current page origin https://login.example.com does not match credential origin https://example.com",
+        );
+        assert_sanitized(
+            &check_auth_login_live_page(
+                Some(&auth_login_test_live_page(
+                    "https://example.com",
+                    "loader-2",
+                )),
+                &expected,
+                Some(&auth_login_test_live_page(
+                    "https://example.com",
+                    "loader-1",
+                )),
+            )
+            .unwrap_err(),
+            AUTH_LOGIN_PAGE_CHANGED_ERROR,
+        );
+        assert_sanitized(
+            &auth_login_live_page(
+                &auth_login_test_bound_page(),
+                &auth_login_test_frame(
+                    "https://example.com/current-path-sentinel?current-query-sentinel",
+                    "null",
+                    "loader-2",
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
 
-        for error in [
-            unverifiable,
-            mismatch,
-            changed,
-            frame_error,
-            AUTH_LOGIN_NAVIGATION_ERROR.to_string(),
-            AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string(),
-            AUTH_LOGIN_PASSWORD_FIELD_ERROR.to_string(),
-            AUTH_LOGIN_SUBMIT_BUTTON_ERROR.to_string(),
-            AUTH_LOGIN_FILL_ERROR.to_string(),
-            AUTH_LOGIN_SUBMIT_ERROR.to_string(),
-        ] {
-            for sentinel in [
-                "credential-path-sentinel",
-                "credential-query-sentinel",
-                "credential-fragment-sentinel",
-                "current-path-sentinel",
-                "current-query-sentinel",
-                "username-secret-sentinel",
-                "password-secret-sentinel",
-            ] {
-                assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
-            }
-        }
+        let secret =
+            "https://example.com/current-path-sentinel?credential-query-sentinel#credential-fragment-sentinel";
+        let credential = "password-secret-sentinel";
+
+        // Live page read failure.
+        let (client, _) = mock_cdp(move |_| Err(format!("getFrameTree failed for {secret}"))).await;
+        assert_sanitized(
+            &read_auth_login_live_page(&client, &auth_login_test_bound_page())
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        client.close().await;
+
+        // Pinned isolated world failure.
+        let (client, _) =
+            mock_cdp(move |_| Err(format!("createIsolatedWorld failed for {secret}"))).await;
+        assert_sanitized(
+            &pin_auth_login_world(
+                &client,
+                &auth_login_test_live_page("https://example.com", "loader-1"),
+                None,
+            )
+            .await
+            .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        client.close().await;
+
+        // Navigation failure.
+        let (client, _) = mock_cdp(move |_| Err(format!("net::ERR_ABORTED at {secret}"))).await;
+        let mut mgr = BrowserManager::for_test(client, "ws://mock".to_string());
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "target-1".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/login".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        assert_sanitized(
+            &auth_login_navigate(&mut mgr, secret).await.unwrap_err(),
+            AUTH_LOGIN_NAVIGATION_ERROR,
+        );
+        mgr.client.close().await;
+
+        // Selector discovery failure, and the same failure for a dead session.
+        let (client, _) = mock_cdp(move |_| Err(format!("evaluate failed for {secret}"))).await;
+        assert_sanitized(
+            &auth_login_locate(
+                &client,
+                "session",
+                &["input.selector-sentinel"],
+                2_000,
+                AUTH_LOGIN_USERNAME_FIELD_ERROR,
+            )
+            .await
+            .err()
+            .expect("selector discovery should fail"),
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        );
+        client.close().await;
+
+        let (client, _) = mock_cdp(|_| Err("Session with given id not found.".to_string())).await;
+        assert_sanitized(
+            &auth_login_locate(
+                &client,
+                "session",
+                &["input.selector-sentinel"],
+                2_000,
+                AUTH_LOGIN_PASSWORD_FIELD_ERROR,
+            )
+            .await
+            .err()
+            .expect("a dead session should fail"),
+            AUTH_LOGIN_SESSION_CLOSED_ERROR,
+        );
+        client.close().await;
+
+        let origin = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let world = AuthLoginPinnedWorld {
+            execution_context_id: 7,
+            loader_id: "loader-1".to_string(),
+        };
+        let element = AuthLoginElement {
+            backend_node_id: 42,
+        };
+
+        // Fill failure.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-field" } })),
+            Some("Runtime.callFunctionOn") => Err(format!("probe failed for {credential}")),
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        assert_sanitized(
+            &element
+                .fill(&client, "session", &origin, &world, credential)
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_FILL_ERROR,
+        );
+        client.close().await;
+
+        // Submit failure.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-submit" } })),
+            Some("Runtime.callFunctionOn") => Err(format!("submit failed for {credential}")),
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        assert_sanitized(
+            &element
+                .submit(&client, "session", &origin, &world)
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_SUBMIT_ERROR,
+        );
+        client.close().await;
     }
 
     #[test]

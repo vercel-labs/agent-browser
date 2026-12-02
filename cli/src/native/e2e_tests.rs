@@ -14124,6 +14124,35 @@ async fn start_auth_login_origin_guard_server(
                             r#"<button type="submit" aria-disabled="true">Sign in</button>"#,
                         ),
                     )
+                } else if path.starts_with("/disable-on-blur") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Disable on blur login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" autocomplete="username" />
+      <input type="password" name="password" autocomplete="current-password" />
+      <button id="submit" type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__disabledOnBlur = false;
+      window.__submitted = false;
+      const submit = document.getElementById('submit');
+      document.querySelector('input[type=password]').addEventListener('blur', () => {
+        submit.disabled = true;
+        window.__disabledOnBlur = true;
+      });
+      document.getElementById('login-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        window.__submitted = true;
+      });
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
                 } else if path.starts_with("/blur-commit") {
                     (
                         "200 OK",
@@ -14928,6 +14957,66 @@ async fn e2e_auth_login_navigation_origin_guard() {
         )
         .await;
     }
+
+    let disable_profile = unique_auth_profile_name("navigation-disable-on-blur");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-disable-on-blur",
+                "action": "auth_save",
+                "name": disable_profile.clone(),
+                "url": format!("{login_origin}/disable-on-blur"),
+                "username": "disable-user@example.com",
+                "password": "disable-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let disable_login = execute_command(
+        &json!({
+            "id": "login-disable-on-blur",
+            "action": "auth_login",
+            "name": disable_profile.clone(),
+            "timeout": 5000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(disable_login["success"], false, "{disable_login}");
+    assert_ne!(disable_login["data"]["loggedIn"], true);
+    let error = disable_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        "Could not submit the login form; the submit control is disabled"
+    );
+    for sentinel in ["disable-user@example.com", "disable-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let disable_verify = execute_command(
+        &json!({
+            "id": "verify-disable-on-blur",
+            "action": "evaluate",
+            "script": "({ disabledOnBlur: window.__disabledOnBlur, submitted: window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&disable_verify);
+    let result = &get_data(&disable_verify)["result"];
+    assert_eq!(
+        result["disabledOnBlur"], true,
+        "the password blur should disable the submit control"
+    );
+    assert_eq!(
+        result["submitted"], false,
+        "a disabled submit control must not submit"
+    );
+    let _ = execute_command(
+        &json!({ "id": "delete-disable-on-blur", "action": "auth_delete", "name": disable_profile }),
+        &mut state,
+    )
+    .await;
 
     let blur_profile = unique_auth_profile_name("navigation-blur-commit");
     assert_success(
