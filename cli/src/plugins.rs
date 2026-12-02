@@ -182,10 +182,14 @@ pub fn resolved_plugins_with_capability<'a>(
 
 const MAX_PUBLIC_PLUGIN_MESSAGE_CHARS: usize = 240;
 
+/// How much of a failed plugin response reaches a user-facing error.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PluginErrorPolicy {
+    /// Report the failure without plugin-provided text.
     Redacted,
+    /// Include the plugin `error` string.
     Exposed,
+    /// Include the opt-in `userMessage` of a `credential.resolve` response.
     CredentialUserMessage,
 }
 
@@ -200,6 +204,14 @@ fn is_public_message_disallowed(ch: char) -> bool {
         || ('\u{2066}'..='\u{2069}').contains(&ch)
 }
 
+/// Opt-in public text from a failed `credential.resolve` response.
+///
+/// The contract is narrow on purpose: the plugin answers the
+/// `agent-browser.plugin.v1` protocol with an explicit `success: false` and a
+/// `userMessage` that trims to a non-empty string of at most
+/// [`MAX_PUBLIC_PLUGIN_MESSAGE_CHARS`] characters without control, bidi, or
+/// line-separator characters. Anything else is dropped, and the raw `error`
+/// string and plugin stderr stay redacted.
 fn public_plugin_user_message(response: &serde_json::Value) -> Option<String> {
     let message = response.get("userMessage")?.as_str()?.trim();
     if message.is_empty() || message.chars().count() > MAX_PUBLIC_PLUGIN_MESSAGE_CHARS {

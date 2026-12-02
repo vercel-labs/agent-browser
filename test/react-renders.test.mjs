@@ -125,12 +125,18 @@ test('bailouts_do_not_increment_renders', () => {
     'a reused child must not count as a render',
   );
 
+  const staleChild = fiber({
+    type: child,
+    flags: PERFORMED_WORK,
+    subtreeFlags: 0,
+    alternate: mountedChild,
+  });
   const bailedApp = fiber({
     type: app,
     flags: 0,
     subtreeFlags: 0,
     alternate: rerenderedApp,
-    child: reusedChild,
+    child: staleChild,
   });
   profiler.commit(bailedApp);
   assert.equal(
@@ -138,7 +144,129 @@ test('bailouts_do_not_increment_renders', () => {
     2,
     'a bailed-out component must not count as a render',
   );
-  assert.equal(profiler.stats('Child').count, 1);
+  assert.equal(
+    profiler.stats('Child').count,
+    1,
+    'a reused child that keeps a stale PERFORMED_WORK flag below a bailout must not count',
+  );
+});
+
+test('only_the_performed_work_bit_counts_as_a_render', () => {
+  const profiler = startProfiler();
+  const placement = component('Placement');
+  const update = component('Update');
+  const passiveOnly = component('PassiveOnly');
+  const passiveWork = component('PassiveWork');
+  const shell = component('Shell');
+  const hidden = component('Hidden');
+  const root = component('Root');
+
+  const mountedPlacement = fiber({ type: placement, flags: PERFORMED_WORK });
+  const mountedUpdate = fiber({ type: update, flags: PERFORMED_WORK });
+  const mountedPassiveOnly = fiber({ type: passiveOnly, flags: PERFORMED_WORK });
+  const mountedPassiveWork = fiber({ type: passiveWork, flags: PERFORMED_WORK });
+  const mountedHidden = fiber({ type: hidden, flags: PERFORMED_WORK });
+  const mountedShell = fiber({
+    type: shell,
+    flags: PERFORMED_WORK,
+    child: mountedHidden,
+  });
+  const mountedRoot = fiber({
+    type: root,
+    flags: PERFORMED_WORK,
+    child: chain([
+      mountedPlacement,
+      mountedUpdate,
+      mountedPassiveOnly,
+      mountedPassiveWork,
+      mountedShell,
+    ]),
+  });
+  profiler.commit(mountedRoot);
+  for (const name of [
+    'Root',
+    'Placement',
+    'Update',
+    'PassiveOnly',
+    'PassiveWork',
+    'Shell',
+    'Hidden',
+  ]) {
+    assert.equal(profiler.stats(name).count, 1, `${name} should mount once`);
+  }
+
+  const updatedPlacement = fiber({
+    type: placement,
+    flags: 2,
+    alternate: mountedPlacement,
+  });
+  const updatedUpdate = fiber({
+    type: update,
+    flags: 4,
+    alternate: mountedUpdate,
+  });
+  const updatedPassiveOnly = fiber({
+    type: passiveOnly,
+    flags: 512,
+    alternate: mountedPassiveOnly,
+  });
+  const updatedPassiveWork = fiber({
+    type: passiveWork,
+    flags: 513,
+    alternate: mountedPassiveWork,
+  });
+  const updatedHidden = fiber({
+    type: hidden,
+    flags: PERFORMED_WORK,
+    alternate: mountedHidden,
+  });
+  const updatedShell = fiber({
+    type: shell,
+    flags: 0,
+    subtreeFlags: 512,
+    alternate: mountedShell,
+    child: updatedHidden,
+  });
+  const updatedRoot = fiber({
+    type: root,
+    flags: 0,
+    subtreeFlags: PERFORMED_WORK,
+    alternate: mountedRoot,
+    child: chain([
+      updatedPlacement,
+      updatedUpdate,
+      updatedPassiveOnly,
+      updatedPassiveWork,
+      updatedShell,
+    ]),
+  });
+  profiler.commit(updatedRoot);
+
+  assert.equal(
+    profiler.stats('Placement').count,
+    1,
+    'a Placement-only flag (2) must not count as a render',
+  );
+  assert.equal(
+    profiler.stats('Update').count,
+    1,
+    'an Update-only flag (4) must not count as a render',
+  );
+  assert.equal(
+    profiler.stats('PassiveOnly').count,
+    1,
+    'a Passive-only flag (512) must not count as a render',
+  );
+  assert.equal(
+    profiler.stats('PassiveWork').count,
+    2,
+    'Passive | PerformedWork (513) must still count as a render',
+  );
+  assert.equal(
+    profiler.stats('Hidden').count,
+    1,
+    'subtreeFlags without the PerformedWork bit must not be traversed',
+  );
 });
 
 test('idle_sibling_does_not_hide_updated_sibling', () => {
@@ -270,6 +398,89 @@ test('legacy_effect_tag_counts_real_work', () => {
     profiler.stats('Idle').count,
     1,
     'an effectTag without PerformedWork must not count as a render',
+  );
+});
+
+test('legacy_fibers_without_flags_traverse_bailed_parents', () => {
+  const profiler = startProfiler();
+  const parent = component('LegacyParent');
+  const working = component('LegacyWorking');
+  const idle = component('LegacyIdle');
+  const propsOnly = component('LegacyPropsOnly');
+  const stableProps = { value: 1 };
+
+  const mountedWorking = fiber({
+    type: working,
+    effectTag: PERFORMED_WORK,
+    props: stableProps,
+  });
+  const mountedIdle = fiber({
+    type: idle,
+    effectTag: PERFORMED_WORK,
+    props: stableProps,
+  });
+  const mountedPropsOnly = fiber({
+    type: propsOnly,
+    effectTag: PERFORMED_WORK,
+    props: { value: 1 },
+  });
+  const mountedParent = fiber({
+    type: parent,
+    effectTag: PERFORMED_WORK,
+    props: stableProps,
+    child: chain([mountedWorking, mountedIdle, mountedPropsOnly]),
+  });
+  profiler.commit(mountedParent);
+  assert.equal(profiler.stats('LegacyParent').count, 1);
+  assert.equal(profiler.stats('LegacyWorking').count, 1);
+  assert.equal(profiler.stats('LegacyIdle').count, 1);
+  assert.equal(profiler.stats('LegacyPropsOnly').count, 1);
+
+  const rerenderedWorking = fiber({
+    type: working,
+    effectTag: PERFORMED_WORK,
+    alternate: mountedWorking,
+    props: stableProps,
+  });
+  const rerenderedIdle = fiber({
+    type: idle,
+    effectTag: 4,
+    alternate: mountedIdle,
+    props: stableProps,
+  });
+  const rerenderedPropsOnly = fiber({
+    type: propsOnly,
+    alternate: mountedPropsOnly,
+    props: { value: 2 },
+  });
+  const bailedParent = fiber({
+    type: parent,
+    effectTag: 0,
+    alternate: mountedParent,
+    props: stableProps,
+    child: chain([rerenderedWorking, rerenderedIdle, rerenderedPropsOnly]),
+  });
+  profiler.commit(bailedParent);
+
+  assert.equal(
+    profiler.stats('LegacyParent').count,
+    1,
+    'a bailed legacy parent must not count as a render',
+  );
+  assert.equal(
+    profiler.stats('LegacyWorking').count,
+    2,
+    'legacy PerformedWork below a bailout must still count',
+  );
+  assert.equal(
+    profiler.stats('LegacyIdle').count,
+    1,
+    'a legacy effectTag without PerformedWork must not count as a render',
+  );
+  assert.equal(
+    profiler.stats('LegacyPropsOnly').count,
+    2,
+    'a fiber without flags or effectTag falls back to changed props',
   );
 });
 

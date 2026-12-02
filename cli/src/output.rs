@@ -4784,8 +4784,11 @@ Core capabilities and protocol request types use dedicated command paths.
 Use auth login for credential.read, --provider for browser.provider, and
 a local launch for launch.mutate.
 Credential, browser-provider, and launch-mutation errors omit response error
-text and unsupported protocol values. Manifest discovery and plugin run retain
-detailed errors.
+text and unsupported protocol values. A credential plugin that answers
+success=false may opt in to one public userMessage: a trimmed, non-empty
+string of at most 240 characters without control, bidi, or line-separator
+characters. Raw error text and plugin stderr stay redacted. Manifest discovery
+and plugin run retain detailed errors.
 
 Example config:
   {{
