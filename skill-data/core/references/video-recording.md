@@ -10,6 +10,7 @@ Capture browser automation as video for debugging, documentation, or verificatio
 - [Basic Recording](#basic-recording)
 - [Recording Commands](#recording-commands)
 - [Frame Rate](#frame-rate)
+- [Smooth Scrolling](#smooth-scrolling)
 - [Visible Cursor](#visible-cursor)
 - [High-Density Video](#high-density-video)
 - [Contact Sheets](#contact-sheets)
@@ -90,6 +91,16 @@ agent-browser record start ./soak.webm --fps 5
 ```
 
 The video uses the requested frame rate and holds the latest Chrome frame between repaints. `record stop --json` reports `frames` (written), `capturedFrames` (distinct frames from Chrome), and `lateFrames`. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and `lateFrames` counts the frames written more than 500 ms after their slot.
+
+## Smooth Scrolling
+
+agent-browser launches browsers with smooth scrolling disabled, so pages that animate scrolling, including CSS `scroll-behavior: smooth`, jump to their destination and the recording shows a single frame at the end of the jump. Pass `--smooth-scrolling` on the command that launches the browser when a take needs the page's own scroll animation:
+
+```bash
+agent-browser --smooth-scrolling open https://example.com
+agent-browser record start ./scroll.webm --fps 60
+agent-browser scroll down 800
+```
 
 ## Visible Cursor
 

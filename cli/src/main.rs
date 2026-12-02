@@ -1953,6 +1953,7 @@ fn main() {
         allow_file_access: flags.allow_file_access,
         hide_scrollbars: flags.hide_scrollbars,
         webgpu: flags.webgpu,
+        smooth_scrolling: flags.smooth_scrolling,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),
         provider: flags.provider.as_deref(),
@@ -3043,6 +3044,8 @@ mod tests {
         flags.cli_hide_scrollbars = false;
         flags.webgpu = false;
         flags.cli_webgpu = false;
+        flags.smooth_scrolling = false;
+        flags.cli_smooth_scrolling = false;
         flags.no_webmcp = false;
         flags.cli_no_webmcp = false;
         flags.color_scheme = None;

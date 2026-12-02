@@ -263,16 +263,9 @@ impl FirefoxSession {
         emulation_settings: EmulationSettings,
     ) -> Result<Self, String> {
         let path = find_firefox(options.executable_path.as_deref())?;
-        let (headless, download) = (options.headless, options.download_path.clone());
-        let restrict_webrtc = options.restrict_webrtc;
+        let launch_options = options.clone();
         let process = tokio::task::spawn_blocking(move || {
-            FirefoxProcess::launch(
-                &path,
-                headless,
-                download.as_deref(),
-                restrict_webrtc,
-                START_TIMEOUT,
-            )
+            FirefoxProcess::launch(&path, &launch_options, START_TIMEOUT)
         })
         .await
         .map_err(|e| format!("Firefox launch task failed: {e}"))??;

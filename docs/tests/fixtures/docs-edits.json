@@ -116,9 +116,21 @@
       {
         "from": "not available with Safari or iOS WebDriver sessions",
         "to": "not available with Safari, iOS, or Ladybird WebDriver sessions"
+      },
+      {
+        "from": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots",
+        "to": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots\n--smooth-scrolling <bool> # Keep native smooth scrolling in launched browsers (default: false)"
       }
     ],
     "/configuration": [
+      {
+        "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
+        "to": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
+      },
+      {
+        "from": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog.",
+        "to": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
+      },
       {
         "from": "Browser engine to use: chrome (default), lightpanda, obscura (experimental).",
         "to": "Browser engine to use: chrome (default), lightpanda, firefox, obscura (experimental)."

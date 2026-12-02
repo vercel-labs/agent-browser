@@ -56,6 +56,7 @@ pub fn placement(key: Key) -> Where {
         | Key::Device
         | Key::IgnoreHttpsErrors
         | Key::Webmcp
+        | Key::SmoothScrolling
         | Key::CaCert
         | Key::ClearCaCert
         | Key::InitScripts

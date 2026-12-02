@@ -32651,3 +32651,57 @@ async fn e2e_profiler_stop_does_not_consume_active_trace() {
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
 }
+
+/// Default Chrome launches pass `--disable-smooth-scrolling` so keyboard and CSS
+/// smooth scrolls land in one jump instead of animating across many frames.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_launch_disables_smooth_scrolling() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = concat!(
+        "data:text/html,<!doctype html><html><head><style>",
+        "html{scroll-behavior:smooth}body{margin:0;height:5000px}",
+        "</style></head><body><script>",
+        "window.__scrollEvents=0;",
+        "document.addEventListener('scroll',()=>{window.__scrollEvents++;},true);",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "press", "key": "PageDown" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": "({ y: Math.round(window.scrollY), events: window.__scrollEvents })" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let data = &get_data(&resp)["result"];
+    assert!(
+        data["y"].as_i64().unwrap_or(0) > 200,
+        "expected PageDown to scroll synchronously, got: {data}"
+    );
+    assert!(
+        data["events"].as_i64().unwrap_or(99) <= 2,
+        "expected <= 2 scroll events with --disable-smooth-scrolling, got: {data}"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+}

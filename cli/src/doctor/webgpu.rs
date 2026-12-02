@@ -208,6 +208,7 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         allow_file_access: false,
         hide_scrollbars: true,
         webgpu: true,
+        smooth_scrolling: false,
         profile: None,
         state: None,
         provider: None,
