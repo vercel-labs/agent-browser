@@ -301,6 +301,21 @@ impl RefMap {
         }
     }
 
+    /// Drops durable refs whose node id no longer resolves, keeping the ref counter.
+    pub fn retain_durable_refs(
+        &mut self,
+        page_session: &str,
+        frame: Option<&str>,
+        keep: impl Fn(i64) -> bool,
+    ) {
+        if let Some(document) = self
+            .documents
+            .get_mut(&(page_session.to_string(), frame.map(str::to_string)))
+        {
+            document.refs.retain(|id, _| keep(*id));
+        }
+    }
+
     fn archive_document_into(
         &self,
         page_session: &str,
@@ -417,6 +432,21 @@ impl RefMap {
         if self.history.active_page.is_none()
             || self.history.active_page.as_deref() == Some(page_session)
         {
+            self.map.clear();
+            self.history.active_page = None;
+        }
+    }
+
+    /// Retire the document identities and frame history a page session owned.
+    /// Unlike [`Self::on_page_closed`], the shared ref table is cleared only
+    /// when that page owned it, so closing a background tab keeps the active
+    /// tab's snapshot usable.
+    pub fn forget_page(&mut self, page_session: &str) {
+        self.history.bfcache.remove(page_session);
+        self.history.main_frames.remove(page_session);
+        self.documents
+            .retain(|(entry_page, _), _| entry_page != page_session);
+        if self.history.active_page.as_deref() == Some(page_session) {
             self.map.clear();
             self.history.active_page = None;
         }

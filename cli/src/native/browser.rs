@@ -121,6 +121,20 @@ fn validate_lightpanda_options(options: &LaunchOptions) -> Result<(), String> {
 /// which only reloads a genuinely discarded one and just focuses a live one.
 const RENDERER_PROBE_TIMEOUT_MS: u64 = 3_000;
 
+/// Returns the renderer liveness-probe timeout, honoring the test-only
+/// `AGENT_BROWSER_TEST_PROBE_TIMEOUT_MS` override when running tests.
+pub(crate) fn renderer_probe_timeout_ms() -> u64 {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("AGENT_BROWSER_TEST_PROBE_TIMEOUT_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                return ms;
+            }
+        }
+    }
+    RENDERER_PROBE_TIMEOUT_MS
+}
+
 /// How long a reactivated renderer gets to start answering before the tab is
 /// declared unrecoverable.
 const REVIVED_RENDERER_TIMEOUT_MS: u64 = 10_000;
@@ -1513,7 +1527,7 @@ impl BrowserManager {
             return None;
         }
         if self
-            .renderer_responds(&session_id, RENDERER_PROBE_TIMEOUT_MS)
+            .renderer_responds(&session_id, renderer_probe_timeout_ms())
             .await
         {
             // A slow command, not a wedge: an earlier strike no longer applies.
@@ -1577,7 +1591,7 @@ impl BrowserManager {
         };
         if page.target_id != suspect
             || self
-                .renderer_responds(&page.session_id, RENDERER_PROBE_TIMEOUT_MS)
+                .renderer_responds(&page.session_id, renderer_probe_timeout_ms())
                 .await
         {
             self.wedge_suspect = None;
@@ -1625,7 +1639,7 @@ impl BrowserManager {
         dialog_session: Option<&str>,
     ) -> Result<RendererState, String> {
         if self
-            .renderer_responds(session_id, RENDERER_PROBE_TIMEOUT_MS)
+            .renderer_responds(session_id, renderer_probe_timeout_ms())
             .await
         {
             return Ok(RendererState::Responsive);
@@ -1678,11 +1692,9 @@ impl BrowserManager {
     /// to a discarded session simply never answers (cleaned up when the probe
     /// times out) and does not reload or focus the tab.
     async fn find_live_page_index(&self, session_ids: &[String]) -> Option<usize> {
+        let probe_timeout_ms = renderer_probe_timeout_ms();
         if let Some(first) = session_ids.first() {
-            if self
-                .renderer_responds(first, RENDERER_PROBE_TIMEOUT_MS)
-                .await
-            {
+            if self.renderer_responds(first, probe_timeout_ms).await {
                 return Some(0);
             }
         }
@@ -1691,7 +1703,7 @@ impl BrowserManager {
             .enumerate()
             .skip(1)
             .map(|(index, session_id)| async move {
-                self.renderer_responds(session_id, RENDERER_PROBE_TIMEOUT_MS)
+                self.renderer_responds(session_id, probe_timeout_ms)
                     .await
                     .then_some(index)
             });
@@ -2279,6 +2291,18 @@ impl BrowserManager {
         self.product_checked
     }
 
+    /// Seeds the strike a prior renderer timeout would have left behind, so
+    /// tests can drive the timeout path without a real hung renderer.
+    #[cfg(test)]
+    pub(crate) fn seed_wedge_suspect(&mut self, target_id: Option<&str>) {
+        self.wedge_suspect = target_id.map(str::to_string);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wedge_suspect(&self) -> Option<&str> {
+        self.wedge_suspect.as_deref()
+    }
+
     pub fn mark_product_checked(&mut self) {
         self.product_checked = true;
     }
@@ -2581,7 +2605,8 @@ impl BrowserManager {
     /// target is gone counts. One that does not answer in time does not.
     async fn thaw(&self, session_id: &str) -> bool {
         let request = self.apply_keep(session_id, TabKeep::Frozen, false);
-        match tokio::time::timeout(Duration::from_millis(RENDERER_PROBE_TIMEOUT_MS), request).await
+        match tokio::time::timeout(Duration::from_millis(renderer_probe_timeout_ms()), request)
+            .await
         {
             Ok(Ok(())) => true,
             Ok(Err(error)) => is_session_detached_error(&error),
@@ -2898,24 +2923,43 @@ impl BrowserManager {
             return Err("Cannot close the last tab".to_string());
         }
 
-        let page = self.pages.remove(target_index);
-        self.tab_keep.remove(&page.target_id);
-        self.observed_control_sessions.remove(&page.target_id);
-        self.update_active_page_after_removal(target_index);
-        let closed_tab_id = page.tab_id;
-        let closed_label = page.label.clone();
-        let closed_target_id = page.target_id.clone();
-        self.handle_bound_target_removed(&page.target_id, &page.url);
-        let _ = self
+        let closed_tab_id = self.pages[target_index].tab_id;
+        let closed_label = self.pages[target_index].label.clone();
+        let closed_target_id = self.pages[target_index].target_id.clone();
+        let was_active = target_index == self.active_page_index;
+
+        // Ask Chrome first: a rejected close must leave the local tab list
+        // untouched so the caller can retry the same tab.
+        let response = self
             .client
             .send_command_typed::<_, Value>(
                 "Target.closeTarget",
                 &CloseTargetParams {
-                    target_id: page.target_id,
+                    target_id: closed_target_id.clone(),
                 },
                 None,
             )
-            .await;
+            .await?;
+        if response.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(format!(
+                "Failed to close tab {}",
+                format_tab_id(closed_tab_id)
+            ));
+        }
+
+        // Chrome accepted the close. Re-locate the tab before removing it in
+        // case the list shifted while the command was in flight.
+        if let Some(position) = self
+            .pages
+            .iter()
+            .position(|p| p.target_id == closed_target_id)
+        {
+            let page = self.pages.remove(position);
+            self.tab_keep.remove(&page.target_id);
+            self.observed_control_sessions.remove(&page.target_id);
+            self.update_active_page_after_removal(position);
+            self.handle_bound_target_removed(&page.target_id, &page.url);
+        }
 
         let mut result = json!({
             "tabId": format_tab_id(closed_tab_id),
@@ -2928,8 +2972,9 @@ impl BrowserManager {
         // commands return `tab_gone` until an explicit re-bind), so don't touch
         // the neighboring tab that inherited the active slot. That neighbor is
         // also never a peer-pinned observed tab: this session must not attach
-        // to it as a side effect of closing its own tab.
-        if !self.bound_target_is_gone() {
+        // to it as a side effect of closing its own tab. Closing a background
+        // tab leaves the active tab untouched, so it is not probed either.
+        if was_active && !self.bound_target_is_gone() {
             if let Some(active) = self.active_controlled_page() {
                 // The close has already committed. The tab that becomes active
                 // may itself be discarded, which would hang enable_domains;
@@ -3329,13 +3374,10 @@ impl BrowserManager {
         self.pages.iter().any(|p| p.target_id == target_id)
     }
 
-    /// Single decision point for both CDP target drains
-    /// (`Target.attachedToTarget` and `Target.targetCreated`). A tracked
-    /// target only has its metadata refreshed; a new one is appended and
-    /// activated per pin mode: a pinned session never lets a discovered tab
-    /// steal the active tab or pin binding, a legacy session follows it.
-    /// Explicit commands (`tab new`, `window new`, `click --new-tab`) take
-    /// their own `add_page` path. Covered by `test_register_discovered_page_*`.
+    /// Registers a discovered page. It becomes the active tab only when the
+    /// active tab opened it, `follow_opener` is set and the session is not
+    /// pinned. Returns the tab id when the page was left in the background.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_discovered_page(
         &mut self,
         target_id: &str,
@@ -3343,7 +3385,9 @@ impl BrowserManager {
         url: String,
         title: String,
         target_type: String,
-    ) -> bool {
+        opener_id: Option<&str>,
+        follow_opener: bool,
+    ) -> Option<u32> {
         let existing_is_observed = self
             .pages
             .iter()
@@ -3360,12 +3404,13 @@ impl BrowserManager {
             p.url = url;
             p.title = title;
             p.target_type = target_type;
-            return false;
+            return None;
         }
         let tab_id = self.assign_tab_id();
-        // Pinned sessions never activate a discovered tab (strict no-steal);
-        // legacy sessions follow it, matching pre-pin behavior.
-        let activate = !self.pin_tab;
+        let activate = follow_opener
+            && !self.pin_tab
+            && opener_id.is_some()
+            && opener_id == self.active_target_id().ok();
         self.add_page_with_activation(
             PageInfo {
                 tab_id,
@@ -3378,7 +3423,7 @@ impl BrowserManager {
             },
             activate,
         );
-        true
+        (self.active_target_id().ok() != Some(target_id)).then_some(tab_id)
     }
 
     /// Register a target another live session pinned with `--pin-tab` so this
@@ -3509,6 +3554,24 @@ impl BrowserManager {
         self.pages
             .iter()
             .find(|p| p.tab_id == tab_id)
+            .map(|p| p.target_id.as_str())
+    }
+
+    /// CDP session id for a tab's stable `tab_id`, if the tab is still open.
+    pub fn session_id_for_tab(&self, tab_id: u32) -> Option<&str> {
+        self.pages
+            .iter()
+            .find(|p| p.tab_id == tab_id)
+            .map(|p| p.session_id.as_str())
+    }
+
+    /// CDP target id of the active slot, without the `check_bound` guard.
+    /// Callers compare it before and after a tab close to tell whether the
+    /// active tab actually changed; the `tab_gone` state is tracked
+    /// separately by [`Self::bound_target_is_gone`].
+    pub fn raw_active_target_id(&self) -> Option<&str> {
+        self.pages
+            .get(self.active_page_index)
             .map(|p| p.target_id.as_str())
     }
 
@@ -4490,6 +4553,7 @@ mod tests {
             url: String::new(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(should_track_target(&target));
@@ -4504,6 +4568,7 @@ mod tests {
             url: "chrome://newtab/".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(!should_track_target(&target));
@@ -4527,6 +4592,7 @@ mod tests {
             url: "https://example.com/popup".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(update_page_target_info_in_pages(&mut pages, &target));
@@ -5747,14 +5813,41 @@ mod tests {
             "https://popup.example".to_string(),
             String::new(),
             "page".to_string(),
+            Some(TARGET_A),
+            true,
         );
 
-        assert!(newly_added, "an untracked target must be registered");
+        assert_eq!(newly_added, None, "a followed tab is not a background tab");
         assert_eq!(
             mgr.active_target_id().unwrap(),
             TARGET_B,
-            "a non-pin session must follow the newly discovered tab (legacy behavior)"
+            "a non-pin session must follow a tab its active tab opened"
         );
+    }
+
+    #[tokio::test]
+    async fn test_register_discovered_page_stays_put_unless_the_active_tab_opened_it() {
+        let mut mgr = test_manager(vec![page(1, TARGET_A, "https://a.example")]).await;
+        for (target, opener, follow_opener) in [
+            ("page-opened", Some(TARGET_A), false),
+            ("other-opener", Some("ELSEWHERE"), true),
+            ("no-opener", None, true),
+        ] {
+            let background = mgr.register_discovered_page(
+                target,
+                target,
+                "https://popup.example".to_string(),
+                String::new(),
+                "page".to_string(),
+                opener,
+                follow_opener,
+            );
+            assert!(
+                background.is_some(),
+                "{target} must be reported as a background tab"
+            );
+            assert_eq!(mgr.active_target_id().unwrap(), TARGET_A, "{target}");
+        }
     }
 
     #[tokio::test]
@@ -5773,9 +5866,14 @@ mod tests {
             "https://foreign.example".to_string(),
             String::new(),
             "page".to_string(),
+            None,
+            false,
         );
 
-        assert!(newly_added, "an untracked target must be registered");
+        assert!(
+            newly_added.is_some(),
+            "an untracked target must be registered"
+        );
         assert_eq!(
             mgr.active_target_id().unwrap(),
             TARGET_A,
@@ -5854,9 +5952,11 @@ mod tests {
             "https://foreign.example".to_string(),
             String::new(),
             "page".to_string(),
+            None,
+            false,
         );
         assert!(
-            newly_added,
+            newly_added.is_some(),
             "the foreign tab is still registered so it shows in `tab list`"
         );
 
@@ -5890,10 +5990,12 @@ mod tests {
             "https://mine.example/updated".to_string(),
             "Updated Title".to_string(),
             "page".to_string(),
+            None,
+            false,
         );
 
         assert!(
-            !newly_added,
+            newly_added.is_none(),
             "an already-tracked target must not be re-added"
         );
         assert_eq!(
@@ -6336,9 +6438,11 @@ mod tests {
             "https://peer.example/late".to_string(),
             String::new(),
             "page".to_string(),
+            None,
+            false,
         );
 
-        assert!(!added, "the row already exists");
+        assert!(added.is_none(), "the row already exists");
         assert_eq!(mgr.observed_control_session_for(TARGET_B), Some("S-LATE"));
         assert!(
             mgr.pages_list()[1].session_id.is_empty(),
@@ -6376,13 +6480,19 @@ mod tests {
         assert!(!mgr.has_controlled_page());
         assert_eq!(mgr.active_target_id().unwrap_err(), "No active page");
 
-        assert!(mgr.register_discovered_page(
-            TARGET_A,
-            "session-a",
-            "https://mine.example".to_string(),
-            String::new(),
-            "page".to_string(),
-        ));
+        assert_eq!(
+            mgr.register_discovered_page(
+                TARGET_A,
+                "session-a",
+                "https://mine.example".to_string(),
+                String::new(),
+                "page".to_string(),
+                None,
+                false,
+            ),
+            None,
+            "the first controlled page becomes active instead of background"
+        );
 
         assert_eq!(
             mgr.active_target_id().unwrap(),
@@ -6402,13 +6512,19 @@ mod tests {
             String::new(),
             "page".to_string(),
         ));
-        assert!(gone.register_discovered_page(
-            TARGET_A,
-            "session-new",
-            "https://mine.example".to_string(),
-            String::new(),
-            "page".to_string(),
-        ));
+        assert!(
+            gone.register_discovered_page(
+                TARGET_A,
+                "session-new",
+                "https://mine.example".to_string(),
+                String::new(),
+                "page".to_string(),
+                None,
+                false,
+            )
+            .is_some(),
+            "tab_gone leaves the discovered page in the background"
+        );
 
         assert!(
             gone.bound_target_is_gone(),
@@ -7249,6 +7365,268 @@ mod tests {
         assert_eq!(mgr.pages.len(), 1);
     }
 
+    /// Every command a mock browser received, as
+    /// `(method, sessionId, params.targetId)`.
+    type Recorder = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    /// How a mock browser answers `Target.closeTarget`.
+    #[derive(Clone, Copy, PartialEq)]
+    enum CloseReply {
+        Accepted,
+        Refused,
+        Error,
+    }
+
+    /// Two live tabs plus a recorder of every command the manager sends, as
+    /// `(method, sessionId, params.targetId)`. Used to prove a background tab
+    /// close never touches the unchanged active tab.
+    async fn start_mock_cdp_tab_close(close_reply: CloseReply) -> (String, Recorder) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = recorded.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let cmd: Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let Some(id) = cmd["id"].as_u64() else {
+                    continue;
+                };
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                let target = cmd["params"]["targetId"].as_str().unwrap_or("").to_string();
+                recorded_task
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), session, target));
+                let respond = |result: Value| json!({ "id": id, "result": result }).to_string();
+
+                let reply = match method.as_str() {
+                    "Target.getTargets" => Some(respond(json!({
+                        "targetInfos": [
+                            {
+                                "targetId": "T1",
+                                "type": "page",
+                                "title": "one",
+                                "url": "https://one.test/",
+                                "attached": false,
+                            },
+                            {
+                                "targetId": "T2",
+                                "type": "page",
+                                "title": "two",
+                                "url": "https://two.test/",
+                                "attached": false,
+                            },
+                        ]
+                    }))),
+                    "Target.attachToTarget" => {
+                        let target = cmd["params"]["targetId"].as_str().unwrap_or("");
+                        Some(respond(json!({ "sessionId": format!("S-{target}") })))
+                    }
+                    "Target.closeTarget" => Some(match close_reply {
+                        CloseReply::Accepted => respond(json!({ "success": true })),
+                        CloseReply::Refused => respond(json!({ "success": false })),
+                        CloseReply::Error => json!({
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": "No target with given id found",
+                            },
+                        })
+                        .to_string(),
+                    }),
+                    "Runtime.evaluate" => Some(respond(json!({
+                        "result": { "type": "string", "value": "1" }
+                    }))),
+                    _ => Some(respond(json!({}))),
+                };
+                if let Some(r) = reply {
+                    let _ = tx.send(Message::Text(r)).await;
+                }
+            }
+        });
+
+        (url, recorded)
+    }
+
+    fn sent(recorded: &Recorder) -> Vec<(String, String, String)> {
+        recorded.lock().unwrap().clone()
+    }
+
+    /// Closing a background tab must not probe or re-enable the unchanged
+    /// active tab: no `Runtime.evaluate`, no `Page.enable`, no reactivation.
+    #[tokio::test]
+    async fn test_tab_close_background_tab_leaves_active_tab_alone() {
+        let (url, recorded) = start_mock_cdp_tab_close(CloseReply::Accepted).await;
+        let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
+        assert_eq!(mgr.pages.len(), 2);
+        assert_eq!(mgr.active_page_index, 0);
+        recorded.lock().unwrap().clear();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), mgr.tab_close(Some(1), None))
+            .await
+            .expect("closing a background tab must not hang")
+            .expect("closing a background tab should succeed");
+
+        assert_eq!(result["closed"], json!(true));
+        assert_eq!(result["tabId"], json!("t2"));
+        assert_eq!(result["targetId"], json!("T2"));
+        assert!(result.get("activeTabRevived").is_none());
+        assert_eq!(mgr.pages.len(), 1);
+        assert_eq!(mgr.raw_active_target_id(), Some("T1"));
+
+        let commands = sent(&recorded);
+        assert!(
+            commands
+                .iter()
+                .any(|(method, _, target)| method == "Target.closeTarget" && target == "T2"),
+            "the closed tab must be closed: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|(method, _, target)| method == "Target.activateTarget" && target == "T1"),
+            "a background close must not reactivate the active tab: {commands:?}"
+        );
+        for (method, session, _) in &commands {
+            assert_ne!(
+                (method.as_str(), session.as_str()),
+                ("Runtime.evaluate", "S-T1"),
+                "a background close must not re-probe the active tab"
+            );
+            assert_ne!(
+                (method.as_str(), session.as_str()),
+                ("Page.enable", "S-T1"),
+                "a background close must not re-enable domains on the active tab"
+            );
+        }
+    }
+
+    /// Closing the active tab still revives and enables its successor.
+    #[tokio::test]
+    async fn test_tab_close_active_tab_probes_successor() {
+        let (url, recorded) = start_mock_cdp_tab_close(CloseReply::Accepted).await;
+        let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
+        assert_eq!(mgr.active_page_index, 0);
+        recorded.lock().unwrap().clear();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), mgr.tab_close(Some(0), None))
+            .await
+            .expect("closing the active tab must not hang")
+            .expect("closing the active tab should succeed");
+
+        assert_eq!(result["closed"], json!(true));
+        assert_eq!(mgr.pages.len(), 1);
+        assert_eq!(mgr.raw_active_target_id(), Some("T2"));
+
+        let commands = sent(&recorded);
+        assert!(
+            commands
+                .iter()
+                .any(|(method, session, _)| method == "Page.enable" && session == "S-T2"),
+            "the successor must have its domains enabled: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|(method, session, _)| method == "Page.enable" && session == "S-T1"),
+            "the closed tab must not be re-enabled: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|(method, _, target)| method == "Target.activateTarget" && target == "T1"),
+            "the closed tab must not be reactivated: {commands:?}"
+        );
+    }
+
+    /// A CDP error from `Target.closeTarget` must fail the close and leave the
+    /// local tab list, the active index and the binding untouched, so the
+    /// caller can retry.
+    #[tokio::test]
+    async fn test_tab_close_cdp_error_keeps_tab() {
+        let (url, _recorded) = start_mock_cdp_tab_close(CloseReply::Error).await;
+        let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
+        mgr.set_pin_tab(true);
+        assert!(mgr.restore_target_binding("T1", "https://one.test/"));
+
+        let err = mgr
+            .tab_close(Some(1), None)
+            .await
+            .expect_err("a CDP error must fail the close");
+
+        assert!(err.contains("No target with given id found"), "{err}");
+        assert_eq!(mgr.pages.len(), 2);
+        assert_eq!(mgr.raw_active_target_id(), Some("T1"));
+        assert_eq!(mgr.bound_target_id(), Some("T1"));
+        assert!(!mgr.bound_target_is_gone());
+    }
+
+    /// `{"success": false}` is Chrome refusing the close even though the
+    /// command itself succeeded; it must also fail without mutating state.
+    #[tokio::test]
+    async fn test_tab_close_refused_keeps_tab() {
+        let (url, _recorded) = start_mock_cdp_tab_close(CloseReply::Refused).await;
+        let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
+
+        let err = mgr
+            .tab_close(Some(1), None)
+            .await
+            .expect_err("a refused close must fail");
+
+        assert_eq!(err, "Failed to close tab t2");
+        assert_eq!(mgr.pages.len(), 2);
+        assert_eq!(mgr.raw_active_target_id(), Some("T1"));
+        assert_eq!(mgr.tab_list().len(), 2);
+    }
+
+    /// Closing the last remaining tab is refused before any CDP traffic.
+    #[tokio::test]
+    async fn test_tab_close_last_tab_is_refused() {
+        let (url, recorded) = start_mock_cdp_tab_close(CloseReply::Accepted).await;
+        let mut mgr = BrowserManager::connect_cdp(&url).await.expect("connect");
+        mgr.remove_page_by_target_id("T2");
+        assert_eq!(mgr.pages.len(), 1);
+        recorded.lock().unwrap().clear();
+
+        let err = mgr
+            .tab_close(Some(0), None)
+            .await
+            .expect_err("the last tab must not be closed");
+
+        assert_eq!(err, "Cannot close the last tab");
+        assert_eq!(mgr.pages.len(), 1);
+        assert!(
+            !sent(&recorded)
+                .iter()
+                .any(|(method, _, _)| method == "Target.closeTarget"),
+            "a refused close must not reach the browser"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Regression tests for the connect-attach path (#1036).
     // -----------------------------------------------------------------------
@@ -7514,6 +7892,21 @@ mod tests {
             0,
             "cancelled connect-time probes left orphaned CDP requests in the pending map"
         );
+    }
+
+    #[test]
+    fn default_cdp_and_probe_timeouts_match_production_constants() {
+        let _guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_TEST_CDP_TIMEOUT_MS",
+            "AGENT_BROWSER_TEST_PROBE_TIMEOUT_MS",
+        ]);
+        _guard.remove("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS");
+        _guard.remove("AGENT_BROWSER_TEST_PROBE_TIMEOUT_MS");
+        assert_eq!(
+            crate::native::cdp::client::cdp_command_timeout(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(super::renderer_probe_timeout_ms(), 3_000);
     }
 
     #[tokio::test]

@@ -12,6 +12,8 @@ The Firefox engine requires Firefox 150 or newer. agent-browser does not downloa
 
 agent-browser finds Firefox on your `PATH` and in standard install locations. To use a specific binary, pass `--executable-path` or set `AGENT_BROWSER_EXECUTABLE_PATH`.
 
+Owned Firefox launches are disabled on Windows because its DevTools transport cannot isolate local accounts. Use Chrome on Windows, or launch Firefox on macOS or Linux.
+
 On macOS and Linux, install Firefox 150 or newer. The Snap package is not supported because it cannot use temporary profiles; use the Mozilla tarball and pass `--executable-path`.
 
 ## Usage
@@ -120,9 +122,11 @@ Not every launch option applies to Firefox. These are rejected when combined wit
 
 ## Security
 
-When it launches Firefox, the daemon enables Firefox's DevTools server only for the profile it owns. On macOS and Linux the server listens on a private unix socket inside a directory with `0700` permissions. On Windows it listens on a random loopback port.
+When it launches Firefox on macOS and Linux, the daemon enables Firefox's DevTools server only for the profile it owns. The server listens on a private unix socket inside a directory with `0700` permissions.
 
-Immediately after verifying the launch nonce on an owned Firefox process, the daemon sets `devtools.debugger.prompt-connection` to `true` and `devtools.debugger.remote-enabled` to `false` so later clients cannot attach without approval. Because Firefox on Windows cannot listen on a unix socket or authenticate DevTools clients during startup, another local account can still race the daemon during the brief launch handshake before that lockdown runs. Use the Firefox engine on Windows only on machines where you trust every local account.
+Immediately after verifying the launch nonce on an owned Firefox process, the daemon sets `devtools.debugger.prompt-connection` to `true` and `devtools.debugger.remote-enabled` to `false` so later clients cannot attach without approval. The nonce authenticates the server to the daemon, not incoming debugger clients. Windows launches fail before Firefox starts because loopback TCP is accessible to other local accounts, including during the initial handshake before lockdown.
+
+Explicit attachment to an externally managed Firefox is unchanged. You must secure that browser's debugging endpoints; attaching does not add an OS-level isolation boundary.
 
 ## When to Use Firefox
 

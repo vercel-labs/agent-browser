@@ -43,6 +43,15 @@ const PROMPT_EVENTS: [&str; 2] = [
     "browsingContext.userPromptClosed",
 ];
 
+/// Outcome of draining buffered BiDi lifecycle events.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutcome {
+    /// True when the active context (tab or frame) changed.
+    pub active_changed: bool,
+    /// True when the active top-level tab changed at least once during the drain.
+    pub active_tab_changed: bool,
+}
+
 /// Desired BiDi data collector scope for a Firefox session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DataCollectorMode {
@@ -742,7 +751,7 @@ impl FirefoxSession {
     /// Applies buffered BiDi events and returns whether the active context changed.
     #[cfg(test)]
     pub fn drain_events(&mut self, dialog: &mut Option<PendingDialog>) -> bool {
-        self.drain_events_with(dialog, &mut None)
+        self.drain_events_with(dialog, &mut None).active_changed
     }
 
     /// Applies buffered BiDi events, also letting them unblock or retire a held pointer release.
@@ -750,12 +759,13 @@ impl FirefoxSession {
         &mut self,
         dialog: &mut Option<PendingDialog>,
         release: &mut Option<PendingRelease>,
-    ) -> bool {
-        let mut active_changed = false;
+    ) -> DrainOutcome {
+        let mut outcome = DrainOutcome::default();
         while let Ok(e) = self.events.try_recv() {
             let removed = self.contexts.apply(&e);
             forget_release(&removed, release);
-            active_changed |= self.forget(removed, dialog);
+            outcome.active_tab_changed |= removed.active_tab_changed;
+            outcome.active_changed |= self.forget(removed, dialog);
             if matches!(
                 e["method"].as_str(),
                 Some("browsingContext.contextCreated" | "browsingContext.domContentLoaded")
@@ -782,7 +792,7 @@ impl FirefoxSession {
         if self.events.has_lost_events() {
             self.events = self.bidi.subscribe_matching(lifecycle_event);
         }
-        active_changed
+        outcome
     }
 
     pub(super) fn drain_network_events(&mut self) -> Vec<Value> {
@@ -927,7 +937,10 @@ impl FirefoxSession {
         if let Some(contexts) = tree["contexts"].as_array() {
             self.record_context_origins(contexts);
         }
+        let was_following = self.contexts.follow_opened_tabs();
+        self.contexts.set_follow_opened_tabs(false);
         let removed = self.contexts.sync(&tree);
+        self.contexts.set_follow_opened_tabs(was_following);
         if self.contexts.tab_of(&active).is_some() {
             self.contexts.activate(&active);
         }
@@ -1336,6 +1349,10 @@ pub(crate) mod tests {
     /// A BiDi command reply: a `result` payload, a protocol `error`/`message` pair, or no reply.
     pub(crate) enum FakeReply {
         Result(Value),
+        EventsThenResult {
+            events: Vec<Value>,
+            result: Value,
+        },
         Error {
             error: &'static str,
             message: &'static str,
@@ -1421,6 +1438,13 @@ pub(crate) mod tests {
                         message_log.lock().unwrap().push(v.clone());
                         match responder(&v) {
                             FakeReply::Result(result) => {
+                                let reply = json!({"type":"success","id":v["id"],"result":result});
+                                ws.send(Message::Text(reply.to_string())).await.unwrap();
+                            }
+                            FakeReply::EventsThenResult { events, result } => {
+                                for ev in events {
+                                    ws.send(Message::Text(ev.to_string())).await.unwrap();
+                                }
                                 let reply = json!({"type":"success","id":v["id"],"result":result});
                                 ws.send(Message::Text(reply.to_string())).await.unwrap();
                             }
