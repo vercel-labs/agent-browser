@@ -9085,21 +9085,31 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             const destination = document.querySelector('#dest');
             const overlay = document.querySelector('#overlay');
             const useOverlay = mode.startsWith('overlay');
+            const closed = mode === 'cover-closed-fractional';
+            const narrow = mode === 'narrow';
+            if (narrow) {{
+                destination.style.cssText =
+                    'left:400.25px;top:120px;width:2px;height:80px;clip-path:inset(0 0 0 1px)';
+            }}
+            if (closed) {{
+                frame.style.cssText = 'display:block;border:0;width:100%;height:100%';
+                overlay.attachShadow({{ mode: 'closed' }}).append(frame);
+            }}
             if (mode.includes('fractional')) destination.style.left = '340.25px';
-            const trace = window.dragProbe = {{ ready: useOverlay, drops: [] }};
+            const trace = window.dragProbe = {{ ready: useOverlay || narrow, drops: [] }};
             window.addEventListener('message', event => {{
                 if (event.source !== frame.contentWindow) return;
                 if (event.data === 'ready') trace.ready = true;
                 else trace.drops.push(event.data);
             }});
             if (mode.endsWith('-oopif')) frame.src = '{cross_site_origin}/';
-            else if (!useOverlay) frame.srcdoc = {child_srcdoc};
+            else if (!useOverlay && !narrow) frame.srcdoc = {child_srcdoc};
             if (mode.startsWith('target')) frame.style.visibility = 'visible';
             document.querySelector('#source').addEventListener('dragstart', event => {{
                 event.dataTransfer.setData('text/plain', 'probe');
             }});
             destination.addEventListener('dragenter', () => {{
-                (useOverlay ? overlay : frame).style.visibility = 'visible';
+                if (!narrow) (useOverlay || closed ? overlay : frame).style.visibility = 'visible';
                 const rect = destination.getBoundingClientRect();
                 trace.hit = document.elementFromPoint(
                     rect.x + rect.width / 2, rect.y + rect.height / 2
@@ -9109,6 +9119,7 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             document.addEventListener('drop', event => {{
                 event.preventDefault();
                 trace.drops.push([event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')]);
+                if (narrow) trace.dropX = event.clientX;
             }});
         </script>"#,
     );
@@ -9128,6 +9139,8 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
         ("cover-frame", "#dest", "frame", None),
         ("cover-oopif", "#dest", "frame", None),
         ("cover-fractional-oopif", "#dest", "frame", None),
+        ("cover-closed-fractional", "#dest", "overlay", None),
+        ("narrow", "#dest", "dest", Some("dest")),
         ("target-frame", "#frame", "frame", Some("frame-drop")),
         ("target-oopif", "#frame", "frame", Some("frame-drop")),
     ] {
@@ -9165,6 +9178,15 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             json!([expected_hit, drops]),
         )
         .await;
+        if mode == "narrow" {
+            assert_evaluate(
+                &mut state,
+                "drop-in-narrow-target",
+                "dragProbe.dropX",
+                json!(402),
+            )
+            .await;
+        }
     }
 
     let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;

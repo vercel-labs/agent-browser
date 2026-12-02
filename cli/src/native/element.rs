@@ -1032,6 +1032,55 @@ pub async fn resolve_element_object_id(
     Ok((object_id, session_id.to_string()))
 }
 
+/// Choose a point that CDP can hit-test before moving the held pointer there.
+pub(super) async fn select_drop_position(
+    client: &CdpClient,
+    page_session: &str,
+    ref_map: &RefMap,
+    target: &str,
+    iframe_sessions: &HashMap<String, String>,
+    release: (f64, f64, &str),
+) -> Result<(f64, f64), String> {
+    let (x, y, dispatch_session) = release;
+    if x.fract() == 0.0 && y.fract() == 0.0 {
+        return Ok((x, y));
+    }
+
+    let (left, right) = (x.floor(), x.ceil());
+    let (top, bottom) = (y.floor(), y.ceil());
+    let mut candidates = [(left, top), (right, top), (left, bottom), (right, bottom)];
+    let distance = |&(px, py): &(f64, f64)| (px - x).hypot(py - y);
+    candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+
+    let mut rejection = None;
+    for (index, &point) in candidates.iter().enumerate() {
+        if candidates[..index].contains(&point) {
+            continue;
+        }
+        match validate_drop_release(
+            client,
+            page_session,
+            ref_map,
+            target,
+            iframe_sessions,
+            (point.0, point.1, dispatch_session),
+        )
+        .await
+        {
+            Ok(()) => return Ok(point),
+            Err(reason) => {
+                rejection.get_or_insert(reason);
+            }
+        }
+    }
+
+    Err(format!(
+        "Cannot find a reachable whole-pixel drop point for '{}': {}",
+        target,
+        rejection.as_deref().unwrap_or("no candidate point")
+    ))
+}
+
 /// Confirm the drop still reaches the intended element after the held move.
 pub(super) async fn validate_drop_release(
     client: &CdpClient,
@@ -1509,17 +1558,6 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = nul
     };
     const pointInView = (m) => {
         if (!m.inView) return false;
-        if (point && !point.frameRelative && (!Number.isInteger(m.lx) || !Number.isInteger(m.ly))) {
-            let receiver = doc.elementFromPoint(m.lx, m.ly);
-            while (receiver?.shadowRoot) {
-                const inner = receiver.shadowRoot.elementFromPoint(m.lx, m.ly);
-                if (!inner || inner === receiver) break;
-                receiver = inner;
-            }
-            if (receiver !== el && (receiver?.localName === 'iframe' || receiver?.localName === 'frame')) {
-                return false;
-            }
-        }
         const root = el.getRootNode();
         if (!root.elementsFromPoint) return true;
         const hitsTarget = () => root.elementsFromPoint(m.lx, m.ly).some(hit => el.contains(hit));

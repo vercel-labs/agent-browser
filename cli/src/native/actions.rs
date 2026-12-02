@@ -14577,13 +14577,22 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .await?;
         }
 
-        let (tx, ty, target_session_id) = super::element::resolve_element_center(
+        let (center_x, center_y, target_session_id) = super::element::resolve_element_center(
             &mgr.client,
             &session_id,
             &state.ref_map,
             target,
             &state.iframe_sessions,
             PressCheck::DropTarget,
+        )
+        .await?;
+        let (tx, ty) = super::element::select_drop_position(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            target,
+            &state.iframe_sessions,
+            (center_x, center_y, &target_session_id),
         )
         .await?;
         let target_offset = super::element::session_viewport_offset(
@@ -14638,6 +14647,27 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             &state.recording_state.shared_cursor,
         )
         .await?;
+
+        if (tx, ty) != (center_x, center_y) {
+            // The move onto a narrow target can trigger dragenter. A held move
+            // at the same point lets Chrome send dragover before releasing.
+            move_mouse_interpolated(
+                &mgr.client,
+                &target_session_id,
+                &mut state.mouse_state,
+                tx,
+                ty,
+                &PointerMoveOptions {
+                    duration_ms: 0,
+                    steps: Some(1),
+                    ..start_options.clone()
+                },
+                1,
+                target_offset,
+                &state.recording_state.shared_cursor,
+            )
+            .await?;
+        }
 
         super::element::validate_drop_release(
             &mgr.client,

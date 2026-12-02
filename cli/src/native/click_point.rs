@@ -276,12 +276,6 @@ pub(super) async fn drop_point_in_document(
     let root_frame = root_frame_id(&tree)
         .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?;
     let frame_id = frame_id.unwrap_or(root_frame);
-    // CDP hit tests take integers. The document's hit test can use the exact
-    // fractional coordinates of a selector-based drop in the session root.
-    if frame_id == root_frame && (point.x.fract() != 0.0 || point.y.fract() != 0.0) {
-        return Ok(DropPoint::ViewportPixels(point));
-    }
-
     let (origin_x, origin_y) = viewport_origin(client, session).await?;
     let receiver = hit_test(client, session, point, origin_x, origin_y, target).await?;
     let described = client
