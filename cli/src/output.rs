@@ -5161,6 +5161,9 @@ Options:
                              Explicit Obscura launches validate this invocation's resolved
                              bypass settings, even with an existing daemon; stale daemon
                              environment values are not reused when bypass is cleared.
+                             Owned Firefox launches are disabled on Windows because DevTools cannot
+                             be isolated from other local accounts. Use Chrome on Windows, or
+                             launch Firefox on macOS or Linux.
                              A Firefox agent-browser launches rejects --auto-connect, --provider,
                              profiles, extensions, --args, --allow-file-access, --webgpu, --ca-cert,
                              --enable, --init-script, and --capture flow. An attached Firefox
