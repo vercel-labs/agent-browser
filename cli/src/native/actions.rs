@@ -14481,7 +14481,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.ref_map,
         target,
         &state.iframe_sessions,
-        PressCheck::Drag,
+        PressCheck::DragTarget,
     )
     .await?;
     let (sx, sy, source_session_id) = super::element::resolve_element_center(

@@ -9077,10 +9077,11 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             }}
             #overlay, #frame {{ border: 0; visibility: hidden; z-index: 1; }}
         </style>
-        <div id="source" draggable="true">Source</div><div id="dest">Destination</div>
+        <div id="source" draggable="true">Source</div><div id="dest" role="button">Destination</div>
         <div id="overlay">Overlay</div><iframe id="frame"></iframe>
         <script>
             const mode = new URLSearchParams(location.search).get('mode');
+            const source = document.querySelector('#source');
             const frame = document.querySelector('#frame');
             const destination = document.querySelector('#dest');
             const overlay = document.querySelector('#overlay');
@@ -9088,10 +9089,14 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             const closed = mode === 'cover-closed-fractional';
             const narrow = mode.startsWith('narrow');
             if (narrow) {{
-                destination.style.cssText = 'top:120px;width:2px;height:80px';
-                const integer = mode.startsWith('narrow-integer');
-                destination.style.left = integer ? '400px' : '400.25px';
-                destination.style.clipPath = integer ? 'inset(0 0 0 .75px)' : 'inset(0 0 0 1px)';
+                const makeNarrow = () => {{
+                    destination.style.cssText = 'top:120px;width:2px;height:80px';
+                    const integer = mode.startsWith('narrow-integer');
+                    destination.style.left = integer ? '400px' : '400.25px';
+                    destination.style.clipPath = integer ? 'inset(0 0 0 .75px)' : 'inset(0 0 0 1px)';
+                }};
+                if (mode === 'narrow-ref') source.addEventListener('mousedown', makeNarrow);
+                else makeNarrow();
             }}
             if (closed) {{
                 frame.style.cssText = 'display:block;border:0;width:100%;height:100%';
@@ -9107,7 +9112,7 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             if (mode.endsWith('-oopif')) frame.src = '{cross_site_origin}/';
             else if (!useOverlay && !narrow) frame.srcdoc = {child_srcdoc};
             if (mode.startsWith('target')) frame.style.visibility = 'visible';
-            document.querySelector('#source').addEventListener('dragstart', event => {{
+            source.addEventListener('dragstart', event => {{
                 event.dataTransfer.setData('text/plain', 'probe');
             }});
             destination.addEventListener('dragenter', () => {{
@@ -9143,6 +9148,8 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
         ("cover-fractional-oopif", "#dest", "frame", None),
         ("cover-closed-fractional", "#dest", "overlay", None),
         ("narrow", "#dest", "dest", Some("dest")),
+        ("narrow-ref", "#dest", "dest", Some("dest")),
+        ("narrow-static-ref", "#dest", "dest", Some("dest")),
         ("narrow-integer", "#dest", "dest", Some("dest")),
         ("narrow-integer-human", "#dest", "dest", Some("dest")),
         ("target-frame", "#frame", "frame", Some("frame-drop")),
@@ -9167,6 +9174,17 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             "{mode} should exercise the intended frame process type"
         );
 
+        let target = if mode.ends_with("-ref") {
+            let snapshot = execute_command(
+                &json!({ "id": "snapshot", "action": "snapshot" }),
+                &mut state,
+            )
+            .await;
+            assert_success(&snapshot);
+            snapshot_ref(&snapshot, "button \"Destination\"")
+        } else {
+            target.into()
+        };
         let resp = execute_command(
             &json!({
                 "id": "drag",
@@ -9193,7 +9211,11 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
                 &mut state,
                 "drop-in-narrow-target",
                 "dragProbe.dropX",
-                json!(if mode == "narrow" { 402 } else { 401 }),
+                json!(if mode.starts_with("narrow-integer") {
+                    401
+                } else {
+                    402
+                }),
             )
             .await;
         }

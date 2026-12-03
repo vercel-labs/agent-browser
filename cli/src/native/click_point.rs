@@ -15,7 +15,7 @@
 use serde_json::Value;
 
 use super::cdp::client::CdpClient;
-use super::element::intercepted_error;
+use super::element::{intercepted_error, PressCheck};
 
 /// A point in the viewport of a CDP session, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,7 +40,8 @@ struct Receiver {
 /// Place a ref's press point in the viewport of `dispatch_session` and confirm
 /// the browser would deliver it to the ref. `measured` is the page-script point
 /// inside the ref's own frame, used only when the browser reports no box for an
-/// element in the session's root frame.
+/// element in the session's root frame. A fractional drop destination keeps
+/// its precision so the caller can check the nearby whole-pixel positions.
 pub async fn place_in_dispatch_viewport(
     client: &CdpClient,
     dispatch_session: &str,
@@ -48,7 +49,7 @@ pub async fn place_in_dispatch_viewport(
     backend_node_id: i64,
     measured: &mut ClickPoint,
     target: &str,
-    check_blocker: bool,
+    check: PressCheck,
 ) -> Result<(), String> {
     place_in_dispatch_viewport_with_relation(
         client,
@@ -58,7 +59,7 @@ pub async fn place_in_dispatch_viewport(
         measured,
         target,
         RELATION_JS,
-        check_blocker,
+        check,
     )
     .await
 }
@@ -83,7 +84,7 @@ pub async fn place_form_control_in_dispatch_viewport(
         measured,
         target,
         FORM_CONTROL_RELATION_JS,
-        true,
+        PressCheck::Click,
     )
     .await
 }
@@ -97,14 +98,14 @@ async fn place_in_dispatch_viewport_with_relation(
     measured: &mut ClickPoint,
     target: &str,
     relation_js: &str,
-    check_blocker: bool,
+    check: PressCheck,
 ) -> Result<(), String> {
     let tree = frame_tree(client, dispatch_session).await?;
     let root_frame = root_frame_id(&tree)
         .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?
         .to_string();
     let ref_frame = frame_id.unwrap_or(&root_frame);
-    let point = dispatch_point(
+    let center = dispatch_center(
         client,
         dispatch_session,
         backend_node_id,
@@ -113,56 +114,73 @@ async fn place_in_dispatch_viewport_with_relation(
         target,
     )
     .await?;
-    if !check_blocker && ref_frame == root_frame {
-        *measured = point;
+    let point = whole_pixels(center);
+    let check_blocker = check.checks_blocker();
+    // Fractional drop points are verified by select_drop_position before
+    // movement, including the frame that receives each candidate.
+    if !check_blocker && (ref_frame == root_frame || center != point) {
+        *measured = center;
         return Ok(());
     }
     let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
-    let receiver = hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
-    if receiver.backend_node_id == backend_node_id {
-        *measured = point;
-        return Ok(());
-    }
-    if receiver.frame_id == ref_frame {
-        if !check_blocker
-            || node_activates_ref(
-                client,
-                dispatch_session,
-                ref_frame,
-                &receiver,
-                backend_node_id,
-                relation_js,
-            )
-            .await?
-        {
-            *measured = point;
+    let verify = async |point| {
+        let receiver =
+            hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
+        if receiver.backend_node_id == backend_node_id {
             return Ok(());
         }
-        let covering = describe_node(client, dispatch_session, receiver.backend_node_id).await;
-        return Err(intercepted_error(target, &covering));
-    }
-    if !frame_subtree_contains(&tree, ref_frame, &receiver.frame_id) {
-        let covering = describe_node(client, dispatch_session, receiver.backend_node_id).await;
-        return Err(format!(
-            "Element '{}' is covered by <{}> and cannot be clicked safely: a click at ({}, {}) would land outside its frame, so the input could reach a different element. Open the frame's own URL to interact with it.",
-            target, covering, point.x, point.y
-        ));
-    }
-    if frame_owner_is(
-        client,
-        dispatch_session,
-        &receiver.frame_id,
-        backend_node_id,
-    )
-    .await
-    {
+        if receiver.frame_id == ref_frame {
+            if !check_blocker
+                || node_activates_ref(
+                    client,
+                    dispatch_session,
+                    ref_frame,
+                    &receiver,
+                    backend_node_id,
+                    relation_js,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+            let covering = describe_node(client, dispatch_session, receiver.backend_node_id).await;
+            return Err(intercepted_error(target, &covering));
+        }
+        if !frame_subtree_contains(&tree, ref_frame, &receiver.frame_id) {
+            let covering = describe_node(client, dispatch_session, receiver.backend_node_id).await;
+            return Err(format!(
+                "Element '{}' is covered by <{}> and cannot be clicked safely: a click at ({}, {}) would land outside its frame, so the input could reach a different element. Open the frame's own URL to interact with it.",
+                target, covering, point.x, point.y
+            ));
+        }
+        if frame_owner_is(
+            client,
+            dispatch_session,
+            &receiver.frame_id,
+            backend_node_id,
+        )
+        .await
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Element '{}' cannot be clicked safely: a click at ({}, {}) would land in a frame inside it that the element does not embed, so the input could reach a different element. Open that frame's own URL to interact with it.",
+            target, point.x, point.y
+        ))
+    };
+    let Err(error) = verify(point).await else {
         *measured = point;
         return Ok(());
+    };
+    if matches!(check, PressCheck::DragTarget) && center != point {
+        for candidate in whole_pixel_candidates(center).filter(|&candidate| candidate != point) {
+            if verify(candidate).await.is_ok() {
+                *measured = candidate;
+                return Ok(());
+            }
+        }
     }
-    Err(format!(
-        "Element '{}' cannot be clicked safely: a click at ({}, {}) would land in a frame inside it that the element does not embed, so the input could reach a different element. Open that frame's own URL to interact with it.",
-        target, point.x, point.y
-    ))
+    Err(error)
 }
 
 /// The point to press in the dispatch viewport: the center of the element's
@@ -170,7 +188,7 @@ async fn place_in_dispatch_viewport_with_relation(
 /// page script computed. An element in the session's root frame keeps its
 /// page-script point when the browser reports no box, since that point is
 /// already in the dispatch viewport.
-async fn dispatch_point(
+async fn dispatch_center(
     client: &CdpClient,
     dispatch_session: &str,
     backend_node_id: i64,
@@ -185,10 +203,10 @@ async fn dispatch_point(
     )
     .await?
     {
-        return Ok(whole_pixels(center));
+        return Ok(center);
     }
     if in_root_frame {
-        return Ok(whole_pixels(measured));
+        return Ok(measured);
     }
     Err(format!(
         "Element '{}' cannot be clicked safely: the browser reports no box for it, so its position inside the frame is unknown. Open the frame's own URL to interact with it.",
@@ -260,6 +278,27 @@ fn whole_pixels(point: ClickPoint) -> ClickPoint {
         x: point.x.round(),
         y: point.y.round(),
     }
+}
+
+/// The neighboring whole pixels, ordered by distance from the measured center.
+pub(super) fn whole_pixel_candidates(center: ClickPoint) -> impl Iterator<Item = ClickPoint> {
+    let (left, right) = (center.x.floor(), center.x.ceil());
+    let (top, bottom) = (center.y.floor(), center.y.ceil());
+    let mut candidates = [
+        ClickPoint { x: left, y: top },
+        ClickPoint { x: right, y: top },
+        ClickPoint { x: left, y: bottom },
+        ClickPoint {
+            x: right,
+            y: bottom,
+        },
+    ];
+    let distance = |point: &ClickPoint| (point.x - center.x).hypot(point.y - center.y);
+    candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(move |(index, point)| (!candidates[..index].contains(&point)).then_some(point))
 }
 
 /// Localize a saved dispatch point using the current iframe content quad.

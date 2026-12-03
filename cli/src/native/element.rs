@@ -5,7 +5,8 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::click_point::{
-    content_quad_center, drop_point_in_document, place_in_dispatch_viewport, ClickPoint, DropPoint,
+    content_quad_center, drop_point_in_document, place_in_dispatch_viewport,
+    whole_pixel_candidates, ClickPoint, DropPoint,
 };
 
 #[derive(Debug, Clone)]
@@ -412,7 +413,7 @@ async fn resolve_center_in_same_process_frame(
             backend_node_id,
             &mut point,
             selector,
-            check.checks_blocker(),
+            check,
         )
         .await?;
         Ok((point.x, point.y))
@@ -641,7 +642,7 @@ async fn resolve_ref_center(
                     backend_node_id,
                     &mut point,
                     selector_or_ref,
-                    check.checks_blocker(),
+                    check,
                 )
                 .await?;
                 return Ok((point.x, point.y, effective_session_id.to_string()));
@@ -683,7 +684,7 @@ async fn resolve_ref_center(
         fresh_id,
         &mut point,
         selector_or_ref,
-        check.checks_blocker(),
+        check,
     )
     .await?;
     Ok((point.x, point.y, effective_session_id.to_string()))
@@ -1046,28 +1047,19 @@ pub(super) async fn select_drop_position(
         return Ok((x, y));
     }
 
-    let (left, right) = (x.floor(), x.ceil());
-    let (top, bottom) = (y.floor(), y.ceil());
-    let mut candidates = [(left, top), (right, top), (left, bottom), (right, bottom)];
-    let distance = |&(px, py): &(f64, f64)| (px - x).hypot(py - y);
-    candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
-
     let mut rejection = None;
-    for (index, &point) in candidates.iter().enumerate() {
-        if candidates[..index].contains(&point) {
-            continue;
-        }
+    for point in whole_pixel_candidates(ClickPoint { x, y }) {
         match validate_drop_release(
             client,
             page_session,
             ref_map,
             target,
             iframe_sessions,
-            (point.0, point.1, dispatch_session),
+            (point.x, point.y, dispatch_session),
         )
         .await
         {
-            Ok(()) => return Ok(point),
+            Ok(()) => return Ok((point.x, point.y)),
             Err(reason) => {
                 rejection.get_or_insert(reason);
             }
@@ -1690,6 +1682,7 @@ pub enum PressCheck {
     Unobscured,
     Click,
     Drag,
+    DragTarget,
     DropTarget,
     ReleaseDrop(DropPoint),
 }
@@ -1715,7 +1708,10 @@ impl PressCheck {
         let action = match self {
             PressCheck::Unobscured => None,
             PressCheck::Click => Some("click"),
-            PressCheck::Drag | PressCheck::DropTarget | PressCheck::ReleaseDrop(_) => Some("drag"),
+            PressCheck::Drag
+            | PressCheck::DragTarget
+            | PressCheck::DropTarget
+            | PressCheck::ReleaseDrop(_) => Some("drag"),
         };
         let point = point?;
         let reason = point.get("reason").and_then(|v| v.as_str());
@@ -2646,6 +2642,7 @@ mod tests {
             PressCheck::Unobscured,
             PressCheck::Click,
             PressCheck::Drag,
+            PressCheck::DragTarget,
             PressCheck::DropTarget,
         ] {
             assert_eq!(check.rejection("#t", Some(&clear)), None);
@@ -2693,7 +2690,12 @@ mod tests {
 
         let covered = point(10.0, None, Some("div#drop-overlay"));
         let covered_drop = intercepted_error("#t", "div#drop-overlay");
-        for check in [PressCheck::Unobscured, PressCheck::Click, PressCheck::Drag] {
+        for check in [
+            PressCheck::Unobscured,
+            PressCheck::Click,
+            PressCheck::Drag,
+            PressCheck::DragTarget,
+        ] {
             assert_eq!(
                 check.rejection("#t", Some(&covered)),
                 Some(covered_drop.clone())
