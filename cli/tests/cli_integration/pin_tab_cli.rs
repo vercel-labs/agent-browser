@@ -375,7 +375,8 @@ fn e2e_cdp_url_rejects_dead_external_browser_without_relaunch() {
     sessions.run_json(host, &["open", "data:text/html,<title>metadata</title>"]);
     let cdp = sessions.run_json(host, &["get", "cdp-url"]);
     let ws_url = cdp["data"]["cdpUrl"].as_str().unwrap();
-    let attached = sessions.run_json(victim, &["--cdp", ws_url, "get", "cdp-url"]);
+    sessions.run_json(victim, &["--cdp", ws_url, "get", "url"]);
+    let attached = sessions.run_json(victim, &["get", "cdp-url"]);
     assert_eq!(attached["data"]["cdpUrl"], ws_url);
     let pid = sessions.pid(victim);
 
