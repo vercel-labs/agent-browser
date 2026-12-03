@@ -18246,12 +18246,25 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     // persistent frame selection.
     super::element::set_active_frame(None);
 
-    let authorized_page = if no_navigate {
-        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, bound_live_page.as_ref())
-            .await?
+    // No-navigation login pins the document bound before any external
+    // credential provider ran. Default navigation rejects a cross-origin
+    // redirect as soon as it returns, but it pins the loader only once the
+    // username field exists, so a page that replaces itself with a same-origin
+    // login document after load can still render the form.
+    let pre_authorized_page = if no_navigate {
+        Some(
+            validate_auth_login_live_page(
+                mgr,
+                &bound_page,
+                &expected_origin,
+                bound_live_page.as_ref(),
+            )
+            .await?,
+        )
     } else {
         auth_login_navigate(mgr, &url).await?;
-        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?
+        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?;
+        None
     };
 
     let session_id = mgr
@@ -18342,8 +18355,16 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
             }
         }
     };
-    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
-        .await?;
+    // Pin the document that holds the form now that the username field is
+    // found. A same-origin replacement before this point is accepted; a
+    // replacement after it fails closed.
+    let authorized_page = validate_auth_login_live_page(
+        mgr,
+        &bound_page,
+        &expected_origin,
+        pre_authorized_page.as_ref(),
+    )
+    .await?;
     let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
     user_element
         .fill(

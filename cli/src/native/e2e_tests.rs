@@ -14064,7 +14064,9 @@ async fn start_stateful_auth_login_server(
 
 /// Serves the pages used by the navigation origin guard test: a login form, a
 /// cross-origin redirect to another fixture server, a page that replaces its
-/// own document before its login form exists, and a blank page.
+/// own document before its login form exists, same-origin replacements that
+/// render the login form on load or after the username fill starts, and a blank
+/// page.
 async fn start_auth_login_origin_guard_server(
     redirect_target: Option<String>,
 ) -> (String, tokio::task::JoinHandle<()>) {
@@ -14189,6 +14191,43 @@ async fn start_auth_login_origin_guard_server(
 </html>"#
                             .to_string(),
                     )
+                } else if path.starts_with("/replace-on-load") {
+                    if path.contains("step=form") {
+                        ("200 OK", auth_login_origin_guard_replacement_form("form"))
+                    } else {
+                        (
+                            "200 OK",
+                            r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Replacing login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <main>Loading login</main>
+    <script>
+      window.addEventListener('load', () => {
+        location.replace('/replace-on-load?step=form');
+      });
+    </script>
+  </body>
+</html>"#
+                                .to_string(),
+                        )
+                    }
+                } else if path.starts_with("/replace-on-fill") {
+                    if path.contains("step=2") {
+                        ("200 OK", auth_login_origin_guard_replacement_form("2"))
+                    } else {
+                        (
+                            "200 OK",
+                            auth_login_origin_guard_form().replacen(
+                                "<script>",
+                                r#"<script>
+      document.querySelector('input[type=email]').addEventListener('input', () => {
+        location.replace('/replace-on-fill?step=2');
+      });"#,
+                                1,
+                            ),
+                        )
+                    }
                 } else if path.starts_with("/blank") {
                     (
                         "200 OK",
@@ -14256,6 +14295,16 @@ fn auth_login_origin_guard_spoofed_form() -> String {
 
 fn auth_login_origin_guard_form_with_button(button: &str) -> String {
     auth_login_origin_guard_form().replacen(r#"<button type="submit">Sign in</button>"#, button, 1)
+}
+
+/// The same login form, tagged with the step that rendered it, so a test can
+/// tell the original document from the same-origin replacement.
+fn auth_login_origin_guard_replacement_form(step: &str) -> String {
+    auth_login_origin_guard_form().replacen(
+        "<script>",
+        &format!("<script>\n      window.__replacementStep = '{step}';"),
+        1,
+    )
 }
 
 fn unique_auth_profile_name(suffix: &str) -> String {
@@ -14847,38 +14896,90 @@ async fn e2e_auth_login_navigation_origin_guard() {
     );
     assert_eq!(result["origin"], attacker_origin);
 
-    let reload_profile = unique_auth_profile_name("navigation-reload");
+    let replacement_profile = unique_auth_profile_name("navigation-replace-on-load");
     assert_success(
         &execute_command(
             &json!({
-                "id": "save-reload",
+                "id": "save-replacement",
                 "action": "auth_save",
-                "name": reload_profile.clone(),
-                "url": format!("{login_origin}/reload-on-user"),
-                "username": "reload-user-secret",
-                "password": "reload-password-secret",
+                "name": replacement_profile.clone(),
+                "url": format!("{login_origin}/replace-on-load"),
+                "username": "replacement-user@example.test",
+                "password": "replacement-password-secret",
             }),
             &mut state,
         )
         .await,
     );
-    let reload_login = execute_command(
+    let replacement_login = execute_command(
         &json!({
-            "id": "login-reload",
+            "id": "login-replacement",
             "action": "auth_login",
-            "name": reload_profile.clone(),
+            "name": replacement_profile.clone(),
             "timeout": 6000,
         }),
         &mut state,
     )
     .await;
-    assert_eq!(reload_login["success"], false);
-    let error = reload_login["error"].as_str().unwrap_or_default();
+    assert_success(&replacement_login);
+    assert_eq!(get_data(&replacement_login)["loggedIn"], true);
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(
+        get_data(&current_url)["url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/replace-on-load?step=form"),
+        "the same-origin replacement should stay on the login document"
+    );
+    let verify = execute_command(
+        &json!({
+            "id": "verify-replacement",
+            "action": "evaluate",
+            "script": "({ step: window.__replacementStep, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["step"], "form");
+    assert_eq!(result["user"], "replacement-user@example.test");
+    assert_eq!(result["pass"], "replacement-password-secret");
+    assert_eq!(result["submitted"], true);
+
+    let replace_on_fill_profile = unique_auth_profile_name("navigation-replace-on-fill");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-replace-on-fill",
+                "action": "auth_save",
+                "name": replace_on_fill_profile.clone(),
+                "url": format!("{login_origin}/replace-on-fill"),
+                "username": "replace-fill-user-secret",
+                "password": "replace-fill-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let replace_on_fill_login = execute_command(
+        &json!({
+            "id": "login-replace-on-fill",
+            "action": "auth_login",
+            "name": replace_on_fill_profile.clone(),
+            "timeout": 6000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(replace_on_fill_login["success"], false);
+    let error = replace_on_fill_login["error"].as_str().unwrap_or_default();
     assert!(
         error.contains("Login page changed during auth login"),
         "unexpected error: {error}"
     );
-    for sentinel in ["reload-user-secret", "reload-password-secret"] {
+    for sentinel in ["replace-fill-user-secret", "replace-fill-password-secret"] {
         assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
     }
     let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
@@ -14886,18 +14987,19 @@ async fn e2e_auth_login_navigation_origin_guard() {
     assert!(get_data(&current_url)["url"]
         .as_str()
         .unwrap_or_default()
-        .contains("/reload-on-user?again=1"));
+        .contains("/replace-on-fill?step=2"));
     let verify = execute_command(
         &json!({
-            "id": "verify-reload",
+            "id": "verify-replace-on-fill",
             "action": "evaluate",
-            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+            "script": "({ step: window.__replacementStep, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
         }),
         &mut state,
     )
     .await;
     assert_success(&verify);
     let result = &get_data(&verify)["result"];
+    assert_eq!(result["step"], "2");
     assert_eq!(result["user"], "");
     assert_eq!(result["pass"], "");
     assert_eq!(result["submitted"], false);
@@ -15141,7 +15243,8 @@ async fn e2e_auth_login_navigation_origin_guard() {
     for profile in [
         login_profile,
         redirect_profile,
-        reload_profile,
+        replacement_profile,
+        replace_on_fill_profile,
         nav_profile,
         blank_profile,
     ] {
