@@ -3070,7 +3070,7 @@ async fn e2e_wait_selector_in_same_site_and_oopif_frames() {
                 let mut buffer = vec![0; 4096];
                 let _ = stream.read(&mut buffer).await;
                 let body = format!(
-                    "<!doctype html><iframe id='frame' src='http://localhost:{p2}/late' width='400' height='200'></iframe>"
+                    "<!doctype html><p id='top'>top-ready</p><iframe id='frame' src='http://localhost:{p2}/late' width='400' height='200'></iframe>"
                 );
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3120,6 +3120,25 @@ async fn e2e_wait_selector_in_same_site_and_oopif_frames() {
         );
         assert_success(
             &execute_command(
+                &json!({"id": format!("top-text-{idx}"), "action": "wait", "text": "top-ready", "timeout": 1000}),
+                &mut state,
+            )
+            .await,
+        );
+        assert_success(
+            &execute_command(
+                &json!({
+                    "id": format!("top-fn-{idx}"),
+                    "action": "waitforfunction",
+                    "expression": "document.querySelector('#top')?.textContent === 'top-ready'",
+                    "timeout": 1000
+                }),
+                &mut state,
+            )
+            .await,
+        );
+        assert_success(
+            &execute_command(
                 &json!({"id": format!("frame-{idx}"), "action": "frame", "selector": "#frame"}),
                 &mut state,
             )
@@ -3146,6 +3165,25 @@ async fn e2e_wait_selector_in_same_site_and_oopif_frames() {
             )
             .await,
         );
+        assert_success(
+            &execute_command(
+                &json!({"id": format!("wait-text-{idx}"), "action": "wait", "text": "ready", "timeout": 1000}),
+                &mut state,
+            )
+            .await,
+        );
+        let wait_fn = execute_command(
+            &json!({
+                "id": format!("wait-fn-{idx}"),
+                "action": "waitforfunction",
+                "expression": "document.querySelector('#late')?.textContent === 'ready'",
+                "timeout": 1000
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&wait_fn);
+        assert_eq!(get_data(&wait_fn)["result"], true, "host={host}");
         let text = execute_command(
             &json!({"id": format!("text-{idx}"), "action": "gettext", "selector": "#late"}),
             &mut state,

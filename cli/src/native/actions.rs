@@ -6972,11 +6972,27 @@ async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
     }
 
     if let Some(ref text) = state.restore_check_text {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
+        wait_for_text(
+            &mgr.client,
+            &session_id,
+            None,
+            &state.iframe_sessions,
+            text,
+            timeout_ms,
+        )
+        .await?;
     }
 
     if let Some(ref expression) = state.restore_check_fn {
-        wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
+        wait_for_function(
+            &mgr.client,
+            &session_id,
+            None,
+            &state.iframe_sessions,
+            expression,
+            timeout_ms,
+        )
+        .await?;
     }
 
     Ok(())
@@ -10268,7 +10284,15 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let timeout_ms = state.timeout_ms(cmd);
 
     if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
+        wait_for_text(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            text,
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "text", "text": text }));
     }
 
@@ -10277,37 +10301,16 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("visible");
-        // Honor an active `frame <sel>` selection, like element resolution does.
-        match state.active_frame_id.as_deref() {
-            Some(frame_id) => {
-                let host_session = super::element::find_frame_host_session(
-                    &mgr.client,
-                    &session_id,
-                    frame_id,
-                    &state.iframe_sessions,
-                )
-                .await?;
-                if state.iframe_sessions.get(frame_id).map(String::as_str)
-                    == Some(host_session.as_str())
-                {
-                    wait_for_selector(&mgr.client, &host_session, selector, state_str, timeout_ms)
-                        .await?
-                } else {
-                    wait_for_selector_in_frame(
-                        &mgr.client,
-                        &host_session,
-                        frame_id,
-                        selector,
-                        state_str,
-                        timeout_ms,
-                    )
-                    .await?
-                }
-            }
-            None => {
-                wait_for_selector(&mgr.client, &session_id, selector, state_str, timeout_ms).await?
-            }
-        }
+        let check = selector_state_expression(selector, state_str);
+        wait_for_condition(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            &check,
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "selector", "selector": selector }));
     }
 
@@ -10317,7 +10320,15 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        wait_for_function(&mgr.client, &session_id, fn_str, timeout_ms).await?;
+        wait_for_function(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+            fn_str,
+            timeout_ms,
+        )
+        .await?;
         return Ok(json!({ "waited": "function" }));
     }
 
@@ -10834,17 +10845,6 @@ fn is_transient_frame_nav_error(err: &str) -> bool {
         || err.contains("Inspected target navigated or closed")
 }
 
-async fn wait_for_selector(
-    client: &super::cdp::client::CdpClient,
-    session_id: &str,
-    selector: &str,
-    state: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let check_fn = selector_state_expression(selector, state);
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
-}
-
 async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
 
@@ -10865,6 +10865,8 @@ async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> R
 async fn wait_for_text(
     client: &super::cdp::client::CdpClient,
     session_id: &str,
+    active_frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
     text: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
@@ -10872,31 +10874,67 @@ async fn wait_for_text(
         "(document.body.innerText || '').includes({})",
         serde_json::to_string(text).unwrap_or_default()
     );
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    wait_for_condition(
+        client,
+        session_id,
+        active_frame_id,
+        iframe_sessions,
+        &check_fn,
+        timeout_ms,
+    )
+    .await
 }
 
 async fn wait_for_function(
     client: &super::cdp::client::CdpClient,
     session_id: &str,
+    active_frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
     fn_str: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
     let check_fn = format!("!!({})", fn_str);
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    wait_for_condition(
+        client,
+        session_id,
+        active_frame_id,
+        iframe_sessions,
+        &check_fn,
+        timeout_ms,
+    )
+    .await
 }
 
-/// wait_for_selector inside a same-process iframe selected via `frame <sel>`:
-/// polls through the owner element's contentDocument, which stays correct
-/// even if the frame navigates (the getter re-resolves every poll).
-async fn wait_for_selector_in_frame(
+async fn wait_for_condition(
+    client: &super::cdp::client::CdpClient,
+    top_session: &str,
+    active_frame_id: Option<&str>,
+    iframe_sessions: &HashMap<String, String>,
+    expression: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let Some(frame_id) = active_frame_id else {
+        return poll_until_true(client, top_session, expression, timeout_ms).await;
+    };
+    let host_session =
+        super::element::find_frame_host_session(client, top_session, frame_id, iframe_sessions)
+            .await?;
+    if iframe_sessions.get(frame_id).map(String::as_str) == Some(host_session.as_str()) {
+        poll_until_true(client, &host_session, expression, timeout_ms).await
+    } else {
+        poll_until_true_in_frame(client, &host_session, frame_id, expression, timeout_ms).await
+    }
+}
+
+/// Poll inside a same-process iframe's isolated world, recreating the world
+/// after navigation replaces its execution context.
+async fn poll_until_true_in_frame(
     client: &super::cdp::client::CdpClient,
     host_session: &str,
     frame_id: &str,
-    selector: &str,
-    state: &str,
+    expression: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let check = selector_state_expression(selector, state);
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
     let mut ctx_id: Option<i64> = None;
     loop {
@@ -10925,7 +10963,7 @@ async fn wait_for_selector_in_frame(
             .send_command(
                 "Runtime.evaluate",
                 Some(json!({
-                    "expression": check,
+                    "expression": expression,
                     "contextId": context_id,
                     "returnByValue": true,
                     "awaitPromise": false,
@@ -14468,22 +14506,30 @@ async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Valu
         .ok_or("Missing 'expression' parameter")?;
     let timeout_ms = state.timeout_ms(cmd);
 
-    wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
+    wait_for_function(
+        &mgr.client,
+        &session_id,
+        state.active_frame_id.as_deref(),
+        &state.iframe_sessions,
+        expression,
+        timeout_ms,
+    )
+    .await?;
+    let body = format!("() => ({expression})");
+    let (result, _) = eval_in_active_frame(
+        mgr,
+        state.active_frame_id.as_deref(),
+        &session_id,
+        &state.iframe_sessions,
+        &body,
+        true,
+        true,
+    )
+    .await?;
 
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: format!("({})", expression),
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
-            Some(&session_id),
-        )
-        .await?;
-
-    Ok(json!({ "result": result.result.value.unwrap_or(Value::Null) }))
+    Ok(json!({
+        "result": result.get("value").cloned().unwrap_or(Value::Null)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -15024,6 +15070,7 @@ async fn run_marked_locator_subaction(
             &state.iframe_sessions,
             &wrapped_locate,
             true,
+            false,
         )
         .await?;
         located
@@ -15050,6 +15097,7 @@ async fn run_marked_locator_subaction(
                     &state.iframe_sessions,
                     CLEAR_LOCATED_MARKERS_JS,
                     true,
+                    false,
                 )
                 .await;
             }
@@ -15410,6 +15458,7 @@ async fn run_semantic_locator_subaction(
             &state.iframe_sessions,
             locate_body,
             false,
+            false,
         )
         .await?;
         let Some(object_id) = found
@@ -15497,6 +15546,7 @@ async fn eval_in_active_frame(
     iframe_sessions: &HashMap<String, String>,
     body: &str,
     return_by_value: bool,
+    await_promise: bool,
 ) -> Result<(Value, String), String> {
     let expression = format!("({body})(document)");
     let (value, session) = match frame_id {
@@ -15511,7 +15561,7 @@ async fn eval_in_active_frame(
             let mut params = serde_json::json!({
                 "expression": expression,
                 "returnByValue": return_by_value,
-                "awaitPromise": false,
+                "awaitPromise": await_promise,
             });
             if iframe_sessions.get(fid).map(String::as_str) != Some(host_session.as_str()) {
                 let context_id =
@@ -15533,7 +15583,7 @@ async fn eval_in_active_frame(
                     Some(serde_json::json!({
                         "expression": expression,
                         "returnByValue": return_by_value,
-                        "awaitPromise": false,
+                        "awaitPromise": await_promise,
                     })),
                     Some(top_session),
                 )
