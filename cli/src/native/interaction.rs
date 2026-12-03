@@ -911,6 +911,25 @@ async fn dispatch_single_key_event(
     .await
 }
 
+/// Resolves pixel `(dx, dy)` deltas from a `scroll` command payload.
+pub(crate) fn scroll_delta(cmd: &Value) -> (f64, f64) {
+    let (mut dx, mut dy) = (
+        cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+        cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+    );
+    if let Some(direction) = cmd.get("direction").and_then(Value::as_str) {
+        let amount = cmd.get("amount").and_then(Value::as_f64).unwrap_or(300.0);
+        match direction {
+            "up" => dy = -amount,
+            "down" => dy = amount,
+            "left" => dx = -amount,
+            "right" => dx = amount,
+            _ => {}
+        }
+    }
+    (dx, dy)
+}
+
 /// What a scroll attempt moved, measured on the node it scrolled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
 pub struct ScrollOutcome {
@@ -935,7 +954,7 @@ impl ScrollOutcome {
 /// measured, so RTL and negative scroll offsets need no guessing, and
 /// `document.scrollingElement` is skipped so the walk ends at `window.scrollTo`
 /// while a genuinely scrollable `body` still scrolls as an element.
-pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
+pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy, smooth) {
     const el = this;
     const doc = el.ownerDocument;
     const win = doc && doc.defaultView;
@@ -956,7 +975,9 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
     };
     const attempt = (node) => {
         const before = position(node);
-        const options = { left: before.x + dx, top: before.y + dy, behavior: 'instant' };
+        const options = smooth
+            ? { left: before.x + dx, top: before.y + dy }
+            : { left: before.x + dx, top: before.y + dy, behavior: 'instant' };
         if (node === win) { win.scrollTo(options); } else { node.scrollTo(options); }
         const after = position(node);
         const mx = after.x - before.x;
@@ -985,12 +1006,13 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
 
 /// The same measured attempt on the page's own scroller, for `scroll` without a
 /// selector.
-pub(crate) fn page_scroll_js(delta_x: f64, delta_y: f64) -> String {
+pub(crate) fn page_scroll_js(delta_x: f64, delta_y: f64, smooth: bool) -> String {
+    let behavior = if smooth { "" } else { ", behavior: 'instant'" };
     format!(
         r#"(() => {{
             const dx = {delta_x}, dy = {delta_y};
             const x0 = window.scrollX, y0 = window.scrollY;
-            window.scrollTo({{ left: x0 + dx, top: y0 + dy, behavior: 'instant' }});
+            window.scrollTo({{ left: x0 + dx, top: y0 + dy{behavior} }});
             const mx = window.scrollX - x0;
             const my = window.scrollY - y0;
             const moved = (dx !== 0 || dy !== 0) && (Math.abs(mx) > 0.5 || Math.abs(my) > 0.5);
@@ -1063,10 +1085,10 @@ pub async fn scroll(
     client: &CdpClient,
     session_id: &str,
     ref_map: &RefMap,
-    selector_or_ref: Option<&str>,
-    delta_x: f64,
-    delta_y: f64,
     iframe_sessions: &HashMap<String, String>,
+    selector_or_ref: Option<&str>,
+    delta: (f64, f64),
+    smooth: bool,
 ) -> Result<ScrollOutcome, String> {
     let response: EvaluateResult = if let Some(sel) = selector_or_ref {
         let (object_id, effective_session_id) =
@@ -1079,11 +1101,15 @@ pub async fn scroll(
                     object_id: Some(object_id),
                     arguments: Some(vec![
                         CallArgument {
-                            value: Some(serde_json::json!(delta_x)),
+                            value: Some(serde_json::json!(delta.0)),
                             object_id: None,
                         },
                         CallArgument {
-                            value: Some(serde_json::json!(delta_y)),
+                            value: Some(serde_json::json!(delta.1)),
+                            object_id: None,
+                        },
+                        CallArgument {
+                            value: Some(serde_json::json!(smooth)),
                             object_id: None,
                         },
                     ]),
@@ -1098,7 +1124,7 @@ pub async fn scroll(
             .send_command_typed(
                 "Runtime.evaluate",
                 &EvaluateParams {
-                    expression: page_scroll_js(delta_x, delta_y),
+                    expression: page_scroll_js(delta.0, delta.1, smooth),
                     return_by_value: Some(true),
                     await_promise: Some(false),
                 },
@@ -1228,15 +1254,15 @@ pub async fn select_all(
     Ok(())
 }
 
-pub(crate) const SCROLL_INTO_VIEW_JS: &str =
-    "function() { this.scrollIntoView({ block: 'center', inline: 'center' }); }";
+pub(crate) const SCROLL_INTO_VIEW_JS: &str = "function(smooth) { const o = smooth ? { block: 'center', inline: 'center' } : { block: 'center', inline: 'center', behavior: 'instant' }; try { this.scrollIntoView(o); } catch (e) { this.scrollIntoView({ block: 'center', inline: 'center' }); } }";
 
 pub async fn scroll_into_view(
     client: &CdpClient,
     session_id: &str,
     ref_map: &RefMap,
-    selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
+    selector_or_ref: &str,
+    smooth: bool,
 ) -> Result<(), String> {
     let (object_id, effective_session_id) = resolve_element_object_id(
         client,
@@ -1253,7 +1279,10 @@ pub async fn scroll_into_view(
             &CallFunctionOnParams {
                 function_declaration: SCROLL_INTO_VIEW_JS.to_string(),
                 object_id: Some(object_id),
-                arguments: None,
+                arguments: Some(vec![CallArgument {
+                    value: Some(serde_json::json!(smooth)),
+                    object_id: None,
+                }]),
                 return_by_value: Some(true),
                 await_promise: Some(false),
             },
@@ -2420,8 +2449,8 @@ mod tests {
         ] {
             assert!(SCROLL_BY_JS.contains(needle), "{needle}: {SCROLL_BY_JS}");
         }
-        assert!(page_scroll_js(-120.0, 40.0).contains("window.scrollTo"));
-        assert!(page_scroll_js(-120.0, 40.0).contains("dx !== 0 || dy !== 0"));
+        assert!(page_scroll_js(-120.0, 40.0, false).contains("window.scrollTo"));
+        assert!(page_scroll_js(-120.0, 40.0, false).contains("dx !== 0 || dy !== 0"));
     }
 
     #[test]

@@ -967,8 +967,9 @@ impl CdpClient {
                     if !routed {
                         let mut taps = taps_clone.lock().unwrap_or_else(|e| e.into_inner());
                         taps.retain(|(methods, tx)| {
-                            !methods.contains(&event.method.as_str())
-                                || tx.send(event.clone()).is_ok()
+                            !tx.is_closed()
+                                && (!methods.contains(&event.method.as_str())
+                                    || tx.send(event.clone()).is_ok())
                         });
                         drop(taps);
                         let _ = event_tx_clone.send(event);
@@ -1279,16 +1280,16 @@ impl CdpClient {
 
     /// Deliver every event whose method is in `methods` to the returned
     /// receiver without loss. The events still reach the broadcast. Dropping
-    /// the receiver ends the tap on the next matching event.
+    /// the receiver ends the tap; closed taps are pruned on subsequent events
+    /// and subscriptions.
     pub fn subscribe_methods(
         &self,
         methods: &'static [&'static str],
     ) -> mpsc::UnboundedReceiver<CdpEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.method_taps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((methods, tx));
+        let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
+        taps.retain(|(_, existing)| !existing.is_closed());
+        taps.push((methods, tx));
         rx
     }
 
@@ -3123,6 +3124,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (path_tx, path_rx) = oneshot::channel();
 
+        #[allow(clippy::result_large_err)]
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut path_tx = Some(path_tx);
@@ -3256,6 +3258,49 @@ mod tests {
             broadcast_rx.recv().await,
             Err(broadcast::error::RecvError::Lagged(_))
         ));
+
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropped_method_taps_are_pruned_without_matching_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_ev_tx, send_ev_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = send_ev_rx.await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "method": "Runtime.consoleAPICalled", "params": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{}", port))
+            .await
+            .unwrap();
+        let mut broadcast_rx = client.subscribe();
+
+        for _ in 0..50 {
+            let rx = client.subscribe_methods(&["Page.javascriptDialogOpening"]);
+            drop(rx);
+        }
+        assert_eq!(client.method_taps.lock().unwrap().len(), 1);
+
+        let _ = send_ev_tx.send(());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), broadcast_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.method, "Runtime.consoleAPICalled");
+        assert_eq!(client.method_taps.lock().unwrap().len(), 0);
 
         drop(client);
         server.abort();

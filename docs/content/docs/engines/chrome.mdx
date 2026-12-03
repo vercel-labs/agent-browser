@@ -98,6 +98,16 @@ These features are available only with Chrome:
   </tbody>
 </table>
 
+## Smooth scrolling
+
+agent-browser launches Chrome with `--disable-smooth-scrolling`. Animated scrolls that a page triggers, including CSS `scroll-behavior: smooth`, finish immediately. Add `--smooth-scrolling` on the command that launches the browser to keep Chrome's native smooth scrolling, which recordings of scroll-driven pages need:
+
+```bash
+agent-browser --smooth-scrolling open https://example.com
+```
+
+The setting is a launch option, so a change to it relaunches the session's browser.
+
 ## Containers and CI
 
 In Docker, CI runners, or other sandboxed environments, Chrome's user namespace sandbox may need to be disabled:

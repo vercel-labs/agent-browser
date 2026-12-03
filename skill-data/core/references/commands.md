@@ -114,6 +114,10 @@ agent-browser upload @e1 file.pdf # Upload files (relative to cwd; errors: file_
 
 On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that require trusted drag events are unsupported; other pointer dragging uses native pointer input.
 
+`scroll` and `scrollintoview` pass `behavior: 'instant'`, so they land on the target before the next read even when the page sets CSS `scroll-behavior: smooth`, or when the session is attached to a browser that keeps its own smooth scrolling. Without `--selector`, `scroll` moves the frame selected by `frame`, and `scrollintoview` resolves its selector there. `--smooth-scrolling` omits `behavior: 'instant'` and keeps the animation, and an attached browser takes it in place without reconnecting.
+
+In Chrome and Firefox, input commands that can start a scroll of their own, such as `click`, `scroll`, `press`, and `mouse wheel`, return after that scrolling settles, capped at 3 seconds. If the page is still scrolling at the cap, the response carries a `warning` that begins `The page was still scrolling 3s after this command`. Run `snapshot` again before acting on refs or positions from that response.
+
 Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page.
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
@@ -621,6 +625,7 @@ agent-browser --ca-cert <path>        # Trust a CA for CLI requests, and in loca
 agent-browser --no-ca-cert            # Clear CA trust retained by the running session
 agent-browser --use-system-ca         # OS trust store for CLI requests (read, install, upgrade, doctor)
 agent-browser --hide-scrollbars false # Keep native scrollbars visible in headless Chromium screenshots
+agent-browser --smooth-scrolling true # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
 agent-browser --engine <name> ...     # chrome (default), lightpanda, obscura, firefox
 agent-browser --auto-connect ...      # Connect to an already-running Chrome
 agent-browser --no-auto-connect ...   # Return an --auto-connect session to a local launch
@@ -730,6 +735,7 @@ AGENT_BROWSER_EXTENSIONS="/ext1,/ext2"       # Comma-separated extension paths
 AGENT_BROWSER_INIT_SCRIPTS="/a.js,/b.js"     # Comma-separated init script paths
 AGENT_BROWSER_ENABLE="react-devtools"        # Comma-separated built-in init script features
 AGENT_BROWSER_HIDE_SCROLLBARS="false"        # Keep native scrollbars visible in headless Chromium screenshots
+AGENT_BROWSER_SMOOTH_SCROLLING="1"           # Keep smooth scrolling so scroll and scrollintoview animate (default: off; applies in place on an attached browser)
 AGENT_BROWSER_WEBGPU="1"                     # Enable the WebGPU launch preset (see references/webgpu.md)
 AGENT_BROWSER_NO_XVFB="1"                    # Disable automatic Xvfb for headed mode on displayless Linux
 AGENT_BROWSER_NO_VERSION_CHECK="1"           # Skip the outdated-Chrome CVE check and its request to Google

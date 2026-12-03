@@ -2204,6 +2204,22 @@ impl BrowserManager {
         }
     }
 
+    /// Adds one controlled page so tests can drive paths that read the active
+    /// session of a mock client.
+    #[cfg(test)]
+    pub(crate) fn seed_page(&mut self, session_id: &str) {
+        let tab_id = self.assign_tab_id();
+        self.add_page(PageInfo {
+            tab_id,
+            label: None,
+            target_id: format!("T-{session_id}"),
+            session_id: session_id.to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+    }
+
     pub fn product_checked(&self) -> bool {
         self.product_checked
     }
@@ -6541,11 +6557,14 @@ mod tests {
         // Keep sending requests so idle is never reached
         tokio::spawn(async move {
             for i in 0u64.. {
-                let _ = tx.send(cdp_event(
+                let sent = tx.send(cdp_event(
                     "Network.requestWillBeSent",
                     session,
                     json!({ "requestId": format!("r{}", i) }),
                 ));
+                if sent.is_err() {
+                    break;
+                }
                 sleep(Duration::from_millis(100)).await;
             }
         });
@@ -6611,11 +6630,14 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
         tokio::spawn(async move {
             for i in 0u64.. {
-                let _ = tx.send(cdp_event(
+                let sent = tx.send(cdp_event(
                     "Network.requestWillBeSent",
                     "s1",
                     json!({ "requestId": format!("r{}", i) }),
                 ));
+                if sent.is_err() {
+                    break;
+                }
                 sleep(Duration::from_millis(50)).await;
             }
         });

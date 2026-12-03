@@ -88,6 +88,10 @@ A click or dblclick result includes `dialogOpened: true` when a page dialog inte
 
 Headless Chromium screenshots hide native scrollbars for consistent image output. Pass `--hide-scrollbars false` when launching to keep native scrollbars visible.
 
+`scroll` and `scrollintoview` move in one jump by default. Both pass `behavior: 'instant'`, so a page that sets CSS `scroll-behavior: smooth` still shows its new position before the next command reads the page, and that also holds on an attached browser, where the daemon cannot turn the browser's own smooth scrolling off. Without `--selector`, `scroll` moves the frame selected by `frame`, and `scrollintoview` resolves its selector in that frame. `--smooth-scrolling` drops `behavior: 'instant'` so both commands keep the animation, and an attached browser takes it in place without reconnecting.
+
+In Chrome and Firefox, input commands that can start a scroll of their own, including `click`, `scroll`, `press`, and the mouse wheel, return after that scrolling settles, so the next command reads the position the page came to rest at. The wait is capped at 3 seconds. If the page is still scrolling at the cap, the response carries a `warning` that begins `The page was still scrolling 3s after this command`, and the command keeps its normal result. Run `snapshot` again before acting on refs or positions from a response with that warning.
+
 ## Get info
 
 ```bash
@@ -738,6 +742,7 @@ See [Init Scripts & Extensions](/init-scripts) for launch-time scripts, script r
 --use-system-ca          # Use the OS trust store for CLI requests (read, install, upgrade, doctor)
 --allow-file-access      # Allow file:// URLs to access local files (Chromium only)
 --hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots
+--smooth-scrolling <bool> # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
 -p, --provider <name>    # Browser provider or configured provider plugin
 --device <name>          # iOS device name (e.g., "iPhone 15 Pro")
 --json                   # JSON output (for scripts)

@@ -2934,7 +2934,11 @@ agent-browser scroll - Scroll the page
 
 Usage: agent-browser scroll [direction] [amount] [options]
 
-Scrolls the page or a specific element in the specified direction.
+Scrolls the page or a specific element in the specified direction. The scroll
+lands before the next command reads the page, even when the page sets CSS
+scroll-behavior: smooth. --smooth-scrolling keeps the animation for scroll and
+scrollintoview, and an attached browser takes it in place.
+Without --selector it moves the frame selected by `frame`.
 
 Reports the movement it measured, for example
 `{"scrolled": true, "x": 0, "y": 120}`. The target is tried first, even when
@@ -2966,7 +2970,11 @@ agent-browser scrollintoview - Scroll element into view
 
 Usage: agent-browser scrollintoview <selector>
 
-Scrolls the page until the specified element is visible in the viewport.
+Scrolls the page until the specified element is visible in the viewport. The
+scroll lands before the next command reads the page, even when the page sets CSS
+scroll-behavior: smooth. --smooth-scrolling keeps the animation for scroll and
+scrollintoview, and an attached browser takes it in place.
+The element is resolved in the frame selected by `frame`.
 
 Aliases: scrollinto
 
@@ -4833,8 +4841,11 @@ Core capabilities and protocol request types use dedicated command paths.
 Use auth login for credential.read, --provider for browser.provider, and
 a local launch for launch.mutate.
 Credential, browser-provider, and launch-mutation errors omit response error
-text and unsupported protocol values. Manifest discovery and plugin run retain
-detailed errors.
+text and unsupported protocol values. A credential plugin that answers
+success=false may opt in to one public userMessage: a trimmed, non-empty
+string of at most 240 characters without control, bidi, or line-separator
+characters. Raw error text and plugin stderr stay redacted. Manifest discovery
+and plugin run retain detailed errors.
 
 Example config:
   {{
@@ -5161,6 +5172,7 @@ Options:
   --screenshot-quality <n>   JPEG quality 0-100; ignored for PNG (or AGENT_BROWSER_SCREENSHOT_QUALITY)
   --screenshot-format <fmt>  Screenshot format: png, jpeg (or AGENT_BROWSER_SCREENSHOT_FORMAT)
   --input-mode <mode>        Session pointer movement: instant (default), smooth, human
+  --smooth-scrolling <bool>  Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
   --headed                   Show browser window (not headless) (or AGENT_BROWSER_HEADED env)
   --webgpu                   Enable WebGPU; uses SwiftShader software Vulkan on Linux, no GPU required (or AGENT_BROWSER_WEBGPU env)
   --no-webmcp                Disable default experimental WebMCP support for locally launched Chrome
@@ -5303,6 +5315,7 @@ Environment:
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
   AGENT_BROWSER_HIDE_SCROLLBARS  Hide scrollbars in headless Chromium screenshots (default: true)
+  AGENT_BROWSER_SMOOTH_SCROLLING  Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
   AGENT_BROWSER_COLOR_SCHEME     Color scheme preference (dark, light, no-preference)
   AGENT_BROWSER_DOWNLOAD_PATH    Default download directory for browser downloads
   AGENT_BROWSER_DEFAULT_TIMEOUT  Default action timeout in ms (default: 25000)

@@ -132,9 +132,21 @@
       {
         "from": "not available with Safari or iOS WebDriver sessions",
         "to": "not available with Safari, iOS, or Ladybird WebDriver sessions"
+      },
+      {
+        "from": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots",
+        "to": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots\n--smooth-scrolling <bool> # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)"
       }
     ],
     "/configuration": [
+      {
+        "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
+        "to": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
+      },
+      {
+        "from": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog.",
+        "to": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
+      },
       {
         "from": "Browser engine to use: chrome (default), lightpanda, obscura (experimental).",
         "to": "Browser engine to use: chrome (default), lightpanda, firefox, obscura (experimental)."
@@ -280,6 +292,14 @@
       {
         "from": "plugin add writes ./agent-browser.json by default. Use --global to write ~/.agent-browser/config.json instead.",
         "to": "plugin add writes ~/.agent-browser/config.json by default. Use --project to write ./agent-browser.json instead (only used with --config)."
+      },
+      {
+        "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic `plugin run` keeps plugin error text because it is a developer-facing command.",
+        "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Generic `plugin run` keeps plugin error text because it is a developer-facing command."
+      },
+      {
+        "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic plugin run keeps plugin error text because it is a developer-facing command.",
+        "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers success: false may opt in to one public message with userMessage: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw error text and plugin stderr stay redacted. Generic plugin run keeps plugin error text because it is a developer-facing command."
       }
     ],
     "/security": [
@@ -631,8 +651,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 9845,
-      "sha256": "49f5ff702ebdfd97cc87b923ac6a92cce646b6ab21d291474b202ef7ebd68b40"
+      "size": 10051,
+      "sha256": "f3703c5a6ffe352fd91ab801d1fd1c98867c8f912c9078d947fa0deee97738d0"
     }
   }
 }
