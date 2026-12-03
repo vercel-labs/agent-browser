@@ -159,7 +159,7 @@ agent-browser click "a[href='/login']"
 agent-browser auth login my-app --no-navigate
 ```
 
-`--no-navigate` suppresses only the initial navigation that `auth login` normally performs. An existing active top-level HTTP(S) page is required. Before either credential is filled, agent-browser compares the page origin with the effective credential URL using scheme, host, and effective port. Paths, queries, and fragments may differ. Selector waits, credential filling, submit clicking, and submit-triggered navigation remain unchanged.
+`auth login` normally navigates to the effective credential URL and checks that the loaded page origin matches it. `--no-navigate` suppresses only that initial navigation. An existing active top-level HTTP(S) page is required, and its origin must match the effective credential URL using scheme, host, and effective port. Both modes recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. Selector waits, credential filling, submit clicking, and submit-triggered navigation remain unchanged.
 
 The command-level `--url` override takes precedence over stored profile or credential-provider URL metadata. In no-navigation mode it is an expected-origin constraint, not a navigation destination. This supports hosted identity-provider flows:
 

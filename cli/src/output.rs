@@ -3732,9 +3732,10 @@ Login Options:
   --submit-selector <s>     Submit selector override for this login
 
 Login behavior:
-  auth login navigates, then waits for form selectors before filling/clicking.
-  --no-navigate preserves the active top-level page and checks its origin
-  against the effective credential URL. Submit-triggered navigation is allowed.
+  auth login navigates, then checks the page origin against the effective
+  credential URL by scheme, host, and effective port before filling.
+  --no-navigate preserves the active top-level page and applies the same origin
+  check. Submit-triggered navigation is allowed.
   Matches are checked for size, computed visibility/opacity, and disabled/readonly
   state, including custom selectors.
   Replaced or focus-redirected credential fields fail without submitting.
