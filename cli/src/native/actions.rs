@@ -19621,8 +19621,8 @@ mod tests {
         super::attach_action_warning(&mut response, &mut state);
         assert!(response.get("warning").is_none(), "{response}");
 
-        let path =
-            std::env::temp_dir().join(format!("ab-format-conflict-{}.png", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict.png");
         let path_text = path.to_string_lossy().to_string();
         let mut state = state_with_working_screenshot().await;
         let captured = super::handle_screenshot(
@@ -19633,7 +19633,6 @@ mod tests {
         .unwrap();
         assert_eq!(captured["path"], json!(path_text), "{captured}");
         assert!(path.exists(), "the capture wrote {path_text}");
-        let _ = std::fs::remove_file(&path);
 
         let mut response = super::success_response("shot", json!({}));
         super::attach_action_warning(&mut response, &mut state);
