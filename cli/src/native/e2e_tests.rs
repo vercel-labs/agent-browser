@@ -32768,6 +32768,10 @@ async fn e2e_campaign_click_reaches_hidden_checkbox_label() {
         "<input id='zero' type='checkbox' style='position:absolute;left:20px;top:80px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
         "<label class='sr-only' for='sr'>Screen reader only</label>",
         "<input id='sr' type='checkbox' style='position:absolute;left:20px;top:140px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label for='inset' style='position:absolute;left:20px;top:200px;display:block;width:160px;height:32px;background:#eee;clip-path:inset(0)'>Inset terms</label>",
+        "<input id='inset' type='checkbox' style='position:absolute;left:20px;top:200px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label for='poly' style='position:absolute;left:20px;top:260px;display:block;width:160px;height:32px;background:#eee;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)'>Polygon terms</label>",
+        "<input id='poly' type='checkbox' style='position:absolute;left:20px;top:260px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
         "</body>"
     ))
     .await;
@@ -32775,9 +32779,14 @@ async fn e2e_campaign_click_reaches_hidden_checkbox_label() {
     let mut state = DaemonState::new();
     campaign_open(&mut state, &url).await;
 
-    // `click` reaches the hidden control's label by CSS selector, both for a
-    // clipped control and for a 0x0 one.
-    for (id, selector) in [("clip", "#clip"), ("zero", "#zero")] {
+    // `click` reaches the hidden control's label by CSS selector: a clipped
+    // control, a 0x0 one, and a label whose own box a clip-path still paints.
+    for (id, selector) in [
+        ("clip", "#clip"),
+        ("zero", "#zero"),
+        ("inset", "#inset"),
+        ("poly", "#poly"),
+    ] {
         assert_success(
             &execute_command(
                 &json!({"id": id, "action": "click", "selector": selector}),
@@ -32987,12 +32996,15 @@ async fn e2e_campaign_semantic_locator_shadow_preorder() {
         "\"<span id='ref-name'>Referenced name</span>\",",
         "\"<button id='aria' aria-labelledby='ref-name' style='display:block;width:120px;height:24px'>x</button>\",",
         "\"<input id='ph' placeholder='Shadow placeholder' style='display:block;width:160px;height:24px'>\",",
+        "\"<label for='ed' style='display:block;height:24px'>Editor label</label>\",",
+        "\"<div id='ed' contenteditable='true' style='display:block;width:160px;height:24px'>editable</div>\",",
         "\"<img id='logo' alt='Shadow logo' style='display:block;width:40px;height:24px'>\",",
         "\"<div id='titled' title='Shadow title' style='display:block;height:24px'>titled</div>\",",
         "\"<div id='tid' data-testid='shadow-testid' style='display:block;height:24px'>testid</div>\"",
         "].join('');",
         "as.getElementById('aria').onclick = () => { attrs.dataset.aria = 'clicked'; };",
         "as.getElementById('logo').onclick = () => { attrs.dataset.logo = 'clicked'; };",
+        "as.getElementById('ed').onclick = () => { attrs.dataset.ed = 'clicked'; };",
         "as.getElementById('titled').onclick = () => { attrs.dataset.titled = 'clicked'; };",
         "as.getElementById('tid').onclick = () => { attrs.dataset.tid = 'clicked'; };",
         "</script>",
@@ -33055,6 +33067,24 @@ async fn e2e_campaign_semantic_locator_shadow_preorder() {
         "label-checked",
         "document.getElementById('attrs').shadowRoot.getElementById('cb').checked",
         json!(true),
+    )
+    .await;
+
+    // A label whose `for` targets an element that is not labelable (here a
+    // contenteditable editor) has no `control`, so the id is resolved in the
+    // label's own root instead.
+    assert_success(
+        &execute_command(
+            &json!({"id": "label-editor", "action": "getbylabel", "label": "Editor label", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "label-editor-hit",
+        "document.getElementById('attrs').dataset.ed || ''",
+        json!("clicked"),
     )
     .await;
 

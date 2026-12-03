@@ -1316,9 +1316,10 @@ pub(super) async fn object_backend_node(
 /// `<label>` whose `control` is this input and that takes the pointer after
 /// being scrolled into view the way a click scrolls (ancestor frames included,
 /// then a double frame wait so the hit test reads current coordinates).
-/// `sr-only` and other clipped labels are skipped: their box is a 1px stub, so
-/// a press on it would land on the wrapper instead of the control. `null` for
-/// anything else, so the caller keeps refusing.
+/// `sr-only` labels are skipped: their box is a 1px stub, so a press on it
+/// would land on the wrapper instead of the control. A whole-box clip such as
+/// `clip-path: inset(0)` still paints, so it does not disqualify a label.
+/// `null` for anything else, so the caller keeps refusing.
 const HIDDEN_CONTROL_LABEL_JS: &str = r#"async function() {
     const el = this;
     if (!el || el.nodeType !== 1 || el.localName !== 'input') return null;
@@ -1332,13 +1333,15 @@ const HIDDEN_CONTROL_LABEL_JS: &str = r#"async function() {
         (boxStyle.clip && boxStyle.clip !== 'auto' && boxStyle.clip !== 'none')
         || (boxStyle.clipPath && boxStyle.clipPath !== 'none');
     if (!zeroArea && !clippedBox(style)) return null;
+    // Only a 1px stub is unpressedable: `clip-path: inset(0)` or a shaping
+    // polygon still paints the whole box, so the label's own box decides.
+    const stubBox = (box) => box.width <= 1 && box.height <= 1;
     const visible = (label) => {
         const box = label.getBoundingClientRect();
-        if (!(box.width > 0 && box.height > 0)) return false;
+        if (!(box.width > 0 && box.height > 0) || stubBox(box)) return false;
         const labelStyle = getComputedStyle(label);
         return labelStyle.display !== 'none' && labelStyle.visibility !== 'hidden'
-            && parseFloat(labelStyle.opacity) !== 0 && labelStyle.pointerEvents !== 'none'
-            && !clippedBox(labelStyle);
+            && parseFloat(labelStyle.opacity) !== 0 && labelStyle.pointerEvents !== 'none';
     };
     const settle = async () => {
         await new Promise((resolve) => {
@@ -3253,8 +3256,17 @@ mod tests {
             "only a label whose control is the input may supply geometry"
         );
         assert!(
-            HIDDEN_CONTROL_LABEL_JS.contains("&& !clippedBox(labelStyle)"),
-            "an sr-only label is clipped, so its box is not a press target"
+            HIDDEN_CONTROL_LABEL_JS
+                .contains("const stubBox = (box) => box.width <= 1 && box.height <= 1;"),
+            "the sr-only stub is judged by the label's own box"
+        );
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS.contains("|| stubBox(box)) return false;"),
+            "a 1px label stub is never a press target"
+        );
+        assert!(
+            !HIDDEN_CONTROL_LABEL_JS.contains("!clippedBox(labelStyle)"),
+            "a whole-box clip-path still paints, so it must not reject the label"
         );
         assert!(
             HIDDEN_CONTROL_LABEL_JS

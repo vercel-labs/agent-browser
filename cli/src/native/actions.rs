@@ -14591,8 +14591,13 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
     let check = match strategy {
         "label" => r#"
             for (const el of all) {
-                if (el.localName !== 'label' || !el.control) continue;
-                if (matches(el.textContent)) return el.control;
+                if (el.localName !== 'label') continue;
+                if (!matches(el.textContent)) continue;
+                const own = el.getRootNode ? el.getRootNode() : root;
+                const target = el.control || (el.htmlFor && own && own.getElementById
+                    ? own.getElementById(el.htmlFor)
+                    : null);
+                if (target) return target;
             }
             for (const el of all) {
                 if (matches(el.getAttribute && el.getAttribute('aria-label'))) return el;
@@ -33970,13 +33975,15 @@ mod firefox_routing_tests {
     #[test]
     fn campaign_semantic_locator_label_uses_control_and_root_local_ids() {
         let body = semantic_locator_body("label", "Name", false);
-        assert!(body.contains("if (el.localName !== 'label' || !el.control) continue;"));
-        assert!(body.contains("return el.control;"));
+        assert!(body.contains("if (el.localName !== 'label') continue;"));
+        assert!(body.contains("const target = el.control || (el.htmlFor"));
+        assert!(body.contains("own.getElementById(el.htmlFor)"));
+        assert!(body.contains("if (target) return target;"));
         assert!(body.contains("el.getRootNode ? el.getRootNode() : el.ownerDocument"));
         assert!(body.contains("own.getElementById"));
         assert!(
             !body.contains("root.getElementById"),
-            "ARIA ID references must stay root-local"
+            "label and ARIA ID references must stay root-local"
         );
     }
 
