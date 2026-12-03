@@ -127,7 +127,7 @@ impl Plan {
 /// The connection target keys; setting one displaces the others.
 const CONNECTION_KEYS: [Key; 3] = [Key::Cdp, Key::AutoConnect, Key::Provider];
 
-const DROPPED_FOR_EXTERNAL: [Key; 11] = [
+const DROPPED_FOR_EXTERNAL: [Key; 12] = [
     Key::StorageState,
     Key::Profile,
     Key::Extensions,
@@ -139,6 +139,7 @@ const DROPPED_FOR_EXTERNAL: [Key; 11] = [
     Key::Args,
     Key::AllowFileAccess,
     Key::Webgpu,
+    Key::SmoothScrolling,
 ];
 
 const DROPPED_FOR_ATTACH: [Key; 3] = [Key::Headed, Key::NoXvfb, Key::HideScrollbars];
@@ -151,6 +152,7 @@ fn default_value(key: Key) -> Option<Value> {
         | Key::IgnoreHttpsErrors
         | Key::AllowFileAccess
         | Key::Webgpu
+        | Key::SmoothScrolling
         | Key::NoXvfb
         | Key::NoAutoDialog
         | Key::PinTab

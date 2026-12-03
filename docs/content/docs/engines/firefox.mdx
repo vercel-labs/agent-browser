@@ -73,6 +73,14 @@ Media emulation on Firefox supports only `prefers-color-scheme` and print media.
 
 `find text` and `find label` search the main document only, like Chrome. The dashboard live view polls screenshots of the active tab and forwards mouse and keyboard input, so it works without screencast.
 
+## Smooth scrolling
+
+agent-browser launches Firefox with the `general.smoothScroll` preference set to `false`, so a page's animated scrolls, including CSS `scroll-behavior: smooth`, finish immediately. Add `--smooth-scrolling` on the command that launches the browser to keep Firefox's native smooth scrolling:
+
+```bash
+agent-browser --engine firefox --smooth-scrolling open https://example.com
+```
+
 ## Form commands
 
 `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks and warnings as Chrome. A command that cannot safely act refuses with the same `code` and changes nothing: `not_editable`, `read_only`, `disabled`, `not_checkable`, `malformed_value`, `option_not_found`, `ambiguous`, or `not_multiple`. If the page rewrites or truncates a value after entry, the command still succeeds and returns a warning.

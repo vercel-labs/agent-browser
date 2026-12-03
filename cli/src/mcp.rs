@@ -858,8 +858,9 @@ fn tools() -> Vec<Value> {
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
-                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." }
-                ,"webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." }
+                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
+                "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
+                "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling in launched browsers, which suits recordings that should show scroll animations. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
             }),
             &[],
         ),
@@ -2809,6 +2810,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--no-webmcp",
     "--debug",
     "--hide-scrollbars",
+    "--smooth-scrolling",
     "--annotate",
     "--pin-tab",
     "--no-pin-tab",
@@ -3186,6 +3188,10 @@ fn open_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
     if let Some(webmcp) = optional_bool(arguments, "webmcp")? {
         options.push("--no-webmcp".to_string());
         options.push((!webmcp).to_string());
+    }
+    if let Some(smooth_scrolling) = optional_bool(arguments, "smoothScrolling")? {
+        options.push("--smooth-scrolling".to_string());
+        options.push(smooth_scrolling.to_string());
     }
     options.push("open".to_string());
     let positionals: Vec<String> = optional_string(arguments, "url")?
@@ -5585,6 +5591,7 @@ mod tests {
         assert!(props.get("headed").is_some());
         assert!(props.get("webgpu").is_some());
         assert!(props.get("webmcp").is_some());
+        assert!(props.get("smoothScrolling").is_some());
     }
 
     #[test]
@@ -5617,6 +5624,20 @@ mod tests {
         assert_eq!(
             open_args(&json!({ "webmcp": true })).unwrap().0,
             vec!["--no-webmcp", "false", "open"]
+        );
+    }
+
+    #[test]
+    fn open_args_forwards_smooth_scrolling() {
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": true, "url": "https://example.com" }))
+                .unwrap()
+                .0,
+            vec!["--smooth-scrolling", "true", "open", "https://example.com"]
+        );
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": false })).unwrap().0,
+            vec!["--smooth-scrolling", "false", "open"]
         );
     }
 
