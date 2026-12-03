@@ -25,8 +25,9 @@ agent-browser read [url]      # Fetch agent-readable text, or read rendered acti
                               # Honors --allowed-domains, --content-boundaries, and --max-output
                               # Invalid --max-output values warn and keep the previous limit
                               # Options: --raw, --require-md, --outline, --llms <index|full>, --filter, --timeout <ms>
-agent-browser back            # Go back
-agent-browser forward         # Go forward
+agent-browser back            # Go back. Refs from a document Chrome restores from its
+                              # back/forward cache stay valid; JSON reports refsValid
+agent-browser forward         # Go forward (same ref rules as back)
 agent-browser reload          # Reload page
 agent-browser pushstate <url> # SPA client-side navigation. Auto-detects
                               # window.next.router.push (triggers RSC fetch on Next.js);
@@ -78,6 +79,8 @@ Delta history is per tab and option set. Responses are `full`, `unchanged`, or `
 
 A ref is tied to the document it was issued in. After a page load or an iframe navigation or removal (a click, script or redirect), using that ref fails with `Ref @eN is from a document that is no longer loaded`; snapshot again. A snapshot taken while the document is being replaced fails with `The document changed while the snapshot was being captured`; run it again. Refs survive same-document changes such as `pushState` and DOM updates.
 
+`back` and `forward` keep the refs of a document Chrome restores from its back/forward cache, or of a document the step stays in, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. A restored ref is checked when an action uses it, so a node the page removed or replaced after the restore fails as stale instead of matching by role and name. Any other navigation, including a page sent with `Cache-Control: no-store`, fails with `Ref @eN is from a document that is no longer loaded`.
+
 ## Interactions (use @refs from snapshot)
 
 ```bash
@@ -92,7 +95,7 @@ agent-browser focus @e1           # Focus element
 agent-browser fill @e2 "text"     # Clear and fill (date/time/color/range set directly, color takes any CSS color; errors if readonly, disabled or not text)
 agent-browser type @e2 "text"     # Type without clearing (--clear on a readonly field is an error)
 agent-browser press Enter         # Press key (alias: key)
-agent-browser press Control+a     # Key combination
+agent-browser press Control+a     # Key combination; dialogOpened: true if a dialog interrupts it
 agent-browser keydown Shift       # Hold key down
 agent-browser keyup Shift         # Release key
 agent-browser hover @e1           # Hover
@@ -103,7 +106,7 @@ agent-browser select @e1 "a" "b"  # Select multiple options
 # On a custom ARIA combobox/listbox (Radix, Headless UI), select opens it and clicks the
 # role=option whose name or value matches; no match errors, with the options in data.options (page content),
 # and a matched aria-disabled option errors instead of being clicked.
-agent-browser scroll down 500     # Scroll page (default: down 300px)
+agent-browser scroll down 500     # Scroll page (default: down 300px); reports the deltas that moved
 agent-browser scrollintoview @e1  # Scroll element into view (alias: scrollinto)
 agent-browser drag @e1 @e2        # Drag and drop
 agent-browser upload @e1 file.pdf # Upload files (relative to cwd; errors: file_not_found, not_file_input)
@@ -111,13 +114,17 @@ agent-browser upload @e1 file.pdf # Upload files (relative to cwd; errors: file_
 
 On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that require trusted drag events are unsupported; other pointer dragging uses native pointer input.
 
+`scroll` and `scrollintoview` pass `behavior: 'instant'`, so they land on the target before the next read even when the page sets CSS `scroll-behavior: smooth`, or when the session is attached to a browser that keeps its own smooth scrolling. Without `--selector`, `scroll` moves the frame selected by `frame`, and `scrollintoview` resolves its selector there. `--smooth-scrolling` omits `behavior: 'instant'` and keeps the animation, and an attached browser takes it in place without reconnecting.
+
+In Chrome and Firefox, input commands that can start a scroll of their own, such as `click`, `scroll`, `press`, and `mouse wheel`, return after that scrolling settles, capped at 3 seconds. If the page is still scrolling at the cap, the response carries a `warning` that begins `The page was still scrolling 3s after this command`. Run `snapshot` again before acting on refs or positions from that response.
+
 Firefox cancels an HTTP auth challenge that the session has no credentials for, so the page loads the server's 401 response instead of waiting on a browser prompt. Run `set credentials` before you open the page.
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 
 `type` focuses the element without clearing its current value. Printable characters are inserted as text; Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
 
-On Firefox, `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks, refusal codes, and warnings as Chrome, and `select --by value|label` restricts matching. `check` and `uncheck` target the checkbox control itself rather than its label or wrapper, refuse covered checkboxes, and use a DOM click for hidden native checkboxes. `fill` and `type` return `dialogOpened: true` when interrupted by a page dialog.
+On Firefox, `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks, refusal codes, and warnings as Chrome, and `select --by value|label` restricts matching. `check` and `uncheck` target the checkbox control itself rather than its label or wrapper, refuse covered checkboxes, and use a DOM click for hidden native checkboxes. `fill` and `type` return `dialogOpened: true` when interrupted by a page dialog. `press`, `clipboard copy`, and `clipboard paste` do the same, and release the keys they still owe once the dialog closes. `keydown`, `keyup`, `keyboard type`, and `keyboard inserttext` do not wait for a dialog.
 
 `upload` fails with `file_not_found` when a path does not exist and with `not_file_input` when the target is not a file input; relative paths resolve against the current directory. `diff snapshot` compares against the last snapshot taken on the tab with that snapshot's options, failing with `no_baseline` when there is none and `baseline_mismatch` when a named option differs.
 
@@ -129,7 +136,9 @@ Visible-label matching treats non-breaking and ordinary spaces equivalently.
 
 Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, run a fresh snapshot, then retry the original action. Click and dblclick fail, instead of reporting success, when the element is hidden, disabled, or outside the viewport. `click --new-tab` opens the link's URL directly, so these checks do not apply to it.
 
-A click or dblclick result includes `dialogOpened: true` when a page dialog interrupts the action. On Firefox, this also applies to `tap` and `drag`; an interrupted drag returns `dragged: false`, and with `--no-auto-dialog` a `dblclick` whose first click opens a dialog delivers the second click after the dialog closes. Resolve the dialog before sending the next page action.
+A click or dblclick result includes `dialogOpened: true` when a page dialog interrupts the action. On Firefox, this also applies to `tap` and `drag`; an interrupted drag returns `dragged: false`, and with `--no-auto-dialog` a `dblclick` whose first click opens a dialog delivers the second click after the dialog closes. `press`, `clipboard copy`, and `clipboard paste` report `dialogOpened: true` the same way, and release the keys they still owe once the dialog closes. Other keyboard commands do not wait for a dialog. Resolve the dialog before sending the next page action.
+
+`scroll` reports the movement it measured, for example `{"scrolled": true, "x": 0, "y": 120}`, from the element or page that actually moved; the target is tried first, even when it hides its overflow, and an ancestor that hides its overflow is skipped.
 
 `--button` presses `left` (default), `right`, `middle`, `back`, or `forward`; a right click fires the page's `contextmenu` event and a middle click fires `auxclick`. `--modifiers` holds `alt`, `control` (alias `ctrl`), `meta` (aliases `cmd`, `command`), and `shift` during the click, joined by a comma or a plus, such as `control,shift`. Flags go before or after the selector, unknown flags are rejected, and `--new-tab` cannot be combined with `--button` or `--modifiers`. `dblclick` takes `--button`, `--modifiers`, and `--human`, follows the session input mode, and sends two full clicks, so the page receives `click`, `click`, `dblclick`. On macOS, `control` click opens the context menu, so use `meta` for a click that opens a link in a new tab; on Windows and Linux that key is `control`.
 
@@ -362,6 +371,8 @@ agent-browser tab close docs             # close by label
 
 Labels are never auto-generated, never rewritten on navigation, and must be unique within a session. A label starts with a letter and contains only letters, digits, `-`, or `_`, and cannot use the reserved `t<N>` or `T<N>` tab-id form. Rejected labels preserve the current tab's refs and selected frame. To interact with another tab, switch to it first: the daemon maintains a single active tab, so refs (`@eN`) belong to the tab that was active when the snapshot ran.
 
+A new tab is followed (becomes the active tab) only when the active tab opens it while an activating command runs: `click`, `dblclick`, `tap`, `press`, `keydown`, `keyup`, mouse press or release, `dispatch`, `eval`, or `find` with `click`. That includes a popup the page opens by itself while one of those commands runs, such as during a slow `eval`, because the browser reports the same opener for both. A tab that appears at any other time, such as a timer popup, ad, or chat widget between commands or during `type`, `fill`, `hover`, `scroll`, or `wait`, or a tab a click opens only after the command has returned, is registered in the background, the session keeps its tab and refs, and the response warns ``New tab t2 opened in the background. Switch to it with `tab t2`.`` Every active tab change, including `tab t2`, clears the previous snapshot's refs, so run `snapshot` again. A change that no tab command asked for, such as following a tab a click opened or returning after the active tab was closed, is named in the warning ``Active tab is now t2. Refs from the previous tab were cleared; run `snapshot`.`` Sessions with `--pin-tab` never follow a discovered tab.
+
 Tabs opened through `tab new` or `click --new-tab` inherit the session's setup before their first document loads: user agent, `set headers`, `set credentials`, origin-scoped `--headers`, init scripts, `route` rules, and emulation overrides (color scheme, timezone, locale, geolocation, offline). Turning offline mode off or setting headers to `{}` restores the default setup for future tabs.
 
 `tab list --json` also reports each tab's CDP `targetId`, accepted anywhere a tab ref is accepted (`tab <targetId>`, `tab close <targetId>`). Target ids stay stable across daemon restarts, unlike `t<N>` ids, which are per-daemon counters. With `--pin-tab` the session is pinned to its bound tab: if that tab is closed, commands fail with a `tab_gone` error instead of falling back to another tab, and `tab new` or `tab list` recover. JSON errors include `code: "tab_gone"` and a recovery object with `data.targetId` plus optional sanitized `data.lastUrl`; batch uses `result` for the same object.
@@ -445,7 +456,7 @@ EOF
 agent-browser auth save <name> --url <url> --username <user> --password-stdin
 agent-browser auth login <name>          # Login using saved credentials
 agent-browser auth login <name> --no-navigate
-                                          # Use active page after same-origin validation
+                                          # Reuse the active page after the same origin check
 agent-browser auth login <name> --credential-provider <plugin> [--item <ref>] [--url <url>]
 agent-browser auth login <name> --username-selector <s> --password-selector <s> [--submit-selector <s>]
 agent-browser auth list                  # List saved auth profiles
@@ -460,7 +471,7 @@ agent-browser plugin run <name> <type> --payload <json>
 
 `auth login` filters matching controls by their layout size, computed visibility and opacity, and disabled/readonly state, including custom CSS selectors. If a selected credential field is replaced or redirects focus before entry, the command fails without submitting.
 
-`auth login` normally navigates to the effective credential URL. `--no-navigate` requires an existing active top-level HTTP(S) page, checks that its scheme, host, and effective port match the effective credential URL, then uses the normal selector waits, fills, and submit click without replacing the document. Paths, queries, and fragments may differ, and submit-triggered navigation remains enabled. Command-level `--url` takes precedence over stored or provider metadata and becomes the expected-origin constraint in this mode.
+`auth login` normally navigates to the effective credential URL and checks that the loaded page origin matches it by scheme, host, and effective port before either credential is filled. `--no-navigate` requires an existing active top-level HTTP(S) page, applies the same origin check to it, then uses the normal selector waits, fills, and submit click without replacing the document. Both modes recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ, and submit-triggered navigation remains enabled. Command-level `--url` takes precedence over stored or provider metadata and becomes the expected-origin constraint.
 
 Credential provider plugins run out-of-process over the `agent-browser.plugin.v1` stdio JSON protocol and must declare `credential.read`. Use `--confirm-actions plugin:<name>:credential.read` to require explicit approval before a plugin resolves secrets.
 
@@ -603,7 +614,6 @@ agent-browser --cdp <url> --cdp-headers '{"Authorization":"Bearer <token>"}' ...
 agent-browser --pin-tab ...           # Pin the session to its bound tab (CDP only; Firefox attach rejects it)
 agent-browser --no-pin-tab ...        # Disable a sticky pin previously enabled with --pin-tab
 agent-browser -p <provider> ...       # Browser provider or configured provider plugin
-agent-browser -p ladybird ...         # Ladybird over WebDriver: CSS selectors, no snapshot refs
 agent-browser --proxy <url> ...       # Use proxy server
 agent-browser --proxy-bypass <hosts>  # Hosts to bypass proxy
 agent-browser --headers <json> ...    # HTTP headers scoped to URL's origin
@@ -615,6 +625,7 @@ agent-browser --ca-cert <path>        # Trust a CA for CLI requests, and in loca
 agent-browser --no-ca-cert            # Clear CA trust retained by the running session
 agent-browser --use-system-ca         # OS trust store for CLI requests (read, install, upgrade, doctor)
 agent-browser --hide-scrollbars false # Keep native scrollbars visible in headless Chromium screenshots
+agent-browser --smooth-scrolling true # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
 agent-browser --engine <name> ...     # chrome (default), lightpanda, obscura, firefox
 agent-browser --auto-connect ...      # Connect to an already-running Chrome
 agent-browser --no-auto-connect ...   # Return an --auto-connect session to a local launch
@@ -630,7 +641,9 @@ agent-browser --version               # Show version (-V)
 agent-browser <command> --help        # Show detailed help for a command
 ```
 
-A Firefox agent-browser launches rejects `--auto-connect`, `--provider`, profiles, extensions, `--args`, `--allow-file-access`, `--webgpu`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. An attached Firefox ignores the options that describe a browser agent-browser launches, including extensions and `--webgpu`, and rejects `--pin-tab`, `--allowed-domains`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. Authenticated proxies work through `--proxy` with credentials. Firefox takes `http://`, `socks4://`, and `socks5://` proxies and rejects `https://` proxies instead of connecting to them without TLS.
+Owned Firefox launches are disabled on Windows because its DevTools transport cannot isolate local accounts. Use Chrome on Windows, or launch Firefox on macOS or Linux. Explicit attachment to an externally managed Firefox is unchanged; you must secure its debugging endpoints.
+
+A Firefox agent-browser launches rejects `--auto-connect`, `--provider`, profiles, extensions, `--args`, `--allow-file-access`, `--webgpu`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. An attached Firefox ignores the options that describe a browser agent-browser launches, including extensions and `--webgpu`, and rejects `--pin-tab`, `--allowed-domains`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. Authenticated proxies work through `--proxy` with credentials. Firefox takes `http://`, `socks4://`, and `socks5://` proxies and rejects `https://` proxies instead of connecting to them without TLS. Zen Browser, a Gecko fork, is a fallback for `--engine firefox`: agent-browser finds it on `PATH` and in its standard install locations, and an installed Firefox always wins.
 
 ## Debugging
 
@@ -676,7 +689,7 @@ agent-browser pushstate <url>                       # SPA client-side nav (auto-
 
 ## Accessibility audit
 
-Runs an embedded axe-core audit with no CDN fetch. The vendored engine runs private partial audits through CDP across the page's frame tree and merges serialized results without page messaging, so page CSP does not block it, page-provided `window.axe` values remain intact, and iframe violations retain their frame selector paths. Accessibility audits require a CDP browser and are not available with Safari, iOS, or Ladybird WebDriver sessions. Reports WCAG violations with impact, rule id, fix guidance URL, and failing-node selectors.
+Runs an embedded axe-core audit with no CDN fetch. The vendored engine runs private partial audits through CDP across the page's frame tree and merges serialized results without page messaging, so page CSP does not block it, page-provided `window.axe` values remain intact, and iframe violations retain their frame selector paths. Accessibility audits require a CDP browser. Reports WCAG violations with impact, rule id, fix guidance URL, and failing-node selectors.
 
 ```bash
 agent-browser a11y                                  # Audit the current page
@@ -722,6 +735,7 @@ AGENT_BROWSER_EXTENSIONS="/ext1,/ext2"       # Comma-separated extension paths
 AGENT_BROWSER_INIT_SCRIPTS="/a.js,/b.js"     # Comma-separated init script paths
 AGENT_BROWSER_ENABLE="react-devtools"        # Comma-separated built-in init script features
 AGENT_BROWSER_HIDE_SCROLLBARS="false"        # Keep native scrollbars visible in headless Chromium screenshots
+AGENT_BROWSER_SMOOTH_SCROLLING="1"           # Keep smooth scrolling so scroll and scrollintoview animate (default: off; applies in place on an attached browser)
 AGENT_BROWSER_WEBGPU="1"                     # Enable the WebGPU launch preset (see references/webgpu.md)
 AGENT_BROWSER_NO_XVFB="1"                    # Disable automatic Xvfb for headed mode on displayless Linux
 AGENT_BROWSER_NO_VERSION_CHECK="1"           # Skip the outdated-Chrome CVE check and its request to Google

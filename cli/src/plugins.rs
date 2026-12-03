@@ -180,13 +180,56 @@ pub fn resolved_plugins_with_capability<'a>(
     resolved
 }
 
+const MAX_PUBLIC_PLUGIN_MESSAGE_CHARS: usize = 240;
+
+/// How much of a failed plugin response reaches a user-facing error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginErrorPolicy {
+    /// Report the failure without plugin-provided text.
+    Redacted,
+    /// Include the plugin `error` string.
+    Exposed,
+    /// Include the opt-in `userMessage` of a `credential.resolve` response.
+    CredentialUserMessage,
+}
+
+fn is_public_message_disallowed(ch: char) -> bool {
+    ch.is_control()
+        || ch == '\u{200E}'
+        || ch == '\u{200F}'
+        || ch == '\u{061C}'
+        || ch == '\u{2028}'
+        || ch == '\u{2029}'
+        || ('\u{202A}'..='\u{202E}').contains(&ch)
+        || ('\u{2066}'..='\u{2069}').contains(&ch)
+}
+
+/// Opt-in public text from a failed `credential.resolve` response.
+///
+/// The contract is narrow on purpose: the plugin answers the
+/// `agent-browser.plugin.v1` protocol with an explicit `success: false` and a
+/// `userMessage` that trims to a non-empty string of at most
+/// [`MAX_PUBLIC_PLUGIN_MESSAGE_CHARS`] characters without control, bidi, or
+/// line-separator characters. Anything else is dropped, and the raw `error`
+/// string and plugin stderr stay redacted.
+fn public_plugin_user_message(response: &serde_json::Value) -> Option<String> {
+    let message = response.get("userMessage")?.as_str()?.trim();
+    if message.is_empty() || message.chars().count() > MAX_PUBLIC_PLUGIN_MESSAGE_CHARS {
+        return None;
+    }
+    if message.chars().any(is_public_message_disallowed) {
+        return None;
+    }
+    Some(message.to_string())
+}
+
 async fn invoke_plugin(
     plugin: &PluginConfig,
     request_type: &str,
     capability: &str,
     request: serde_json::Value,
     timeout_secs: u64,
-    expose_plugin_error: bool,
+    error_policy: PluginErrorPolicy,
 ) -> Result<serde_json::Value, String> {
     validate_plugin(plugin, capability)?;
     let payload = json!({
@@ -195,14 +238,14 @@ async fn invoke_plugin(
         "capability": capability,
         "request": request,
     });
-    invoke_plugin_process(plugin, payload, timeout_secs, expose_plugin_error).await
+    invoke_plugin_process(plugin, payload, timeout_secs, error_policy).await
 }
 
 async fn invoke_plugin_process(
     plugin: &PluginConfig,
     payload: serde_json::Value,
     timeout_secs: u64,
-    expose_plugin_error: bool,
+    error_policy: PluginErrorPolicy,
 ) -> Result<serde_json::Value, String> {
     let mut command = tokio::process::Command::new(&plugin.command);
     command
@@ -245,7 +288,7 @@ async fn invoke_plugin_process(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if protocol != PROTOCOL_VERSION {
-        if !expose_plugin_error {
+        if error_policy != PluginErrorPolicy::Exposed {
             return Err(format!(
                 "Plugin '{}' used unsupported protocol",
                 plugin.name
@@ -256,12 +299,18 @@ async fn invoke_plugin_process(
             plugin.name, protocol
         ));
     }
-    if !response
-        .get("success")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        if expose_plugin_error {
+    let success = response.get("success").and_then(|value| value.as_bool());
+    if success != Some(true) {
+        if error_policy == PluginErrorPolicy::CredentialUserMessage && success == Some(false) {
+            if let Some(message) = public_plugin_user_message(&response) {
+                return Err(format!(
+                    "Credential plugin '{}' failed: {}",
+                    plugin.name, message
+                ));
+            }
+            return Err(format!("Plugin '{}' returned success=false", plugin.name));
+        }
+        if error_policy == PluginErrorPolicy::Exposed {
             let error = response
                 .get("error")
                 .and_then(|v| v.as_str())
@@ -291,7 +340,7 @@ pub async fn resolve_credential_with_plugins(
             "url": request.url,
         }),
         15,
-        false,
+        PluginErrorPolicy::CredentialUserMessage,
     )
     .await?;
     let response: CredentialPluginResponse = serde_json::from_value(response)
@@ -333,7 +382,7 @@ pub async fn connect_browser_provider_with_plugins(
         CAPABILITY_BROWSER_PROVIDER,
         request,
         60,
-        false,
+        PluginErrorPolicy::Redacted,
     )
     .await?;
     let response: BrowserProviderPluginResponse =
@@ -385,7 +434,7 @@ pub async fn close_browser_provider_with_plugins(
         CAPABILITY_BROWSER_PROVIDER,
         cleanup,
         15,
-        false,
+        PluginErrorPolicy::Redacted,
     )
     .await?;
     Ok(())
@@ -403,7 +452,7 @@ pub async fn launch_mutations_from_plugins(
             CAPABILITY_LAUNCH_MUTATE,
             request.clone(),
             15,
-            false,
+            PluginErrorPolicy::Redacted,
         )
         .await?;
         let response: LaunchMutationPluginResponse =
@@ -568,7 +617,7 @@ async fn discover_plugin_manifest(plugin: &PluginConfig) -> Result<PluginManifes
         "request": {},
     });
 
-    let response = invoke_plugin_process(plugin, payload, 60, true).await?;
+    let response = invoke_plugin_process(plugin, payload, 60, PluginErrorPolicy::Exposed).await?;
     let response: PluginManifestResponse = serde_json::from_value(response)
         .map_err(|_| format!("Plugin '{}' returned invalid manifest JSON", plugin.name))?;
     if response.protocol != PROTOCOL_VERSION {
@@ -851,7 +900,7 @@ pub fn run_plugin_command(args: &[String], plugins: &[PluginConfig], json_output
                 capability,
                 payload,
                 60,
-                true,
+                PluginErrorPolicy::Exposed,
             )) {
                 Ok(response) => println!("{}", response),
                 Err(e) => {
@@ -1229,6 +1278,193 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":false,"error":"secr
     }
 
     #[cfg(unix)]
+    fn response_fixture_plugin(
+        dir: &std::path::Path,
+        name: &str,
+        capability: &str,
+        response: &str,
+    ) -> PluginConfig {
+        use std::os::unix::fs::PermissionsExt;
+
+        let response_path = dir.join(format!("{name}.json"));
+        std::fs::write(&response_path, response).unwrap();
+        let plugin_path = dir.join(name);
+        std::fs::write(
+            &plugin_path,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nexec cat '{}'\n",
+                response_path.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&plugin_path, perms).unwrap();
+
+        PluginConfig {
+            name: name.to_string(),
+            command: plugin_path.to_string_lossy().to_string(),
+            capabilities: vec![capability.to_string()],
+            ..PluginConfig::default()
+        }
+    }
+
+    #[cfg(unix)]
+    async fn credential_fixture_error(dir: &std::path::Path, name: &str, response: &str) -> String {
+        let plugin = response_fixture_plugin(dir, name, CAPABILITY_CREDENTIAL_READ, response);
+        resolve_credential_with_plugins(
+            name,
+            &[plugin],
+            CredentialResolveRequest {
+                profile_name: "example",
+                item_ref: Some("Example"),
+                url: None,
+            },
+        )
+        .await
+        .unwrap_err()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_plugin_failure_public_message_policy() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let accepted = credential_fixture_error(
+            dir.path(),
+            "accepted",
+            r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"  Unlock the vault and retry  "}"#,
+        )
+        .await;
+        assert_eq!(
+            accepted,
+            "Credential plugin 'accepted' failed: Unlock the vault and retry"
+        );
+        assert!(!accepted.contains("secret-token-value"));
+        assert!(!accepted.contains("success=false"));
+
+        let rejected = [
+            (
+                "missing",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value"}"#,
+            ),
+            (
+                "blank",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"   "}"#,
+            ),
+            (
+                "multiline",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock\nthe vault"}"#,
+            ),
+            (
+                "control",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock\u0007 the vault"}"#,
+            ),
+            (
+                "nonstring",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":42}"#,
+            ),
+            (
+                "bidi-override",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock \u202e the vault"}"#,
+            ),
+            (
+                "bidi-isolate",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock \u2066 the vault"}"#,
+            ),
+            (
+                "bidi-mark",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock \u200f the vault"}"#,
+            ),
+            (
+                "arabic-letter-mark",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock \u061c the vault"}"#,
+            ),
+            (
+                "line-separator",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock \u2028 the vault"}"#,
+            ),
+            (
+                "paragraph-separator",
+                r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock \u2029 the vault"}"#,
+            ),
+        ];
+        for (name, response) in rejected {
+            let err = credential_fixture_error(dir.path(), name, response).await;
+            assert_eq!(
+                err,
+                format!("Plugin '{name}' returned success=false"),
+                "userMessage should be ignored for the {name} case"
+            );
+        }
+
+        let exact_limit = format!(
+            r#"{{"protocol":"agent-browser.plugin.v1","success":false,"userMessage":"{}"}}"#,
+            "x".repeat(MAX_PUBLIC_PLUGIN_MESSAGE_CHARS)
+        );
+        let err = credential_fixture_error(dir.path(), "exact-limit", &exact_limit).await;
+        assert_eq!(
+            err,
+            format!(
+                "Credential plugin 'exact-limit' failed: {}",
+                "x".repeat(MAX_PUBLIC_PLUGIN_MESSAGE_CHARS)
+            )
+        );
+
+        let oversized = format!(
+            r#"{{"protocol":"agent-browser.plugin.v1","success":false,"userMessage":"{}"}}"#,
+            "x".repeat(MAX_PUBLIC_PLUGIN_MESSAGE_CHARS + 1)
+        );
+        let err = credential_fixture_error(dir.path(), "oversized", &oversized).await;
+        assert_eq!(err, "Plugin 'oversized' returned success=false");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_plugin_failure_other_core_paths_stay_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let unsupported_protocol = credential_fixture_error(
+            dir.path(),
+            "legacy-protocol",
+            r#"{"protocol":"agent-browser.plugin.v0","success":false,"error":"secret-token-value","userMessage":"Unlock the vault and retry"}"#,
+        )
+        .await;
+        assert_eq!(
+            unsupported_protocol,
+            "Plugin 'legacy-protocol' used unsupported protocol"
+        );
+
+        let missing_success = credential_fixture_error(
+            dir.path(),
+            "missing-success",
+            r#"{"protocol":"agent-browser.plugin.v1","error":"secret-token-value","userMessage":"Unlock the vault and retry"}"#,
+        )
+        .await;
+        assert_eq!(
+            missing_success,
+            "Plugin 'missing-success' returned success=false"
+        );
+
+        let browser_plugin = response_fixture_plugin(
+            dir.path(),
+            "browser-provider",
+            CAPABILITY_BROWSER_PROVIDER,
+            r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"secret-token-value","userMessage":"Unlock the vault and retry"}"#,
+        );
+        let browser_err =
+            connect_browser_provider_with_plugins("browser-provider", &[browser_plugin], json!({}))
+                .await
+                .unwrap_err();
+        assert_eq!(
+            browser_err,
+            "Plugin 'browser-provider' returned success=false"
+        );
+        assert!(!browser_err.contains("Unlock the vault and retry"));
+        assert!(!browser_err.contains("secret-token-value"));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn plugin_protocol_error_obeys_redaction_setting() {
         use std::os::unix::fs::PermissionsExt;
@@ -1252,10 +1488,10 @@ printf '%s' '{"protocol":"fixture-invalid-v0","success":false,"error":"fixture d
             command: plugin_path.to_string_lossy().to_string(),
             ..PluginConfig::default()
         };
-        let redacted = invoke_plugin_process(&plugin, json!({}), 5, false)
+        let redacted = invoke_plugin_process(&plugin, json!({}), 5, PluginErrorPolicy::Redacted)
             .await
             .unwrap_err();
-        let detailed = invoke_plugin_process(&plugin, json!({}), 5, true)
+        let detailed = invoke_plugin_process(&plugin, json!({}), 5, PluginErrorPolicy::Exposed)
             .await
             .unwrap_err();
 
@@ -1378,7 +1614,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             CAPABILITY_COMMAND_RUN,
             json!({}),
             1,
-            true,
+            PluginErrorPolicy::Exposed,
         )
         .await
         .unwrap_err();

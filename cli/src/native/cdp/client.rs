@@ -21,6 +21,22 @@ use tokio_tungstenite::Connector;
 
 use super::types::{CdpCommand, CdpError, CdpEvent, CdpMessage};
 
+pub(crate) const DEFAULT_CDP_COMMAND_TIMEOUT_SECS: u64 = 30;
+
+/// Returns the timeout for a single CDP command, honoring the test-only
+/// `AGENT_BROWSER_TEST_CDP_TIMEOUT_MS` override when running tests.
+pub(crate) fn cdp_command_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            if ms > 0 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    Duration::from_secs(DEFAULT_CDP_COMMAND_TIMEOUT_SECS)
+}
+
 struct CommandRoute {
     session_id: Option<String>,
     needs_renderer: bool,
@@ -262,6 +278,15 @@ const WS_KEEPALIVE_INTERVAL_SECS: u64 = 30;
 const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CONNECTION_CLOSED_ERROR: &str = "CDP connection closed";
 
+/// Whether a `send_command` error reports the transport going away (closed
+/// socket, failed write, or a reader that stopped answering) rather than the
+/// browser answering with a protocol error.
+pub fn is_transport_failure_error(error: &str) -> bool {
+    error == CONNECTION_CLOSED_ERROR
+        || error == "CDP response channel closed"
+        || error.starts_with("Failed to send CDP command: ")
+}
+
 fn normalize_websocket_root_path(url: &str) -> String {
     let Some(scheme_end) = url.find("://").map(|index| index + 3) else {
         return url.to_string();
@@ -494,6 +519,9 @@ pub struct CdpClient {
     raw_pending: RawPendingMap,
     event_tx: broadcast::Sender<CdpEvent>,
     raw_tx: broadcast::Sender<RawCdpMessage>,
+    /// Payloads of the Pong frames the reader observed, so a caller can prove
+    /// the socket still round-trips while a command reply is slow.
+    pong_tx: broadcast::Sender<Vec<u8>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     keepalive_handle: Mutex<Option<JoinHandle<()>>>,
     private_sessions: PrivateSessions,
@@ -557,8 +585,6 @@ impl Drop for ScreenshotGateLease {
         }
     }
 }
-
-const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum ScreenshotGateGuard {
     None,
@@ -710,6 +736,7 @@ impl CdpClient {
         let raw_pending: RawPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
+        let (pong_tx, _) = broadcast::channel(16);
         let closed = Arc::new(AtomicBool::new(false));
 
         let private_sessions: PrivateSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -726,6 +753,7 @@ impl CdpClient {
         let raw_pending_clone = raw_pending.clone();
         let event_tx_clone = event_tx.clone();
         let raw_tx_clone = raw_tx.clone();
+        let pong_tx_clone = pong_tx.clone();
         let closed_reader = closed.clone();
         let private_clone = private_sessions.clone();
         let taps_clone = method_taps.clone();
@@ -759,7 +787,10 @@ impl CdpClient {
                         }
                         break;
                     }
-                    Ok(Message::Pong(_)) => continue,
+                    Ok(Message::Pong(payload)) => {
+                        let _ = pong_tx_clone.send(payload);
+                        continue;
+                    }
                     Ok(_) => continue,
                     Err(e) => {
                         if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
@@ -956,8 +987,9 @@ impl CdpClient {
                     if !routed {
                         let mut taps = taps_clone.lock().unwrap_or_else(|e| e.into_inner());
                         taps.retain(|(methods, tx)| {
-                            !methods.contains(&event.method.as_str())
-                                || tx.send(event.clone()).is_ok()
+                            !tx.is_closed()
+                                && (!methods.contains(&event.method.as_str())
+                                    || tx.send(event.clone()).is_ok())
                         });
                         drop(taps);
                         let _ = event_tx_clone.send(event);
@@ -978,8 +1010,9 @@ impl CdpClient {
 
         // Spawn a keepalive task that sends WebSocket Ping frames at a regular
         // interval. This prevents intermediate proxies (Envoy, nginx, OpenResty,
-        // cloud load balancers) from closing idle WebSocket connections. If the
-        // send fails, the connection is dead and we stop pinging.
+        // cloud load balancers) from closing idle WebSocket connections. A failed
+        // send means the socket is gone, so it is marked closed here instead of
+        // waiting for the reader, which may never see the drop.
         let keepalive_tx = ws_tx.clone();
         let closed_keepalive = closed.clone();
         let keepalive_handle = tokio::spawn(async move {
@@ -994,6 +1027,7 @@ impl CdpClient {
                     break;
                 }
                 if tx.send(Message::Ping(Vec::new())).await.is_err() {
+                    closed_keepalive.store(true, Ordering::SeqCst);
                     break;
                 }
             }
@@ -1011,6 +1045,7 @@ impl CdpClient {
             raw_pending,
             event_tx,
             raw_tx,
+            pong_tx,
             reader_handle: Mutex::new(Some(reader_handle)),
             keepalive_handle: Mutex::new(Some(keepalive_handle)),
             private_sessions,
@@ -1110,6 +1145,59 @@ impl CdpClient {
         }
     }
 
+    /// Whether the WebSocket transport is still open. A slow command reply or a
+    /// protocol error does not close it: only an observed EOF/close, a failed
+    /// keepalive Ping, or a failed probe Ping does.
+    pub fn is_transport_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Proves the socket still round-trips by sending a WebSocket Ping with a
+    /// unique payload and waiting for the matching Pong.
+    ///
+    /// A command reply can stall on a wedged renderer while the socket is fine,
+    /// and a silently dropped socket leaves `closed` false until the reader
+    /// notices. Only a Pong within `timeout` says the transport is alive; a
+    /// failed send marks the socket closed. The whole exchange is bounded, so a
+    /// socket that stops draining its write buffer cannot hang the caller.
+    pub async fn probe_transport_ping(&self, timeout: Duration) -> bool {
+        if !self.is_transport_open() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(timeout, self.ping_round_trip()).await,
+            Ok(true)
+        )
+    }
+
+    async fn ping_round_trip(&self) -> bool {
+        let payload = self
+            .next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .to_be_bytes()
+            .to_vec();
+        let mut pongs = self.pong_tx.subscribe();
+        {
+            let mut ws_tx = self.ws_tx.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            if ws_tx.send(Message::Ping(payload.clone())).await.is_err() {
+                self.closed.store(true, Ordering::SeqCst);
+                return false;
+            }
+        }
+        loop {
+            match pongs.recv().await {
+                Ok(seen) if seen == payload => return true,
+                // Keepalive pongs carry an empty payload and say nothing about
+                // this probe.
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    }
+
     async fn abort_task(handle: &Mutex<Option<JoinHandle<()>>>) {
         let Some(task) = handle.lock().await.take() else {
             return;
@@ -1194,7 +1282,7 @@ impl CdpClient {
                 }
                 guard.done = true;
                 flight.id = id;
-                flight.deadline = tokio::time::Instant::now() + CDP_COMMAND_TIMEOUT;
+                flight.deadline = tokio::time::Instant::now() + cdp_command_timeout();
                 flight.rx = command_rx.take();
                 if let Err(error) = ws_tx.start_send_unpin(Message::Text(json)) {
                     self.pending.lock().await.remove(&id);
@@ -1238,7 +1326,7 @@ impl CdpClient {
             }
         } else {
             let rx = command_rx.take().expect("command response waiter");
-            match tokio::time::timeout(CDP_COMMAND_TIMEOUT, rx).await {
+            match tokio::time::timeout(cdp_command_timeout(), rx).await {
                 Ok(Ok(resp)) => {
                     guard.done = true;
                     resp
@@ -1268,16 +1356,16 @@ impl CdpClient {
 
     /// Deliver every event whose method is in `methods` to the returned
     /// receiver without loss. The events still reach the broadcast. Dropping
-    /// the receiver ends the tap on the next matching event.
+    /// the receiver ends the tap; closed taps are pruned on subsequent events
+    /// and subscriptions.
     pub fn subscribe_methods(
         &self,
         methods: &'static [&'static str],
     ) -> mpsc::UnboundedReceiver<CdpEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.method_taps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((methods, tx));
+        let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
+        taps.retain(|(_, existing)| !existing.is_closed());
+        taps.push((methods, tx));
         rx
     }
 
@@ -1399,7 +1487,7 @@ impl CdpClient {
             }
         }
 
-        let text = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        let text = match tokio::time::timeout(cdp_command_timeout(), rx).await {
             Ok(Ok(text)) => {
                 guard.done = true;
                 text
@@ -3112,6 +3200,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (path_tx, path_rx) = oneshot::channel();
 
+        #[allow(clippy::result_large_err)]
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut path_tx = Some(path_tx);
@@ -3245,6 +3334,49 @@ mod tests {
             broadcast_rx.recv().await,
             Err(broadcast::error::RecvError::Lagged(_))
         ));
+
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropped_method_taps_are_pruned_without_matching_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_ev_tx, send_ev_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = send_ev_rx.await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "method": "Runtime.consoleAPICalled", "params": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{}", port))
+            .await
+            .unwrap();
+        let mut broadcast_rx = client.subscribe();
+
+        for _ in 0..50 {
+            let rx = client.subscribe_methods(&["Page.javascriptDialogOpening"]);
+            drop(rx);
+        }
+        assert_eq!(client.method_taps.lock().unwrap().len(), 1);
+
+        let _ = send_ev_tx.send(());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), broadcast_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.method, "Runtime.consoleAPICalled");
+        assert_eq!(client.method_taps.lock().unwrap().len(), 0);
 
         drop(client);
         server.abort();

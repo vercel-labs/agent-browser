@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use super::client::SANDBOX;
+use super::client::{Script, SANDBOX};
 use super::daemon::session;
 use super::session::FirefoxSession;
 use crate::native::actions::DaemonState;
@@ -21,15 +21,26 @@ impl Target {
     }
 }
 
+/// Why a selector could not be resolved to a node.
+pub(crate) enum FindError {
+    /// The page's own lookup threw; the text is the page's.
+    Script(String),
+    /// The browser never answered, such as a closed connection or a timeout.
+    Transport(String),
+}
+
 /// Finds the first element matching a CSS or `xpath=` selector in `context`.
 pub async fn find_element(
     ff: &FirefoxSession,
     context: &str,
     selector: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, FindError> {
     let js = format!("() => {}", build_find_element_js(selector));
-    let found = ff.bidi.call_function(context, &js, None, vec![]).await?;
-    Ok(found["sharedId"].as_str().map(String::from))
+    match ff.bidi.run_function_in_context(context, &js, vec![]).await {
+        Ok(Script::Returned(value)) => Ok(value["sharedId"].as_str().map(String::from)),
+        Ok(Script::Threw(text)) => Err(FindError::Script(text)),
+        Err(error) => Err(FindError::Transport(error.to_string())),
+    }
 }
 
 /// Whether `this` is attached to the document its browsing context shows now. A node of a
@@ -78,10 +89,17 @@ pub async fn resolve_target(
     let Some(ref_id) = parse_ref(selector_or_ref) else {
         let ff = session(state)?;
         let context = ff.contexts.active().to_string();
-        let shared_id = find_element(ff, &context, selector_or_ref)
-            .await
-            .map_err(|error| format!("Could not resolve selector '{selector_or_ref}': {error}"))?
-            .ok_or_else(|| format!("Element not found: {selector_or_ref}"))?;
+        let shared_id = match find_element(ff, &context, selector_or_ref).await {
+            Ok(Some(shared_id)) => shared_id,
+            Ok(None) => return Err(format!("Element not found: {selector_or_ref}")),
+            Err(FindError::Script(error)) => {
+                return Err(format!(
+                    "Could not resolve selector '{selector_or_ref}': {error}"
+                ));
+            }
+            // A dead connection or a timeout says nothing about the element.
+            Err(FindError::Transport(error)) => return Err(error),
+        };
         return Ok(Target { context, shared_id });
     };
     let entry = state

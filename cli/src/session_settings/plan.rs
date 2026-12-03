@@ -151,6 +151,7 @@ fn default_value(key: Key) -> Option<Value> {
         | Key::IgnoreHttpsErrors
         | Key::AllowFileAccess
         | Key::Webgpu
+        | Key::SmoothScrolling
         | Key::NoXvfb
         | Key::NoAutoDialog
         | Key::PinTab
