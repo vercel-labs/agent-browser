@@ -276,6 +276,14 @@
       {
         "from": "plugin add writes ./agent-browser.json by default. Use --global to write ~/.agent-browser/config.json instead.",
         "to": "plugin add writes ~/.agent-browser/config.json by default. Use --project to write ./agent-browser.json instead (only used with --config)."
+      },
+      {
+        "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic `plugin run` keeps plugin error text because it is a developer-facing command.",
+        "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Generic `plugin run` keeps plugin error text because it is a developer-facing command."
+      },
+      {
+        "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic plugin run keeps plugin error text because it is a developer-facing command.",
+        "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers success: false may opt in to one public message with userMessage: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw error text and plugin stderr stay redacted. Generic plugin run keeps plugin error text because it is a developer-facing command."
       }
     ],
     "/security": [

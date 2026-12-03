@@ -13442,16 +13442,33 @@ async fn current_stream_status(state: &DaemonState) -> Value {
 }
 
 async fn handle_stream_enable(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    if state.stream_server.is_some() {
-        return Err("Streaming is already enabled for this session".to_string());
-    }
-
-    let requested_port = match cmd.get("port").and_then(|value| value.as_u64()) {
-        Some(raw) => u16::try_from(raw)
-            .map_err(|_| format!("Invalid stream port '{}': expected 0-65535", raw))?,
-        None => 0,
+    let requested_port = match cmd.get("port") {
+        None => None,
+        Some(value) => match value.as_u64().and_then(|raw| u16::try_from(raw).ok()) {
+            Some(port) => Some(port),
+            None => {
+                return Err(format!(
+                    "Invalid stream port '{}': expected an integer between 0 and 65535",
+                    value
+                ))
+            }
+        },
     };
 
+    if let Some(server) = state.stream_server.as_ref() {
+        let active_port = server.port();
+        if let Some(port) = requested_port {
+            if port != 0 && port != active_port {
+                return Err(format!(
+                    "Streaming is already running on port {}; disable first to change port",
+                    active_port
+                ));
+            }
+        }
+        return Ok(current_stream_status(state).await);
+    }
+
+    let requested_port = requested_port.unwrap_or(0);
     let (server, client_slot) = StreamServer::start_without_client(
         requested_port,
         state.session_id.clone(),
@@ -26118,6 +26135,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(disabled_status["connected"], false);
         assert_eq!(disabled_status["screencasting"], false);
 
+        let null_port_err = handle_stream_enable(&json!({ "port": null }), &mut state)
+            .await
+            .expect_err("an explicit null port should be rejected");
+        assert!(
+            null_port_err.contains("Invalid stream port"),
+            "got: {null_port_err}"
+        );
+        assert!(state.stream_server.is_none());
+
         let enabled_status = handle_stream_enable(&json!({ "port": 0 }), &mut state)
             .await
             .expect("stream enable should succeed");
@@ -26134,10 +26160,70 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             fs::read_to_string(&stream_path).expect("stream metadata file should exist");
         assert_eq!(port_file.trim(), port.to_string());
 
-        let duplicate_err = handle_stream_enable(&json!({}), &mut state)
+        let running_server = state
+            .stream_server
+            .clone()
+            .expect("stream server should be running");
+        for cmd in [json!({}), json!({ "port": 0 }), json!({ "port": port })] {
+            let repeated = handle_stream_enable(&cmd, &mut state)
+                .await
+                .unwrap_or_else(|err| panic!("repeated enable {cmd} should be idempotent: {err}"));
+            assert_eq!(repeated["enabled"], true);
+            assert_eq!(repeated["port"], port);
+            assert!(
+                Arc::ptr_eq(
+                    &running_server,
+                    state
+                        .stream_server
+                        .as_ref()
+                        .expect("stream server should stay running")
+                ),
+                "repeated enable {cmd} should not rebind the stream server"
+            );
+            assert_eq!(
+                fs::read_to_string(&stream_path)
+                    .expect("stream metadata should survive repeated enable")
+                    .trim(),
+                port.to_string()
+            );
+        }
+
+        let conflicting_port = if port == u64::from(u16::MAX) {
+            port - 1
+        } else {
+            port + 1
+        };
+        let conflict_err = handle_stream_enable(&json!({ "port": conflicting_port }), &mut state)
             .await
-            .expect_err("duplicate enable should fail");
-        assert!(duplicate_err.contains("already enabled"));
+            .expect_err("conflicting port should fail");
+        assert!(
+            conflict_err.contains(&format!("already running on port {}", port)),
+            "got: {conflict_err}"
+        );
+        assert!(conflict_err.contains("disable first to change port"));
+
+        for malformed in [
+            json!({ "port": null }),
+            json!({ "port": -1 }),
+            json!({ "port": "8080" }),
+            json!({ "port": 1.5 }),
+            json!({ "port": 70000 }),
+        ] {
+            let err = handle_stream_enable(&malformed, &mut state)
+                .await
+                .expect_err("malformed port should fail");
+            assert!(err.contains("Invalid stream port"), "got: {err}");
+            assert!(
+                Arc::ptr_eq(
+                    &running_server,
+                    state
+                        .stream_server
+                        .as_ref()
+                        .expect("a rejected port should not disturb the running server")
+                ),
+                "rejected port {malformed} should not rebind the stream server"
+            );
+        }
 
         let status = handle_stream_status(&state)
             .await
@@ -26166,6 +26252,29 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             .await
             .expect_err("duplicate disable should fail");
         assert!(disable_err.contains("not enabled"));
+
+        let reenabled = handle_stream_enable(&json!({}), &mut state)
+            .await
+            .expect("stream enable should succeed again after disable");
+        let reenabled_port = reenabled["port"]
+            .as_u64()
+            .expect("re-enabled runtime stream should report a bound port");
+        assert!(reenabled_port > 0);
+        assert_eq!(reenabled["enabled"], true);
+        assert_eq!(
+            fs::read_to_string(&stream_path)
+                .expect("re-enabling should rewrite the stream metadata")
+                .trim(),
+            reenabled_port.to_string()
+        );
+
+        let reenabled_disable = handle_stream_disable(&mut state)
+            .await
+            .expect("stream disable should succeed after re-enable");
+        assert_eq!(reenabled_disable["disabled"], true);
+        assert!(state.stream_server.is_none());
+        assert!(state.stream_client.is_none());
+        assert!(!stream_path.exists());
 
         let _ = fs::remove_dir_all(&socket_dir);
     }

@@ -1676,7 +1676,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_AUTH_LOGIN,
             "Auth login",
-            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
             json!({
                 "name": { "type": "string" },
                 "noNavigate": {
