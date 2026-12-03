@@ -5,8 +5,8 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{
-    document_gone, place_object_click_point, resolve_element_center, resolve_element_object_id,
-    session_viewport_offset, target_frame_id, RefMap,
+    document_gone, hidden_control_label_point, place_object_click_point, resolve_element_center,
+    resolve_element_object_id, session_viewport_offset, target_frame_id, RefMap,
 };
 use super::forms::{CallError, FormControl};
 use super::pointer::{ClickSpec, Modifiers, MouseButton};
@@ -176,6 +176,7 @@ pub(crate) struct CdpControl<'a> {
     frame_id: Option<String>,
     session: String,
     object_id: String,
+    through_label: bool,
 }
 
 impl<'a> CdpControl<'a> {
@@ -200,6 +201,7 @@ impl<'a> CdpControl<'a> {
             frame_id,
             session,
             object_id,
+            through_label: false,
         })
     }
 
@@ -312,7 +314,7 @@ impl FormControl for CdpControl<'_> {
     }
 
     async fn click(&mut self) -> Result<(f64, f64), CallError> {
-        let (x, y) = place_object_click_point(
+        let (x, y, through_label) = place_object_click_point(
             self.client,
             &self.session,
             self.frame_id.as_deref(),
@@ -321,6 +323,7 @@ impl FormControl for CdpControl<'_> {
         )
         .await
         .map_err(cdp_error)?;
+        self.through_label = through_label;
         let offset = session_viewport_offset(
             self.client,
             self.page_session,
@@ -340,6 +343,53 @@ impl FormControl for CdpControl<'_> {
         .await
         .map_err(cdp_error)?;
         Ok((x + offset.0, y + offset.1))
+    }
+
+    fn pressed_through_label(&self) -> bool {
+        self.through_label
+    }
+
+    async fn click_hidden_label(&mut self) -> Result<Option<(f64, f64)>, CallError> {
+        let Some(backend_node_id) =
+            super::element::object_backend_node(self.client, &self.session, &self.object_id)
+                .await
+                .ok()
+        else {
+            return Ok(None);
+        };
+        let Some(point) = hidden_control_label_point(
+            self.client,
+            &self.session,
+            self.frame_id.as_deref(),
+            backend_node_id,
+            &self.object_id,
+            self.target,
+        )
+        .await
+        .map_err(cdp_error)?
+        else {
+            return Ok(None);
+        };
+        self.through_label = true;
+        let offset = session_viewport_offset(
+            self.client,
+            self.page_session,
+            &self.session,
+            self.iframe_sessions,
+        )
+        .await
+        .map_err(cdp_error)?;
+        dispatch_click(
+            self.client,
+            &self.session,
+            &[self.session.as_str(), self.page_session],
+            point.x,
+            point.y,
+            ClickSpec::default(),
+        )
+        .await
+        .map_err(cdp_error)?;
+        Ok(Some((point.x + offset.0, point.y + offset.1)))
     }
 }
 

@@ -35081,3 +35081,857 @@ async fn e2e_firefox_click_starting_scroll_and_prompt_returns_promptly() {
     firefox_close(&mut state).await;
     server.abort();
 }
+
+// ---------------------------------------------------------------------------
+// Campaign: click and element resolution
+// ---------------------------------------------------------------------------
+
+/// Serves one static page for every request on an ephemeral loopback port.
+async fn campaign_serve(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().unwrap().port()
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (url, server)
+}
+
+async fn campaign_open(state: &mut DaemonState, url: &str) {
+    assert_success(
+        &execute_command(
+            &json!({"id": "launch", "action": "launch", "headless": true}),
+            state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "nav", "action": "navigate", "url": url}),
+            state,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_pseudo_element_own_and_foreign_overlay() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        "#own{position:relative;width:120px;height:40px;margin:20px;border:0}",
+        "#own::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "#covered{position:relative;width:120px;height:40px;margin:20px}",
+        "#cover{position:absolute;inset:0}",
+        "#cover::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "#own-check{position:relative;width:24px;height:24px;margin:20px;appearance:none;background:#eee}",
+        "#own-check::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "</style><body style='margin:0'>",
+        "<button id='own' onclick=\"window.__own=(window.__own||0)+1\">Own</button>",
+        "<div id='covered'><button id='under' onclick=\"window.__under=(window.__under||0)+1\">Under</button>",
+        "<div id='cover'></div></div>",
+        "<label for='own-check'>Own check</label>",
+        "<input id='own-check' type='checkbox'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // The element's own ::after covers its center: the press still reaches it.
+    assert_success(
+        &execute_command(
+            &json!({"id": "own", "action": "click", "selector": "#own"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "own-count", "window.__own || 0", json!(1)).await;
+
+    // The same presses through snapshot refs: the ref path resolves the node
+    // with DOM.resolveNode and runs the receiver relation in the isolated world.
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let ref_for = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| metadata["name"].as_str() == Some(name))
+            .map(|(reference, _)| reference.clone())
+            .unwrap_or_else(|| panic!("no ref named {name}: {snapshot}"))
+    };
+    let own_ref = ref_for("Own");
+    let under_ref = ref_for("Under");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-ref", "action": "click", "selector": format!("@{own_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "own-ref-count", "window.__own || 0", json!(2)).await;
+
+    // Another element's ::after covers the button: the press is refused.
+    let covered = execute_command(
+        &json!({"id": "under", "action": "click", "selector": "#under"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        covered["success"], false,
+        "expected a covered button to be refused: {covered}"
+    );
+    assert!(
+        covered["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div#cover>"),
+        "expected the cover in the refusal: {covered}"
+    );
+    assert_evaluate(&mut state, "under-count", "window.__under || 0", json!(0)).await;
+
+    let covered_ref = execute_command(
+        &json!({"id": "under-ref", "action": "click", "selector": format!("@{under_ref}")}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        covered_ref["success"], false,
+        "expected the ref press to be refused: {covered_ref}"
+    );
+    // The ref path hit-tests through CDP, which reports the covering
+    // pseudo-element itself; the refusal names it and never presses it.
+    assert!(
+        covered_ref["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <::after>"),
+        "expected the pseudo overlay in the ref refusal: {covered_ref}"
+    );
+    assert_evaluate(
+        &mut state,
+        "under-ref-count",
+        "window.__under || 0",
+        json!(0),
+    )
+    .await;
+
+    // A native checkbox covered by its own ::after: CDP names the pseudo-element
+    // as the receiver, so the strict form relation only accepts it once the
+    // pseudo is normalized to the control that generates it.
+    let checkbox_ref = refs
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("checkbox")
+                && metadata["name"].as_str() == Some("Own check")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no checkbox ref named Own check: {snapshot}"));
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-check", "action": "check", "selector": format!("@{checkbox_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    let checked = execute_command(
+        &json!({"id": "own-check-state", "action": "ischecked", "selector": "#own-check"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&checked);
+    assert_eq!(get_data(&checked)["checked"], true, "{checked}");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-check-click", "action": "click", "selector": format!("@{checkbox_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    let unchecked = execute_command(
+        &json!({"id": "own-check-click-state", "action": "ischecked", "selector": "#own-check"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&unchecked);
+    assert_eq!(get_data(&unchecked)["checked"], false, "{unchecked}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_clipped_checkbox_wrapper_and_canceled_label_press() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='wrapped' style='position:absolute;left:20px;top:20px;width:120px;height:40px;background:#ddd'>",
+        "<input id='clip' type='checkbox' style='position:absolute;left:0;top:0;width:40px;height:40px;clip:rect(0,0,0,0);margin:0'>",
+        "</div>",
+        "<label id='vislabel' for='vis' style='position:absolute;left:20px;top:100px;display:block;width:160px;height:40px;background:#eee'>",
+        "<input id='vis' type='checkbox' onclick=\"if (!window.__vis) { window.__vis = 1; event.preventDefault(); }\" ",
+        "style='position:absolute;left:20px;top:100px;width:40px;height:40px;margin:0'>",
+        "<span style='position:absolute;left:20px;top:100px;width:160px;height:40px;display:block'>Covered label</span>",
+        "</label>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // A clipped nonzero-size checkbox takes no pointer press, and the wrapper
+    // around it must never become the press target.
+    let clipped = execute_command(
+        &json!({"id": "clip", "action": "click", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        clipped["success"], false,
+        "expected the wrapper press to be refused: {clipped}"
+    );
+    assert!(
+        clipped["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div#wrapped>"),
+        "expected the wrapper in the refusal: {clipped}"
+    );
+    let clip_state = execute_command(
+        &json!({"id": "clip-state", "action": "ischecked", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&clip_state);
+    assert_eq!(get_data(&clip_state)["checked"], false);
+
+    // A visible checkbox whose press point lands on its label: the label
+    // activates it once, so a page that cancels that click must not get a
+    // second, DOM-level click.
+    let canceled = execute_command(
+        &json!({"id": "vis", "action": "check", "selector": "#vis"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled);
+    assert!(
+        canceled
+            .get("warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("effect_not_observed")),
+        "expected an effect warning: {canceled}"
+    );
+    let vis_state = execute_command(
+        &json!({"id": "vis-state", "action": "ischecked", "selector": "#vis"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&vis_state);
+    assert_eq!(get_data(&vis_state)["checked"], false);
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_click_reaches_hidden_checkbox_label() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}",
+        "</style><body style='margin:0'>",
+        "<label for='clip' style='position:absolute;left:20px;top:20px;display:block;width:160px;height:32px;background:#eee'>Clipped terms</label>",
+        "<input id='clip' type='checkbox' style='position:absolute;left:20px;top:20px;width:40px;height:32px;margin:0;clip:rect(0,0,0,0)'>",
+        "<label for='zero' style='position:absolute;left:20px;top:80px;display:block;width:160px;height:32px;background:#eee'>Zero terms</label>",
+        "<input id='zero' type='checkbox' style='position:absolute;left:20px;top:80px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label class='sr-only' for='sr'>Screen reader only</label>",
+        "<input id='sr' type='checkbox' style='position:absolute;left:20px;top:140px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label for='inset' style='position:absolute;left:20px;top:200px;display:block;width:160px;height:32px;background:#eee;clip-path:inset(0)'>Inset terms</label>",
+        "<input id='inset' type='checkbox' style='position:absolute;left:20px;top:200px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label for='poly' style='position:absolute;left:20px;top:260px;display:block;width:160px;height:32px;background:#eee;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)'>Polygon terms</label>",
+        "<input id='poly' type='checkbox' style='position:absolute;left:20px;top:260px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // `click` reaches the hidden control's label by CSS selector: a clipped
+    // control, a 0x0 one, and a label whose own box a clip-path still paints.
+    for (id, selector) in [
+        ("clip", "#clip"),
+        ("zero", "#zero"),
+        ("inset", "#inset"),
+        ("poly", "#poly"),
+    ] {
+        assert_success(
+            &execute_command(
+                &json!({"id": id, "action": "click", "selector": selector}),
+                &mut state,
+            )
+            .await,
+        );
+        let checked = execute_command(
+            &json!({"id": format!("{id}-state"), "action": "ischecked", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_success(&checked);
+        assert_eq!(get_data(&checked)["checked"], true, "{selector}: {checked}");
+    }
+
+    // The same fallback runs for a snapshot ref.
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let checkbox_ref = refs
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("checkbox")
+                && metadata["name"].as_str() == Some("Clipped terms")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no checkbox ref named Clipped terms: {snapshot}"));
+    assert_success(
+        &execute_command(
+            &json!({"id": "clip-ref", "action": "click", "selector": format!("@{checkbox_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    let unchecked = execute_command(
+        &json!({"id": "clip-ref-state", "action": "ischecked", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&unchecked);
+    assert_eq!(get_data(&unchecked)["checked"], false, "{unchecked}");
+
+    // An `sr-only` label is clipped to a 1px stub, so it is never picked: the
+    // press on the wrapper is refused instead of toggling the control.
+    let sr = execute_command(
+        &json!({"id": "sr", "action": "click", "selector": "#sr"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        sr["success"], false,
+        "expected the sr-only press refusal: {sr}"
+    );
+    assert!(
+        sr["error"].as_str().unwrap_or("").contains("not visible"),
+        "expected the control's own refusal, not a label press: {sr}"
+    );
+    let sr_state = execute_command(
+        &json!({"id": "sr-state", "action": "ischecked", "selector": "#sr"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&sr_state);
+    assert_eq!(get_data(&sr_state)["checked"], false, "{sr_state}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_hidden_checkbox_label_geometry() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<label id='lbl' for='hid' style='position:absolute;left:20px;top:20px;display:block;width:160px;height:32px;background:#eee'>Accept terms</label>",
+        "<input id='hid' type='checkbox' style='position:absolute;left:20px;top:20px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<div style='height:3000px'></div>",
+        "<label id='lbl2' for='hid2' style='position:absolute;left:20px;top:3200px;display:block;width:160px;height:32px;background:#eee'>Far terms</label>",
+        "<input id='hid2' type='checkbox' style='position:absolute;left:20px;top:3200px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label id='lbl3' for='hid3' style='position:absolute;left:200px;top:20px;display:block;width:160px;height:32px;background:#eee'>",
+        "<a id='nav' href='/nav' style='display:block;width:160px;height:32px;background:#ddd'>Go</a></label>",
+        "<input id='hid3' type='checkbox' style='position:absolute;left:200px;top:20px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label id='lbl4' for='hid4' style='position:absolute;left:200px;top:80px;display:block;width:160px;height:32px;background:#eee'>Canceled</label>",
+        "<input id='hid4' type='checkbox' onclick=\"if (!window.__first) { window.__first = 1; event.preventDefault(); }\" style='position:absolute;left:200px;top:80px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // A 0x0 checkbox is checked through its visible label.
+    assert_success(
+        &execute_command(
+            &json!({"id": "check1", "action": "check", "selector": "#hid"}),
+            &mut state,
+        )
+        .await,
+    );
+    let checked = execute_command(
+        &json!({"id": "state1", "action": "ischecked", "selector": "#hid"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&checked);
+    assert_eq!(get_data(&checked)["checked"], true);
+
+    // A label below the fold is scrolled into view before its quads are read.
+    assert_success(
+        &execute_command(
+            &json!({"id": "check2", "action": "check", "selector": "#hid2"}),
+            &mut state,
+        )
+        .await,
+    );
+    let far = execute_command(
+        &json!({"id": "state2", "action": "ischecked", "selector": "#hid2"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&far);
+    assert_eq!(get_data(&far)["checked"], true);
+
+    // An interactive child inside the label at the press point is refused.
+    let blocked = execute_command(
+        &json!({"id": "check3", "action": "check", "selector": "#hid3"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        blocked["success"], false,
+        "expected the label's link to block the press: {blocked}"
+    );
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <a#nav>"),
+        "expected the link in the refusal: {blocked}"
+    );
+    assert_evaluate(&mut state, "path", "location.pathname", json!("/")).await;
+
+    // A label press the page cancels with preventDefault() is not retried as a
+    // DOM click: the checkbox stays unchecked with an effect warning.
+    let canceled = execute_command(
+        &json!({"id": "check4", "action": "check", "selector": "#hid4"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled);
+    assert!(
+        canceled
+            .get("warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("effect_not_observed")),
+        "expected an effect warning: {canceled}"
+    );
+    let canceled_state = execute_command(
+        &json!({"id": "state4", "action": "ischecked", "selector": "#hid4"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled_state);
+    assert_eq!(get_data(&canceled_state)["checked"], false);
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_semantic_locator_shadow_preorder() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='host' style='display:block;height:40px'></div>",
+        "<button id='late' style='display:block;height:40px'>Dup</button>",
+        "<div id='mixed' style='display:block;height:40px'><button id='light' style='height:40px'>Order</button></div>",
+        "<div id='attrs' style='display:block;height:40px'></div>",
+        "<script>",
+        "const host = document.getElementById('host');",
+        "const shadow = host.attachShadow({mode:'open'});",
+        "const inner = document.createElement('button');",
+        "inner.id = 'inner';",
+        "inner.textContent = 'Dup';",
+        "inner.onclick = () => { inner.textContent = 'Inner clicked'; };",
+        "shadow.appendChild(inner);",
+        "document.getElementById('late').onclick = () => { document.getElementById('late').textContent = 'Late clicked'; };",
+        // A host with light-DOM children and a shadow root: the shadow content
+        // must come first in shadow-including preorder.
+        "const mixed = document.getElementById('mixed');",
+        "const mixedShadow = mixed.attachShadow({mode:'open'});",
+        "const shadowOrder = document.createElement('button');",
+        "shadowOrder.id = 'shadow-order';",
+        "shadowOrder.textContent = 'Order';",
+        "shadowOrder.onclick = () => { mixed.dataset.hit = 'shadow'; };",
+        "mixedShadow.appendChild(shadowOrder);",
+        "document.getElementById('light').onclick = () => { mixed.dataset.hit = 'light'; };",
+        // Every semantic strategy resolved inside one shadow root.
+        "const attrs = document.getElementById('attrs');",
+        "const as = attrs.attachShadow({mode:'open'});",
+        "as.innerHTML = [",
+        "\"<label for='cb' style='display:block;height:24px'>Shadow terms</label>\",",
+        "\"<input id='cb' type='checkbox' style='width:16px;height:16px;margin:0'>\",",
+        "\"<span id='ref-name'>Referenced name</span>\",",
+        "\"<button id='aria' aria-labelledby='ref-name' style='display:block;width:120px;height:24px'>x</button>\",",
+        "\"<input id='ph' placeholder='Shadow placeholder' style='display:block;width:160px;height:24px'>\",",
+        "\"<label for='ed' style='display:block;height:24px'>Editor label</label>\",",
+        "\"<div id='ed' contenteditable='true' style='display:block;width:160px;height:24px'>editable</div>\",",
+        "\"<img id='logo' alt='Shadow logo' style='display:block;width:40px;height:24px'>\",",
+        "\"<div id='titled' title='Shadow title' style='display:block;height:24px'>titled</div>\",",
+        "\"<div id='tid' data-testid='shadow-testid' style='display:block;height:24px'>testid</div>\"",
+        "].join('');",
+        "as.getElementById('aria').onclick = () => { attrs.dataset.aria = 'clicked'; };",
+        "as.getElementById('logo').onclick = () => { attrs.dataset.logo = 'clicked'; };",
+        "as.getElementById('ed').onclick = () => { attrs.dataset.ed = 'clicked'; };",
+        "as.getElementById('titled').onclick = () => { attrs.dataset.titled = 'clicked'; };",
+        "as.getElementById('tid').onclick = () => { attrs.dataset.tid = 'clicked'; };",
+        "</script>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "text", "action": "getbytext", "text": "Dup", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "inner",
+        "document.getElementById('host').shadowRoot.getElementById('inner').textContent",
+        json!("Inner clicked"),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "late",
+        "document.getElementById('late').textContent",
+        json!("Dup"),
+    )
+    .await;
+
+    // The host's light child also says "Order": shadow-including preorder must
+    // reach the shadow button first.
+    assert_success(
+        &execute_command(
+            &json!({"id": "order", "action": "getbytext", "text": "Order", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "order-hit",
+        "document.getElementById('mixed').dataset.hit || ''",
+        json!("shadow"),
+    )
+    .await;
+
+    // getbylabel through a <label> inside the shadow root, using `control`.
+    assert_success(
+        &execute_command(
+            &json!({"id": "label", "action": "getbylabel", "label": "Shadow terms", "subaction": "check"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "label-checked",
+        "document.getElementById('attrs').shadowRoot.getElementById('cb').checked",
+        json!(true),
+    )
+    .await;
+
+    // A label whose `for` targets an element that is not labelable (here a
+    // contenteditable editor) has no `control`, so the id is resolved in the
+    // label's own root instead.
+    assert_success(
+        &execute_command(
+            &json!({"id": "label-editor", "action": "getbylabel", "label": "Editor label", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "label-editor-hit",
+        "document.getElementById('attrs').dataset.ed || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    // getbylabel through aria-labelledby, resolved with the root's own
+    // getElementById.
+    assert_success(
+        &execute_command(
+            &json!({"id": "labelledby", "action": "getbylabel", "label": "Referenced name", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "labelledby-hit",
+        "document.getElementById('attrs').dataset.aria || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "placeholder", "action": "getbyplaceholder", "placeholder": "Shadow placeholder", "subaction": "fill", "value": "typed"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "placeholder-value",
+        "document.getElementById('attrs').shadowRoot.getElementById('ph').value",
+        json!("typed"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "alt", "action": "getbyalttext", "text": "Shadow logo", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "alt-hit",
+        "document.getElementById('attrs').dataset.logo || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "title", "action": "getbytitle", "text": "Shadow title", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "title-hit",
+        "document.getElementById('attrs').dataset.titled || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "testid", "action": "getbytestid", "testId": "shadow-testid", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "testid-hit",
+        "document.getElementById('attrs').dataset.tid || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_text_selector_and_scoped_count() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<span class='item'>top</span>",
+        "<div id='needle' style='display:block;height:24px' onclick=\"this.textContent='Clicked'\">Target text</div>",
+        // Non-content leaves that also contain the needle: script, style,
+        // template, and the SVG twins of the first two.
+        "<script>window.__decoy = 'Target text';</script>",
+        "<style>.decoy::before{content:'Target text'}</style>",
+        "<template>Target text</template>",
+        "<svg width='0' height='0'><script>var decoy = 'Target text';</script><style>.d{}</style></svg>",
+        "<iframe id='f' srcdoc=\"<span class='item'>one</span><span class='item'>two</span><span>Inner only</span>\"></iframe>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let top = execute_command(
+        &json!({"id": "top", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&top);
+    assert_eq!(get_data(&top)["count"], 1);
+
+    // Decoys in script, style, template and SVG never answer `text=`.
+    let needle_count = execute_command(
+        &json!({"id": "needle-count", "action": "count", "selector": "text=Target text"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&needle_count);
+    assert_eq!(get_data(&needle_count)["count"], 1, "{needle_count}");
+
+    let needle_text = execute_command(
+        &json!({"id": "needle-text", "action": "gettext", "selector": "text=Target text"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&needle_text);
+    assert_eq!(
+        get_data(&needle_text)["text"],
+        "Target text",
+        "{needle_text}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "needle-click", "action": "click", "selector": "text=Target text"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "needle-clicked",
+        "document.getElementById('needle').textContent",
+        json!("Clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "frame", "action": "frame", "selector": "#f"}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // Count, lookup and wait share the selected frame's document.
+    let scoped = execute_command(
+        &json!({"id": "scoped", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&scoped);
+    assert_eq!(get_data(&scoped)["count"], 2, "{scoped}");
+
+    let text_count = execute_command(
+        &json!({"id": "text-count", "action": "count", "selector": "text=Inner only"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&text_count);
+    assert_eq!(get_data(&text_count)["count"], 1, "{text_count}");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "wait", "action": "wait", "selector": "text=Inner only", "state": "visible", "timeout": 2000}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A blank text= needle matches nothing and never becomes a CSS query.
+    let blank = execute_command(
+        &json!({"id": "blank", "action": "wait", "selector": "text=   ", "state": "visible", "timeout": 300}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(blank["success"], false, "{blank}");
+    let blank_error = blank["error"].as_str().unwrap_or("");
+    assert!(
+        blank_error.contains("Wait timed out"),
+        "expected a plain timeout: {blank_error}"
+    );
+    assert!(
+        !blank_error.to_lowercase().contains("evaluation error"),
+        "blank text= must not reach CSS evaluation: {blank_error}"
+    );
+
+    assert_success(
+        &execute_command(&json!({"id": "main", "action": "mainframe"}), &mut state).await,
+    );
+    let restored = execute_command(
+        &json!({"id": "restored", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&restored);
+    assert_eq!(get_data(&restored)["count"], 1, "{restored}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_aria_disabled_is_enabled() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<button id='ok'>OK</button>",
+        "<button id='off' disabled>Off</button>",
+        "<div id='m1' role='menuitem' aria-disabled='true'>Save</div>",
+        "<div id='m2' role='menuitem' aria-disabled='FALSE'>Edit</div>",
+        "<div id='m3' role='menuitem' aria-disabled='TRUE'>Delete</div>",
+        "<div id='m4' role='menuitem' aria-disabled='false'>Open</div>",
+        "<div aria-disabled='true'><div id='m5' role='menuitem'>Nested</div></div>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    for (id, selector, expected) in [
+        ("disabled", "#m1", false),
+        ("enabled-upper-value", "#m2", true),
+        ("disabled-uppercase", "#m3", false),
+        ("enabled-lower", "#m4", true),
+        ("enabled-ancestor-only", "#m5", true),
+        ("native", "#ok", true),
+        ("native-disabled", "#off", false),
+    ] {
+        let resp = execute_command(
+            &json!({"id": id, "action": "isenabled", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["enabled"], expected, "{selector}: {resp}");
+    }
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}

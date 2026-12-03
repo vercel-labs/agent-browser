@@ -10469,15 +10469,23 @@ async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
 // Wait helpers
 // ---------------------------------------------------------------------------
 
-/// The expression Chrome polls for a selector in one of its `wait` states.
+/// The expression a browser polls for a selector in one of its `wait` states.
+/// CSS selectors are unchanged; a documented `text=` selector matches the same
+/// leaf elements as lookup and count.
 pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
-    let sel = serde_json::to_string(selector).unwrap_or_default();
+    let lookup = match super::element::text_selector_lookup_js("document", selector) {
+        Some(lookup) => lookup,
+        None => format!(
+            "document.querySelector({})",
+            serde_json::to_string(selector).unwrap_or_default()
+        ),
+    };
     match state {
-        "attached" => format!("!!document.querySelector({sel})"),
-        "detached" => format!("!document.querySelector({sel})"),
+        "attached" => format!("!!({lookup})"),
+        "detached" => format!("!({lookup})"),
         "hidden" => format!(
             r#"(() => {{
-                const el = document.querySelector({sel});
+                const el = {lookup};
                 if (!el) return true;
                 const s = window.getComputedStyle(el);
                 return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
@@ -10485,7 +10493,7 @@ pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
         ),
         _ => format!(
             r#"(() => {{
-                const el = document.querySelector({sel});
+                const el = {lookup};
                 if (!el) return false;
                 const r = el.getBoundingClientRect();
                 const s = window.getComputedStyle(el);
@@ -12572,7 +12580,14 @@ async fn handle_count(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    let count = super::element::get_element_count(&mgr.client, &session_id, selector).await?;
+    let count = super::element::get_element_count(
+        &mgr.client,
+        &session_id,
+        state.active_frame_id.as_deref(),
+        selector,
+        &state.iframe_sessions,
+    )
+    .await?;
     Ok(json!({ "count": count, "selector": selector }))
 }
 
@@ -14627,17 +14642,19 @@ async fn run_marked_locator_subaction(
     let located = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let top_session = mgr.active_session_id()?.to_string();
-        eval_body_in_active_frame(
+        let (located, _) = eval_in_active_frame(
             mgr,
             state.active_frame_id.as_deref(),
             &top_session,
             &state.iframe_sessions,
             &wrapped_locate,
+            true,
         )
-        .await?
+        .await?;
+        located
     };
 
-    if !located.as_bool().unwrap_or(false) {
+    if located.get("value").and_then(Value::as_bool) != Some(true) {
         return Err(not_found_err);
     }
 
@@ -14651,12 +14668,13 @@ async fn run_marked_locator_subaction(
         if let Some(mgr) = state.browser.as_ref() {
             if let Ok(top_session) = mgr.active_session_id() {
                 let top_session = top_session.to_string();
-                let _ = eval_body_in_active_frame(
+                let _ = eval_in_active_frame(
                     mgr,
                     state.active_frame_id.as_deref(),
                     &top_session,
                     &state.iframe_sessions,
                     CLEAR_LOCATED_MARKERS_JS,
+                    true,
                 )
                 .await;
             }
@@ -14664,82 +14682,6 @@ async fn run_marked_locator_subaction(
     }
 
     action_result
-}
-
-/// Evaluate a `(root) => {...}` body against the active frame's document, or the
-/// top document when no frame is selected. Runtime.evaluate cannot target a
-/// same-origin child frame, so that case runs the body against the frame owner's
-/// contentDocument (as element resolution does); an OOPIF has its own session
-/// where `document` is already the frame document.
-async fn eval_body_in_active_frame(
-    mgr: &BrowserManager,
-    frame_id: Option<&str>,
-    top_session: &str,
-    iframe_sessions: &HashMap<String, String>,
-    body: &str,
-) -> Result<Value, String> {
-    match frame_id {
-        Some(fid) => {
-            let host_session = super::element::find_frame_host_session(
-                &mgr.client,
-                top_session,
-                fid,
-                iframe_sessions,
-            )
-            .await?;
-            if iframe_sessions.get(fid).map(String::as_str) == Some(host_session.as_str()) {
-                let res: super::cdp::types::EvaluateResult = mgr
-                    .client
-                    .send_command_typed(
-                        "Runtime.evaluate",
-                        &super::cdp::types::EvaluateParams {
-                            expression: format!("({body})(document)"),
-                            return_by_value: Some(true),
-                            await_promise: Some(false),
-                        },
-                        Some(host_session.as_str()),
-                    )
-                    .await?;
-                return Ok(res.result.value.unwrap_or(Value::Null));
-            }
-            let ctx_id =
-                super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
-                    .await?;
-            let res = mgr
-                .client
-                .send_command(
-                    "Runtime.evaluate",
-                    Some(serde_json::json!({
-                        "expression": format!("({body})(document)"),
-                        "contextId": ctx_id,
-                        "returnByValue": true,
-                        "awaitPromise": false,
-                    })),
-                    Some(&host_session),
-                )
-                .await?;
-            Ok(res
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .cloned()
-                .unwrap_or(Value::Null))
-        }
-        None => {
-            let res: super::cdp::types::EvaluateResult = mgr
-                .client
-                .send_command_typed(
-                    "Runtime.evaluate",
-                    &super::cdp::types::EvaluateParams {
-                        expression: format!("({body})(document)"),
-                        return_by_value: Some(true),
-                        await_promise: Some(false),
-                    },
-                    Some(top_session),
-                )
-                .await?;
-            Ok(res.result.value.unwrap_or(Value::Null))
-        }
-    }
 }
 
 async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -14945,6 +14887,104 @@ pub(crate) fn find_ax_node_by_role(
     Err(format!("No element found: {}", desc))
 }
 
+/// The CDP semantic locators: `label`, `placeholder`, `text`, `alt`, `title`
+/// and `testid` walk the selected document and every nested open shadow root in
+/// shadow-including document order. The match is handed back as a DOM node and
+/// passed to the subaction by ref, so nothing is marked in the page.
+fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
+    let value_json = serde_json::to_string(value).unwrap_or_default();
+    let matches = if exact {
+        format!("(s) => !!s && s.trim() === {value_json}")
+    } else {
+        format!("(s) => !!s && s.includes({value_json})")
+    };
+    let check = match strategy {
+        "label" => r#"
+            for (const el of all) {
+                if (el.localName !== 'label') continue;
+                if (!matches(el.textContent)) continue;
+                const own = el.getRootNode ? el.getRootNode() : root;
+                const target = el.control || (el.htmlFor && own && own.getElementById
+                    ? own.getElementById(el.htmlFor)
+                    : null);
+                if (target) return target;
+            }
+            for (const el of all) {
+                if (matches(el.getAttribute && el.getAttribute('aria-label'))) return el;
+            }
+            for (const el of all) {
+                const ids = el.getAttribute && el.getAttribute('aria-labelledby');
+                if (!ids) continue;
+                const own = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+                const text = ids.split(/\s+/).map((id) => {
+                    const referenced = own && own.getElementById ? own.getElementById(id) : null;
+                    return referenced ? referenced.textContent : '';
+                }).join(' ');
+                if (matches(text)) return el;
+            }
+            return null;
+            "#
+        .to_string(),
+        "placeholder" => format!(
+            r#"
+            for (const el of all) {{
+                const tag = el.localName;
+                if (tag !== 'input' && tag !== 'textarea') continue;
+                if (el.getAttribute('placeholder') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        "alttext" => format!(
+            r#"
+            for (const el of all) {{
+                if (el.getAttribute('alt') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        "title" => format!(
+            r#"
+            for (const el of all) {{
+                if (el.getAttribute('title') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        "testid" => format!(
+            r#"
+            for (const el of all) {{
+                if (el.getAttribute('data-testid') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        _ => r#"
+            for (const el of all) {
+                if (el.children.length !== 0) continue;
+                if (matches(el.textContent)) return el;
+            }
+            return null;
+            "#
+        .to_string(),
+    };
+    format!(
+        r#"(root) => {{
+            const matches = {matches};
+            const all = [];
+            const stack = [root];
+            while (stack.length) {{
+                const node = stack.pop();
+                if (node.nodeType === 1) all.push(node);
+                const children = node.children || [];
+                for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+                if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);
+            }}
+            {check}
+        }}"#
+    )
+}
+
 async fn handle_semantic_locator(
     cmd: &Value,
     state: &mut DaemonState,
@@ -14956,111 +14996,180 @@ async fn handle_semantic_locator(
         .and_then(|v| v.as_str())
         .ok_or(format!("Missing '{}' parameter", param_name))?;
     let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let locate_body = semantic_locator_body(strategy, value, exact);
 
-    let match_fn = if exact {
-        format!(
-            "el.textContent.trim() === {}",
-            serde_json::to_string(value).unwrap_or_default()
-        )
-    } else {
-        format!(
-            "el.textContent.includes({})",
-            serde_json::to_string(value).unwrap_or_default()
-        )
-    };
-
-    let locate_body = match strategy {
-        "label" => {
-            let value_json = serde_json::to_string(value).unwrap_or_default();
-            let matches_fn = if exact {
-                format!("(s) => !!s && s.trim() === {value_json}")
-            } else {
-                format!("(s) => !!s && s.includes({value_json})")
-            };
-            format!(
-                r#"(root) => {{
-                const matches = {matches_fn};
-                const label = Array.from(root.querySelectorAll('label')).find(el => matches(el.textContent));
-                if (label) {{
-                    const forId = label.getAttribute('for');
-                    const target = forId ? root.getElementById(forId) : label.querySelector('input,select,textarea');
-                    if (target) {{ target.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                }}
-                const aria = Array.from(root.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
-                if (aria) {{ aria.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                const referenced = Array.from(root.querySelectorAll('[aria-labelledby]')).find(el => {{
-                    const text = el.getAttribute('aria-labelledby').split(/\s+/)
-                        .map(id => {{ const r = root.getElementById(id); return r ? r.textContent : ''; }})
-                        .join(' ');
-                    return matches(text);
-                }});
-                if (referenced) {{ referenced.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }}"#,
-            )
-        }
-        "placeholder" => format!(
-            r#"(root) => {{
-                const target = {val};
-                const el = Array.from(root.querySelectorAll('input[placeholder], textarea[placeholder]'))
-                    .find(e => e.getAttribute('placeholder') === target);
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }}"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        "alttext" => format!(
-            r#"(root) => {{
-                const target = {val};
-                const el = Array.from(root.querySelectorAll('img[alt], [alt]'))
-                    .find(e => e.getAttribute('alt') === target);
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }}"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        "title" => format!(
-            r#"(root) => {{
-                const target = {val};
-                const el = Array.from(root.querySelectorAll('[title]'))
-                    .find(e => e.getAttribute('title') === target);
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }}"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        "testid" => format!(
-            r#"(root) => {{
-                const target = {val};
-                const el = Array.from(root.querySelectorAll('[data-testid]'))
-                    .find(e => e.getAttribute('data-testid') === target);
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }}"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        _ => format!(
-            r#"(root) => {{
-                const all = root.querySelectorAll('*');
-                for (const el of all) {{
-                    if (el.children.length === 0 && {match_fn}) {{
-                        el.setAttribute('data-agent-browser-located', 'true');
-                        return true;
-                    }}
-                }}
-                return false;
-            }}"#,
-            match_fn = match_fn,
-        ),
-    };
-
-    run_marked_locator_subaction(
+    run_semantic_locator_subaction(
         cmd,
         state,
         &locate_body,
         format!("No element found by {} '{}'", strategy, value),
     )
     .await
+}
+
+/// Runs the subaction on the exact node the locator matched. The node is bound
+/// to a temporary ref that carries its frame and document, so the subaction
+/// resolves that node and no other; the remote object is released as soon as
+/// its node id is read, and the temporary ref is removed on both success and
+/// error.
+async fn run_semantic_locator_subaction(
+    cmd: &Value,
+    state: &mut DaemonState,
+    locate_body: &str,
+    not_found_err: String,
+) -> Result<Value, String> {
+    let (object_id, host_session, current_loader) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let top_session = mgr.active_session_id()?.to_string();
+        let current_loader = super::element::current_document(
+            &mgr.client,
+            &top_session,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
+        )
+        .await;
+        let (found, host_session) = eval_in_active_frame(
+            mgr,
+            state.active_frame_id.as_deref(),
+            &top_session,
+            &state.iframe_sessions,
+            locate_body,
+            false,
+        )
+        .await?;
+        let Some(object_id) = found
+            .get("objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+        else {
+            return Err(not_found_err);
+        };
+        (object_id, host_session, current_loader)
+    };
+
+    // Release before any subaction runs: a subaction that opens a dialog pauses
+    // the renderer, so a later Runtime call would sit until the command timeout.
+    let backend_node_id = match locator_backend_node(state, &host_session, &object_id).await {
+        Ok(backend_node_id) => backend_node_id,
+        Err(_) => return Err(not_found_err),
+    };
+
+    // The temporary ref must be bound to the document the match was found in.
+    // Without a verified loader it could resolve a same-node-id element after a
+    // navigation, so the action is refused instead.
+    let Some(loader) = current_loader else {
+        return Err(
+            "Cannot confirm the document the matched element lives in, so the action was refused"
+                .to_string(),
+        );
+    };
+
+    let ref_num = state.ref_map.next_ref_num();
+    let temp_ref = format!("e{}", ref_num);
+    state.ref_map.add_exact_backend_node_in_frame(
+        temp_ref.clone(),
+        backend_node_id,
+        state.active_frame_id.as_deref(),
+    );
+    state.ref_map.bind_document(&temp_ref, &loader);
+    state.ref_map.set_next_ref_num(ref_num + 1);
+
+    let result = execute_subaction(cmd, state, &format!("@{}", temp_ref)).await;
+    state.ref_map.remove(&temp_ref);
+    result
+}
+
+/// The backend node id of a locator's matched object. The remote object is
+/// dropped as soon as the id is read, because the subaction that follows may
+/// open a dialog and pause the renderer.
+async fn locator_backend_node(
+    state: &DaemonState,
+    session: &str,
+    object_id: &str,
+) -> Result<i64, String> {
+    let node = match state.browser.as_ref() {
+        Some(mgr) => super::element::object_backend_node(&mgr.client, session, object_id).await,
+        None => Err("Browser not launched".to_string()),
+    };
+    release_locator_object(state, session, object_id).await;
+    node
+}
+
+/// Drops the remote object a locator evaluation produced.
+async fn release_locator_object(state: &DaemonState, session: &str, object_id: &str) {
+    if let Some(mgr) = state.browser.as_ref() {
+        let _ = mgr
+            .client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(serde_json::json!({ "objectId": object_id })),
+                Some(session),
+            )
+            .await;
+    }
+}
+
+/// Evaluates a `(root) => ...` body against the active frame's document and
+/// returns its `Runtime.evaluate` result object with the session that ran it.
+/// Same-origin child frames run the body against the frame owner's
+/// contentDocument in an isolated world; an OOPIF has its own session where
+/// `document` is already the frame document. A script exception is an error
+/// rather than an empty result, so a broken locator never reads as "not found".
+async fn eval_in_active_frame(
+    mgr: &BrowserManager,
+    frame_id: Option<&str>,
+    top_session: &str,
+    iframe_sessions: &HashMap<String, String>,
+    body: &str,
+    return_by_value: bool,
+) -> Result<(Value, String), String> {
+    let expression = format!("({body})(document)");
+    let (value, session) = match frame_id {
+        Some(fid) => {
+            let host_session = super::element::find_frame_host_session(
+                &mgr.client,
+                top_session,
+                fid,
+                iframe_sessions,
+            )
+            .await?;
+            let mut params = serde_json::json!({
+                "expression": expression,
+                "returnByValue": return_by_value,
+                "awaitPromise": false,
+            });
+            if iframe_sessions.get(fid).map(String::as_str) != Some(host_session.as_str()) {
+                let context_id =
+                    super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
+                        .await?;
+                params["contextId"] = serde_json::json!(context_id);
+            }
+            let res = mgr
+                .client
+                .send_command("Runtime.evaluate", Some(params), Some(&host_session))
+                .await?;
+            (res, host_session)
+        }
+        None => {
+            let res = mgr
+                .client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(serde_json::json!({
+                        "expression": expression,
+                        "returnByValue": return_by_value,
+                        "awaitPromise": false,
+                    })),
+                    Some(top_session),
+                )
+                .await?;
+            (res, top_session.to_string())
+        }
+    };
+    if value.get("exceptionDetails").is_some() {
+        return Err("The locator script could not run on this page".to_string());
+    }
+    Ok((value.get("result").cloned().unwrap_or(Value::Null), session))
 }
 
 async fn handle_getbytext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -35232,6 +35341,179 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             }
         }
     }
+
+    /// Serves the CDP traffic one `find` click needs and records every command.
+    /// `mousePressed` is answered with a dialog event instead of a reply, the
+    /// way a page whose click handler opens a confirm() behaves.
+    async fn semantic_locator_dialog_state() -> (IsolatedEnv, DaemonState, Recorder) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let recorded: Recorder = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = recorded.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = cmd["id"].as_u64() else {
+                    continue;
+                };
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                recorded_task.lock().unwrap().push((
+                    method.clone(),
+                    session.clone(),
+                    cmd["params"]["type"].as_str().unwrap_or("").to_string(),
+                ));
+                let function = cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let reply = match method.as_str() {
+                    "Page.getFrameTree" => Some(json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "FRAME-ROOT", "loaderId": "LOADER-1" } } },
+                    })),
+                    "Runtime.evaluate" => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "objectId": "OBJ-LOCATED" } },
+                    })),
+                    "DOM.describeNode" => Some(json!({
+                        "id": id,
+                        "result": { "node": { "backendNodeId": 42, "frameId": "FRAME-ROOT", "localName": "button" } },
+                    })),
+                    "DOM.resolveNode" => Some(json!({
+                        "id": id,
+                        "result": { "object": { "type": "object", "objectId": "OBJ-PRESSED" } },
+                    })),
+                    "Runtime.callFunctionOn" if function.contains("this.isConnected") => {
+                        Some(json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": {
+                                "connected": true, "x": 10, "y": 10, "reason": null
+                            } } },
+                        }))
+                    }
+                    "Runtime.callFunctionOn" => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "boolean", "value": false } },
+                    })),
+                    "DOM.getContentQuads" => Some(json!({
+                        "id": id,
+                        "result": { "quads": [[0, 0, 20, 0, 20, 20, 0, 20]] },
+                    })),
+                    "Page.getLayoutMetrics" => Some(json!({
+                        "id": id,
+                        "result": { "visualViewport": { "pageX": 0, "pageY": 0 } },
+                    })),
+                    "DOM.getNodeForLocation" => Some(json!({
+                        "id": id,
+                        "result": { "frameId": "FRAME-ROOT", "backendNodeId": 42 },
+                    })),
+                    "Input.dispatchMouseEvent"
+                        if cmd["params"]["type"].as_str() == Some("mousePressed") =>
+                    {
+                        let _ = tx
+                            .send(Message::Text(
+                                json!({
+                                    "method": "Page.javascriptDialogOpening",
+                                    "params": {
+                                        "url": "https://page.test/",
+                                        "type": "confirm",
+                                        "message": "Sure?",
+                                        "hasBrowserHandler": false,
+                                        "defaultPrompt": "",
+                                    },
+                                    "sessionId": session,
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                        None
+                    }
+                    _ => Some(json!({ "id": id, "result": {} })),
+                };
+                if let Some(reply) = reply {
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(tab_page(1, "TAB"));
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (isolated, state, recorded)
+    }
+
+    #[tokio::test]
+    async fn campaign_semantic_locator_releases_its_object_before_the_subaction_runs() {
+        let (_isolated, mut state, recorded) = semantic_locator_dialog_state().await;
+        let result = run_semantic_locator_subaction(
+            &json!({ "action": "getbytext", "text": "Save", "subaction": "click" }),
+            &mut state,
+            "(root) => root.firstElementChild",
+            "No element found by text 'Save'".to_string(),
+        )
+        .await
+        .expect("the click must come back once the dialog opens");
+        assert_eq!(result["dialogOpened"], true, "{result}");
+
+        let commands = recorded.lock().unwrap().clone();
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|(method, _, _)| method.as_str())
+            .collect();
+        let release = names
+            .iter()
+            .rposition(|method| *method == "Runtime.releaseObject")
+            .expect("the locator object must be released");
+        assert_eq!(
+            names[release - 1],
+            "DOM.describeNode",
+            "the object must be released right after its node id is read: {names:?}"
+        );
+        let press = names
+            .iter()
+            .position(|method| *method == "Input.dispatchMouseEvent")
+            .expect("the subaction must press");
+        assert!(
+            release < press,
+            "the locator object must be released before the subaction runs: {names:?}"
+        );
+        assert_eq!(
+            names[press..]
+                .iter()
+                .filter(|method| **method == "Runtime.releaseObject")
+                .count(),
+            0,
+            "no Runtime call may follow the dialog: {names:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -35974,5 +36256,90 @@ mod firefox_routing_tests {
             server.firefox_live_context().await.as_deref(),
             Some("ctx-popup")
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: semantic locators through open shadow DOM
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn campaign_semantic_locator_walks_open_shadow_roots_in_preorder() {
+        let body = semantic_locator_body("text", "Save", false);
+        assert!(body.starts_with("(root) => {"));
+        assert!(body.contains("const stack = [root];"));
+        assert!(body.contains("while (stack.length)"));
+        assert!(body.contains("if (node.nodeType === 1) all.push(node);"));
+        assert!(body
+            .contains("for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);"));
+        assert!(body
+            .contains("if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);"));
+        // A shadow root is pushed after the light children, so the stack pops
+        // it first: the shadow subtree is visited before the host's light
+        // children and before later siblings.
+        let children = body.find("stack.push(children[i])").unwrap();
+        let shadow = body.find("stack.push(node.shadowRoot)").unwrap();
+        assert!(children < shadow, "shadow root must be popped first");
+        assert!(body.contains("el.children.length !== 0"));
+        assert!(body.contains("s.includes"));
+    }
+
+    #[test]
+    fn campaign_semantic_locator_never_marks_the_page() {
+        for strategy in ["text", "label", "placeholder", "alttext", "title", "testid"] {
+            let body = semantic_locator_body(strategy, "x", false);
+            assert!(
+                !body.contains("data-agent-browser-located"),
+                "{strategy} must not mark the DOM"
+            );
+            assert!(
+                !body.contains("setAttribute"),
+                "{strategy} must not mark the DOM"
+            );
+        }
+    }
+
+    #[test]
+    fn campaign_semantic_locator_label_uses_control_and_root_local_ids() {
+        let body = semantic_locator_body("label", "Name", false);
+        assert!(body.contains("if (el.localName !== 'label') continue;"));
+        assert!(body.contains("const target = el.control || (el.htmlFor"));
+        assert!(body.contains("own.getElementById(el.htmlFor)"));
+        assert!(body.contains("if (target) return target;"));
+        assert!(body.contains("el.getRootNode ? el.getRootNode() : el.ownerDocument"));
+        assert!(body.contains("own.getElementById"));
+        assert!(
+            !body.contains("root.getElementById"),
+            "label and ARIA ID references must stay root-local"
+        );
+    }
+
+    #[test]
+    fn campaign_semantic_locator_encodes_attribute_values() {
+        let body = semantic_locator_body("testid", "a\"b</script>", false);
+        assert!(body.contains(r#""a\"b</script>""#), "{body}");
+        assert!(!body.contains("=== a\"b"));
+    }
+
+    #[test]
+    fn campaign_text_selector_reaches_wait_states() {
+        let visible = selector_state_expression("text=Sign in", "visible");
+        assert!(visible.contains(".includes(needle)"));
+        assert!(!visible.contains("querySelector(\"text=Sign in\")"));
+        let detached = selector_state_expression("text=Sign in", "detached");
+        assert!(detached.starts_with("!("));
+        let css = selector_state_expression("#go", "visible");
+        assert!(css.contains("document.querySelector(\"#go\")"));
+    }
+
+    #[test]
+    fn campaign_blank_text_selector_never_falls_through_to_css() {
+        for state in ["attached", "detached", "hidden", "visible"] {
+            let expression = selector_state_expression("text=   ", state);
+            assert!(
+                !expression.contains("querySelector(\"text="),
+                "blank text= must not become a CSS query in {state}: {expression}"
+            );
+        }
+        assert_eq!(selector_state_expression("text=", "attached"), "!!(null)");
     }
 }
