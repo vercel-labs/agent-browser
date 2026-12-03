@@ -2937,8 +2937,9 @@ Usage: agent-browser scroll [direction] [amount] [options]
 Scrolls the page or a specific element in the specified direction.
 
 Reports the movement it measured, for example
-`{"scrolled": true, "x": 0, "y": 120}`. An ancestor that hides its overflow
-is skipped, so the command reaches the element or page that really scrolls.
+`{"scrolled": true, "x": 0, "y": 120}`. The target is tried first, even when
+it hides its overflow; ancestor boxes that hide it are skipped, so the command
+reaches the element or page that really scrolls.
 
 Arguments:
   direction            up, down, left, right (default: down)

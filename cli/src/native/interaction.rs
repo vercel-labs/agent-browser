@@ -929,10 +929,12 @@ impl ScrollOutcome {
 }
 
 /// Scrolls the target, then its composed ancestors, then its document's window,
-/// stopping at the first one that actually moves. Deltas are measured, so RTL
-/// and negative scroll offsets need no guessing, and `document.scrollingElement`
-/// is skipped so the walk ends at `window.scrollTo` while a genuinely
-/// scrollable `body` still scrolls as an element.
+/// stopping at the first one that actually moves. The target is always tried,
+/// even when it hides its overflow; ancestors must scroll on a requested axis,
+/// so a diagonal scroll reaches a panel that scrolls one way. Deltas are
+/// measured, so RTL and negative scroll offsets need no guessing, and
+/// `document.scrollingElement` is skipped so the walk ends at `window.scrollTo`
+/// while a genuinely scrollable `body` still scrolls as an element.
 pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
     const el = this;
     const doc = el.ownerDocument;
@@ -944,12 +946,13 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
     const scrollable = (value) => value === 'auto' || value === 'scroll' || value === 'overlay';
     // A box that hides its overflow still scrolls when told to, so an
     // overflow: hidden wrapper would stop the walk before the real scroller.
+    // A diagonal scroll still belongs to a panel that scrolls on one axis.
     const canScroll = (node) => {
         if (node === win) return true;
         const style = win ? win.getComputedStyle(node) : null;
         if (!style) return true;
-        return (dx === 0 || scrollable(style.overflowX))
-            && (dy === 0 || scrollable(style.overflowY));
+        return (dx !== 0 && scrollable(style.overflowX))
+            || (dy !== 0 && scrollable(style.overflowY));
     };
     const attempt = (node) => {
         const before = position(node);
@@ -962,12 +965,14 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
         return moved ? { x: mx, y: my } : null;
     };
     const rootScroller = doc ? doc.scrollingElement : null;
-    let node = el;
-    while (node && node.nodeType === 1) {
-        if (node !== rootScroller && canScroll(node)) {
-            const delta = attempt(node);
-            if (delta) return { scrolled: true, x: delta.x, y: delta.y };
-        }
+    // The target is always tried first, even when it hides its overflow, so a
+    // clipped carousel or panel still scrolls; ancestors above it use canScroll.
+    const step = (node) => node === rootScroller || (node !== el && !canScroll(node))
+        ? null
+        : attempt(node);
+    for (let node = el; node && node.nodeType === 1; ) {
+        const delta = step(node);
+        if (delta) return { scrolled: true, x: delta.x, y: delta.y };
         const root = node.getRootNode ? node.getRootNode() : null;
         node = node.assignedSlot || node.parentElement || (root && root.host) || null;
     }
@@ -2407,10 +2412,113 @@ mod tests {
             "win.scrollTo",
             "behavior: 'instant'",
             "dx !== 0 || dy !== 0",
+            // The target always runs before the overflow check; ancestors need
+            // only one requested axis.
+            "node !== el && !canScroll(node)",
+            "(dx !== 0 && scrollable(style.overflowX))",
+            "(dy !== 0 && scrollable(style.overflowY))",
         ] {
             assert!(SCROLL_BY_JS.contains(needle), "{needle}: {SCROLL_BY_JS}");
         }
         assert!(page_scroll_js(-120.0, 40.0).contains("window.scrollTo"));
         assert!(page_scroll_js(-120.0, 40.0).contains("dx !== 0 || dy !== 0"));
+    }
+
+    #[test]
+    fn campaign_scroll_by_js_moves_clipped_targets_and_one_axis_panels() {
+        const HARNESS: &str = r#"
+const scroll = (__SCROLL_BY_JS__);
+const styles = new WeakMap();
+const doc = { nodeType: 9, host: null, scrollingElement: null, defaultView: null };
+const win = {
+  scrollX: 0,
+  scrollY: 0,
+  getComputedStyle: (node) => styles.get(node) || { overflowX: 'visible', overflowY: 'visible' },
+  scrollTo(options) {
+    this.scrollX = Math.max(0, Math.min(2000, options.left));
+    this.scrollY = Math.max(0, Math.min(2000, options.top));
+  },
+};
+doc.defaultView = win;
+function box(overflowX, overflowY, parent, maxX, maxY) {
+  const node = {
+    nodeType: 1,
+    ownerDocument: doc,
+    scrollLeft: 0,
+    scrollTop: 0,
+    assignedSlot: null,
+    parentElement: parent || null,
+    getRootNode: () => doc,
+    scrollTo(options) {
+      this.scrollLeft = Math.max(0, Math.min(maxX, options.left));
+      this.scrollTop = Math.max(0, Math.min(maxY, options.top));
+    },
+  };
+  styles.set(node, { overflowX, overflowY });
+  return node;
+}
+function reset() { win.scrollX = 0; win.scrollY = 0; }
+const results = {};
+
+// A clipped target scrolls itself instead of handing the delta to an ancestor.
+const clipped = box('hidden', 'hidden', null, 500, 500);
+results.target = scroll.call(clipped, 0, 120);
+results.targetTop = clipped.scrollTop;
+
+// A child inside a hidden wrapper skips the wrapper for the outer panel.
+const hiddenAncestor = box('hidden', 'hidden', null, 0, 500);
+const child = box('visible', 'visible', hiddenAncestor, 0, 0);
+const panel = box('hidden', 'auto', null, 0, 800);
+hiddenAncestor.parentElement = panel;
+reset();
+results.nested = scroll.call(child, 0, 120);
+results.nestedAncestorTop = hiddenAncestor.scrollTop;
+results.nestedPanelTop = panel.scrollTop;
+results.nestedWindowY = win.scrollY;
+
+// A diagonal scroll belongs to a panel that scrolls only vertically.
+const vertical = box('hidden', 'auto', null, 0, 800);
+const inner = box('visible', 'visible', vertical, 0, 0);
+reset();
+results.diagonal = scroll.call(inner, 50, 120);
+results.diagonalPanelTop = vertical.scrollTop;
+results.diagonalPanelLeft = vertical.scrollLeft;
+results.diagonalWindowY = win.scrollY;
+
+console.log(JSON.stringify(results));
+"#;
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            return;
+        }
+        let script = HARNESS.replace("__SCROLL_BY_JS__", SCROLL_BY_JS);
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node runs the scroll harness");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let results: Value = serde_json::from_slice(&output.stdout).expect("harness prints JSON");
+        assert_eq!(results["target"]["scrolled"], true);
+        assert_eq!(results["target"]["y"], 120.0);
+        assert_eq!(results["targetTop"], 120.0);
+        assert_eq!(results["nested"]["scrolled"], true);
+        assert_eq!(results["nested"]["y"], 120.0);
+        assert_eq!(results["nestedAncestorTop"], 0.0);
+        assert_eq!(results["nestedPanelTop"], 120.0);
+        assert_eq!(results["nestedWindowY"], 0.0);
+        assert_eq!(results["diagonal"]["scrolled"], true);
+        assert_eq!(results["diagonal"]["x"], 0.0);
+        assert_eq!(results["diagonal"]["y"], 120.0);
+        assert_eq!(results["diagonalPanelTop"], 120.0);
+        assert_eq!(results["diagonalWindowY"], 0.0);
     }
 }
