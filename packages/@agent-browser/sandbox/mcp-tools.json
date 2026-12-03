@@ -2512,7 +2512,7 @@
             "type": "string"
           },
           "smoothScrolling": {
-            "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling in launched browsers, which suits recordings that should show scroll animations. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults.",
+            "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults.",
             "type": "boolean"
           },
           "timeoutMs": {

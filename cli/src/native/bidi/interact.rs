@@ -52,6 +52,21 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
                 return {{ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2), stableX: rect.x, stableY: rect.y, width: rect.width, height: rect.height, visible: true, inView: inView(rect), connected: connected }};
             }};
             let point = measure();
+            if (point.visible && point.inView && el.scrollIntoView) {{
+                el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
+                const next = measure();
+                if (next.stableX !== point.stableX || next.stableY !== point.stableY) {{
+                    const settled = await frameSettle(measure);
+                    if (!settled.stable) {{
+                        return {{ error: settled.value && settled.value.connected === false
+                            ? 'the target is no longer in the page'
+                            : 'the page kept moving while the target was scrolled into view' }};
+                    }}
+                    point = settled.value;
+                }} else {{
+                    point = next;
+                }}
+            }}
             for (let attempt = 0; attempt < 3 && point.visible && !point.inView; attempt++) {{
                 el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
                 const settled = await frameSettle(measure);
@@ -1081,37 +1096,22 @@ pub async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
 
 /// Scrolls an element, or the page when no selector is given.
 pub async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (mut dx, mut dy) = (
-        cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-        cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-    );
-    if let Some(direction) = cmd.get("direction").and_then(Value::as_str) {
-        let amount = cmd.get("amount").and_then(Value::as_f64).unwrap_or(300.0);
-        match direction {
-            "up" => dy = -amount,
-            "down" => dy = amount,
-            "left" => dx = -amount,
-            "right" => dx = amount,
-            _ => {}
-        }
-    }
-
-    if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
-        let target = resolve_target(state, selector).await?;
-        session(state)?
-            .bidi
-            .call_function(
-                &target.context,
-                SCROLL_BY_JS,
-                Some(target.node_ref()),
-                vec![json!(dx), json!(dy)],
-            )
-            .await?;
-    } else {
-        session(state)?
-            .eval(&format!("window.scrollBy({dx}, {dy})"))
-            .await?;
-    }
+    let (dx, dy) = crate::native::interaction::scroll_delta(cmd);
+    let target_sel = cmd
+        .get("selector")
+        .and_then(Value::as_str)
+        .unwrap_or(":root");
+    let target = resolve_target(state, target_sel).await?;
+    let smooth = state.settings.smooth_scrolling();
+    session(state)?
+        .bidi
+        .call_function(
+            &target.context,
+            SCROLL_BY_JS,
+            Some(target.node_ref()),
+            vec![json!(dx), json!(dy), json!(smooth)],
+        )
+        .await?;
     Ok(json!({ "scrolled": true }))
 }
 
@@ -1122,13 +1122,14 @@ pub async fn scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .and_then(Value::as_str)
         .ok_or("Missing 'selector' parameter")?;
     let target = resolve_target(state, selector).await?;
+    let smooth = state.settings.smooth_scrolling();
     session(state)?
         .bidi
         .call_function(
             &target.context,
             SCROLL_INTO_VIEW_JS,
             Some(target.node_ref()),
-            Vec::new(),
+            vec![json!(smooth)],
         )
         .await?;
     Ok(json!({ "scrolled": selector }))
@@ -2180,6 +2181,11 @@ mod tests {
                     hop(params["target"]["context"].as_str().unwrap_or_default()),
                     scrolled,
                 ),
+                Some("script.callFunction")
+                    if params["this"].is_null() && function.contains("querySelector") =>
+                {
+                    json!({ "type": "success", "result": { "type": "node", "sharedId": "root" } })
+                }
                 Some("script.callFunction") if params["this"].is_null() => viewport_reply(),
                 Some("script.callFunction") => {
                     let next = {

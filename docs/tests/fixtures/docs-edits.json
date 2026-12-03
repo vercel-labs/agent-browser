@@ -119,7 +119,7 @@
       },
       {
         "from": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots",
-        "to": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots\n--smooth-scrolling <bool> # Keep native smooth scrolling in launched browsers (default: false)"
+        "to": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots\n--smooth-scrolling <bool> # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)"
       }
     ],
     "/configuration": [
@@ -627,8 +627,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10009,
-      "sha256": "82ebe595959b5d7f5f50f57c2fd611ee33b74cb400a2b6cd8c76a59c37748fb6"
+      "size": 10051,
+      "sha256": "f3703c5a6ffe352fd91ab801d1fd1c98867c8f912c9078d947fa0deee97738d0"
     }
   }
 }

@@ -118,7 +118,7 @@
     },
     "smoothScrolling": {
       "type": "boolean",
-      "description": "Keep native smooth scrolling in browsers agent-browser launches. Defaults to false."
+      "description": "Keep native smooth scrolling, so scroll and scrollintoview animate. An attached browser takes it in place. Defaults to false."
     },
     "noWebmcp": {
       "type": "boolean",
