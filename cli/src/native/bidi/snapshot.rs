@@ -1921,4 +1921,66 @@ mod tests {
             "sr-1"
         );
     }
+
+    /// `snapshot_node_index` must number nodes exactly like `ax_nodes_from_snapshot`, including
+    /// unnamed nodes, text leaves, shadow roots and iframe subtrees; any drift makes a selector
+    /// snapshot render the wrong subtree or fail with "No accessibility node found".
+    #[test]
+    fn snapshot_node_index_matches_ax_nodes_from_snapshot() {
+        let tree = page(vec![
+            json!({"role": "heading", "name": "Title", "level": "1", "children": []}),
+            json!({"role": "generic", "name": "", "children": [
+                json!({"role": "text leaf", "name": "Body text", "children": []}),
+                json!({"role": "button", "name": "", "states": ["focusable"], "children": []}),
+                json!({"role": "generic", "name": "", "children": [
+                    json!({"role": "generic", "name": "", "shadow": true, "children": [
+                        json!({"role": "text leaf", "name": "in shadow", "children": []})
+                    ]})
+                ]}),
+            ]}),
+            json!({"role": "internal frame", "name": "", "children": [
+                json!({"role": "button", "name": "Framed", "children": []})
+            ]}),
+            json!({"role": "list", "name": "", "children": [
+                json!({"role": "listitem", "name": "", "children": [
+                    json!({"role": "link", "name": "One", "children": []})
+                ]})
+            ]}),
+        ]);
+        let mut next = 0_i64;
+        let nodes = ax_nodes_from_snapshot(&tree, &mut |_| {
+            next += 1;
+            Some(next)
+        });
+
+        fn preorder<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+            out.push(node);
+            for child in node["children"].as_array().into_iter().flatten() {
+                preorder(child, out);
+            }
+        }
+        let mut ordered = Vec::new();
+        preorder(&tree, &mut ordered);
+        assert_eq!(
+            ordered.len(),
+            nodes.len(),
+            "every captured node becomes one AX node"
+        );
+
+        for (index, node) in ordered.iter().enumerate() {
+            assert_eq!(nodes[index].node_id, index.to_string());
+            assert_eq!(nodes[index].backend_d_o_m_node_id, Some(index as i64 + 1));
+            assert_eq!(
+                snapshot_node_index(&tree, node),
+                Some(index),
+                "node {index} ({}) must keep its pre-order position",
+                node["role"]
+            );
+        }
+        assert_eq!(
+            snapshot_node_index(&tree, &json!({"role": "button", "name": "Elsewhere"})),
+            None,
+            "a node outside the capture has no index"
+        );
+    }
 }

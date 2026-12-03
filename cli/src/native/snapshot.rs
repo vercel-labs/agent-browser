@@ -186,6 +186,8 @@ const HINT_ROW_SAMPLE_MAX: usize = 512;
 /// Longest row window inside an `in:` component so the whole component stays within
 /// `HINT_COMPONENT_MAX` once the `in:` prefix is added.
 const HINT_ROW_WINDOW_MAX: usize = HINT_COMPONENT_MAX - "in:".len();
+/// How many neighbouring windows `unique_window` tries before it hashes the row.
+const MAX_NEIGHBOR_STEPS: usize = 48;
 
 /// Keeps at most `max` Unicode scalars, never splitting a scalar.
 fn clip_scalars(text: &str, max: usize) -> String {
@@ -448,7 +450,6 @@ fn unique_window(
     if let Some(window) = try_start(preferred) {
         return window;
     }
-    const MAX_NEIGHBOR_STEPS: usize = 48;
     for delta in 1..=MAX_NEIGHBOR_STEPS {
         if let Some(left) = preferred.checked_sub(delta) {
             if let Some(window) = try_start(left) {
@@ -822,19 +823,34 @@ async fn take_snapshot_inner(
         }
     }
 
-    let (mut tree_nodes, root_indices) = build_tree(&ax_tree.nodes);
-
-    // When a selector is given, find AX nodes whose backendDOMNodeId falls
-    // within the target DOM subtree and pick the top-level ones as roots.
-    let effective_roots = if let Some(id_set) = selector_backend_ids {
-        // Mark which tree_nodes belong to the target DOM subtree.
-        let in_subtree: Vec<bool> = tree_nodes
+    // When a selector is given, every AX node inside the target DOM subtree keeps its own
+    // inline `StaticText` boundary, exactly like the scoped BiDi and WebDriver capture.
+    let protected: Option<HashSet<usize>> = selector_backend_ids.map(|id_set| {
+        ax_tree
+            .nodes
             .iter()
-            .map(|n| {
-                n.backend_node_id
+            .enumerate()
+            .filter(|(_, node)| {
+                let role = normalize_ax_role(extract_ax_string(&node.role));
+                if (node.ignored.unwrap_or(false) && role != "RootWebArea")
+                    || role == "InlineTextBox"
+                {
+                    return false;
+                }
+                node.backend_d_o_m_node_id
                     .is_some_and(|bid| id_set.contains_key(&bid))
             })
-            .collect();
+            .map(|(idx, _)| idx)
+            .collect()
+    });
+    let (mut tree_nodes, root_indices) = build_tree_scoped(&ax_tree.nodes, protected.as_ref());
+
+    // When a selector is given, pick the top-level nodes of the target DOM subtree as roots.
+    let effective_roots = if let Some(id_set) = selector_backend_ids {
+        let in_subtree = protected
+            .as_ref()
+            .expect("selector scope builds a protected set");
+        let is_in_subtree = |idx: usize| in_subtree.contains(&idx);
 
         // An AX node is a "top-level" match if it is in the subtree but none
         // of its ancestors (in the AX tree) are. Checking only the parent is
@@ -848,7 +864,7 @@ async fn take_snapshot_inner(
                     break;
                 }
                 steps += 1;
-                if in_subtree[pidx] {
+                if is_in_subtree(pidx) {
                     return true;
                 }
                 idx = pidx;
@@ -856,7 +872,7 @@ async fn take_snapshot_inner(
             false
         };
         let mut roots: Vec<usize> = (0..tree_nodes.len())
-            .filter(|&idx| in_subtree[idx] && !has_ancestor_in_subtree(idx))
+            .filter(|&idx| is_in_subtree(idx) && !has_ancestor_in_subtree(idx))
             .collect();
         // Page order of the selector matches, not AX-tree index order.
         roots.sort_by_key(|&idx| {
@@ -899,7 +915,8 @@ async fn take_snapshot_inner(
         document_is_known,
     );
 
-    let hint_nodes = hint_targets(&tree_nodes);
+    let rendered = selector_backend_ids.map(|_| reachable_indices(&tree_nodes, &effective_roots));
+    let hint_nodes = hint_targets(&tree_nodes, rendered.as_deref());
     for (idx, hint) in call_on_nodes(client, effective_session_id, &hint_nodes, HINT_FUNCTION).await
     {
         if let Some(parts) = HintParts::from_value(&hint) {
@@ -949,9 +966,7 @@ async fn take_snapshot_inner(
     }
 
     let mut lines: Vec<RenderedLine> = Vec::new();
-    for &root_idx in &effective_roots {
-        render_tree(&tree_nodes, root_idx, 0, &mut lines, options);
-    }
+    render_roots(&tree_nodes, &effective_roots, &mut lines, options);
     let rendered_iframes: HashMap<String, usize> = lines
         .iter()
         .filter_map(|line| Some((line.iframe_ref.clone()?, line.indent)))
@@ -1006,7 +1021,9 @@ async fn take_snapshot_inner(
 }
 
 /// Picks ref'd controls whose printed label is empty or shared with another ref, as (tree index, backend id).
-fn hint_targets(tree_nodes: &[TreeNode]) -> Vec<(usize, i64)> {
+/// `rendered` limits the returned targets to the subtree a scoped view draws; label counts stay
+/// page-wide so a hint never depends on what the current scope happens to show.
+fn hint_targets(tree_nodes: &[TreeNode], rendered: Option<&[bool]>) -> Vec<(usize, i64)> {
     let mut label_counts: HashMap<(&str, &str), usize> = HashMap::new();
     for node in tree_nodes.iter().filter(|node| node.has_ref) {
         *label_counts
@@ -1016,7 +1033,7 @@ fn hint_targets(tree_nodes: &[TreeNode]) -> Vec<(usize, i64)> {
     tree_nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| node.has_ref)
+        .filter(|(idx, node)| node.has_ref && rendered.is_none_or(|shown| shown[*idx]))
         .filter_map(|(idx, node)| {
             let is_control = node.cursor_info.is_some()
                 || (INTERACTIVE_ROLES.contains(&node.role.as_str()) && node.role != "Iframe");
@@ -1201,15 +1218,17 @@ pub async fn snapshot_from_ax_nodes_scoped<F: std::future::Future<Output = Vec<(
     scope_node_ids: Option<&[String]>,
     hints: impl FnOnce(Vec<(usize, i64)>) -> F,
 ) -> SnapshotOutput {
+    let id_to_idx = ax_node_index_by_id(nodes);
     let scope_indices: Option<Vec<usize>> = scope_node_ids.map(|ids| {
         ids.iter()
-            .filter_map(|id| nodes.iter().position(|node| &node.node_id == id))
+            .filter_map(|id| id_to_idx.get(id.as_str()).copied())
             .collect()
     });
     let protected: Option<HashSet<usize>> = scope_indices
         .as_ref()
         .map(|indices| indices.iter().copied().collect());
-    let (mut tree_nodes, default_roots) = build_tree_scoped(nodes, protected.as_ref());
+    let (mut tree_nodes, default_roots) =
+        build_tree_with_index(nodes, protected.as_ref(), &id_to_idx);
     let roots = scope_indices.unwrap_or(default_roots);
     promote_hidden_inputs(&mut tree_nodes, cursor_elements);
     assign_refs(
@@ -1221,7 +1240,8 @@ pub async fn snapshot_from_ax_nodes_scoped<F: std::future::Future<Output = Vec<(
         refs.frame_id,
         refs.document_is_known,
     );
-    for (idx, hint) in hints(hint_targets(&tree_nodes)).await {
+    let rendered = scope_node_ids.map(|_| reachable_indices(&tree_nodes, &roots));
+    for (idx, hint) in hints(hint_targets(&tree_nodes, rendered.as_deref())).await {
         if let Some(parts) = HintParts::from_value(&hint) {
             tree_nodes[idx].hint_parts = Some(parts);
         }
@@ -1236,10 +1256,23 @@ pub async fn snapshot_from_ax_nodes_scoped<F: std::future::Future<Output = Vec<(
         }
     }
     let mut lines: Vec<RenderedLine> = Vec::new();
-    for &root in &roots {
-        render_tree(&tree_nodes, root, 0, &mut lines, options);
-    }
+    render_roots(&tree_nodes, &roots, &mut lines, options);
     finish_snapshot(lines, options)
+}
+
+/// Marks every tree node reachable from `roots`, so a scoped view only pays for the hint lookups
+/// of the subtree it actually renders.
+fn reachable_indices(tree_nodes: &[TreeNode], roots: &[usize]) -> Vec<bool> {
+    let mut reachable = vec![false; tree_nodes.len()];
+    let mut stack: Vec<usize> = roots.to_vec();
+    while let Some(idx) = stack.pop() {
+        if idx >= tree_nodes.len() || reachable[idx] {
+            continue;
+        }
+        reachable[idx] = true;
+        stack.extend(tree_nodes[idx].children.iter().copied());
+    }
+    reachable
 }
 
 /// Describes a control from its icon, image file, stable attribute, and nearest row.
@@ -1943,10 +1976,29 @@ fn build_tree_scoped(
     nodes: &[AXNode],
     protected: Option<&HashSet<usize>>,
 ) -> (Vec<TreeNode>, Vec<usize>) {
-    let mut tree_nodes: Vec<TreeNode> = Vec::with_capacity(nodes.len());
-    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+    let id_to_idx = ax_node_index_by_id(nodes);
+    build_tree_with_index(nodes, protected, &id_to_idx)
+}
 
-    for (i, node) in nodes.iter().enumerate() {
+/// Position of every accessibility node by `node_id`, in one pass over the capture.
+fn ax_node_index_by_id(nodes: &[AXNode]) -> HashMap<&str, usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.node_id.as_str(), idx))
+        .collect()
+}
+
+/// Builds the tree from a capture whose `node_id` index the caller already holds, so a scoped
+/// snapshot resolves its roots without scanning the capture again per matched id.
+fn build_tree_with_index(
+    nodes: &[AXNode],
+    protected: Option<&HashSet<usize>>,
+    id_to_idx: &HashMap<&str, usize>,
+) -> (Vec<TreeNode>, Vec<usize>) {
+    let mut tree_nodes: Vec<TreeNode> = Vec::with_capacity(nodes.len());
+
+    for node in nodes.iter() {
         let role = normalize_ax_role(extract_ax_string(&node.role));
         let name = extract_ax_string(&node.name);
         let value_text = extract_ax_string_opt(&node.value);
@@ -1956,7 +2008,6 @@ fn build_tree_scoped(
 
         if (node.ignored.unwrap_or(false) && role != "RootWebArea") || role == "InlineTextBox" {
             tree_nodes.push(TreeNode::empty());
-            id_to_idx.insert(node.node_id.clone(), i);
             continue;
         }
 
@@ -1982,14 +2033,13 @@ fn build_tree_scoped(
             hint: None,
             hint_parts: None,
         });
-        id_to_idx.insert(node.node_id.clone(), i);
     }
 
     // Build parent-child relationships
     for (i, node) in nodes.iter().enumerate() {
         if let Some(ref child_ids) = node.child_ids {
             for cid in child_ids {
-                if let Some(&child_idx) = id_to_idx.get(cid) {
+                if let Some(&child_idx) = id_to_idx.get(cid.as_str()) {
                     tree_nodes[i].children.push(child_idx);
                     tree_nodes[child_idx].parent_idx = Some(i);
                 }
@@ -2110,14 +2160,26 @@ fn lines_to_text(lines: &[RenderedLine]) -> String {
     output
 }
 
-fn render_tree(
+fn render_roots(
     nodes: &[TreeNode],
-    root_idx: usize,
-    indent: usize,
+    roots: &[usize],
     lines: &mut Vec<RenderedLine>,
     options: &SnapshotOptions,
 ) {
     let mut visited = vec![false; nodes.len()];
+    for &root in roots {
+        render_tree(nodes, root, 0, &mut visited, lines, options);
+    }
+}
+
+fn render_tree(
+    nodes: &[TreeNode],
+    root_idx: usize,
+    indent: usize,
+    visited: &mut [bool],
+    lines: &mut Vec<RenderedLine>,
+    options: &SnapshotOptions,
+) {
     let mut stack = vec![(root_idx, indent)];
 
     while let Some((idx, indent)) = stack.pop() {
@@ -2963,8 +3025,9 @@ mod tests {
                 ..SnapshotOptions::default()
             };
             let mut lines = Vec::new();
+            let mut visited = vec![false; nodes.len()];
             for idx in 0..nodes.len() {
-                render_tree(&nodes, idx, 0, &mut lines, &options);
+                render_tree(&nodes, idx, 0, &mut visited, &mut lines, &options);
             }
             let output = lines_to_text(&lines);
 
@@ -3009,23 +3072,18 @@ mod tests {
         let (tree, roots) = build_tree(&nodes);
         assert_eq!(tree[depth].depth, depth);
         let mut lines = Vec::new();
-        for &r in &roots {
-            render_tree(&tree, r, 0, &mut lines, &SnapshotOptions::default());
-        }
+        render_roots(&tree, &roots, &mut lines, &SnapshotOptions::default());
         assert!(!lines.is_empty());
 
         nodes[depth].child_ids = Some(vec!["0".to_string()]);
         let (cyclic_tree, cyclic_roots) = build_tree(&nodes);
         let mut cyclic_lines = Vec::new();
-        for &r in &cyclic_roots {
-            render_tree(
-                &cyclic_tree,
-                r,
-                0,
-                &mut cyclic_lines,
-                &SnapshotOptions::default(),
-            );
-        }
+        render_roots(
+            &cyclic_tree,
+            &cyclic_roots,
+            &mut cyclic_lines,
+            &SnapshotOptions::default(),
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3182,10 +3240,50 @@ mod tests {
         options: &SnapshotOptions,
     ) -> Vec<String> {
         let mut lines = Vec::new();
-        for &root in roots {
-            render_tree(nodes, root, 0, &mut lines, options);
-        }
+        render_roots(nodes, roots, &mut lines, options);
         finish_snapshot(lines, options).refs
+    }
+
+    /// A scoped view only asks for hints on the controls it renders, while label counts stay
+    /// page-wide.
+    #[test]
+    fn campaign_scoped_snapshot_hints_cover_only_rendered_roots() {
+        let mut inside = make_node("button", "", None);
+        inside.has_ref = true;
+        inside.backend_node_id = Some(1);
+        let mut outside = make_node("button", "", None);
+        outside.has_ref = true;
+        outside.backend_node_id = Some(2);
+        let nodes = vec![inside, outside];
+
+        assert_eq!(hint_targets(&nodes, None), vec![(0, 1), (1, 2)]);
+        let rendered = reachable_indices(&nodes, &[0]);
+        assert_eq!(
+            hint_targets(&nodes, Some(&rendered)),
+            vec![(0, 1)],
+            "an unrendered control must not cost a hint lookup"
+        );
+    }
+
+    /// Overlapping roots share one visited buffer, so a node reachable from an earlier root is
+    /// neither rendered nor ref'd twice.
+    #[test]
+    fn campaign_snapshot_overlapping_roots_render_once() {
+        // 0 RootWebArea > 1 generic > [2 button, 3 button]
+        let mut root = TreeNode::empty();
+        root.role = "RootWebArea".to_string();
+        root.children = vec![1];
+        let mut generic = make_node("generic", "", None);
+        generic.children = vec![2, 3];
+        let nodes = vec![
+            root,
+            generic,
+            campaign_ref_node("button", "Child", "e1"),
+            campaign_ref_node("button", "Sibling", "e2"),
+        ];
+
+        let refs = campaign_render_roots(&nodes, &[0, 1, 2], &SnapshotOptions::default());
+        assert_eq!(refs, ["e1", "e2"], "a nested root must not render again");
     }
 
     fn campaign_child_line(ref_id: &str) -> RenderedLine {
@@ -3245,7 +3343,7 @@ mod tests {
 
         // The Iframe line is shown: its child tree is inlined right after that line.
         let mut lines = Vec::new();
-        render_tree(&nodes, 0, 0, &mut lines, &SnapshotOptions::default());
+        render_roots(&nodes, &[0], &mut lines, &SnapshotOptions::default());
         let lines = inline_iframe_lines(
             lines,
             vec![("e3".to_string(), vec![campaign_child_line("e4")])],
@@ -3272,7 +3370,7 @@ mod tests {
 
         // The Iframe line is filtered out: the child tree and its refs stay out too.
         let mut hidden_lines = Vec::new();
-        render_tree(&nodes, 0, 0, &mut hidden_lines, &depth_zero);
+        render_roots(&nodes, &[0], &mut hidden_lines, &depth_zero);
         let hidden_lines = inline_iframe_lines(
             hidden_lines,
             vec![("e3".to_string(), vec![campaign_child_line("e4")])],
@@ -3292,7 +3390,7 @@ mod tests {
             campaign_ref_node("Iframe", "Budget frame", "e7"),
         ];
         let mut budget_lines = Vec::new();
-        render_tree(&budget_nodes, 0, 0, &mut budget_lines, &depth_zero);
+        render_roots(&budget_nodes, &[0], &mut budget_lines, &depth_zero);
         assert_eq!(budget_lines.len(), 1);
         let clipped = finish_snapshot(
             inline_iframe_lines(
@@ -3306,10 +3404,9 @@ mod tests {
         assert!(!clipped.tree.contains("e8"), "{}", clipped.tree);
 
         let mut budget_lines = Vec::new();
-        render_tree(
+        render_roots(
             &budget_nodes,
-            0,
-            0,
+            &[0],
             &mut budget_lines,
             &SnapshotOptions::default(),
         );
@@ -3533,5 +3630,336 @@ mod tests {
             assert!(distinct_hints.insert(b));
             assert_eq!(chunk[2].hint, chunk[3].hint);
         }
+    }
+
+    /// Every neighbour window is already taken, so the hint must fall back to the salted hash
+    /// while keeping the whole `in:` component inside the hint cap. The fixture also carries the
+    /// icon, image and stable-key pieces, so the printed hint keeps all of them.
+    #[test]
+    fn campaign_snapshot_hint_hashed_fallback_salts_until_unique() {
+        let parts = HintParts {
+            icon: "lucide-trash-2".to_string(),
+            img: "delete-row".to_string(),
+            key: "data-testid:row-delete".to_string(),
+            row: String::new(),
+        };
+        assert!(parts.has_any());
+        let text = format!(
+            "{} row variant {}",
+            "cell text ".repeat(20),
+            "x".repeat(200)
+        );
+        let row: Vec<char> = text.chars().collect();
+        let differing = row.len() / 2;
+        let preferred = differing_window_start(&row, differing);
+        let last_start = row.len() - HINT_ROW_WINDOW_MAX;
+        assert!(
+            preferred >= MAX_NEIGHBOR_STEPS && preferred + MAX_NEIGHBOR_STEPS <= last_start,
+            "the fixture needs a full neighbourhood on both sides of {preferred}"
+        );
+
+        let mut used: HashSet<String> = (0..=last_start)
+            .map(|start| hint_display(&parts, &row_window(&row, start)))
+            .collect();
+        for delta in 1..=MAX_NEIGHBOR_STEPS {
+            for start in [preferred.checked_sub(delta), Some(preferred + delta)] {
+                let Some(start) = start.filter(|start| *start <= last_start) else {
+                    continue;
+                };
+                let window = row_window(&row, start);
+                assert!(
+                    used.contains(&hint_display(&parts, &window)),
+                    "neighbour {delta} at {start} must be reserved"
+                );
+            }
+        }
+
+        let mut hints: Vec<String> = Vec::new();
+        for salt in 0..3 {
+            let window = unique_window(&parts, &row, differing, &used);
+            let hint = hint_display(&parts, &window);
+            assert!(
+                window.contains('#'),
+                "an exhausted neighbourhood has to hash the window: {window:?}"
+            );
+            assert!(
+                window.ends_with(&format!("{salt:02x}")),
+                "the salt must step after each pick: {window:?}"
+            );
+            assert!(
+                hint.starts_with(
+                    "icon:lucide-trash-2; img:delete-row; data-testid:row-delete; in:"
+                ),
+                "{hint}"
+            );
+            assert!(
+                window.chars().count() + "in:".len() <= HINT_COMPONENT_MAX,
+                "the hashed window must stay inside the component cap: {window:?}"
+            );
+            assert!(
+                used.insert(hint.clone()),
+                "each salt prints a new hint: {hint}"
+            );
+            hints.push(hint);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cdp_scope_regressions {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    fn ax(id: &str, role: &str, name: &str, children: &[&str], backend: i64) -> Value {
+        json!({
+            "nodeId": id,
+            "role": {"type": "role", "value": role},
+            "name": {"type": "computedString", "value": name},
+            "childIds": children,
+            "backendDOMNodeId": backend,
+        })
+    }
+
+    // 0 RootWebArea > 1 generic > [2 StaticText "Hello ", 3 StaticText "World", 4 Iframe]
+    fn page_capture() -> Value {
+        json!({"nodes": [
+            ax("0", "RootWebArea", "", &["1"], 1),
+            ax("1", "generic", "", &["2", "3", "4"], 10),
+            ax("2", "StaticText", "Hello ", &[], 20),
+            ax("3", "StaticText", "World", &[], 30),
+            ax("4", "Iframe", "", &[], 400),
+        ]})
+    }
+
+    fn child_capture() -> Value {
+        json!({"nodes": [
+            ax("10", "RootWebArea", "", &["11"], 900),
+            ax("11", "button", "Inner", &[], 901),
+        ]})
+    }
+
+    /// Answers the frame tree, both AX captures and the iframe lookup, and records every request.
+    async fn mock_cdp() -> (CdpClient, Arc<Mutex<Vec<(String, Value)>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let logged = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let logged = logged.clone();
+                tokio::spawn(async move {
+                    while let Some(Ok(message)) = ws.next().await {
+                        let Ok(text) = message.to_text() else {
+                            continue;
+                        };
+                        let Ok(request) = serde_json::from_str::<Value>(text) else {
+                            continue;
+                        };
+                        let method = request["method"].as_str().unwrap_or_default().to_string();
+                        let params = request["params"].clone();
+                        logged
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), params.clone()));
+                        let result = match method.as_str() {
+                            "Page.getFrameTree" => json!({"frameTree": {
+                                "frame": {"id": "main", "loaderId": "L1"},
+                                "childFrames": [{"frame": {"id": "child", "loaderId": "C1"}}],
+                            }}),
+                            "Accessibility.getFullAXTree" => {
+                                if params["frameId"] == json!("child") {
+                                    child_capture()
+                                } else {
+                                    page_capture()
+                                }
+                            }
+                            "DOM.describeNode" => json!({"node": {
+                                "backendNodeId": params["backendNodeId"].clone(),
+                                "contentDocument": {"frameId": "child"},
+                            }}),
+                            _ => json!({}),
+                        };
+                        let reply = json!({"id": request["id"], "result": result});
+                        if ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                reply.to_string().into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (CdpClient::connect(&url).await.unwrap(), requests)
+    }
+
+    async fn snapshot_inner(
+        client: &CdpClient,
+        options: &SnapshotOptions,
+        selector_backend_ids: Option<&HashMap<i64, usize>>,
+    ) -> (SnapshotOutput, RefMap) {
+        let mut ref_map = RefMap::new();
+        let mut visited = HashSet::new();
+        let lines = take_snapshot_inner(
+            client,
+            "session",
+            "session",
+            options,
+            selector_backend_ids,
+            &mut ref_map,
+            None,
+            &HashMap::new(),
+            0,
+            &mut visited,
+        )
+        .await
+        .unwrap();
+        (finish_snapshot(lines, options), ref_map)
+    }
+
+    fn ref_named(ref_map: &RefMap, name: &str) -> String {
+        ref_map
+            .entries_sorted()
+            .into_iter()
+            .find(|(_, entry)| entry.name == name)
+            .map(|(ref_id, _)| ref_id)
+            .unwrap_or_else(|| panic!("no ref named {name}"))
+    }
+
+    fn child_captures(requests: &Arc<Mutex<Vec<(String, Value)>>>) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, params)| {
+                method == "Accessibility.getFullAXTree" && params["frameId"] == json!("child")
+            })
+            .count()
+    }
+
+    /// An iframe that fits the depth budget is walked once with the remaining child budget, so
+    /// its own refs reach the rendered view.
+    #[tokio::test]
+    async fn take_snapshot_inner_expands_an_iframe_inside_the_depth_budget() {
+        let (client, requests) = mock_cdp().await;
+        let options = SnapshotOptions {
+            depth: Some(3),
+            ..SnapshotOptions::default()
+        };
+        let (output, ref_map) = snapshot_inner(&client, &options, None).await;
+
+        assert!(output.tree.contains("- Iframe"), "{}", output.tree);
+        assert!(output.tree.contains("Inner"), "{}", output.tree);
+        assert_eq!(
+            child_captures(&requests),
+            1,
+            "the child frame is walked once"
+        );
+        let inner = ref_named(&ref_map, "Inner");
+        assert!(
+            output.refs.contains(&inner),
+            "an inlined child ref belongs to the view: {:?}",
+            output.refs
+        );
+    }
+
+    /// A pruned iframe line hides the iframe and its child block from the view, while both the
+    /// iframe ref and the child refs it captured stay in the page-wide ref table.
+    #[tokio::test]
+    async fn take_snapshot_inner_keeps_pruned_iframe_refs_out_of_the_view() {
+        let pruned_by_depth = {
+            let (client, requests) = mock_cdp().await;
+            let options = SnapshotOptions {
+                depth: Some(0),
+                ..SnapshotOptions::default()
+            };
+            (snapshot_inner(&client, &options, None).await, requests)
+        };
+        let ((output, ref_map), requests) = pruned_by_depth;
+        assert!(!output.tree.contains("Iframe"), "{}", output.tree);
+        assert!(!output.tree.contains("Inner"), "{}", output.tree);
+        assert_eq!(
+            child_captures(&requests),
+            1,
+            "a hidden frame is still captured so its refs stay binding"
+        );
+        let iframe = ref_map
+            .entries_sorted()
+            .into_iter()
+            .find(|(_, entry)| entry.role == "Iframe")
+            .map(|(ref_id, _)| ref_id)
+            .expect("the iframe still takes a page-wide ref");
+        let inner = ref_named(&ref_map, "Inner");
+        assert!(!output.refs.contains(&iframe), "{:?}", output.refs);
+        assert!(!output.refs.contains(&inner), "{:?}", output.refs);
+        assert!(ref_map.resolve_entry("session", &iframe).is_ok());
+        assert!(ref_map.resolve_entry("session", &inner).is_ok());
+
+        // A selector outside the iframe prunes it the same way.
+        let (client, requests) = mock_cdp().await;
+        let scope = HashMap::from([(30_i64, 0_usize)]);
+        let (output, ref_map) =
+            snapshot_inner(&client, &SnapshotOptions::default(), Some(&scope)).await;
+        assert!(!output.tree.contains("Iframe"), "{}", output.tree);
+        assert_eq!(child_captures(&requests), 1);
+        let inner = ref_named(&ref_map, "Inner");
+        assert!(!output.refs.contains(&inner), "{:?}", output.refs);
+        assert!(ref_map.resolve_entry("session", &inner).is_ok());
+    }
+
+    /// The iframe line itself fits, but the inlined block would cross the depth limit, so the
+    /// child refs are captured and kept out of the view.
+    #[tokio::test]
+    async fn take_snapshot_inner_keeps_child_refs_out_of_a_depth_limited_view() {
+        let (client, requests) = mock_cdp().await;
+        let options = SnapshotOptions {
+            depth: Some(1),
+            ..SnapshotOptions::default()
+        };
+        let (output, ref_map) = snapshot_inner(&client, &options, None).await;
+
+        assert!(output.tree.contains("- Iframe"), "{}", output.tree);
+        assert!(!output.tree.contains("Inner"), "{}", output.tree);
+        assert_eq!(
+            child_captures(&requests),
+            1,
+            "the child frame is still captured"
+        );
+        let inner = ref_named(&ref_map, "Inner");
+        assert!(
+            !output.refs.contains(&inner),
+            "child refs stay out of a view that cannot inline them"
+        );
+        assert!(ref_map.resolve_entry("session", &inner).is_ok());
+    }
+
+    /// A CDP selector keeps the selected inline text from being merged into its siblings, the
+    /// same protection BiDi and WebDriver get from the scoped tree builder.
+    #[tokio::test]
+    async fn take_snapshot_inner_protects_selected_inline_text() {
+        let (client, _) = mock_cdp().await;
+        let full = snapshot_inner(&client, &SnapshotOptions::default(), None)
+            .await
+            .0;
+        assert!(full.tree.contains("Hello World"), "{}", full.tree);
+
+        let (client, _) = mock_cdp().await;
+        let scope = HashMap::from([(30_i64, 0_usize)]);
+        let scoped = snapshot_inner(&client, &SnapshotOptions::default(), Some(&scope))
+            .await
+            .0;
+        assert!(
+            scoped.tree.contains("World") && !scoped.tree.contains("Hello"),
+            "selecting the second inline span must keep only its text: {:?}",
+            scoped.tree
+        );
     }
 }

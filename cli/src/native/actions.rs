@@ -19039,49 +19039,116 @@ mod tests {
         .await;
         assert_eq!(again.refs, full.refs, "refs keep their identity and order");
 
-        let revision_refs = |output: &SnapshotOutput, ref_map: &RefMap| {
-            let visible: std::collections::HashSet<String> = output.refs.iter().cloned().collect();
-            ref_map
-                .entries_sorted()
-                .into_iter()
-                .filter(|(ref_id, _)| visible.contains(ref_id))
-                .map(|(ref_id, entry)| (ref_id, json!({ "role": entry.role, "name": entry.name })))
-                .collect::<serde_json::Map<String, serde_json::Value>>()
-        };
-        let previous = SnapshotRevision {
-            revision: 1,
-            url: "u".to_string(),
-            options: "o".to_string(),
-            tree: full.tree.clone(),
-            refs: revision_refs(&full, &ref_map),
-        };
-        let scoped_refs = revision_refs(&scoped, &ref_map);
-        let delta = snapshot_delta_response(&previous, 2, &scoped.tree, &scoped_refs, "u");
-        assert_eq!(delta["snapshot"]["kind"], "delta", "{delta}");
-        let changes = delta["snapshot"]["changes"].as_array().unwrap();
+        // `snapshot_response` itself filters the refs it reports: an out-of-scope ref must not
+        // reach the response while staying resolvable in the page-wide map.
+        let mut state = super::DaemonState::new();
+        state.ref_map = ref_map.clone();
+        let previous_refs = state.ref_map.ref_ids();
+        let scoped_full = super::snapshot_response(
+            &json!({}),
+            &mut state,
+            "s".to_string(),
+            &depth_zero,
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        let reported = scoped_full["refs"].as_object().unwrap();
+        assert_eq!(reported.len(), 1, "{scoped_full}");
+        assert!(reported.contains_key(&kept[0]), "{scoped_full}");
+        assert!(!reported.contains_key(&dropped), "{scoped_full}");
+        assert_eq!(reported[&kept[0]]["role"], json!("heading"));
+        assert!(
+            scoped_full["removedRefs"].as_array().unwrap().is_empty(),
+            "a filtered ref is still live and must not be reported removed: {scoped_full}"
+        );
+        assert!(state.ref_map.resolve_entry("s", &dropped).is_ok());
+
+        // A full response first, then the scoped view as a delta of the same options: the
+        // response has to report the hidden ref as a removal and keep the visible one.
+        let mut state = super::DaemonState::new();
+        state.ref_map = ref_map.clone();
+        let previous_refs = state.ref_map.ref_ids();
+        let baseline = super::snapshot_response(
+            &json!({ "delta": true, "full": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: full.tree.clone(),
+                refs: full.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(baseline["snapshot"]["kind"], "full", "{baseline}");
+        assert_eq!(
+            baseline["snapshot"]["refs"].as_object().unwrap().len(),
+            full.refs.len(),
+            "{baseline}"
+        );
+        let previous_refs = state.ref_map.ref_ids();
+        let scoped_delta = super::snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(scoped_delta["snapshot"]["kind"], "delta", "{scoped_delta}");
+        let changes = scoped_delta["snapshot"]["changes"].as_array().unwrap();
         assert!(
             changes
                 .iter()
                 .any(|change| change["op"] == "remove"
                     && change["ref"] == json!(format!("@{dropped}"))),
-            "{delta}"
+            "{scoped_delta}"
         );
         assert!(
             !changes.iter().any(|change| change["op"] == "remove"
                 && change["ref"] == json!(format!("@{}", kept[0]))),
-            "{delta}"
+            "{scoped_delta}"
         );
+        assert!(
+            changes
+                .iter()
+                .filter(|change| change["ref"] == json!(format!("@{dropped}")))
+                .all(|change| change["op"] == "remove"),
+            "the hidden ref may only appear as a removal: {scoped_delta}"
+        );
+        assert!(
+            scoped_delta["removedRefs"].is_null(),
+            "the scoped view removed nothing from the page: {scoped_delta}"
+        );
+        assert!(state.ref_map.resolve_entry("s", &dropped).is_ok());
 
-        // `unchanged` needs both the tree text and the ref metadata to match.
-        let mut renamed = previous.refs.clone();
-        renamed.get_mut(&kept[0]).unwrap()["name"] = json!("Renamed");
-        let same = snapshot_delta_response(&previous, 3, &previous.tree, &previous.refs, "u");
-        assert_eq!(same["snapshot"]["kind"], "unchanged", "{same}");
-        let refs_differ = snapshot_delta_response(&previous, 4, &previous.tree, &renamed, "u");
-        assert_ne!(
-            refs_differ["snapshot"]["kind"], "unchanged",
-            "{refs_differ}"
-        );
+        // Repeating the same scoped view is reported as unchanged.
+        let previous_refs = state.ref_map.ref_ids();
+        let unchanged = super::snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(unchanged["snapshot"]["kind"], "unchanged", "{unchanged}");
     }
 
     #[tokio::test]
