@@ -1274,11 +1274,8 @@ mod tests {
 
     #[test]
     fn linux_chrome_binary_in_dir_finds_arm64_and_x64_layouts() {
-        let base = std::env::temp_dir().join(format!(
-            "agent-browser-install-linux-bin-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
 
         let empty = base.join("empty");
         fs::create_dir_all(&empty).unwrap();
@@ -1301,7 +1298,5 @@ mod tests {
         fs::create_dir_all(&flat).unwrap();
         fs::write(&flat_bin, b"").unwrap();
         assert_eq!(linux_chrome_binary_in_dir(&flat), Some(flat_bin));
-
-        let _ = fs::remove_dir_all(&base);
     }
 }
