@@ -973,6 +973,9 @@ mod tests {
         *crate::poppy::TEST_PUBLIC_ADDRESS
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *crate::poppy::TEST_REBOUND_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
         assert!(guard.blocked().is_some());

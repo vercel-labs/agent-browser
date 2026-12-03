@@ -1620,7 +1620,7 @@ impl DaemonState {
                         let client = client.clone();
                         tokio::spawn(async move {
                             let request_id = event.params.get("requestId").cloned();
-                            let admitted = match guard {
+                            let admitted = match guard.as_ref() {
                                 Some(guard) => {
                                     let network_id = event
                                         .params
@@ -1635,6 +1635,18 @@ impl DaemonState {
                                 }
                                 None => true,
                             };
+                            // The main frame's landing document runs without the
+                            // join's script guard, but only once its own response
+                            // was admitted; a refused one disarms the watch.
+                            if let Some(guard) = guard.as_ref() {
+                                if admitted {
+                                    guard
+                                        .maybe_unguard_landing(&client, &sid, &event.params)
+                                        .await;
+                                } else {
+                                    guard.disarm_landing_if_candidate(&sid, &event.params);
+                                }
+                            }
                             let (method, params) = if admitted {
                                 ("Fetch.continueRequest", json!({ "requestId": request_id }))
                             } else {
@@ -5931,7 +5943,7 @@ async fn bounded_auto_attached_setup(
 
 /// What the background handler did with a session that auto-attach reported.
 #[derive(Debug, PartialEq, Eq)]
-enum AutoAttachedSetup {
+pub(super) enum AutoAttachedSetup {
     /// Controls (if any) are installed and the target was resumed.
     Resumed,
     /// The target is the join tab, whose own attached session the join
@@ -5950,7 +5962,7 @@ enum AutoAttachedSetup {
 /// reported, then resumes it. This runs in the background handler that also
 /// answers `Fetch.requestPaused` for the page, so a dead child session must
 /// not stall it.
-async fn setup_auto_attached_session(
+pub(super) async fn setup_auto_attached_session(
     client: &CdpClient,
     sid: &str,
     target_info: Option<&TargetInfo>,
@@ -6001,6 +6013,21 @@ async fn setup_auto_attached_session(
         },
         None => false,
     };
+    // A worker the unguarded landing page starts is part of the page the join
+    // just finished: it stays paused, without failing the join, and resumes once
+    // the join ends. Any other worker is still unguardable and fails the join.
+    if join_controls
+        && waiting_for_debugger
+        && poppy_guard.is_some_and(|guard| guard.landing_unguarded())
+        && target_info.is_some_and(|target| {
+            target.target_type == "worker" || target.target_type == "shared_worker"
+        })
+    {
+        if let (Some(guard), Some(target)) = (poppy_guard, target_info) {
+            guard.defer_worker(sid, (*target).clone());
+        }
+        return AutoAttachedSetup::Held;
+    }
     // A dedicated or shared worker (or an attachment with no target metadata)
     // cannot be held to the join's request rules the way a page or service
     // worker can, so while a join is running it stays paused and blocks the
@@ -25956,6 +25983,191 @@ mod tests {
         .expect("a service worker is resumed");
     }
 
+    /// The landing page runs without the script guard, so a worker it starts is
+    /// only held paused and resumes after the join, never failing it.
+    #[tokio::test]
+    async fn a_landing_worker_is_deferred_instead_of_failing_the_join() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+            let target = setup_test_target("T-W", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-W",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_none(),
+                "{target_type}: a landing worker must not fail the join"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{target_type}: a deferred worker is left paused: {:?}",
+                seen.lock().unwrap()
+            );
+            let deferred = guard.take_deferred_workers();
+            assert_eq!(deferred.len(), 1, "{target_type}");
+            assert_eq!(deferred[0].0, "S-W");
+            assert_eq!(deferred[0].1.target_type, target_type);
+            assert_eq!(guard.deferred_worker_count(), 0);
+        }
+    }
+
+    /// Deferral only applies to the unguarded landing page; a worker started
+    /// before the landing, or one that attached already running, still fails.
+    #[tokio::test]
+    async fn a_worker_still_fails_the_join_before_the_landing_or_when_already_running() {
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+    }
+
+    fn landing_response_params() -> Value {
+        json!({
+            "frameId": "F1",
+            "resourceType": "Document",
+            "request": { "url": "https://example.com/done" },
+            "responseStatusCode": 200,
+        })
+    }
+
+    /// The landing document is unguarded exactly once, with the script removed
+    /// before its response is continued and the WebSocket block lifted after.
+    #[tokio::test]
+    async fn maybe_unguard_landing_withdraws_the_script_then_the_ws_block_once() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        seen.lock().unwrap().clear();
+
+        let params = landing_response_params();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        // Mirrors the production response-stage caller: a synchronous
+        // Fetch.continueRequest on the same session acts as a FIFO barrier so
+        // the mock has processed both queued writes in order before we assert.
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-1" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            guard.landing_state(),
+            super::super::poppy::LandingState::Unguarded
+        );
+        let sent = seen.lock().unwrap().clone();
+        let methods: Vec<String> = sent.iter().map(|(method, _)| method.clone()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Page.removeScriptToEvaluateOnNewDocument@s1".to_string(),
+                "Network.setBlockedURLs@s1".to_string(),
+                "Fetch.continueRequest@s1".to_string(),
+            ]
+        );
+        assert_eq!(sent[1].1, json!({ "urls": [] }));
+
+        seen.lock().unwrap().clear();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-2" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        let second: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert_eq!(
+            second,
+            vec!["Fetch.continueRequest@s1".to_string()],
+            "a second landing response sends no guard-removal commands"
+        );
+    }
+
+    /// A join that is already tearing down never withdraws the guard.
+    #[tokio::test]
+    async fn unguard_landing_sends_nothing_while_tearing_down() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        guard.begin_teardown().await;
+        seen.lock().unwrap().clear();
+
+        guard
+            .maybe_unguard_landing(&client, "s1", &landing_response_params())
+            .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "teardown must keep the guard in place"
+        );
+        assert!(
+            matches!(
+                guard.landing_state(),
+                super::super::poppy::LandingState::Armed { .. }
+            ),
+            "teardown must keep the landing armed"
+        );
+    }
+
     #[tokio::test]
     async fn begin_teardown_waits_for_an_in_flight_setup() {
         let (url, seen, open) = spawn_held_cdp_server().await;
@@ -26111,6 +26323,7 @@ mod tests {
                     "Target.createBrowserContext" => json!({ "browserContextId": "C-W" }),
                     "Target.createTarget" => json!({ "targetId": "T-W" }),
                     "Target.attachToTarget" => json!({ "sessionId": "S-W" }),
+                    "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script-1" }),
                     _ => json!({}),
                 };
                 let reply = if reject.contains(&method) {

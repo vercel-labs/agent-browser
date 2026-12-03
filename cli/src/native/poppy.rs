@@ -18,6 +18,7 @@ use tokio::process::Command;
 use url::Url;
 
 use super::actions::DaemonState;
+use super::cdp::types::TargetInfo;
 use super::network::DomainFilter;
 
 /// Marks an error string as `poppy:<code>: <message>`.
@@ -54,7 +55,7 @@ fn generate_release_token() -> String {
     out
 }
 
-fn poppy_join_guard_script(release_token: &str) -> String {
+pub(super) fn poppy_join_guard_script(release_token: &str) -> String {
     let token_json = serde_json::to_string(release_token).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(() => {{
@@ -141,18 +142,22 @@ fn poppy_join_guard_script(release_token: &str) -> String {
                 ? (Object.getOwnPropertyDescriptor(OrigRequest.prototype, 'url') || {{}}).get
                 : null;
             _remember('fetch', OrigFetch);
-            const guardedFetch = function(input, init) {{
+            const guardedFetch = async function(input, init) {{
                 // Materialize a single Request when possible so a getter on
                 // `init.keepalive` cannot flip from false to true between our
                 // check and native `fetch`, and invoke `OrigFetch` through the
                 // captured `Reflect.apply` so mutating `Function.prototype.apply`
-                // cannot steal `OrigFetch`.
+                // cannot steal `OrigFetch`. The wrapper is `async` so any
+                // exception here rejects the intrinsic promise, like native
+                // `fetch`, instead of throwing to page code. A failed `Request`
+                // construction must never fall back to `OrigFetch(input, init)`,
+                // which would read `init` again and reopen the keepalive gap.
                 if (OrigRequest && reqKeepaliveGet) {{
                     const req = init !== undefined ? new OrigRequest(input, init) : new OrigRequest(input);
                     if (reflectApply(reqKeepaliveGet, req, [])) {{
                         const url = reqUrlGet ? reflectApply(reqUrlGet, req, []) : String(input);
                         _notify('Fetch', _resolveUrl(url, false));
-                        return Promise.reject(_securityError('keepalive fetch blocked during join'));
+                        throw _securityError('keepalive fetch blocked during join');
                     }}
                     return reflectApply(OrigFetch, _global, [req]);
                 }}
@@ -165,9 +170,13 @@ fn poppy_join_guard_script(release_token: &str) -> String {
                         ? input
                         : (input && typeof input.url === 'string' ? input.url : String(input));
                     _notify('Fetch', _resolveUrl(rawUrl, false));
-                    return Promise.reject(_securityError('keepalive fetch blocked during join'));
+                    throw _securityError('keepalive fetch blocked during join');
                 }}
-                return reflectApply(OrigFetch, _global, arguments);
+                return reflectApply(
+                    OrigFetch,
+                    _global,
+                    arguments.length >= 2 ? [input, init] : [input]
+                );
             }};
             try {{
                 Object.defineProperty(_global, 'fetch', {{
@@ -367,6 +376,9 @@ pub struct JoinGuard {
     /// is failed closed, and they are closed before releasing the guard.
     blocked_other_sessions: Arc<Mutex<HashMap<String, String>>>,
     guard_scripts: Arc<Mutex<Vec<(String, String)>>>,
+    /// Script IDs removed optimistically at landing response stage so teardown
+    /// can retry removal best-effort without treating "already removed" as an error.
+    unguarded_scripts: Arc<Mutex<Vec<(String, String)>>>,
     release_token: String,
     binding_events: Arc<AtomicUsize>,
     local: bool,
@@ -392,6 +404,12 @@ pub struct JoinGuard {
     /// Serializes installing join controls, removing them, and teardown, so no
     /// setup can resume a target after teardown begins.
     controls: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the main frame's landing document has been seen, so its script
+    /// guard and WebSocket block can be withdrawn before it runs.
+    landing: Arc<Mutex<LandingState>>,
+    /// Workers the landing page started while the join was still running. They
+    /// stay paused without failing the join and resume once it ends.
+    deferred_workers: Arc<Mutex<Vec<(String, TargetInfo)>>>,
 }
 
 /// Where a join is in its lifecycle. Targets may only join while `Active`.
@@ -400,6 +418,112 @@ pub(super) enum GuardPhase {
     Active,
     TearingDown,
     Released,
+}
+
+/// Whether the join is still waiting for the main frame's landing document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LandingState {
+    /// No submit has been made yet.
+    Idle,
+    /// The submit is out; this document is the one that ends the join.
+    Armed {
+        session_id: String,
+        frame_id: String,
+        endpoint: String,
+    },
+    /// The guard is being withdrawn for this document.
+    Unguarding,
+    /// The landing document runs without the join's script guard.
+    Unguarded,
+    /// The landing document was refused, aborted, or was still the endpoint.
+    Disarmed,
+}
+
+/// What to do with a response-stage pause while the landing is armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LandingDecision {
+    Ignore,
+    Unguard,
+    Disarm,
+}
+
+/// Decides from the response-stage pause alone whether `params` is the main
+/// frame's landing document, the endpoint itself, or something to ignore. A
+/// redirect or an empty response carries no landing document, and a page that
+/// never loaded keeps the guard in place.
+fn landing_decision(state: &LandingState, session_id: &str, params: &Value) -> LandingDecision {
+    let LandingState::Armed {
+        session_id: armed_session,
+        frame_id,
+        endpoint,
+    } = state
+    else {
+        return LandingDecision::Ignore;
+    };
+    if session_id != armed_session {
+        return LandingDecision::Ignore;
+    }
+    if params.get("frameId").and_then(Value::as_str) != Some(frame_id.as_str()) {
+        return LandingDecision::Ignore;
+    }
+    if params.get("resourceType").and_then(Value::as_str) != Some("Document") {
+        return LandingDecision::Ignore;
+    }
+    let url = params
+        .pointer("/request/url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let http_scheme = Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"));
+    if !http_scheme {
+        return LandingDecision::Ignore;
+    }
+    if params
+        .get("responseStatusCode")
+        .and_then(Value::as_i64)
+        .is_some_and(|status| (300..=399).contains(&status) || status == 204 || status == 205)
+    {
+        return LandingDecision::Ignore;
+    }
+    if params
+        .get("responseHeaders")
+        .and_then(Value::as_array)
+        .is_some_and(|headers| {
+            headers.iter().any(|header| {
+                let is_disp = header
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("content-disposition"));
+                is_disp
+                    && header
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| {
+                            let trimmed = value.trim_start();
+                            trimmed.len() >= "attachment".len()
+                                && trimmed[.."attachment".len()].eq_ignore_ascii_case("attachment")
+                                && trimmed
+                                    .as_bytes()
+                                    .get("attachment".len())
+                                    .is_none_or(|b| *b == b';' || b.is_ascii_whitespace())
+                        })
+            })
+        })
+    {
+        return LandingDecision::Ignore;
+    }
+    if params
+        .get("responseErrorReason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.is_empty())
+    {
+        return LandingDecision::Disarm;
+    }
+    if same_resource(url, endpoint) {
+        return LandingDecision::Disarm;
+    }
+    LandingDecision::Unguard
 }
 
 /// What happened to a target that attached while a join was tracked.
@@ -438,6 +562,7 @@ impl JoinGuard {
             sessions: Arc::default(),
             blocked_other_sessions: Arc::default(),
             guard_scripts: Arc::default(),
+            unguarded_scripts: Arc::default(),
             release_token: generate_release_token(),
             binding_events: Arc::new(AtomicUsize::new(0)),
             local,
@@ -452,6 +577,8 @@ impl JoinGuard {
             code: Arc::default(),
             phase: Arc::new(Mutex::new(GuardPhase::Active)),
             controls: Arc::default(),
+            landing: Arc::new(Mutex::new(LandingState::Idle)),
+            deferred_workers: Arc::default(),
         }
     }
 
@@ -482,6 +609,148 @@ impl JoinGuard {
     /// sides hold it across their awaits, and teardown takes it too.
     pub(super) async fn controls_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.controls.clone().lock_owned().await
+    }
+
+    /// Arms the landing watch for the document the submit navigates to. It is
+    /// called right before the form is submitted, so no earlier response can
+    /// withdraw the guard.
+    pub(super) fn arm_landing(&self, session_id: &str, frame_id: &str, endpoint: &str) {
+        *self.landing.lock().unwrap_or_else(|e| e.into_inner()) = LandingState::Armed {
+            session_id: session_id.to_string(),
+            frame_id: frame_id.to_string(),
+            endpoint: endpoint.to_string(),
+        };
+    }
+
+    /// Whether the landing document already runs without the script guard, so a
+    /// worker it starts may be resumed once the join ends instead of failing it.
+    pub(super) fn landing_unguarded(&self) -> bool {
+        matches!(
+            *self.landing.lock().unwrap_or_else(|e| e.into_inner()),
+            LandingState::Unguarded
+        )
+    }
+
+    /// Stops watching a landing response that was not admitted, so a later
+    /// response cannot withdraw the guard for a page the join refused.
+    pub(super) fn disarm_landing_if_candidate(&self, session_id: &str, params: &Value) {
+        let mut landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
+        if landing_decision(&landing, session_id, params) == LandingDecision::Unguard {
+            *landing = LandingState::Disarmed;
+        }
+    }
+
+    /// Withdraws the join's script guard and WebSocket block for the landing
+    /// document before its response is continued. Requests are still held to
+    /// the address rules until the join ends.
+    pub(super) async fn maybe_unguard_landing(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        params: &Value,
+    ) {
+        let _gate = self.controls_gate().await;
+        if self.phase() != GuardPhase::Active || self.blocked().is_some() {
+            return;
+        }
+        let identifier = {
+            let mut landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
+            match landing_decision(&landing, session_id, params) {
+                LandingDecision::Ignore => return,
+                LandingDecision::Disarm => {
+                    *landing = LandingState::Disarmed;
+                    return;
+                }
+                LandingDecision::Unguard => {
+                    *landing = LandingState::Unguarding;
+                    let mut scripts = self.guard_scripts.lock().unwrap_or_else(|e| e.into_inner());
+                    match scripts.iter().position(|(sid, _)| sid == session_id) {
+                        Some(index) => scripts.remove(index).1,
+                        None => {
+                            *landing = LandingState::Disarmed;
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        // The script id is taken out of the list first, so teardown cannot
+        // remove it a second time and report a removal that never happened.
+        // A paused document response keeps the renderer from answering a Page
+        // command, so the removal is queued on the same ordered session and the
+        // response continues right after it.
+        if client
+            .send_command_no_wait(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                Some(json!({ "identifier": identifier })),
+                Some(session_id),
+            )
+            .await
+            .is_err()
+        {
+            self.guard_scripts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((session_id.to_string(), identifier));
+            *self.landing.lock().unwrap_or_else(|e| e.into_inner()) = LandingState::Disarmed;
+            return;
+        }
+        // The landing page starts workers and sockets, so the WebSocket block
+        // is lifted for this session only. A failure keeps it in place: the
+        // page then runs with fewer capabilities, never more.
+        let _ = client
+            .send_command_no_wait(
+                "Network.setBlockedURLs",
+                Some(json!({ "urls": [] })),
+                Some(session_id),
+            )
+            .await;
+        self.unguarded_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((session_id.to_string(), identifier));
+        *self.landing.lock().unwrap_or_else(|e| e.into_inner()) = LandingState::Unguarded;
+    }
+
+    /// Keeps a worker the landing page started paused until the join ends,
+    /// without failing the join.
+    pub(super) fn defer_worker(&self, session_id: &str, target: TargetInfo) {
+        self.deferred_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((session_id.to_string(), target));
+    }
+
+    /// Takes the workers held for the landing page so they can be resumed once
+    /// the guard is released.
+    pub(super) fn take_deferred_workers(&self) -> Vec<(String, TargetInfo)> {
+        std::mem::take(
+            &mut *self
+                .deferred_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_landing_for_test(&self, state: LandingState) {
+        *self.landing.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    #[cfg(test)]
+    pub(super) fn landing_state(&self) -> LandingState {
+        self.landing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn deferred_worker_count(&self) -> usize {
+        self.deferred_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub(super) async fn install_session_guard(
@@ -556,6 +825,22 @@ impl JoinGuard {
             {
                 note_guard_removal_error(&mut errors, sid, &error);
             }
+        }
+        let unguarded = self
+            .unguarded_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (sid, identifier) in &unguarded {
+            // Best-effort retry in case Chrome rejected the optimistic landing
+            // removal; a "not found" reply means the landing removal succeeded.
+            let _ = client
+                .send_command(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    Some(json!({ "identifier": identifier })),
+                    Some(sid),
+                )
+                .await;
         }
         let release_expr = if release_constructors {
             let token_json =
@@ -893,6 +1178,50 @@ impl JoinGuard {
     /// Fails the join if a request was refused, a blocked socket/transport
     /// attempt violated the rules, or a response came from a refused address,
     /// so the join stops before its next step.
+    fn check_network_response(&self, response: Option<&Value>) -> bool {
+        let url = response
+            .and_then(|r| r.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let remote = response
+            .and_then(|r| r.get("remoteIPAddress"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let remote_port = response
+            .and_then(|r| r.get("remotePort"))
+            .and_then(Value::as_u64);
+        if let Err(e) = crate::poppy::check_connected_address(url, remote) {
+            self.block(e.message);
+            return true;
+        }
+        // Every request of a public join is pinned through the egress proxy. A
+        // response that a plain network hop delivered to the page skipped that
+        // check, whatever its destination, so the join stops instead of trusting it.
+        let cached = [
+            "fromDiskCache",
+            "fromServiceWorker",
+            "fromPrefetchCache",
+            "fromEarlyHints",
+        ]
+        .iter()
+        .any(|key| response.and_then(|r| r.get(*key)).and_then(Value::as_bool) == Some(true));
+        if !self.local
+            && !remote.is_empty()
+            && !self.is_proxy_connection(remote, remote_port)
+            && !cached
+            && Url::parse(url)
+                .ok()
+                .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        {
+            self.block(format!(
+                "The browser reached {} without the join's egress proxy",
+                crate::poppy::redacted_url(url)
+            ));
+            return true;
+        }
+        false
+    }
+
     async fn checkpoint(
         &self,
         events: &mut tokio::sync::mpsc::Receiver<super::cdp::types::CdpEvent>,
@@ -913,22 +1242,19 @@ impl JoinGuard {
             }
             match event.method.as_str() {
                 "Network.responseReceived" => {
-                    let response = event.params.get("response");
-                    let url = response
-                        .and_then(|r| r.get("url"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let remote = response
-                        .and_then(|r| r.get("remoteIPAddress"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
                     self.record_remote_address(
                         event.session_id.as_deref().unwrap_or_default(),
                         &event.params,
                     );
-                    if let Err(e) = crate::poppy::check_connected_address(url, remote) {
-                        self.block(e.message);
+                    if self.check_network_response(event.params.get("response")) {
                         break;
+                    }
+                }
+                "Network.requestWillBeSent" => {
+                    if let Some(redirect) = event.params.get("redirectResponse") {
+                        if self.check_network_response(Some(redirect)) {
+                            break;
+                        }
                     }
                 }
                 "Runtime.bindingCalled" => {
@@ -1219,6 +1545,7 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
     let mut events = client.subscribe_methods_bounded(
         &[
             "Network.responseReceived",
+            "Network.requestWillBeSent",
             "Runtime.bindingCalled",
             "Network.webSocketCreated",
         ],
@@ -1317,6 +1644,7 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
         // Hold the controls gate while closing any join-time `other` targets so
         // no new `other` target can register mid-finalization and every known
         // `other` target is confirmed closed before `guard.release()`.
+        let mut deferred_workers = Vec::new();
         let finalize_failure = {
             let _gate = guard.controls_gate().await;
             let other_targets = guard.blocked_other_target_ids();
@@ -1350,6 +1678,7 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
                 // Release while still holding the controls gate so any waiting
                 // setup observes `Released` instead of installing join controls.
                 guard.release();
+                deferred_workers = guard.take_deferred_workers();
                 None
             }
         };
@@ -1369,6 +1698,22 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
                 eprintln!(
                     "Joined the browser but could not remove the join's network controls: {error}"
                 );
+            }
+            // The landing page runs without the script guard, so the workers it
+            // started were only held paused. They begin now that the join ends.
+            let has_proxy_creds =
+                state.has_configured_proxy() || state.proxy_credentials.read().await.is_some();
+            for (session_id, target) in deferred_workers {
+                let _ = super::actions::setup_auto_attached_session(
+                    &client,
+                    &session_id,
+                    Some(&target),
+                    true,
+                    filter.as_ref(),
+                    has_proxy_creds,
+                    None,
+                )
+                .await;
             }
             // The session's own blank tab is not part of the join, so it is
             // closed once the join tab is the landing page.
@@ -1468,6 +1813,8 @@ struct PreparedJoin {
     #[allow(dead_code)]
     context_id: String,
     session_id: String,
+    #[allow(dead_code)]
+    target_id: String,
 }
 
 /// Creates the isolated context whose connections use `proxy`, then the join
@@ -1491,16 +1838,17 @@ async fn prepare_join_tab(
         }
     };
     guard.set_main_context(&context_id);
-    let session_id = match timeout_at(deadline, create_join_tab(state, &context_id)).await {
-        Ok(Ok(session_id)) => session_id,
-        Ok(Err(message)) => return Err((Some(context_id), message)),
-        Err(_) => {
-            return Err((
-                Some(context_id),
-                "Creating the join tab timed out".to_string(),
-            ))
-        }
-    };
+    let (session_id, target_id) =
+        match timeout_at(deadline, create_join_tab(state, &context_id)).await {
+            Ok(Ok(created)) => created,
+            Ok(Err(message)) => return Err((Some(context_id), message)),
+            Err(_) => {
+                return Err((
+                    Some(context_id),
+                    "Creating the join tab timed out".to_string(),
+                ))
+            }
+        };
     let setup = timeout_at(
         deadline,
         super::actions::apply_session_setup(state, &session_id),
@@ -1538,6 +1886,7 @@ async fn prepare_join_tab(
     Ok(PreparedJoin {
         context_id,
         session_id,
+        target_id,
     })
 }
 
@@ -1565,7 +1914,10 @@ async fn create_join_context(
 }
 
 /// Creates the join tab in `context_id` and makes it the active tab.
-async fn create_join_tab(state: &mut DaemonState, context_id: &str) -> Result<String, String> {
+async fn create_join_tab(
+    state: &mut DaemonState,
+    context_id: &str,
+) -> Result<(String, String), String> {
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
     let created: super::cdp::types::CreateTargetResult = mgr
         .client
@@ -1595,13 +1947,13 @@ async fn create_join_tab(state: &mut DaemonState, context_id: &str) -> Result<St
     mgr.add_page(super::browser::PageInfo {
         tab_id,
         label: None,
-        target_id: created.target_id,
+        target_id: created.target_id.clone(),
         session_id: attach.session_id.clone(),
         url: "about:blank".to_string(),
         title: String::new(),
         target_type: "page".to_string(),
     });
-    Ok(attach.session_id)
+    Ok((attach.session_id, created.target_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1657,6 +2009,19 @@ async fn run_join(
     // Subscribe before submitting so the navigation cannot be missed.
     let session_id = mgr.active_session_id()?.to_string();
     let mut nav_events = mgr.client.subscribe();
+    let frame_tree = mgr
+        .client
+        .send_command_no_params("Page.getFrameTree", Some(&session_id))
+        .await
+        .map_err(|e| fail("join_failed", e))?;
+    let frame_id = frame_tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail("join_failed", "The join tab has no main frame"))?
+        .to_string();
+    // Armed right before the submit, never earlier: only the document this
+    // submit navigates to may run without the join's script guard.
+    guard.arm_landing(&session_id, &frame_id, endpoint);
     let submitted = mgr
         .evaluate(SUBMIT, None)
         .await
@@ -1889,6 +2254,123 @@ mod tests {
         assert!(!same_resource("http://h/", "http://h/a"));
     }
 
+    fn landing_params(status: Option<i64>, url: &str, resource: &str, frame: &str) -> Value {
+        let mut params = json!({
+            "frameId": frame,
+            "resourceType": resource,
+            "request": { "url": url },
+        });
+        if let Some(status) = status {
+            params["responseStatusCode"] = json!(status);
+        }
+        params
+    }
+
+    fn armed_landing() -> LandingState {
+        LandingState::Armed {
+            session_id: "S1".to_string(),
+            frame_id: "F1".to_string(),
+            endpoint: "https://example.com/join".to_string(),
+        }
+    }
+
+    #[test]
+    fn landing_decision_unguards_only_the_armed_main_frame_document() {
+        let armed = armed_landing();
+        assert_eq!(
+            landing_decision(
+                &armed,
+                "S1",
+                &landing_params(Some(200), "https://example.com/done", "Document", "F1")
+            ),
+            LandingDecision::Unguard
+        );
+        assert_eq!(
+            landing_decision(
+                &armed,
+                "S1",
+                &landing_params(Some(200), "https://example.com/other", "Script", "F1")
+            ),
+            LandingDecision::Ignore
+        );
+        assert_eq!(
+            landing_decision(
+                &armed,
+                "S1",
+                &landing_params(Some(200), "https://example.com/done", "Document", "F2")
+            ),
+            LandingDecision::Ignore
+        );
+        assert_eq!(
+            landing_decision(
+                &armed,
+                "S2",
+                &landing_params(Some(200), "https://example.com/done", "Document", "F1")
+            ),
+            LandingDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn landing_decision_ignores_redirects_empty_responses_and_other_schemes() {
+        let armed = armed_landing();
+        for status in [302, 204, 205] {
+            assert_eq!(
+                landing_decision(
+                    &armed,
+                    "S1",
+                    &landing_params(Some(status), "https://example.com/done", "Document", "F1")
+                ),
+                LandingDecision::Ignore,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            landing_decision(
+                &armed,
+                "S1",
+                &landing_params(Some(200), "data:text/html,landed", "Document", "F1")
+            ),
+            LandingDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn landing_decision_disarms_on_an_error_or_the_endpoint_itself() {
+        let armed = armed_landing();
+        let mut error = landing_params(Some(200), "https://example.com/done", "Document", "F1");
+        error["responseErrorReason"] = json!("Aborted");
+        assert_eq!(
+            landing_decision(&armed, "S1", &error),
+            LandingDecision::Disarm
+        );
+        assert_eq!(
+            landing_decision(
+                &armed,
+                "S1",
+                &landing_params(Some(200), "https://example.com/join#form", "Document", "F1")
+            ),
+            LandingDecision::Disarm
+        );
+    }
+
+    #[test]
+    fn landing_decision_ignores_every_state_that_is_not_armed() {
+        let params = landing_params(Some(200), "https://example.com/done", "Document", "F1");
+        for state in [
+            LandingState::Idle,
+            LandingState::Unguarding,
+            LandingState::Unguarded,
+            LandingState::Disarmed,
+        ] {
+            assert_eq!(
+                landing_decision(&state, "S1", &params),
+                LandingDecision::Ignore,
+                "{state:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_public_join_refuses_a_response_from_a_non_public_address() {
         let _hooks = crate::poppy::TEST_ADDRESS_HOOKS
@@ -1918,6 +2400,130 @@ mod tests {
             &json!({ "requestId": "n3", "response": { "remoteIPAddress": "127.0.0.1" } }),
         );
         assert!(guard.admits_response("s3", "n3", Some(200)).await);
+    }
+
+    fn response_event(
+        url: &str,
+        remote: &str,
+        port: u64,
+        extra: Value,
+    ) -> super::super::cdp::types::CdpEvent {
+        let mut response = json!({
+            "url": url,
+            "remoteIPAddress": remote,
+            "remotePort": port,
+            "status": 200,
+        });
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                response[key] = value.clone();
+            }
+        }
+        super::super::cdp::types::CdpEvent {
+            method: "Network.responseReceived".to_string(),
+            params: json!({ "requestId": "n1", "type": "Document", "response": response }),
+            session_id: Some("s1".to_string()),
+        }
+    }
+
+    /// A public join reaches every destination through its egress proxy, so a
+    /// response delivered by a plain network hop fails the join. A proxied
+    /// connection, a cached response, and a local join are not refused.
+    #[tokio::test]
+    async fn checkpoint_refuses_a_response_that_skipped_the_egress_proxy() {
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
+        tx.try_send(response_event(
+            "https://example.com/collect?code=bc_secret",
+            "203.0.113.5",
+            443,
+            json!({}),
+        ))
+        .unwrap();
+        let err = guard.checkpoint(&mut rx, None).await.unwrap_err();
+        assert!(err.starts_with("poppy:request_blocked: "), "{err}");
+        assert!(err.contains("https://example.com"), "{err}");
+        assert!(
+            !err.contains("collect") && !err.contains("bc_secret"),
+            "the refusal must not carry the path or query: {err}"
+        );
+
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
+        guard.set_proxy_port(43210);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
+        tx.try_send(response_event(
+            "https://example.com/done",
+            "127.0.0.1",
+            43210,
+            json!({}),
+        ))
+        .unwrap();
+        assert!(guard.checkpoint(&mut rx, None).await.is_ok());
+
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
+        tx.try_send(response_event(
+            "https://example.com/done",
+            "203.0.113.5",
+            443,
+            json!({ "fromDiskCache": true }),
+        ))
+        .unwrap();
+        assert!(guard.checkpoint(&mut rx, None).await.is_ok());
+
+        let guard = JoinGuard::new("s1", true, in_ms(5_000));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
+        tx.try_send(response_event(
+            "https://example.com/done",
+            "203.0.113.5",
+            443,
+            json!({}),
+        ))
+        .unwrap();
+        assert!(guard.checkpoint(&mut rx, None).await.is_ok());
+
+        // A redirect hop reported on Network.requestWillBeSent that skipped the
+        // egress proxy must also block the join without leaking query/path.
+        let guard = JoinGuard::new("s1", false, in_ms(5_000));
+        guard.set_proxy_port(43210);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
+        tx.try_send(super::super::cdp::types::CdpEvent {
+            method: "Network.requestWillBeSent".to_string(),
+            params: json!({
+                "redirectResponse": {
+                    "url": "https://example.com/hop?code=bc_secret",
+                    "remoteIPAddress": "203.0.113.5",
+                    "remotePort": 443,
+                }
+            }),
+            session_id: Some("s1".to_string()),
+        })
+        .unwrap();
+        let err = guard.checkpoint(&mut rx, None).await.unwrap_err();
+        assert!(err.starts_with("poppy:request_blocked: "), "{err}");
+        assert!(!err.contains("bc_secret"), "{err}");
+    }
+
+    #[test]
+    fn landing_decision_ignores_attachment_downloads() {
+        let state = LandingState::Armed {
+            session_id: "s1".to_string(),
+            frame_id: "f1".to_string(),
+            endpoint: "https://example.com/join".to_string(),
+        };
+        let params = json!({
+            "frameId": "f1",
+            "resourceType": "Document",
+            "responseStatusCode": 200,
+            "request": { "url": "https://example.com/download" },
+            "responseHeaders": [
+                { "name": "Content-Disposition", "value": "attachment; filename=\"a.bin\"" }
+            ]
+        });
+        assert_eq!(
+            landing_decision(&state, "s1", &params),
+            LandingDecision::Ignore
+        );
     }
 
     #[tokio::test]

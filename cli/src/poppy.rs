@@ -68,6 +68,13 @@ pub(crate) static TEST_PUBLIC_ADDRESS: std::sync::Mutex<Option<IpAddr>> =
 pub(crate) static TEST_REBOUND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// An address that only counts as public while it is not the rebound one, so a
+/// test can model a name whose public address now points into loopback without
+/// marking every other loopback address as public.
+#[cfg(test)]
+pub(crate) static TEST_REBOUND_ADDRESS: std::sync::Mutex<Option<IpAddr>> =
+    std::sync::Mutex::new(None);
+
 /// Serializes the tests that read or write the address test hooks above, since
 /// they are process-wide.
 #[cfg(test)]
@@ -79,6 +86,10 @@ fn public_for_test(ip: IpAddr) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         == Some(ip)
+        || *TEST_REBOUND_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(ip)
 }
 
 #[cfg(not(test))]
@@ -89,12 +100,16 @@ fn public_for_test(_ip: IpAddr) -> bool {
 /// Whether a test marked this address as public but then rebound it, which the
 /// egress check must treat as non-public again.
 #[cfg(test)]
-fn is_rebound_for_test() -> bool {
+fn is_rebound_for_test(ip: IpAddr) -> bool {
     TEST_REBOUND.load(std::sync::atomic::Ordering::SeqCst)
+        || *TEST_REBOUND_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(ip)
 }
 
 #[cfg(not(test))]
-fn is_rebound_for_test() -> bool {
+fn is_rebound_for_test(_ip: IpAddr) -> bool {
     false
 }
 
@@ -107,6 +122,14 @@ fn redacted(url: &Url) -> String {
         Some(host) => format!("{}://{}", url.scheme(), host),
         None => format!("a {} URL", url.scheme()),
     }
+}
+
+/// The scheme and host of `raw`, never its path or query, so a URL the page
+/// carried the one-time code in is safe to report.
+pub fn redacted_url(raw: &str) -> String {
+    Url::parse(raw)
+        .map(|url| redacted(&url))
+        .unwrap_or_else(|_| "a URL".to_string())
 }
 
 fn host_ip(url: &Url) -> Option<IpAddr> {
@@ -530,7 +553,7 @@ fn check_egress_address(host: &str, ip: IpAddr, local: bool) -> Result<(), JoinE
             host, ip
         )));
     }
-    if !local && is_non_public(ip) && !(public_for_test(ip) && !is_rebound_for_test()) {
+    if !local && is_non_public(ip) && !(public_for_test(ip) && !is_rebound_for_test(ip)) {
         return Err(request_blocked(format!(
             "{} resolves to the non-public address {}",
             host, ip
@@ -861,6 +884,43 @@ mod tests {
             "the test address is public until it is rebound"
         );
         assert!(rebound.is_err(), "a rebound address never reaches a socket");
+    }
+
+    /// A name whose public address rebounded into loopback passes the request
+    /// precheck that only sees the URL, and is refused once the address is
+    /// resolved for egress.
+    #[tokio::test]
+    async fn a_rebound_only_address_passes_the_precheck_and_fails_egress() {
+        let _hooks = super::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let public: IpAddr = "::1".parse().unwrap();
+        *TEST_PUBLIC_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(public);
+        *TEST_REBOUND_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(loopback);
+
+        let precheck = check_request("http://127.0.0.1:9/x", false, dl).await;
+        let egress = resolve_and_validate_egress_host("127.0.0.1", 9, false, dl).await;
+        let public_precheck = check_request("http://[::1]:9/x", false, dl).await;
+        let public_egress = resolve_and_validate_egress_host("::1", 9, false, dl).await;
+
+        *TEST_REBOUND_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *TEST_PUBLIC_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        assert!(precheck.is_ok(), "{precheck:?}");
+        let err = egress.expect_err("a rebound address never reaches a socket");
+        assert_eq!(err.code, "request_blocked");
+        assert!(public_precheck.is_ok(), "{public_precheck:?}");
+        assert!(public_egress.is_ok(), "{public_egress:?}");
     }
 
     #[test]
