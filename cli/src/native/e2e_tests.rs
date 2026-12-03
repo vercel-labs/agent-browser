@@ -3042,11 +3042,14 @@ async fn e2e_semantic_find_honors_selected_frame() {
         assert_eq!(get_data(&resp)["text"], expected);
     }
 
+    // Semantic locators resolve through temporary backend-node refs without
+    // mutating the DOM, so the fixture's pre-existing attribute on `#stale`
+    // stays untouched and no new `data-agent-browser-located` markers are added.
     assert_evaluate(
         &mut state,
         "11",
-        "document.querySelectorAll('[data-agent-browser-located]').length",
-        json!(0),
+        "Array.from(document.querySelectorAll('[data-agent-browser-located]'), el => el.id)",
+        json!(["stale"]),
     )
     .await;
 

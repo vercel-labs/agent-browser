@@ -1173,48 +1173,35 @@ pub async fn scroll(
     delta: (f64, f64),
     smooth: bool,
 ) -> Result<ScrollOutcome, String> {
-    let response: EvaluateResult = if let Some(sel) = selector_or_ref {
-        let (object_id, effective_session_id) =
-            resolve_element_object_id(client, session_id, ref_map, sel, iframe_sessions).await?;
-        client
-            .send_command_typed(
-                "Runtime.callFunctionOn",
-                &CallFunctionOnParams {
-                    function_declaration: SCROLL_BY_JS.to_string(),
-                    object_id: Some(object_id),
-                    arguments: Some(vec![
-                        CallArgument {
-                            value: Some(serde_json::json!(delta.0)),
-                            object_id: None,
-                        },
-                        CallArgument {
-                            value: Some(serde_json::json!(delta.1)),
-                            object_id: None,
-                        },
-                        CallArgument {
-                            value: Some(serde_json::json!(smooth)),
-                            object_id: None,
-                        },
-                    ]),
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(&effective_session_id),
-            )
-            .await?
-    } else {
-        client
-            .send_command_typed(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: page_scroll_js(delta.0, delta.1, smooth),
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(session_id),
-            )
-            .await?
-    };
+    let sel = selector_or_ref.unwrap_or(":root");
+    let (object_id, effective_session_id) =
+        resolve_element_object_id(client, session_id, ref_map, sel, iframe_sessions).await?;
+    let response: EvaluateResult = client
+        .send_command_typed(
+            "Runtime.callFunctionOn",
+            &CallFunctionOnParams {
+                function_declaration: SCROLL_BY_JS.to_string(),
+                object_id: Some(object_id),
+                arguments: Some(vec![
+                    CallArgument {
+                        value: Some(serde_json::json!(delta.0)),
+                        object_id: None,
+                    },
+                    CallArgument {
+                        value: Some(serde_json::json!(delta.1)),
+                        object_id: None,
+                    },
+                    CallArgument {
+                        value: Some(serde_json::json!(smooth)),
+                        object_id: None,
+                    },
+                ]),
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(&effective_session_id),
+        )
+        .await?;
     Ok(scroll_outcome(&response))
 }
 

@@ -885,9 +885,9 @@ mod tests {
         std::fs::create_dir_all(&zen_path_dir).unwrap();
         std::fs::create_dir_all(&zen_fixed_dir).unwrap();
         std::fs::write(&firefox_fixed, "").unwrap();
-        let zen_fixed = zen_fixed_dir.join("zen");
+        let zen_fixed = zen_fixed_dir.join(if cfg!(windows) { "zen.exe" } else { "zen" });
         std::fs::write(&zen_fixed, "").unwrap();
-        let zen_on_path = zen_path_dir.join("zen");
+        let zen_on_path = zen_path_dir.join(if cfg!(windows) { "zen.exe" } else { "zen" });
         std::fs::write(&zen_on_path, "").unwrap();
 
         let fixed = [firefox_fixed.to_str().unwrap()];

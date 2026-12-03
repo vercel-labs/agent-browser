@@ -2381,11 +2381,8 @@ exec sleep 60
 
     #[test]
     fn test_build_linux_playwright_binary_path_finds_arm64() {
-        let base = std::env::temp_dir().join(format!(
-            "agent-browser-playwright-linux-bin-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
 
         let arm64 = base.join("chromium-1234");
         let arm64_bin = arm64.join("chrome-linux-arm64/chrome");
@@ -2405,8 +2402,6 @@ exec sleep 60
             build_linux_playwright_binary_path(&fallback),
             fallback.join("chrome-linux64/chrome")
         );
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
