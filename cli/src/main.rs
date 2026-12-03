@@ -84,6 +84,13 @@ fn attach_plugins_to_command(cmd: &mut serde_json::Value, plugins: &[plugins::Pl
     cmd["plugins"] = json!(plugins);
 }
 
+fn attach_tls_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close") {
+        return;
+    }
+    cmd["tls"] = json!(tls::session_options(flags, &flags.session));
+}
+
 /// Identifies CDP metadata requests, including batches containing only those requests.
 fn command_is_cdp_url_metadata(cmd: &serde_json::Value) -> bool {
     match cmd.get("action").and_then(|value| value.as_str()) {
@@ -356,36 +363,32 @@ fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
     if flags.ca_cert.is_some() && flags.clear_ca_cert {
         return Some("Cannot use --ca-cert with --no-ca-cert");
     }
-    if flags.ca_cert.is_some() && cdp {
-        return Some(
-            "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && auto_connect {
-        return Some(
-            "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && provider {
-        return Some(
-            "Cannot use --ca-cert with -p/--provider (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && flags.profile.is_some() {
-        return Some(
-            "Cannot use --ca-cert with --profile because isolated CA trust would change the profile's NSS environment",
-        );
-    }
-    if flags.ca_cert.is_some()
-        && flags
+    if flags.ca_cert.is_some() && !provider {
+        if cdp {
+            return Some(
+                "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)",
+            );
+        }
+        if auto_connect {
+            return Some(
+                "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
+            );
+        }
+        if flags.profile.is_some() {
+            return Some(
+                "Cannot use --ca-cert with --profile because isolated CA trust would change the profile's NSS environment",
+            );
+        }
+        if flags
             .engine
             .as_deref()
             .is_some_and(|engine| !engine.eq_ignore_ascii_case("chrome"))
-    {
-        return Some("--ca-cert is supported only with the Chrome engine on Linux");
-    }
-    if flags.ca_cert.is_some() && !cfg!(target_os = "linux") {
-        return Some("--ca-cert browser trust is currently supported only on Linux (read, install, upgrade, and doctor accept it on every platform)");
+        {
+            return Some("--ca-cert is supported only with the Chrome engine on Linux");
+        }
+        if !cfg!(target_os = "linux") {
+            return Some("--ca-cert browser trust is currently supported only on Linux (read, install, upgrade, and doctor accept it on every platform)");
+        }
     }
 
     None
@@ -1554,6 +1557,7 @@ fn main() {
             eprintln!("{} {}", color::error_indicator(), msg);
             exit(1);
         }
+        tls::configure_process_from_env();
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(native::daemon::run_daemon(&session));
         return;
@@ -1811,10 +1815,10 @@ fn main() {
     {
         cmd["argv"] = json!(read_batch_stdin(&flags));
     }
-    match cmd.get("action").and_then(|v| v.as_str()) {
-        Some("read") => cmd["tls"] = json!(tls::session_options(&flags, &flags.session)),
-        Some("close") => forget_before_close(&flags.session),
-        _ => {}
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close") {
+        forget_before_close(&flags.session);
+    } else {
+        attach_tls_to_command(&mut cmd, &flags);
     }
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
@@ -1949,6 +1953,7 @@ fn main() {
         allow_file_access: flags.allow_file_access,
         hide_scrollbars: flags.hide_scrollbars,
         webgpu: flags.webgpu,
+        smooth_scrolling: flags.smooth_scrolling,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),
         provider: flags.provider.as_deref(),
@@ -2168,10 +2173,7 @@ fn run_batch(
             Err(e) => {
                 had_error = true;
                 if flags.json {
-                    let mut result = batch_result_identity(i, cmd_args, omit_command);
-                    result["success"] = json!(false);
-                    result["error"] = json!(e.format());
-                    results.push(result);
+                    results.push(batch_parse_error_result(i, cmd_args, &e, omit_command));
                     if bail {
                         break;
                     }
@@ -2180,7 +2182,7 @@ fn run_batch(
                         "{} Command {}: {}",
                         color::error_indicator(),
                         i + 1,
-                        e.format()
+                        batch_error_text(&e.format())
                     );
                     if bail {
                         exit(1);
@@ -2190,10 +2192,10 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
-        match parsed.get("action").and_then(|v| v.as_str()) {
-            Some("read") => parsed["tls"] = json!(tls::session_options(flags, &flags.session)),
-            Some("close") => tls::clear_session(&flags.session),
-            _ => {}
+        if parsed.get("action").and_then(|v| v.as_str()) == Some("close") {
+            tls::clear_session(&flags.session);
+        } else {
+            attach_tls_to_command(&mut parsed, flags);
         }
 
         let action = parsed
@@ -2251,13 +2253,18 @@ fn run_batch(
                 if flags.json {
                     let mut result = batch_result_identity(i, cmd_args, omit_command);
                     result["success"] = json!(false);
-                    result["error"] = json!(e.to_string());
+                    result["error"] = json!(batch_error_text(&e));
                     results.push(result);
                     if bail {
                         break;
                     }
                 } else {
-                    eprintln!("{} Command {}: {}", color::error_indicator(), i + 1, e);
+                    eprintln!(
+                        "{} Command {}: {}",
+                        color::error_indicator(),
+                        i + 1,
+                        batch_error_text(&e)
+                    );
                     if bail {
                         exit(1);
                     }
@@ -2278,6 +2285,51 @@ fn run_batch(
     }
 }
 
+const REDACTED_COMMAND_ARG: &str = "[redacted]";
+
+/// Replaces every operand from `start` onward, keeping `--` separators so the
+/// echoed argv still shows where the header value began.
+fn redact_command_operands(command: &mut [String], start: usize) {
+    for argument in command.iter_mut().skip(start) {
+        if argument != "--" {
+            *argument = REDACTED_COMMAND_ARG.to_string();
+        }
+    }
+}
+
+/// The `--flag=` prefix of a `--flag=<value>` argument that carries a payload.
+fn header_equals_form_flag(argument: &str) -> Option<&'static str> {
+    ["--headers=", "--cdp-headers="].into_iter().find(|flag| {
+        argument
+            .strip_prefix(flag)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// Header payloads can carry tokens, and batch errors echo the command array.
+/// Replace every operand after `set headers`, `--headers`, or `--cdp-headers`
+/// before that echo.
+fn redact_batch_command(command: &[String]) -> Vec<String> {
+    let mut redacted = command.to_vec();
+    let mut index = 0;
+    while index < redacted.len() {
+        if redacted[index] == "--headers" || redacted[index] == "--cdp-headers" {
+            redact_command_operands(&mut redacted, index + 1);
+            break;
+        }
+        if let Some(flag) = header_equals_form_flag(&redacted[index]) {
+            redacted[index] = format!("{flag}{REDACTED_COMMAND_ARG}");
+        } else if redacted[index] == "set"
+            && redacted.get(index + 1).map(String::as_str) == Some("headers")
+        {
+            redact_command_operands(&mut redacted, index + 2);
+            break;
+        }
+        index += 1;
+    }
+    redacted
+}
+
 fn batch_result_identity(
     index: usize,
     command: &[String],
@@ -2286,8 +2338,82 @@ fn batch_result_identity(
     if omit_command {
         json!({ "index": index })
     } else {
-        json!({ "command": command })
+        json!({ "command": redact_batch_command(command) })
     }
+}
+
+/// Header payloads can carry tokens, so a diagnostic copied into a batch
+/// result must not echo a `--headers=` or `--cdp-headers=` value either.
+fn redact_header_payloads(message: &str) -> String {
+    const FLAGS: [&str; 2] = ["--headers=", "--cdp-headers="];
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let next = FLAGS
+            .iter()
+            .filter_map(|flag| rest.find(flag).map(|at| (at, flag.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, flag_len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at + flag_len]);
+        let payload = &rest[at + flag_len..];
+        // A JSON object payload can hold quotes and braces, so skip a balanced
+        // object whole; any other payload ends at its delimiter.
+        let end = if payload.starts_with('{') {
+            balanced_object_len(payload)
+        } else {
+            payload
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '\'' | '"' | ')' | ']' | '}' | '\n')
+                })
+                .unwrap_or(payload.len())
+        };
+        out.push_str(REDACTED_COMMAND_ARG);
+        rest = &payload[end..];
+    }
+}
+
+/// Length of the balanced `{...}` at the start of `payload`, or all of it when
+/// the object never closes.
+fn balanced_object_len(payload: &str) -> usize {
+    let mut depth = 0_i64;
+    let mut quote = None;
+    for (index, ch) in payload.char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '{' => depth += 1,
+            None if ch == '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            None => {}
+        }
+    }
+    payload.len()
+}
+
+/// The diagnostic recorded for a batch item, with header payloads redacted.
+fn batch_error_text(message: &str) -> String {
+    redact_header_payloads(message)
+}
+
+/// The JSON failure record for a batch item that failed to parse.
+fn batch_parse_error_result(
+    index: usize,
+    command: &[String],
+    error: &ParseError,
+    omit_command: bool,
+) -> serde_json::Value {
+    let mut result = batch_result_identity(index, command, omit_command);
+    result["success"] = json!(false);
+    result["error"] = json!(batch_error_text(&error.format()));
+    result
 }
 
 #[cfg(test)]
@@ -2318,6 +2444,158 @@ mod tests {
                     native::network::EMPTY_ALLOWED_DOMAINS_ERROR
                 )
             );
+        }
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_header_values() {
+        let secret = "Bearer sk-live-secret";
+        let cases: &[(&[&str], usize)] = &[
+            (
+                &[
+                    "set",
+                    "headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                2,
+            ),
+            (
+                &[
+                    "open",
+                    "example.com",
+                    "--headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                3,
+            ),
+            (
+                &[r#"--headers={"Authorization":"Bearer sk-live-secret"}"#],
+                0,
+            ),
+        ];
+        for (command, redacted_index) in cases {
+            let command: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+            let result = super::batch_result_identity(0, &command, false);
+            let echoed = result["command"][*redacted_index].as_str().unwrap();
+            assert!(!echoed.contains(secret), "{result}");
+            assert!(echoed.contains("[redacted]"), "{result}");
+        }
+
+        let plain = vec!["open".to_string(), "example.com".to_string()];
+        assert_eq!(
+            super::batch_result_identity(0, &plain, false),
+            serde_json::json!({ "command": plain })
+        );
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_set_headers_after_end_of_flags() {
+        let command: Vec<String> = ["set", "headers", "--", r#"["dummy-secret"]"#]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][2], "--", "{result}");
+        assert_eq!(result["command"][3], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+
+        let command: Vec<String> = ["open", "example.com", "--headers", "--", "dummy-secret"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][3], "--", "{result}");
+        assert_eq!(result["command"][4], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+    }
+
+    #[test]
+    fn batch_headers_equals_form_never_echoes_the_payload() {
+        let flags = super::parse_flags(&[]);
+        for (argument, sentinel) in [
+            (
+                r#"--headers={"Authorization":"Bearer super-secret-sentinel"}"#,
+                "super-secret-sentinel",
+            ),
+            ("--headers=secret-sentinel", "secret-sentinel"),
+        ] {
+            let command: Vec<String> = ["open", argument, "https://example.com"]
+                .iter()
+                .map(|part| part.to_string())
+                .collect();
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+
+            assert!(!output.contains(sentinel), "{output}");
+            assert!(!error.format().contains(sentinel), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+            assert!(
+                result["command"][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("[redacted]"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_cdp_headers_forms_never_echo_the_payload() {
+        let secret = "cdp-secret-token";
+        let space_form: Vec<String> = ["open", "example.com", "--cdp-headers", secret]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let equals_form: Vec<String> = ["open", &format!("--cdp-headers={secret}"), "example.com"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+
+        let space_redacted = super::redact_batch_command(&space_form);
+        assert_eq!(space_redacted[3], "[redacted]", "{space_redacted:?}");
+        let equals_redacted = super::redact_batch_command(&equals_form);
+        assert_eq!(
+            equals_redacted[1], "--cdp-headers=[redacted]",
+            "{equals_redacted:?}"
+        );
+        for redacted in [&space_redacted, &equals_redacted] {
+            assert!(!redacted.iter().any(|part| part.contains(secret)));
+        }
+
+        let flags = super::parse_flags(&[]);
+        for command in [space_form, equals_form] {
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+            assert!(!output.contains(secret), "{output}");
+            assert!(!error.format().contains(secret), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+        }
+    }
+
+    #[test]
+    fn batch_error_text_redacts_header_payloads() {
+        for (message, sentinel) in [
+            (
+                r#"unknown flag '--headers={"Authorization":"Bearer super-secret-sentinel"}' for open"#,
+                "super-secret-sentinel",
+            ),
+            (
+                "unknown flag '--headers=secret-sentinel' for open",
+                "secret-sentinel",
+            ),
+            (
+                "unknown flag '--cdp-headers=cdp-sentinel' for connect",
+                "cdp-sentinel",
+            ),
+        ] {
+            let redacted = super::redact_header_payloads(message);
+            assert!(!redacted.contains(sentinel), "{redacted}");
+            assert!(redacted.contains("[redacted]"), "{redacted}");
+            assert!(redacted.contains("unknown flag"), "{redacted}");
         }
     }
 
@@ -3039,6 +3317,8 @@ mod tests {
         flags.cli_hide_scrollbars = false;
         flags.webgpu = false;
         flags.cli_webgpu = false;
+        flags.smooth_scrolling = false;
+        flags.cli_smooth_scrolling = false;
         flags.no_webmcp = false;
         flags.cli_no_webmcp = false;
         flags.color_scheme = None;
@@ -3140,6 +3420,30 @@ mod tests {
         assert_eq!(
             root_schema["properties"]["noWebmcp"],
             docs_schema["properties"]["noWebmcp"]
+        );
+    }
+
+    #[test]
+    fn test_published_schemas_define_matching_smooth_scrolling_boolean() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cli should have a repository parent");
+        let root_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("agent-browser.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let docs_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("docs/public/schema.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"],
+            docs_schema["properties"]["smoothScrolling"]
         );
     }
 
@@ -3469,10 +3773,6 @@ mod tests {
                 "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
             ),
             (
-                with_ca(launch_mode_flags(false, false, true, false)),
-                "Cannot use --ca-cert with -p/--provider (--ca-cert requires a locally launched Chromium browser on Linux)",
-            ),
-            (
                 ignore_errors,
                 "Cannot use --ca-cert with --ignore-https-errors",
             ),
@@ -3490,6 +3790,27 @@ mod tests {
         for (flags, expected) in cases {
             assert_eq!(incompatible_launch_mode_error(&flags), Some(expected));
         }
+    }
+
+    #[test]
+    fn test_ca_cert_is_allowed_with_provider() {
+        let mut flags = launch_mode_flags(false, false, true, false);
+        flags.ca_cert = Some("/tmp/proxy-ca.pem".to_string());
+        assert_eq!(incompatible_launch_mode_error(&flags), None);
+    }
+
+    #[test]
+    fn test_attach_tls_to_command_carries_use_system_ca_for_provider_auto_launch() {
+        let mut flags = launch_mode_flags(false, false, true, false);
+        flags.session = format!("tri2-envelope-{}", std::process::id());
+        flags.use_system_ca = true;
+        flags.cli_use_system_ca = true;
+
+        let mut cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_tls_to_command(&mut cmd, &flags);
+        tls::clear_session(&flags.session);
+
+        assert_eq!(cmd["tls"]["useSystemCa"], json!(true));
     }
 
     #[test]
