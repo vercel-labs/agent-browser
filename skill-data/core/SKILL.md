@@ -259,6 +259,7 @@ Run `agent-browser doctor` before anything else when a command fails unexpectedl
 - **A ref still works after `back` or `forward`**: Chrome restored that document from its back/forward cache, so its refs are still valid. If the page replaced the node after the restore, the action fails as stale instead of matching a lookalike; snapshot again.
 - **"The document changed while the snapshot was being captured"**: the page navigated, or the frame was removed, during the snapshot, so it returned no refs. Run the snapshot again.
 - **"Stale ref ... cannot be recovered"**: the element was replaced and duplicates make the match ambiguous, so nothing ran. Snapshot again.
+- **`Timed out waiting for the local daemon's response`**. If the code is `outcome_unknown`, check the session state before retrying. The command may already have run.
 - **`page_wedged`**: the page stopped responding. When agent-browser launched the browser and the tab times out twice in a row, it is replaced by a blank one, so navigate again and snapshot. With `--cdp` or `--auto-connect`, or when policy gates `tab_new` or `tab_close`, the tab is left alone; close it or switch tabs.
 - **"Target closed: CDP session ... detached"**: the tab closed while the command ran, for example a script called `window.close()`. Run `agent-browser tab`, switch to a remaining tab, and snapshot.
 - **"Target crashed"**: the page's renderer crashed. Run `agent-browser reload` or `agent-browser open <url>`, then snapshot again.
