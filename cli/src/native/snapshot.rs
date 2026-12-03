@@ -823,10 +823,11 @@ async fn take_snapshot_inner(
         }
     }
 
-    // When a selector is given, every AX node inside the target DOM subtree keeps its own
-    // inline `StaticText` boundary, exactly like the scoped BiDi and WebDriver capture.
-    let protected: Option<HashSet<usize>> = selector_backend_ids.map(|id_set| {
-        ax_tree
+    // When a selector is given, only the matched scope roots keep their own inline
+    // `StaticText` boundary, exactly like the scoped BiDi and WebDriver capture. Text
+    // inside their subtrees still merges and deduplicates as in an unscoped snapshot.
+    let scope: Option<(HashSet<usize>, HashSet<usize>)> = selector_backend_ids.map(|id_set| {
+        let in_subtree: HashSet<usize> = ax_tree
             .nodes
             .iter()
             .enumerate()
@@ -841,38 +842,51 @@ async fn take_snapshot_inner(
                     .is_some_and(|bid| id_set.contains_key(&bid))
             })
             .map(|(idx, _)| idx)
-            .collect()
-    });
-    let (mut tree_nodes, root_indices) = build_tree_scoped(&ax_tree.nodes, protected.as_ref());
+            .collect();
 
-    // When a selector is given, pick the top-level nodes of the target DOM subtree as roots.
-    let effective_roots = if let Some(id_set) = selector_backend_ids {
-        let in_subtree = protected
-            .as_ref()
-            .expect("selector scope builds a protected set");
-        let is_in_subtree = |idx: usize| in_subtree.contains(&idx);
-
-        // An AX node is a "top-level" match if it is in the subtree but none
-        // of its ancestors (in the AX tree) are. Checking only the parent is
-        // not enough: ignored nodes lose their backendDOMNodeId in
-        // build_tree, so a wrapper <div> between two matched nodes would
-        // turn everything below it into an extra root and render it twice.
-        let has_ancestor_in_subtree = |mut idx: usize| {
-            let mut steps = 0;
-            while let Some(pidx) = tree_nodes[idx].parent_idx {
-                if steps >= tree_nodes.len() {
-                    break;
+        // The scope roots are the outermost matched nodes. The parent links come from
+        // the capture's own child ids, so a wrapper between two matched nodes cannot
+        // turn every descendant into an extra root and render it twice.
+        let id_to_idx = ax_node_index_by_id(&ax_tree.nodes);
+        let mut parent_of = vec![None; ax_tree.nodes.len()];
+        for (idx, node) in ax_tree.nodes.iter().enumerate() {
+            for child_id in node.child_ids.iter().flatten() {
+                if let Some(&child_idx) = id_to_idx.get(child_id.as_str()) {
+                    parent_of[child_idx] = Some(idx);
                 }
-                steps += 1;
-                if is_in_subtree(pidx) {
-                    return true;
-                }
-                idx = pidx;
             }
-            false
-        };
+        }
+        let matched_roots = in_subtree
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let mut ancestor = parent_of[idx];
+                let mut steps = 0;
+                while let Some(ancestor_idx) = ancestor {
+                    if in_subtree.contains(&ancestor_idx) {
+                        return false;
+                    }
+                    if steps >= parent_of.len() {
+                        break;
+                    }
+                    steps += 1;
+                    ancestor = parent_of[ancestor_idx];
+                }
+                true
+            })
+            .collect();
+        (in_subtree, matched_roots)
+    });
+    let (mut tree_nodes, root_indices) = build_tree_scoped(
+        &ax_tree.nodes,
+        scope.as_ref().map(|(_, matched_roots)| matched_roots),
+    );
+
+    // When a selector is given, render from the matched scope roots in page order.
+    let effective_roots = if let Some((_, matched_roots)) = scope.as_ref() {
+        let id_set = selector_backend_ids.expect("selector scope keeps its backend ids");
         let mut roots: Vec<usize> = (0..tree_nodes.len())
-            .filter(|&idx| is_in_subtree(idx) && !has_ancestor_in_subtree(idx))
+            .filter(|idx| matched_roots.contains(idx))
             .collect();
         // Page order of the selector matches, not AX-tree index order.
         roots.sort_by_key(|&idx| {
@@ -3740,8 +3754,26 @@ mod cdp_scope_regressions {
         ]})
     }
 
+    // 0 RootWebArea > 1 generic #card > [2 StaticText "Hello ", 3 StaticText "World",
+    // 4 button "Submit" > 5 StaticText "Submit"]
+    fn card_capture() -> Value {
+        json!({"nodes": [
+            ax("0", "RootWebArea", "", &["1"], 1),
+            ax("1", "generic", "", &["2", "3", "4"], 10),
+            ax("2", "StaticText", "Hello ", &[], 20),
+            ax("3", "StaticText", "World", &[], 30),
+            ax("4", "button", "Submit", &["5"], 40),
+            ax("5", "StaticText", "Submit", &[], 41),
+        ]})
+    }
+
     /// Answers the frame tree, both AX captures and the iframe lookup, and records every request.
     async fn mock_cdp() -> (CdpClient, Arc<Mutex<Vec<(String, Value)>>>) {
+        mock_cdp_with(page_capture()).await
+    }
+
+    /// Like [`mock_cdp`], serving `main` as the top-document capture.
+    async fn mock_cdp_with(main: Value) -> (CdpClient, Arc<Mutex<Vec<(String, Value)>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -3752,6 +3784,7 @@ mod cdp_scope_regressions {
                     return;
                 };
                 let logged = logged.clone();
+                let main = main.clone();
                 tokio::spawn(async move {
                     while let Some(Ok(message)) = ws.next().await {
                         let Ok(text) = message.to_text() else {
@@ -3775,7 +3808,7 @@ mod cdp_scope_regressions {
                                 if params["frameId"] == json!("child") {
                                     child_capture()
                                 } else {
-                                    page_capture()
+                                    main.clone()
                                 }
                             }
                             "DOM.describeNode" => json!({"node": {
@@ -3961,5 +3994,47 @@ mod cdp_scope_regressions {
             "selecting the second inline span must keep only its text: {:?}",
             scoped.tree
         );
+    }
+
+    /// Selecting a container scopes the render without freezing text merging inside it, so
+    /// inline text still stitches together and a label is not printed twice.
+    #[tokio::test]
+    async fn take_snapshot_inner_merges_inline_text_inside_a_selected_container() {
+        let (client, _) = mock_cdp_with(card_capture()).await;
+        let full = snapshot_inner(&client, &SnapshotOptions::default(), None)
+            .await
+            .0;
+        assert!(full.tree.contains("Hello World"), "{}", full.tree);
+        assert_eq!(full.tree.matches("Submit").count(), 1, "{}", full.tree);
+
+        let (client, _) = mock_cdp_with(card_capture()).await;
+        let scope = HashMap::from([(10_i64, 0_usize), (20, 0), (30, 0), (40, 0), (41, 0)]);
+        let scoped = snapshot_inner(&client, &SnapshotOptions::default(), Some(&scope))
+            .await
+            .0;
+        assert!(
+            scoped.tree.contains("Hello World"),
+            "inline text inside the selection still merges: {:?}",
+            scoped.tree
+        );
+        assert_eq!(
+            scoped.tree.matches("Submit").count(),
+            1,
+            "the button label prints once: {:?}",
+            scoped.tree
+        );
+        assert_eq!(scoped.tree, full.tree);
+    }
+
+    /// Selecting an inline span still protects that matched root, so its text renders alone
+    /// instead of merging into the neighbouring span.
+    #[tokio::test]
+    async fn take_snapshot_inner_protects_the_selected_root_span() {
+        let (client, _) = mock_cdp().await;
+        let scope = HashMap::from([(30_i64, 0_usize)]);
+        let scoped = snapshot_inner(&client, &SnapshotOptions::default(), Some(&scope))
+            .await
+            .0;
+        assert_eq!(scoped.tree.trim(), "- StaticText \"World\"");
     }
 }
