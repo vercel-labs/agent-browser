@@ -1019,16 +1019,31 @@ impl DaemonState {
     }
 
     /// A raw launch switch that would defeat the join's TLS verification or
-    /// send its connections somewhere the egress proxy cannot pin.
+    /// send its connections somewhere the egress proxy cannot pin. Checks both
+    /// configured settings args and the final argv passed to launched Chrome
+    /// (covering launch mutators and Chromium's single-dash `-flag` syntax).
     pub(super) fn raw_launch_bypass(&self) -> Option<String> {
-        self.settings.launch_options().args.iter().find_map(|arg| {
-            let arg = arg.trim();
-            let name = arg.split('=').next().unwrap_or(arg);
-            REFUSED_LAUNCH_SWITCHES
-                .iter()
-                .find(|refused| name.eq_ignore_ascii_case(refused))
-                .map(|refused| (*refused).to_string())
-        })
+        let launched = self
+            .browser
+            .as_ref()
+            .map_or(&[][..], |mgr| mgr.launched_chrome_args());
+        self.settings
+            .launch_options()
+            .args
+            .iter()
+            .chain(launched.iter())
+            .find_map(|arg| {
+                let arg = arg.trim();
+                let name = arg.split('=').next().unwrap_or(arg);
+                let normalized = name.strip_prefix("--").or_else(|| name.strip_prefix('-'))?;
+                REFUSED_LAUNCH_SWITCHES
+                    .iter()
+                    .find(|refused| {
+                        let expected = refused.strip_prefix("--").unwrap_or(refused);
+                        normalized.eq_ignore_ascii_case(expected)
+                    })
+                    .map(|refused| (*refused).to_string())
+            })
     }
 
     /// Fails unless this session launched and owns its browser process.
@@ -25709,6 +25724,9 @@ mod tests {
             vec!["--proxy-auto-detect"],
             vec!["--host-resolver-rules=MAP a 127.0.0.1"],
             vec!["--no-first-run", "--ignore-certificate-errors"],
+            vec!["-ignore-certificate-errors"],
+            vec!["-proxy-server=http://127.0.0.1:9"],
+            vec!["-host-resolver-rules=MAP a 127.0.0.1"],
         ] {
             state.settings.set(Key::Args, json!(args));
             let refused = state.raw_launch_bypass();

@@ -20,6 +20,9 @@ pub struct ChromeProcess {
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
     pgid: Option<i32>,
+    /// Final argv passed to Chrome (including launch mutators), checked by
+    /// `poppy join` so raw TLS/proxy switches cannot bypass its refusals.
+    launch_args: Vec<String>,
     /// Private Xvfb server auto-started for headed mode on displayless Linux
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
@@ -119,6 +122,10 @@ impl ChromeProcess {
         Self::for_test_in_group(child, None)
     }
 
+    pub fn launch_args(&self) -> &[String] {
+        &self.launch_args
+    }
+
     #[cfg(all(test, not(unix)))]
     pub fn for_test(child: Child) -> Self {
         Self {
@@ -126,6 +133,7 @@ impl ChromeProcess {
             ws_url: String::new(),
             temp_user_data_dir: None,
             temp_nss_home: None,
+            launch_args: Vec::new(),
             #[cfg(target_os = "linux")]
             xvfb: None,
         }
@@ -141,6 +149,7 @@ impl ChromeProcess {
             temp_user_data_dir: None,
             temp_nss_home: None,
             pgid,
+            launch_args: Vec::new(),
             #[cfg(target_os = "linux")]
             xvfb: None,
         }
@@ -1213,6 +1222,7 @@ fn try_launch_chrome_with_seed(
         temp_nss_home,
         #[cfg(unix)]
         pgid,
+        launch_args: args,
         #[cfg(target_os = "linux")]
         xvfb,
     })
@@ -1971,6 +1981,21 @@ fn prepare_profile_preferences(user_data_dir: &Path, args: &[String]) {
         net_map.insert(
             "network_prediction_options".to_string(),
             serde_json::json!(2),
+        );
+    }
+    // Disable non-proxied WebRTC UDP at the profile level so pages running in a
+    // pinned proxy context cannot leak direct UDP traffic even after a join
+    // restores `RTCPeerConnection`.
+    let webrtc = root
+        .entry("webrtc".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !webrtc.is_object() {
+        *webrtc = serde_json::json!({});
+    }
+    if let Some(webrtc_map) = webrtc.as_object_mut() {
+        webrtc_map.insert(
+            "ip_handling_policy".to_string(),
+            serde_json::json!("disable_non_proxied_udp"),
         );
     }
     let Ok(bytes) = serde_json::to_vec(&preferences) else {
@@ -3449,6 +3474,7 @@ exec sleep 60
                 temp_nss_home: None,
                 #[cfg(unix)]
                 pgid: None,
+                launch_args: Vec::new(),
                 #[cfg(target_os = "linux")]
                 xvfb: None,
             };
@@ -4107,6 +4133,10 @@ exec sleep 60
             )
             .unwrap();
             assert_eq!(fresh["net"]["network_prediction_options"], 2);
+            assert_eq!(
+                fresh["webrtc"]["ip_handling_policy"],
+                "disable_non_proxied_udp"
+            );
 
             let custom_dir = root.path().join("Profile 1");
             std::fs::create_dir_all(&custom_dir).unwrap();

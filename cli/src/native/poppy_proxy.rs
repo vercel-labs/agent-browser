@@ -735,7 +735,7 @@ fn parse_authority(authority: &str) -> Option<(String, u16)> {
 /// the client supplied.
 fn canonical_host(url: &Url) -> Option<String> {
     let host = url.host_str()?;
-    let host = if host.contains(':') {
+    let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
@@ -1262,5 +1262,17 @@ mod tests {
             "/c?d=1"
         );
         assert_eq!(path_and_query(&Url::parse("http://a.b").unwrap()), "/");
+        assert_eq!(
+            canonical_host(&Url::parse("http://[::1]:8080/a").unwrap()).as_deref(),
+            Some("[::1]:8080")
+        );
+        assert_eq!(
+            canonical_host(&Url::parse("http://[::1]/a").unwrap()).as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(
+            canonical_host(&Url::parse("http://example.com:8080/a").unwrap()).as_deref(),
+            Some("example.com:8080")
+        );
     }
 }

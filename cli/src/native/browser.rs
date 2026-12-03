@@ -3815,6 +3815,15 @@ impl BrowserManager {
         matches!(self.browser_process, Some(BrowserProcess::Chrome(_)))
     }
 
+    /// Final argv passed when launching owned Chrome, or empty when no owned
+    /// Chrome process is attached.
+    pub(crate) fn launched_chrome_args(&self) -> &[String] {
+        match self.browser_process {
+            Some(BrowserProcess::Chrome(ref chrome)) => chrome.launch_args(),
+            _ => &[],
+        }
+    }
+
     pub fn is_pin_tab(&self) -> bool {
         self.pin_tab
     }
