@@ -2982,6 +2982,8 @@ agent-browser press - Press a key or key combination
 Usage: agent-browser press <key>
 
 Presses a key or key combination. Supports special keys and modifiers.
+A press interrupted by a page dialog returns `dialogOpened: true`; the keys
+it still owes are released once the dialog closes.
 
 Aliases: key
 
@@ -3090,6 +3092,11 @@ lands before the next command reads the page, even when the page sets CSS
 scroll-behavior: smooth. --smooth-scrolling keeps the animation for scroll and
 scrollintoview, and an attached browser takes it in place.
 Without --selector it moves the frame selected by `frame`.
+
+Reports the movement it measured, for example
+`{"scrolled": true, "x": 0, "y": 120}`. The target is tried first, even when
+it hides its overflow; ancestor boxes that hide it are skipped, so the command
+reaches the element or page that really scrolls.
 
 Arguments:
   direction            up, down, left, right (default: down)
@@ -4184,6 +4191,8 @@ agent-browser clipboard - Read and write clipboard
 Usage: agent-browser clipboard <operation> [text]
 
 Read from or write to the browser clipboard.
+`copy` and `paste` return `dialogOpened: true` when a page dialog interrupts
+them; the keys they still owe are released once the dialog closes.
 
 Operations:
   read                 Read text from clipboard

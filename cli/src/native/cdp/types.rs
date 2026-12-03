@@ -483,7 +483,7 @@ pub struct DispatchMouseEventParams {
     pub modifiers: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchKeyEventParams {
     #[serde(rename = "type")]
@@ -506,6 +506,10 @@ pub struct DispatchKeyEventParams {
     pub modifiers: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<i32>,
+    /// Editing commands Chrome runs for the event, such as `selectAll`. Only
+    /// keyDown accepts them, and only the daemon fills them in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]

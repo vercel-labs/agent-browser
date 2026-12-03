@@ -309,6 +309,9 @@ struct DrainedEvents {
     /// attached in this same drain (for example when `fetch_handler_task`
     /// enabled Runtime before `active_iframe_sessions` was refreshed).
     early_iframe_console_events: Vec<(String, String, Value)>,
+    /// Sessions whose dialog closed, including background tabs, so the press
+    /// that dialog blocked can finish releasing its keys.
+    closed_dialog_sessions: Vec<Option<String>>,
 }
 
 fn is_active_iframe_network_event(
@@ -860,6 +863,12 @@ pub struct DaemonState {
     /// A mouse button left logically down because a dialog opened between
     /// mousePressed and mouseReleased; released when the dialog is resolved.
     pub pending_pointer_release: Option<super::interaction::PendingRelease>,
+    /// Key releases a dialog left unsent during `press`, per owner; each goes
+    /// out once the dialog that blocked it closes.
+    pub pending_key_releases: Vec<super::interaction::PendingKeyReleases>,
+    /// Whether the attached browser runs on macOS, cached with a weak handle to
+    /// the connection that answered, so reconnecting never reuses it.
+    pub(crate) target_platform: Option<(std::sync::Weak<CdpClient>, bool)>,
     /// When true, automatically dismiss `beforeunload` dialogs and accept `alert`
     /// dialogs so they never block the agent.  Enabled by default.
     pub auto_dialog: bool,
@@ -1119,6 +1128,8 @@ impl DaemonState {
             undelivered_wedge: None,
             pending_action_warning: None,
             pending_pointer_release: None,
+            pending_key_releases: Vec::new(),
+            target_platform: None,
             stream_client: None,
             stream_server: None,
             idle_activity: Arc::new(IdleActivity::new()),
@@ -1175,6 +1186,129 @@ impl DaemonState {
     fn reset_input_state(&mut self) {
         self.mouse_state = MouseState::default();
         self.pending_pointer_release = None;
+        self.pending_key_releases.clear();
+    }
+
+    /// Whether a pending dialog blocks work on `session_id`. A dialog in a
+    /// background tab must not stop the active tab, the same rule
+    /// `dialog_block_error` applies to commands.
+    pub(crate) fn has_pending_dialog_for_session(&self, session_id: &str) -> bool {
+        let Some(dialog) = self.pending_dialog.as_ref() else {
+            return false;
+        };
+        match dialog
+            .owner_context
+            .as_deref()
+            .or(dialog.session_id.as_deref())
+        {
+            // No session on the event means a top-level page dialog: fail safe.
+            None => true,
+            Some(dialog_session) => session_matches(Some(session_id), Some(dialog_session)),
+        }
+    }
+
+    /// Keeps the releases a press still owes for its own tab and dialog.
+    pub(crate) fn owe_key_releases(
+        &mut self,
+        pending: Option<super::interaction::PendingKeyReleases>,
+    ) {
+        if let Some(pending) = pending {
+            self.pending_key_releases.push(pending);
+        }
+    }
+
+    /// Sends the releases owed to the dialog that just closed. Only debt that
+    /// waits on this dialog in this tab is touched; a release that a second
+    /// dialog interrupts stays owed for that dialog's close.
+    pub(crate) async fn flush_key_releases_for_dialog(&mut self, dialog_session: Option<&str>) {
+        let Some(client) = self
+            .browser
+            .as_ref()
+            .map(|browser| Arc::clone(&browser.client))
+        else {
+            return;
+        };
+        // Partition first: an interrupted debt goes back only after the loop,
+        // so a timeout or a second dialog returns control to the next command
+        // instead of retrying the same entry inside this one.
+        let mut to_flush = Vec::new();
+        let mut index = 0;
+        while index < self.pending_key_releases.len() {
+            if self.pending_key_releases[index].dialog_matches(dialog_session) {
+                to_flush.push(self.pending_key_releases.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        let mut owed_again = Vec::new();
+        while !to_flush.is_empty() {
+            let mut pending = to_flush.remove(0);
+            if let super::interaction::KeyRecovery::Interrupted(next_dialog) =
+                pending.flush(&client, self.auto_dialog).await
+            {
+                // The rest now waits on the dialog that interrupted recovery. A
+                // debt whose releases all reached the wire is settled.
+                if !pending.releases.is_empty() {
+                    pending.dialog_session = next_dialog;
+                    owed_again.push(pending);
+                }
+                owed_again.append(&mut to_flush);
+                break;
+            }
+        }
+        self.pending_key_releases.append(&mut owed_again);
+    }
+
+    /// Sends the releases a dismissed dialog owes in `session_id`. Debt from
+    /// another tab is left alone: its dialog was never dismissed.
+    pub(crate) async fn flush_key_releases_for_owner(&mut self, session_id: &str) {
+        let Some(client) = self
+            .browser
+            .as_ref()
+            .map(|browser| Arc::clone(&browser.client))
+        else {
+            return;
+        };
+        let mut to_flush = Vec::new();
+        let mut index = 0;
+        while index < self.pending_key_releases.len() {
+            if self.pending_key_releases[index].owner_matches(session_id) {
+                to_flush.push(self.pending_key_releases.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        let mut owed_again = Vec::new();
+        while !to_flush.is_empty() {
+            let mut pending = to_flush.remove(0);
+            if let super::interaction::KeyRecovery::Interrupted(next_dialog) =
+                pending.flush(&client, self.auto_dialog).await
+            {
+                if !pending.releases.is_empty() {
+                    pending.dialog_session = next_dialog;
+                    owed_again.push(pending);
+                }
+                owed_again.append(&mut to_flush);
+                break;
+            }
+        }
+        self.pending_key_releases.append(&mut owed_again);
+    }
+
+    /// Drops debt whose tab is gone: an explicit close, a detach, or a target
+    /// that disappeared never gets its releases back.
+    pub(crate) fn clear_key_releases_for(
+        &mut self,
+        session_id: Option<&str>,
+        target_id: Option<&str>,
+    ) {
+        self.pending_key_releases.retain(|pending| {
+            let session_gone =
+                session_id.is_some_and(|sid| !sid.is_empty() && pending.session_id == sid);
+            let target_gone = target_id
+                .is_some_and(|tid| !tid.is_empty() && pending.target_id.as_deref() == Some(tid));
+            !(session_gone || target_gone)
+        });
     }
 
     /// Rejects a navigation to a URL outside the allowed domains; `about:blank` stays reachable.
@@ -1929,6 +2063,12 @@ impl DaemonState {
     /// drops the previous tab's refs and frame scope and queues a warning
     /// naming the tab the session is on now.
     async fn apply_drained_events(&mut self, drained: DrainedEvents) -> Result<(), String> {
+        // The page is unblocked again, so a press that stopped on a closed
+        // dialog can finish releasing its keys before anything else runs.
+        for dialog_session in &drained.closed_dialog_sessions {
+            self.flush_key_releases_for_dialog(dialog_session.as_deref())
+                .await;
+        }
         let active_target = |state: &Self| {
             state
                 .browser
@@ -1988,6 +2128,18 @@ impl DaemonState {
             if let Some(ref mut mgr) = self.browser {
                 removed_tracked_page |= mgr.remove_page_by_target_id(target_id);
             }
+        }
+
+        // A tab that disappeared cannot take its owed releases; drop just its
+        // debt. A direct-page session has no tab id to compare, so it stays.
+        if removed_tracked_page {
+            self.pending_key_releases.retain(|pending| {
+                pending.session_id.is_empty()
+                    || self
+                        .browser
+                        .as_ref()
+                        .is_some_and(|browser| browser.has_page_session(&pending.session_id))
+            });
         }
 
         if removed_tracked_page {
@@ -2495,6 +2647,7 @@ impl DaemonState {
         let mut detached_iframe_sessions: Vec<String> = Vec::new();
         let mut har_finished_requests: Vec<(String, Option<String>)> = Vec::new();
         let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
+        let mut closed_dialog_sessions: Vec<Option<String>> = Vec::new();
 
         loop {
             match rx.try_recv() {
@@ -2580,6 +2733,10 @@ impl DaemonState {
                                     self.touch_sessions.remove(&session);
                                     self.frame_contexts.retain(|(s, _), _| s != &session);
                                 }
+                                // The destroyed tab cannot take its releases.
+                                self.pending_key_releases.retain(|pending| {
+                                    pending.target_id.as_deref() != Some(te.target_id.as_str())
+                                });
                                 new_targets
                                     .retain(|entry| entry.target_info.target_id != te.target_id);
                                 new_target_ids.remove(&te.target_id);
@@ -2669,8 +2826,31 @@ impl DaemonState {
                                 attached_iframe_sessions.retain(|(_, known_sid)| known_sid != sid);
                                 attached_other_sessions.retain(|known_sid| known_sid != sid);
                                 detached_iframe_sessions.push(sid.to_string());
+                                // A detached page session can no longer take its
+                                // owed key releases.
+                                self.pending_key_releases
+                                    .retain(|pending| pending.session_id != sid);
                             }
                             continue;
+                        }
+                        "Page.javascriptDialogClosed" => {
+                            // Recorded before the active-tab filter: a dialog
+                            // that closes in a background tab still frees the
+                            // releases its own press owes there.
+                            closed_dialog_sessions.push(event.session_id.clone());
+                        }
+                        "Page.javascriptDialogOpening" => {
+                            // A close that precedes a newer opening for the same
+                            // session in this batch is not the dialog the debt
+                            // waits on: the press behind it opened a second
+                            // dialog, and replaying the first close would flush
+                            // that debt against a blocked page and drop it.
+                            if let Some(position) = closed_dialog_sessions
+                                .iter()
+                                .position(|session| session == &event.session_id)
+                            {
+                                closed_dialog_sessions.remove(position);
+                            }
                         }
                         _ => {}
                     }
@@ -3197,6 +3377,7 @@ impl DaemonState {
             detached_iframe_sessions,
             har_finished_requests,
             early_iframe_console_events,
+            closed_dialog_sessions,
         }
     }
 }
@@ -9729,8 +9910,6 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 }
 
 async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let key = cmd
         .get("key")
         .and_then(|v| v.as_str())
@@ -9739,15 +9918,160 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // Parse modifier+key chords like "Control+a", "Shift+Enter", "Control+Shift+a"
     let (actual_key, modifiers) = parse_key_chord(key);
 
-    interaction::press_key_with_chord_and_held(
-        &mgr.client,
+    let (client, session_id, target_id) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (
+            Arc::clone(&mgr.client),
+            mgr.active_session_id()?.to_string(),
+            mgr.active_target_id().ok().map(str::to_string),
+        )
+    };
+    let held_modifiers = state.mouse_state.modifiers;
+    let auto_dialog = state.auto_dialog;
+    // Only a Meta-only Cmd+A depends on the target being macOS, so every other
+    // press avoids the platform probe entirely.
+    let target_macos =
+        meta_select_all_target_macos(state, &actual_key, modifiers.unwrap_or(0), held_modifiers)
+            .await;
+    // Subscribe before the input: a dialog that opens between the key's ack and
+    // the settle barrier then ends the barrier at once instead of stalling it.
+    let mut events = client.subscribe();
+
+    let outcome = interaction::press_key_with_chord_and_held(
+        &client,
         &session_id,
         &actual_key,
         modifiers.unwrap_or(0),
-        state.mouse_state.modifiers,
+        held_modifiers,
+        target_id,
+        interaction::PressOptions {
+            target_macos,
+            auto_dialog,
+        },
     )
     .await?;
+    if outcome.dialog_opened {
+        state.owe_key_releases(outcome.pending_releases);
+        return Ok(json!({ "pressed": key, "dialogOpened": true }));
+    }
+    // The next frame's work belongs to this press; a page that blocks on one
+    // must not hold the command open. A dialog in another tab does not block
+    // this one, so its settle still runs.
+    if !state.has_pending_dialog_for_session(&session_id) {
+        settle_after_input(&client, &session_id, auto_dialog, &mut events).await;
+    }
     Ok(json!({ "pressed": key }))
+}
+
+/// The target's macOS answer, asked only for the one press that needs it.
+async fn meta_select_all_target_macos(
+    state: &mut DaemonState,
+    key: &str,
+    chord_modifiers: i32,
+    held_modifiers: i32,
+) -> bool {
+    if !interaction::is_meta_only_select_all(key, chord_modifiers, held_modifiers) {
+        return false;
+    }
+    target_is_macos(state).await
+}
+
+/// Longest a platform probe may take; it never blocks an ordinary press.
+const PLATFORM_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether the attached Chromium runs on macOS, cached per connection so a
+/// reconnect or relaunch to another browser is never answered from stale state.
+async fn target_is_macos(state: &mut DaemonState) -> bool {
+    let Some(client) = state.browser.as_ref().map(|mgr| Arc::clone(&mgr.client)) else {
+        return false;
+    };
+    if let Some((cached, macos)) = state.target_platform.as_ref() {
+        if cached.strong_count() > 0 && std::ptr::eq(cached.as_ptr(), Arc::as_ptr(&client)) {
+            return *macos;
+        }
+    }
+    let probed = tokio::time::timeout(
+        PLATFORM_PROBE_DEADLINE,
+        client.send_command_no_params("Browser.getVersion", None),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|version| {
+        version
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .map(interaction::user_agent_is_macos)
+    });
+    // Only a real answer is cached; a timeout must not pin the wrong platform.
+    let Some(macos) = probed else {
+        return false;
+    };
+    state.target_platform = Some((Arc::downgrade(&client), macos));
+    macos
+}
+
+/// Longest a finished input waits for the page to run the work it scheduled.
+const INPUT_SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Waits for one animation frame plus a macrotask, the point by which the work
+/// an input scheduled has run, so the next command sees its result. Best-effort
+/// and strictly bounded: a dialog, a closed event stream, or the deadline ends
+/// it, and an input that already succeeded is never failed by it.
+async fn settle_after_input(
+    client: &CdpClient,
+    session_id: &str,
+    auto_dialog: bool,
+    events: &mut broadcast::Receiver<CdpEvent>,
+) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    const SETTLE_JS: &str =
+        "new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))";
+
+    // The subscription predates the input, so a dialog queued right after its
+    // ack is already here and ends the wait before the eval is even sent.
+    loop {
+        match events.try_recv() {
+            Ok(event) if event.method == "Page.javascriptDialogOpening" => {
+                if interaction::owned_dialog_needs_agent(&event, session_id, auto_dialog) {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Closed) => return,
+        }
+    }
+
+    let eval = client.send_command(
+        "Runtime.evaluate",
+        Some(json!({
+            "expression": SETTLE_JS,
+            "awaitPromise": true,
+            "returnByValue": true,
+        })),
+        Some(session_id),
+    );
+    tokio::pin!(eval);
+    let deadline = tokio::time::sleep(INPUT_SETTLE_DEADLINE);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut eval => return,
+            _ = &mut deadline => return,
+            event = events.recv() => match event {
+                Ok(event) if event.method == "Page.javascriptDialogOpening" => {
+                    if interaction::owned_dialog_needs_agent(&event, session_id, auto_dialog) {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
 }
 
 /// Parse a key chord string like "Control+a" or "Control+Shift+Enter" into
@@ -9791,7 +10115,7 @@ async fn handle_scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let selector = cmd.get("selector").and_then(|v| v.as_str());
     let delta = interaction::scroll_delta(cmd);
 
-    interaction::scroll(
+    let outcome = interaction::scroll(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -9801,7 +10125,7 @@ async fn handle_scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         state.settings.smooth_scrolling(),
     )
     .await?;
-    Ok(json!({ "scrolled": true }))
+    Ok(json!({ "scrolled": outcome.scrolled, "x": outcome.x, "y": outcome.y }))
 }
 
 /// The values a `select` names: `values` as a list or one string, or `value`.
@@ -11400,8 +11724,14 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'text' parameter")?;
+            // Subscribed before the input so a dialog that opens right after
+            // the ack ends the settle barrier instead of stalling it.
+            let mut events = mgr.client.subscribe();
             interaction::type_text_into_active_context(&mgr.client, &session_id, text, None)
                 .await?;
+            if !state.has_pending_dialog_for_session(&session_id) {
+                settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+            }
             return Ok(json!({ "typed": text }));
         }
         Some("insertText") => {
@@ -11409,6 +11739,7 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'text' parameter")?;
+            let mut events = mgr.client.subscribe();
             mgr.client
                 .send_command(
                     "Input.insertText",
@@ -11416,6 +11747,9 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                     Some(&session_id),
                 )
                 .await?;
+            if !state.has_pending_dialog_for_session(&session_id) {
+                settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+            }
             return Ok(json!({ "inserted": true }));
         }
         _ => {}
@@ -11603,7 +11937,7 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         .pending_dialog
         .as_ref()
         .and_then(|d| d.session_id.clone());
-    let (closed_session, closing_active) = {
+    let (closed_session, closed_target, closing_active) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let active_target = mgr.active_target_id().ok();
         let target = match tab_id {
@@ -11614,6 +11948,7 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             target
                 .and_then(|id| mgr.session_id_for_target(id))
                 .map(str::to_string),
+            target.map(str::to_string),
             target.is_some() && target == active_target,
         )
     };
@@ -11626,6 +11961,7 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     // this session. Retire it here, mirroring that handler. A rejected close
     // returns before this point and keeps every entry, and an observed
     // (peer-pinned) tab has no session of its own to retire.
+    state.clear_key_releases_for(closed_session.as_deref(), closed_target.as_deref());
     if let Some(closed_session) = closed_session.as_deref() {
         state.ref_map.forget_page(closed_session);
         if closing_active {
@@ -12710,6 +13046,7 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     // Clear tracked state even if Chrome reports no dialog (e.g. it was
     // already resolved and the closed event was missed); otherwise a stale
     // pending_dialog would make every page command fail fast forever.
+    let dialog_session = mgr.active_session_id()?.to_string();
     let result = mgr.handle_dialog(accept, prompt_text).await;
     state.pending_dialog = None;
     result?;
@@ -12726,6 +13063,9 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
         }
     }
+    // A `press` that stopped on this dialog in this tab still owes key ups.
+    // Debt from another tab waits for its own dialog, never this dismissal.
+    state.flush_key_releases_for_owner(&dialog_session).await;
     Ok(json!({ "handled": true, "accepted": accept }))
 }
 
@@ -13255,15 +13595,21 @@ async fn handle_addstyle(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
     Ok(json!({ "added": true }))
 }
 
-async fn handle_clipboard(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+async fn handle_clipboard(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let action = cmd
         .get("subAction")
         .or_else(|| cmd.get("operation"))
         .and_then(|v| v.as_str())
         .unwrap_or("read");
-
-    let session_id = mgr.active_session_id()?.to_string();
+    let (client, session_id, target_id, auto_dialog) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (
+            Arc::clone(&mgr.client),
+            mgr.active_session_id()?.to_string(),
+            mgr.active_target_id().ok().map(str::to_string),
+            state.auto_dialog,
+        )
+    };
 
     // cfg! is compile-time; assumes the browser runs on the same OS as the CLI binary.
     let modifier: i32 = if cfg!(target_os = "macos") { 4 } else { 2 };
@@ -13279,21 +13625,50 @@ async fn handle_clipboard(cmd: &Value, state: &DaemonState) -> Result<Value, Str
                 "navigator.clipboard.writeText({})",
                 serde_json::to_string(text).unwrap_or_default()
             );
-            mgr.evaluate(&js, None).await?;
+            state
+                .browser
+                .as_ref()
+                .ok_or("Browser not launched")?
+                .evaluate(&js, None)
+                .await?;
             Ok(json!({ "written": text }))
         }
-        "copy" => {
-            interaction::press_key_with_modifiers(&mgr.client, &session_id, "c", Some(modifier))
-                .await?;
-            Ok(json!({ "copied": true }))
-        }
-        "paste" => {
-            interaction::press_key_with_modifiers(&mgr.client, &session_id, "v", Some(modifier))
-                .await?;
-            Ok(json!({ "pasted": true }))
+        "copy" | "paste" => {
+            let (key, field) = if action == "copy" {
+                ("c", "copied")
+            } else {
+                ("v", "pasted")
+            };
+            // The shortcut goes through the same dialog race as `press`; its
+            // outcome is kept, never dropped, so the daemon knows what it owes.
+            let outcome = interaction::press_key_with_chord_and_held(
+                &client,
+                &session_id,
+                key,
+                modifier,
+                0,
+                target_id,
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog,
+                },
+            )
+            .await?;
+            let mut data = json!({});
+            data[field] = json!(true);
+            if outcome.dialog_opened {
+                state.owe_key_releases(outcome.pending_releases);
+                data["dialogOpened"] = json!(true);
+            }
+            Ok(data)
         }
         _ => {
-            let result = mgr.evaluate("navigator.clipboard.readText()", None).await?;
+            let result = state
+                .browser
+                .as_ref()
+                .ok_or("Browser not launched")?
+                .evaluate("navigator.clipboard.readText()", None)
+                .await?;
             Ok(json!({ "text": result }))
         }
     }
@@ -19324,6 +19699,7 @@ async fn handle_inserttext(cmd: &Value, state: &DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'text' parameter")?;
 
+    let mut events = mgr.client.subscribe();
     mgr.client
         .send_command(
             "Input.insertText",
@@ -19331,6 +19707,9 @@ async fn handle_inserttext(cmd: &Value, state: &DaemonState) -> Result<Value, St
             Some(&session_id),
         )
         .await?;
+    if !state.has_pending_dialog_for_session(&session_id) {
+        settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+    }
     Ok(json!({ "inserted": true }))
 }
 
@@ -23461,6 +23840,876 @@ mod tests {
         let drained = state.drain_cdp_events();
         assert!(drained.new_targets.is_empty());
         assert_eq!(drained.destroyed_targets, vec!["closed".to_string()]);
+    }
+
+    /// Serves CDP without ever answering `Runtime.evaluate`, and optionally emits
+    /// one `Page.javascriptDialogOpening` for `dialog_type`, so the settle
+    /// barrier has something to race against.
+    async fn settle_server(dialog_type: Option<&'static str>) -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let Some(dialog_type) =
+                    dialog_type.filter(|_| request["method"] == "Runtime.evaluate")
+                else {
+                    continue;
+                };
+                let event = json!({
+                    "method": "Page.javascriptDialogOpening",
+                    "params": { "type": dialog_type, "message": "sure?", "url": "" },
+                    "sessionId": "S-PAGE",
+                });
+                if ws.send(Message::Text(event.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        url
+    }
+
+    /// Serves CDP for key presses: each `triggers` entry ("keyDown:a") opens a
+    /// `confirm` and withholds that event's ack; everything else is acked.
+    /// Records every request it was sent.
+    async fn press_server(
+        triggers: Vec<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let mut triggers: std::collections::VecDeque<&'static str> = triggers.into();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push(request.clone());
+                let trigger = format!(
+                    "{}:{}",
+                    request["params"]["type"].as_str().unwrap_or(""),
+                    request["params"]["key"].as_str().unwrap_or(""),
+                );
+                let opens_dialog = request["method"] == "Input.dispatchKeyEvent"
+                    && triggers
+                        .front()
+                        .is_some_and(|next| *next == trigger.as_str());
+                if opens_dialog {
+                    triggers.pop_front();
+                    let event = json!({
+                        "method": "Page.javascriptDialogOpening",
+                        "params": { "type": "confirm", "message": "sure?", "url": "" },
+                        "sessionId": "S-PAGE",
+                    });
+                    if ws.send(Message::Text(event.to_string())).await.is_err() {
+                        return;
+                    }
+                    // The blocked event never gets an ack.
+                    continue;
+                }
+                let reply = json!({ "id": request["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    fn sent_key_events(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<(String, String)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "Input.dispatchKeyEvent")
+            .map(|request| {
+                (
+                    request["params"]["type"].as_str().unwrap_or("").to_string(),
+                    request["params"]["key"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn sent_methods(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|request| request["method"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn key_up_params(key: &str) -> crate::native::cdp::types::DispatchKeyEventParams {
+        crate::native::cdp::types::DispatchKeyEventParams {
+            event_type: "keyUp".to_string(),
+            key: Some(key.to_string()),
+            code: Some("KeyA".to_string()),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(65),
+            modifiers: None,
+            location: None,
+            commands: None,
+        }
+    }
+
+    fn key_debt(
+        session: &str,
+        target: &str,
+        dialog: Option<&str>,
+    ) -> interaction::PendingKeyReleases {
+        interaction::PendingKeyReleases {
+            session_id: session.to_string(),
+            target_id: Some(target.to_string()),
+            dialog_session: dialog.map(str::to_string),
+            releases: vec![key_up_params("a")],
+        }
+    }
+
+    async fn press_with_dialog_race(
+        client: &CdpClient,
+        key: &str,
+        chord: i32,
+    ) -> interaction::PressOutcome {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            interaction::press_key_with_chord_and_held(
+                client,
+                "S-PAGE",
+                key,
+                chord,
+                0,
+                Some("T-PAGE".to_string()),
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog: true,
+                },
+            ),
+        )
+        .await
+        .expect("a dialog must not hold the press open")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn campaign_press_dialog_race_keeps_only_unsent_releases() {
+        let (url, seen) = press_server(vec!["keyDown:a"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        assert!(outcome.dialog_opened);
+        let mut pending = outcome
+            .pending_releases
+            .expect("the key and its chord modifier are still owed");
+        assert_eq!(pending.dialog_session.as_deref(), Some("S-PAGE"));
+        assert_eq!(pending.target_id.as_deref(), Some("T-PAGE"));
+
+        // The press stopped on the blocked keyDown, so nothing was released yet.
+        assert_eq!(
+            sent_key_events(&seen),
+            [
+                ("keyDown".to_string(), "Meta".to_string()),
+                ("keyDown".to_string(), "a".to_string()),
+            ]
+        );
+
+        // Once the dialog is gone the owed releases go out, key first.
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Done
+        );
+        assert!(pending.releases.is_empty());
+        assert_eq!(
+            &sent_key_events(&seen)[2..],
+            [
+                ("keyUp".to_string(), "a".to_string()),
+                ("keyUp".to_string(), "Meta".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_press_skips_phantom_keyups() {
+        // The dialog opens on the chord modifier's keyDown, so the key itself
+        // never went down and must not get a release.
+        let (url, seen) = press_server(vec!["keyDown:Meta"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        let pending = outcome.pending_releases.expect("the modifier is owed");
+        assert_eq!(pending.releases.len(), 1);
+        assert_eq!(pending.releases[0].event_type, "keyUp");
+        assert_eq!(pending.releases[0].key.as_deref(), Some("Meta"));
+        assert_eq!(
+            sent_key_events(&seen),
+            [("keyDown".to_string(), "Meta".to_string())]
+        );
+
+        // With two modifiers, a dialog on the first one owes only that one.
+        let (url, _) = press_server(vec!["keyDown:Control"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 2 | 8).await;
+        let pending = outcome.pending_releases.expect("the modifier is owed");
+        let keys: Vec<&str> = pending
+            .releases
+            .iter()
+            .filter_map(|params| params.key.as_deref())
+            .collect();
+        assert_eq!(keys, ["Control"]);
+    }
+
+    #[tokio::test]
+    async fn campaign_press_recovery_survives_second_dialog() {
+        let (url, seen) = press_server(vec!["keyDown:a", "keyUp:a"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        let mut pending = outcome.pending_releases.expect("two releases are owed");
+        assert_eq!(pending.releases.len(), 2);
+
+        // The first release goes out and opens a second confirm: recovery stops
+        // quickly and keeps only the release that never reached the wire.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Interrupted(Some("S-PAGE".to_string()))
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "recovery must not block on the second dialog: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(pending.releases.len(), 1);
+        assert_eq!(pending.releases[0].key.as_deref(), Some("Meta"));
+
+        // When that dialog is gone the remaining release goes out, and the wire
+        // never sees the same keyUp twice.
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Done
+        );
+        assert!(pending.releases.is_empty());
+        assert_eq!(
+            &sent_key_events(&seen)[2..],
+            [
+                ("keyUp".to_string(), "a".to_string()),
+                ("keyUp".to_string(), "Meta".to_string()),
+            ]
+        );
+    }
+
+    /// Records every request and never answers any of them, so each key event
+    /// waits for an ack that never comes.
+    async fn silent_key_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push(request);
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn campaign_key_recovery_stops_at_the_deadline() {
+        let (url, seen) = silent_key_server().await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        state
+            .pending_key_releases
+            .push(key_debt("S-OWNER", "T-OWNER", Some("S-OWNER")));
+
+        // One unacknowledged release ends the flush at its deadline; the daemon
+        // must not retry it in the same call, or the lock never comes back.
+        let started = std::time::Instant::now();
+        state.flush_key_releases_for_owner("S-OWNER").await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed + std::time::Duration::from_millis(20) >= interaction::KEY_RECOVERY_DEADLINE
+                && elapsed < std::time::Duration::from_secs(2),
+            "a silent ack must end the flush once, at its deadline: {elapsed:?}"
+        );
+        // The keyUp was written but never acknowledged, so it is not retried.
+        assert_eq!(sent_key_events(&seen).len(), 1);
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn campaign_key_recovery_never_repeats_a_key_up() {
+        let (url, seen) = press_server(vec!["keyDown:a", "keyUp:a"]).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        let client = state.browser.as_ref().unwrap().client.clone();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        state.owe_key_releases(outcome.pending_releases);
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // Recovery writes the key's release once, which opens a second confirm.
+        state.flush_key_releases_for_owner("S-PAGE").await;
+        assert_eq!(state.pending_key_releases.len(), 1);
+        assert_eq!(state.pending_key_releases[0].releases.len(), 1);
+
+        // The next close sends the remaining modifier release.
+        state.flush_key_releases_for_dialog(Some("S-PAGE")).await;
+        assert!(state.pending_key_releases.is_empty());
+
+        let ups: Vec<String> = sent_key_events(&seen)
+            .into_iter()
+            .filter(|(event_type, _)| event_type == "keyUp")
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(ups, ["a", "Meta"]);
+    }
+
+    #[tokio::test]
+    async fn campaign_silent_ack_does_not_strand_the_modifier_on_a_closed_dialog() {
+        let (url, seen) = silent_key_server().await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        // A `Meta+a` press owed both releases, and the first one timed out with
+        // no new dialog, so no close event will ever name this debt again.
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: "S-OWNER".to_string(),
+                target_id: Some("T-OWNER".to_string()),
+                dialog_session: Some("S-OWNER".to_string()),
+                releases: vec![key_up_params("a"), key_up_params("Meta")],
+            });
+
+        state.flush_key_releases_for_dialog(Some("S-OWNER")).await;
+
+        // The Meta release still reaches the wire, and the debt does not stay
+        // parked on a dialog that already closed.
+        let ups: Vec<String> = sent_key_events(&seen)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(ups, ["a", "Meta"]);
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    /// Serves CDP for a dismissal whose deferred keyUp opens a second dialog:
+    /// `Page.handleJavaScriptDialog` closes dialog 1, the `a` keyUp emits
+    /// dialog 2 and stays unacknowledged, and every other command is acked.
+    /// Records every request; the returned sender injects later events.
+    async fn second_dialog_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::sync::mpsc::UnboundedSender<Value>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let (events, mut injected) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    message = ws.next() => {
+                        let Some(Ok(Message::Text(text))) = message else {
+                            break;
+                        };
+                        let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                        recorded.lock().unwrap().push(request.clone());
+                        if request["method"] == "Page.handleJavaScriptDialog" {
+                            let closed = json!({
+                                "method": "Page.javascriptDialogClosed",
+                                "params": {},
+                                "sessionId": "S-PAGE",
+                            });
+                            if ws.send(Message::Text(closed.to_string())).await.is_err() {
+                                break;
+                            }
+                        } else if request["method"] == "Input.dispatchKeyEvent"
+                            && request["params"]["type"] == "keyUp"
+                            && request["params"]["key"] == "a"
+                        {
+                            // The blocked press opens dialog 2; its keyUp never
+                            // gets an ack.
+                            let opened = json!({
+                                "method": "Page.javascriptDialogOpening",
+                                "params": { "type": "confirm", "message": "again?", "url": "" },
+                                "sessionId": "S-PAGE",
+                            });
+                            if ws.send(Message::Text(opened.to_string())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let reply = json!({ "id": request["id"], "result": {} });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(event) = injected.recv() => {
+                        if ws.send(Message::Text(event.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (url, seen, events)
+    }
+
+    #[tokio::test]
+    async fn campaign_dialog_close_before_a_newer_opening_keeps_its_debt() {
+        let (url, seen, events) = second_dialog_server().await;
+        let mut state = DaemonState::new();
+        let mut browser =
+            BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url.clone());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "T-PAGE".to_string(),
+            session_id: "S-PAGE".to_string(),
+            url: "https://example.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: Some("S-PAGE".to_string()),
+            owner_context: None,
+        });
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: "S-PAGE".to_string(),
+                target_id: Some("T-PAGE".to_string()),
+                dialog_session: Some("S-PAGE".to_string()),
+                releases: vec![key_up_params("a"), key_up_params("Meta")],
+            });
+
+        // Dismissing dialog 1 sends the `a` release, which opens dialog 2, so
+        // only the Meta release stays owed and now waits on dialog 2.
+        handle_dialog(&json!({ "response": "accept" }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.pending_key_releases.len(), 1);
+        let debt = &state.pending_key_releases[0];
+        assert_eq!(debt.releases.len(), 1, "Meta is still owed");
+        assert_eq!(debt.releases[0].key.as_deref(), Some("Meta"));
+        assert_eq!(debt.dialog_session.as_deref(), Some("S-PAGE"));
+
+        // The drained batch has dialog 1's close and dialog 2's opening, so the
+        // close must not replay against dialog 2's debt.
+        state.drain_cdp_events_background().await.unwrap();
+        assert_eq!(
+            sent_key_events(&seen)
+                .into_iter()
+                .filter(|(_, key)| key == "Meta")
+                .count(),
+            0,
+            "Meta must wait for dialog 2, not go into a blocked page: {:?}",
+            sent_key_events(&seen)
+        );
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // Dialog 2 closing releases it.
+        events
+            .send(json!({
+                "method": "Page.javascriptDialogClosed",
+                "params": {},
+                "sessionId": "S-PAGE",
+            }))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        state.drain_cdp_events_background().await.unwrap();
+
+        assert_eq!(
+            sent_key_events(&seen)
+                .into_iter()
+                .filter(|(_, key)| key == "Meta")
+                .count(),
+            1,
+            "dialog 2 closing must release Meta: {:?}",
+            sent_key_events(&seen)
+        );
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn campaign_settle_survives_a_dialog_in_a_background_tab() {
+        let (url, seen) = press_server(Vec::new()).await;
+        let mut state = DaemonState::new();
+        let mut browser =
+            BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url.clone());
+        for (tab_id, target_id, session_id, active) in
+            [(1, "T-FG", "S-FG", true), (2, "T-BG", "S-BG", false)]
+        {
+            let page = super::super::browser::PageInfo {
+                tab_id,
+                label: None,
+                target_id: target_id.to_string(),
+                session_id: session_id.to_string(),
+                url: "https://example.test/".to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            };
+            if active {
+                browser.add_page(page);
+            } else {
+                browser.add_page_without_activation(page);
+            }
+        }
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: Some("S-BG".to_string()),
+            owner_context: None,
+        });
+
+        // A dialog in the background tab must not disable the settle on the
+        // tab being driven.
+        handle_inserttext(&json!({ "text": "x" }), &state)
+            .await
+            .unwrap();
+        assert!(
+            sent_methods(&seen)
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "the foreground settle must still run: {:?}",
+            sent_methods(&seen)
+        );
+
+        // The dialog on the tab being driven still holds the settle back.
+        state.pending_dialog.as_mut().unwrap().session_id = Some("S-FG".to_string());
+        seen.lock().unwrap().clear();
+        handle_inserttext(&json!({ "text": "x" }), &state)
+            .await
+            .unwrap();
+        assert!(
+            !sent_methods(&seen)
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "a dialog on the active tab must keep the settle barrier: {:?}",
+            sent_methods(&seen)
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_key_releases_are_per_owner_and_tab() {
+        let (url, seen) = press_server(Vec::new()).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        state
+            .pending_key_releases
+            .push(key_debt("S-A", "T-A", Some("S-A")));
+        state
+            .pending_key_releases
+            .push(key_debt("S-B", "T-B", Some("S-B")));
+
+        // Dismissing B's dialog never flushes A's unrelated debt.
+        state.flush_key_releases_for_owner("S-B").await;
+        assert_eq!(sent_key_events(&seen).len(), 1);
+        assert_eq!(state.pending_key_releases.len(), 1);
+        assert_eq!(state.pending_key_releases[0].session_id, "S-A");
+
+        // A dialog that closes in another tab is not A's dialog either.
+        state.flush_key_releases_for_dialog(Some("S-B")).await;
+        assert_eq!(sent_key_events(&seen).len(), 1);
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // A's own dialog close sends A's release and clears the debt.
+        state.flush_key_releases_for_dialog(Some("S-A")).await;
+        assert_eq!(sent_key_events(&seen).len(), 2);
+        assert!(state.pending_key_releases.is_empty());
+
+        // An explicit tab close or detach drops that owner's debt only.
+        state
+            .pending_key_releases
+            .push(key_debt("S-A", "T-A", Some("S-A")));
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                dialog_session: None,
+                ..key_debt("S-C", "T-C", None)
+            });
+        state.clear_key_releases_for(Some("S-A"), None);
+        assert_eq!(state.pending_key_releases.len(), 1);
+        assert_eq!(state.pending_key_releases[0].session_id, "S-C");
+        state.clear_key_releases_for(None, Some("T-C"));
+        assert!(state.pending_key_releases.is_empty());
+
+        // A direct-page session is addressed by its empty session id, and its
+        // dismissal must reach the debt that press left behind.
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: String::new(),
+                target_id: None,
+                dialog_session: None,
+                releases: vec![key_up_params("a")],
+            });
+        state.flush_key_releases_for_owner("").await;
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    /// Answers `Browser.getVersion` with `user_agent`, or never answers at all
+    /// when `answer` is false, on every connection, recording the methods sent.
+    async fn platform_server(
+        user_agent: &'static str,
+        answer: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(request["method"].as_str().unwrap_or("").to_string());
+                        if !answer {
+                            continue;
+                        }
+                        let reply = json!({
+                            "id": request["id"],
+                            "result": { "product": "Chrome/130.0.0.0", "userAgent": user_agent },
+                        });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn platform_probes(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "Browser.getVersion")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn campaign_meta_select_all_platform_probe_is_lazy() {
+        let (url, seen) = platform_server(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0.0.0",
+            true,
+        )
+        .await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+
+        // An ordinary key never asks the browser what platform it runs on.
+        assert!(!meta_select_all_target_macos(&mut state, "Enter", 0, 0).await);
+        assert_eq!(platform_probes(&seen), 0);
+
+        // The one press that depends on macOS asks once and caches the answer.
+        assert!(meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert_eq!(platform_probes(&seen), 1);
+        assert!(meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert_eq!(platform_probes(&seen), 1);
+
+        // The same URL on a new connection is a new browser: probe it again.
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        assert!(meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert_eq!(platform_probes(&seen), 2);
+
+        // A probe that never answers gives up at its deadline, never hangs.
+        let (slow, _) = platform_server("", false).await;
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&slow).await.unwrap(),
+            slow,
+        ));
+        let started = std::time::Instant::now();
+        assert!(!meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "a silent probe must stop at its deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Sends one `Page.javascriptDialogOpening` as soon as a client connects,
+    /// then acks every command, recording what it was sent.
+    async fn eager_dialog_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let event = json!({
+                "method": "Page.javascriptDialogOpening",
+                "params": { "type": "confirm", "message": "sure?", "url": "" },
+                "sessionId": "S-PAGE",
+            });
+            if ws.send(Message::Text(event.to_string())).await.is_err() {
+                return;
+            }
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap_or("").to_string());
+                let reply =
+                    json!({ "id": request["id"], "result": { "result": { "type": "undefined" } } });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn campaign_settle_skips_when_a_dialog_is_already_queued() {
+        let (url, seen) = eager_dialog_server().await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut events = client.subscribe();
+        // Let the dialog event reach the subscription before the barrier runs.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "a queued dialog must end the settle at once: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "the settle must not evaluate on a blocked page: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_keyboard_settle_deadline() {
+        // The barrier waits for one frame plus a macrotask, strictly bounded.
+        assert!(INPUT_SETTLE_DEADLINE >= std::time::Duration::from_millis(250));
+        assert!(INPUT_SETTLE_DEADLINE <= std::time::Duration::from_millis(500));
+
+        // A page that never runs the frame frees the command at the deadline.
+        let client = CdpClient::connect(&settle_server(None).await)
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        let stalled = started.elapsed();
+        assert!(
+            stalled + std::time::Duration::from_millis(20) >= INPUT_SETTLE_DEADLINE
+                && stalled < std::time::Duration::from_secs(2),
+            "settle must stop at its deadline, took {stalled:?}"
+        );
+
+        // A manual dialog ends it at once; an auto-handled one does not.
+        let client = CdpClient::connect(&settle_server(Some("confirm")).await)
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        assert!(
+            started.elapsed() < INPUT_SETTLE_DEADLINE,
+            "a confirm must end the settle early, took {:?}",
+            started.elapsed()
+        );
+
+        let client = CdpClient::connect(&settle_server(Some("alert")).await)
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        assert!(
+            started.elapsed() + std::time::Duration::from_millis(20) >= INPUT_SETTLE_DEADLINE,
+            "an auto-dismissed alert must not cut the settle short, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
