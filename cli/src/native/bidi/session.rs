@@ -12,7 +12,7 @@ use super::client::{remote_to_json, unserializable, BidiClient, Events, SANDBOX}
 use super::contexts::{Contexts, Removed};
 use super::emulation::{self, Emulation, Settings as EmulationSettings};
 use super::firefox::{
-    check_firefox_version, find_firefox, DevtoolsEndpoint, FirefoxProcess, NONCE_PREF,
+    check_firefox_capabilities, find_firefox, DevtoolsEndpoint, FirefoxProcess, NONCE_PREF,
 };
 use super::firefox_devtools::RdpClient;
 use super::interact::closed_prompt_owns_hold;
@@ -418,11 +418,7 @@ impl FirefoxSession {
     ) -> Result<Self, String> {
         let attached = process.is_none();
         let dispatch_events = super::network::subscribe_dispatcher(&bidi);
-        let browser_version = created["capabilities"]["browserVersion"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        check_firefox_version(&browser_version)?;
+        check_firefox_capabilities(&created["capabilities"])?;
         let events_to_watch: Vec<&str> = CONTEXT_EVENTS
             .into_iter()
             .chain(PROMPT_EVENTS)
@@ -510,7 +506,10 @@ impl FirefoxSession {
             inflight: HashMap::new(),
             visited_origins: HashSet::new(),
             _dispatcher: dispatcher,
-            browser_version,
+            browser_version: created["capabilities"]["browserVersion"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             #[cfg(test)]
             owned_for_test: false,
         };

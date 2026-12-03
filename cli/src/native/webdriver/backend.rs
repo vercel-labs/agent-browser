@@ -718,7 +718,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(url, "https://example.test/");
-        assert!(tree.contains("Go"), "got: {tree}");
+        assert!(tree.tree.contains("Go"), "got: {}", tree.tree);
 
         let reqs = server.await.unwrap();
         assert_eq!(reqs.len(), 7);

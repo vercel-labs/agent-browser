@@ -21,9 +21,11 @@ use super::a11y;
 use super::auth;
 use super::bidi;
 use super::bidi::attach::target_label;
-use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
+use super::browser::{
+    should_track_target, BrowserManager, PreparedCdp, TabKeep, WaitUntil, WedgeReport,
+};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
-use super::cdp::client::{is_session_detached_error, CdpClient};
+use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
     DispatchMouseEventParams, ExceptionThrownEvent, GetFullAXTreeResult,
@@ -44,7 +46,7 @@ use super::providers;
 use super::react;
 use super::recording::{self, RecordingState};
 use super::screenshot::{self, screenshot_options, ScreenshotOptions};
-use super::snapshot::{self, SnapshotOptions};
+use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
 use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
@@ -73,11 +75,36 @@ const AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS: u64 = 100;
 /// fallback selectors are allowed.
 const AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS: u64 = 5_000;
 
-/// Local snapshot ref used to keep the auth element selected during detection
-/// bound to the exact DOM node used by the subsequent interaction.
-const AUTH_LOGIN_ELEMENT_REF: &str = "e1";
-
 const AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR: &str = "auth login --no-navigate requires an existing active HTTP(S) browser page; open the login page first";
+
+/// Fail-closed diagnostics for credential writes that cannot prove the live
+/// top-level document. They never include URL paths, queries, or secrets.
+const AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR: &str =
+    "Could not verify the live login page origin; aborting before filling credentials";
+const AUTH_LOGIN_PAGE_CHANGED_ERROR: &str =
+    "Login page changed during auth login; aborting before filling credentials";
+const AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR: &str =
+    "Login page origin changed during auth login; aborting before filling credentials";
+const AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR: &str =
+    "Active browser page changed during auth login; retry on the intended login page";
+
+/// Stage diagnostics for `auth login`. They are fixed strings so raw URLs,
+/// queries, provider output, and page text never reach the caller.
+const AUTH_LOGIN_NAVIGATION_ERROR: &str =
+    "Could not navigate to the login page; verify the credential URL is reachable";
+const AUTH_LOGIN_USERNAME_FIELD_ERROR: &str = "Could not find the username field on the login page";
+const AUTH_LOGIN_PASSWORD_FIELD_ERROR: &str = "Could not find the password field on the login page";
+const AUTH_LOGIN_SUBMIT_BUTTON_ERROR: &str = "Could not find the submit button on the login page";
+const AUTH_LOGIN_FILL_ERROR: &str =
+    "Could not fill the selected login field; it may have changed or lost focus";
+const AUTH_LOGIN_SUBMIT_ERROR: &str =
+    "Could not submit the login form; it may have changed or lost focus";
+const AUTH_LOGIN_SUBMIT_DISABLED_ERROR: &str =
+    "Could not submit the login form; the submit control is disabled";
+/// Terminal failure for a CDP transport, target, or session that went away
+/// mid-login. A fixed string keeps transport and page text out of the caller.
+const AUTH_LOGIN_SESSION_CLOSED_ERROR: &str =
+    "Browser session closed during auth login; reconnect and retry";
 
 pub struct PendingConfirmation {
     pub action: String,
@@ -2996,7 +3023,8 @@ impl DaemonState {
                                     webmcp::frame_origin(frame),
                                 ) {
                                     if frame.get("parentId").is_none() {
-                                        self.webmcp.update_page_origin(session_id, &origin);
+                                        self.webmcp
+                                            .update_main_frame(session_id, frame_id, &origin);
                                     }
                                     self.webmcp
                                         .update_frame_origin(session_id, frame_id, &origin);
@@ -4513,6 +4541,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     };
     if needs_launch && resolved_engine == Some(Engine::Firefox) {
         if let Some(error) = bidi::actions::unsupported_error(action) {
+            close_prepared(prepared.take()).await;
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4520,6 +4549,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     if no_navigate_key_switch {
+        close_prepared(prepared.take()).await;
         let mut resp = error_response(
             &id,
             "auth login --no-navigate cannot switch restore sessions; select the session containing the active login page",
@@ -4533,6 +4563,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let restore_applied = match Box::pin(apply_restore_unit(state, &restore_patch)).await {
         Ok(applied) => applied,
         Err(e) => {
+            close_prepared(prepared.take()).await;
             let mut resp = error_response(&id, &e);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4547,6 +4578,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             match Box::pin(apply_settings_patch(state, patch, SettingsPass::InPlace)).await {
                 Ok(outcome) => settings_outcome.absorb_in_place(outcome),
                 Err(e) => {
+                    close_prepared(prepared.take()).await;
                     let mut resp = error_response(&id, &e);
                     attach_settings_outcome(&mut resp, &settings_outcome);
                     return resp;
@@ -4575,6 +4607,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                             &mut settings_outcome,
                         ))
                         .await;
+                        close_prepared(prepared.take()).await;
                         let mut resp = error_response(&id, &with_rollback_error(&e, cleanup));
                         attach_settings_outcome(&mut resp, &settings_outcome);
                         return resp;
@@ -4720,7 +4753,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     ))
                     .await
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    close_prepared(prepared.take()).await;
+                    Err(e)
+                }
             };
             match result {
                 Ok(data) => {
@@ -6300,9 +6336,9 @@ async fn launch_browser_from_settings(
     let enable_features = state.settings.enable_features();
     let init_script_paths = state.settings.init_scripts();
     let contained = state.domain_filter.read().await.is_some();
-    let (prepared_firefox, prepared_cdp) = match prepared {
+    let (prepared_firefox, mut prepared_cdp) = match prepared {
         Some(AttachConnection::Firefox(target)) => (Some(target), None),
-        Some(AttachConnection::Cdp(url)) => (None, Some(url)),
+        Some(AttachConnection::Cdp(prepared)) => (None, Some(prepared)),
         None => (None, None),
     };
     let firefox_target = cdp
@@ -6354,31 +6390,35 @@ async fn launch_browser_from_settings(
     write_extensions_file(&state.session_id, &state.settings);
 
     if let Some(cdp) = cdp {
-        ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
-            contained,
-            cdp_url: Some(cdp.as_str()),
-            cdp_port: None,
-            auto_connect: false,
-            profile: options.profile.as_deref(),
-            provider_name: None,
-            args: &options.args,
-            restore_key: restore_key.as_deref(),
-            storage_state,
-        })?;
+        if let Err(error) =
+            ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+                contained,
+                cdp_url: Some(cdp.as_str()),
+                cdp_port: None,
+                auto_connect: false,
+                profile: options.profile.as_deref(),
+                provider_name: None,
+                args: &options.args,
+                restore_key: restore_key.as_deref(),
+                storage_state,
+            })
+        {
+            // The preflight already dialed the candidate transport; close it
+            // here instead of leaving the socket to the Drop fallback.
+            if let Some(prepared) = prepared_cdp.take() {
+                prepared.close().await;
+            }
+            return Err(error);
+        }
         let headers =
             cdp_headers_for(state, &cdp).or_else(|| cdp_headers_from_settings(&state.settings));
         let target = match prepared_cdp {
-            Some(url) => AttachConnection::Cdp(url),
+            Some(prepared) => AttachConnection::Cdp(prepared),
             None => detect_attach_connection(&cdp, headers.clone(), &state.trust).await?,
         };
         let mgr = match target {
-            AttachConnection::Cdp(url) => {
-                BrowserManager::connect_cdp_with_headers_and_tls(
-                    &url,
-                    headers.clone(),
-                    &state.trust,
-                )
-                .await?
+            AttachConnection::Cdp(prepared) => {
+                BrowserManager::connect_cdp_prepared(prepared).await?
             }
             AttachConnection::Firefox(target) => {
                 return Box::pin(launch_firefox_prepared(
@@ -7352,12 +7392,20 @@ fn combine_cdp_and_firefox_attach_errors(
     )
 }
 
-#[derive(Debug)]
+/// Where an attach lands: a probed CDP transport, or a Firefox BiDi target.
+/// `PreparedCdp` owns a live socket, so it prints nothing about it.
 enum AttachConnection {
-    Cdp(String),
+    Cdp(PreparedCdp),
     Firefox(bidi::attach::AttachTarget),
 }
 
+/// Closes a preflighted CDP transport the command will not use, instead of
+/// leaving the socket to the `Drop` fallback.
+async fn close_prepared(prepared: Option<AttachConnection>) {
+    if let Some(AttachConnection::Cdp(prepared)) = prepared {
+        prepared.close().await;
+    }
+}
 enum LaunchRequest {
     Planned {
         prepared: Option<AttachConnection>,
@@ -7378,7 +7426,7 @@ async fn detect_attach_connection(
     }
     let cdp_error = match BrowserManager::resolve_cdp_target_with_tls(target, headers, trust).await
     {
-        Ok(url) => return Ok(AttachConnection::Cdp(url)),
+        Ok(prepared) => return Ok(AttachConnection::Cdp(prepared)),
         Err(error) => error,
     };
     let bidi = match parsed {
@@ -8467,7 +8515,7 @@ async fn handle_launch_inner_prepared(
         .or_else(|| state.settings.engine());
     let patch = launch_envelope_patch(cmd, engine.as_deref())?;
     let had_browser_before_launch = has_active_browser_session(state);
-    let (prepared, mut outcome, planned_relaunched) = match request {
+    let (mut prepared, mut outcome, planned_relaunched) = match request {
         LaunchRequest::Planned {
             prepared,
             relaunched,
@@ -8495,6 +8543,9 @@ async fn handle_launch_inner_prepared(
             },
         };
     if reusable {
+        // The running session keeps its socket; the probe this launch prepared
+        // has nothing left to attach to.
+        close_prepared(prepared.take()).await;
         return Ok(json!({ "launched": true, "reused": true, "relaunchedBrowser": false }));
     }
 
@@ -9159,10 +9210,10 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         let options = snapshot_options(cmd);
         let previous_refs = state.ref_map.ref_ids();
         let mut staged = state.ref_map.for_snapshot();
-        let (tree, url) = wb.snapshot(&options, &mut staged).await?;
+        let (output, url) = wb.snapshot(&options, &mut staged).await?;
         let session_id = wb.session_key()?;
         state.ref_map = staged;
-        return snapshot_response(cmd, state, session_id, &options, previous_refs, tree, url);
+        return snapshot_response(cmd, state, session_id, &options, previous_refs, output, url);
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -9170,7 +9221,7 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let options = snapshot_options(cmd);
 
     let previous_refs = state.ref_map.ref_ids();
-    let (tree, refs) = snapshot::stage_snapshot(
+    let (output, refs) = snapshot::stage_snapshot(
         &mgr.client,
         &session_id,
         &options,
@@ -9181,29 +9232,37 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     .await?;
     state.ref_map.commit_snapshot(refs, &session_id);
     let url = mgr.get_url().await.unwrap_or_default();
-    snapshot_response(cmd, state, session_id, &options, previous_refs, tree, url)
+    snapshot_response(cmd, state, session_id, &options, previous_refs, output, url)
 }
 
 /// Builds the `snapshot` reply (refs, removed refs and the optional delta) from a rendered tree.
+/// Only refs the rendered text shows are reported; the ref map keeps every page-wide assignment
+/// so refs first issued outside the current scope keep resolving.
 pub(crate) fn snapshot_response(
     cmd: &Value,
     state: &mut DaemonState,
     session_id: String,
     options: &SnapshotOptions,
     previous_refs: std::collections::HashSet<String>,
-    tree: String,
+    output: SnapshotOutput,
     url: String,
 ) -> Result<Value, String> {
+    let SnapshotOutput {
+        tree,
+        refs: visible,
+    } = output;
     state.remember_snapshot(LastSnapshot {
         session_id: session_id.clone(),
         frame_id: state.active_frame_id.clone(),
         scope: SnapshotScope::of(options),
         text: tree.clone(),
     });
+    let visible: std::collections::HashSet<String> = visible.into_iter().collect();
     let refs: serde_json::Map<String, Value> = state
         .ref_map
         .entries_sorted()
         .into_iter()
+        .filter(|(ref_id, _)| visible.contains(ref_id))
         .map(|(ref_id, entry)| {
             let mut obj = serde_json::Map::new();
             obj.insert("role".into(), Value::String(entry.role));
@@ -9212,6 +9271,8 @@ pub(crate) fn snapshot_response(
         })
         .collect();
 
+    // Removed refs come from the page-wide table, not the scoped view: a ref that this view
+    // filtered out is still live and must not be reported as removed.
     let current_refs = state.ref_map.ref_ids();
     let mut removed_refs = previous_refs
         .difference(&current_refs)
@@ -9283,7 +9344,7 @@ fn snapshot_delta_response(
     refs: &serde_json::Map<String, Value>,
     origin: &str,
 ) -> Value {
-    if previous.tree == tree {
+    if previous.tree == tree && previous.refs == *refs {
         return json!({
             "snapshot": { "kind": "unchanged", "baseRevision": previous.revision, "revision": revision },
             "origin": origin,
@@ -11301,7 +11362,7 @@ pub(crate) fn diff_snapshot_response(
     state: &mut DaemonState,
     session_id: String,
     scope: SnapshotScope,
-    current: String,
+    current: SnapshotOutput,
     current_ref_map: RefMap,
 ) -> Result<Value, String> {
     let baseline = cmd.get("baseline").and_then(|v| v.as_str());
@@ -11328,6 +11389,7 @@ pub(crate) fn diff_snapshot_response(
             .unwrap_or_default(),
     };
 
+    let current = current.tree;
     let result = diff::diff_snapshots(
         &diff::snapshot_comparison_text(&baseline_text),
         &diff::snapshot_comparison_text(&current),
@@ -11484,8 +11546,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         (snap2, shot2, snap2_ref_map)
     };
 
-    let before = diff::snapshot_comparison_text(&snap1);
-    let after = diff::snapshot_comparison_text(&snap2);
+    let before = diff::snapshot_comparison_text(&snap1.tree);
+    let after = diff::snapshot_comparison_text(&snap2.tree);
     let result = diff::diff_text(&before, &after);
     let snapshot_diff = diff::diff_snapshots(&before, &after);
     state.ref_map.commit_snapshot(snap2_ref_map, &session_id);
@@ -11500,8 +11562,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         },
         "url1": url1,
         "url2": url2,
-        "snapshot1": snap1,
-        "snapshot2": snap2,
+        "snapshot1": snap1.tree,
+        "snapshot2": snap2.tree,
     });
     if let (Some(a), Some(b)) = (shot1, shot2) {
         // Same default tolerance as `diff screenshot`.
@@ -13934,26 +13996,56 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
             }
         }
     }
+    // WebMCP is optional setup: a backend without the domain never answers it.
+    // Once the session is observed as enabled, re-running that short probe on
+    // every list or invocation would cap calls that are no longer optional.
+    // The first probe here backs an explicit `webmcp list` or `webmcp invoke`,
+    // so it gets the command window instead of the init cap: a busy renderer
+    // that answers `WebMCP.enable` late still exposes the domain.
+    let observed = matches!(state.webmcp.observations.get(&session_id), Some(Ok(())));
+    let frame_tree = if observed {
+        client
+            .send_command_no_params("Page.getFrameTree", Some(&session_id))
+            .await
+            .unwrap_or_else(|_| json!({}))
+    } else {
+        let probe = webmcp::probe_page(
+            client.as_ref(),
+            Some(&session_id),
+            true,
+            webmcp::discovery_probe_window(),
+        )
+        .await;
+        probe
+            .enabled
+            .map_err(|error| webmcp::unsupported_error(&error))?;
+        probe.frame_tree.unwrap_or_else(|| json!({}))
+    };
     let mut frame_origins = HashMap::new();
-    let frame_tree = client
-        .send_command_no_params("Page.getFrameTree", Some(&session_id))
-        .await
-        .unwrap_or_else(|_| json!({}));
-    if let Some(tree) = frame_tree.get("frameTree") {
-        collect_origins(tree, &mut frame_origins);
-        if let Some(origin) = webmcp::frame_origin(&tree["frame"]) {
-            state.webmcp.update_page_origin(&session_id, &origin);
+    match frame_tree.get("frameTree") {
+        Some(tree) => {
+            collect_origins(tree, &mut frame_origins);
+            if let (Some(frame_id), Some(origin)) = (
+                tree["frame"]["id"].as_str(),
+                webmcp::frame_origin(&tree["frame"]),
+            ) {
+                state
+                    .webmcp
+                    .update_main_frame(&session_id, frame_id, &origin);
+            }
+            // A fresh tree replaces the cached one: a frame it dropped no longer
+            // vouches for its tools.
+            state
+                .webmcp
+                .replace_frame_origins(&session_id, frame_origins);
         }
-    }
-    for (frame_id, frame_origin) in &frame_origins {
-        state
+        // No fresh tree, so nothing confirms a cached frame origin. Fail closed:
+        // with `--allowed-domains` a frame that changed origin in between must
+        // not keep answering as verified.
+        None => state
             .webmcp
-            .update_frame_origin(&session_id, frame_id, frame_origin.as_str());
+            .replace_frame_origins(&session_id, HashMap::new()),
     }
-    client
-        .send_command_no_params("WebMCP.enable", Some(&session_id))
-        .await
-        .map_err(|error| webmcp::unsupported_error(&error))?;
 
     state.webmcp.observations.insert(session_id.clone(), Ok(()));
 
@@ -13986,12 +14078,23 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
     }
     let tools = state.webmcp.tools(&session_id)?;
     let domain_filter = state.domain_filter.read().await.clone();
-    if let Some(filter) = domain_filter.as_ref() {
-        for tool in &tools {
-            filter.check_url(&tool.origin)?;
+    let Some(filter) = domain_filter else {
+        return Ok(tools);
+    };
+    let mut checked = Vec::with_capacity(tools.len());
+    for tool in tools {
+        // An allowlist needs the origin of that exact frame: a tool whose frame
+        // never appeared in a frame tree must not pass as the top document.
+        if !state
+            .webmcp
+            .has_verified_origin(&session_id, &tool.frame_id, &tool.name)
+        {
+            continue;
         }
+        filter.check_url(&tool.origin)?;
+        checked.push(tool);
     }
-    Ok(tools)
+    Ok(checked)
 }
 
 /// Subscribe once per CDP page session. Ordinary actions then read the event
@@ -14016,23 +14119,33 @@ async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
         client
             .send_command_no_params("WebMCP.enable", Some(&session_id))
             .await?;
-        fn update_origins(state: &mut webmcp::RuntimeState, session: &str, tree: &Value) {
+        fn collect_origins(tree: &Value, origins: &mut HashMap<String, String>) {
             if let (Some(id), Some(origin)) = (
                 tree["frame"]["id"].as_str(),
                 webmcp::frame_origin(&tree["frame"]),
             ) {
-                state.update_frame_origin(session, id, &origin);
+                origins.insert(id.to_string(), origin);
             }
             if let Some(children) = tree["childFrames"].as_array() {
                 for child in children {
-                    update_origins(state, session, child);
+                    collect_origins(child, origins);
                 }
             }
         }
-        update_origins(&mut state.webmcp, &session_id, &tree["frameTree"]);
-        if let Some(origin) = webmcp::frame_origin(&tree["frameTree"]["frame"]) {
-            state.webmcp.update_page_origin(&session_id, &origin);
+        let mut frame_origins = HashMap::new();
+        collect_origins(&tree["frameTree"], &mut frame_origins);
+        if let (Some(frame_id), Some(origin)) = (
+            tree["frameTree"]["frame"]["id"].as_str(),
+            webmcp::frame_origin(&tree["frameTree"]["frame"]),
+        ) {
+            state
+                .webmcp
+                .update_main_frame(&session_id, frame_id, &origin);
         }
+        // The observation's tree replaces whatever was cached.
+        state
+            .webmcp
+            .replace_frame_origins(&session_id, frame_origins);
         Ok::<(), String>(())
     })
     .await
@@ -17859,114 +17972,357 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
 // ---------------------------------------------------------------------------
 
 struct AuthLoginElement {
-    ref_map: RefMap,
+    backend_node_id: i64,
+}
+
+/// Main-world pre-write checks. Nothing is written here and no origin decision
+/// is made here; the outcome only decides whether the isolated-world fill may
+/// proceed. Page method overrides stay visible in this world so tampering still
+/// fails closed.
+const AUTH_LOGIN_PROBE_JS: &str = r#"function() {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    const editable = () => this.isConnected &&
+        !this.matches(':disabled') && !this.readOnly;
+    const focused = () => editable() &&
+        this.ownerDocument.activeElement === this;
+    if (!editable()) return 'unusable';
+    this.focus();
+    if (!focused()) return 'unusable';
+    if (typeof this.select === 'function') {
+        this.select();
+    } else if (this.isContentEditable ||
+        this.contentEditable === 'true' ||
+        this.contentEditable === 'plaintext-only') {
+        const range = this.ownerDocument.createRange();
+        range.selectNodeContents(this);
+        const selection = this.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return 'unusable';
+    }
+    if (!focused()) return 'unusable';
+    return typeof this.ownerDocument.execCommand === 'function'
+        ? 'ready-exec' : 'ready-native';
+}"#;
+
+/// Isolated-world write. Page globals and page wrappers cannot alter these
+/// checks or intercept the insertion.
+const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdit) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const editable = () => this.isConnected &&
+        !this.matches(':disabled') && !this.readOnly;
+    const focused = () => editable() &&
+        this.ownerDocument.activeElement === this;
+    if (!editable()) return 'unusable';
+    this.focus();
+    if (!focused()) return 'unusable';
+    if (typeof this.select === 'function') {
+        this.select();
+    } else if (this.isContentEditable ||
+        this.contentEditable === 'true' ||
+        this.contentEditable === 'plaintext-only') {
+        const range = this.ownerDocument.createRange();
+        range.selectNodeContents(this);
+        const selection = this.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return 'unusable';
+    }
+    if (!focused()) return 'unusable';
+    if (!useNativeEdit && typeof this.ownerDocument.execCommand === 'function') {
+        const inserted = this.ownerDocument.execCommand(
+            value === '' ? 'delete' : 'insertText', false, value
+        );
+        if (!inserted) return 'unusable';
+        return this.isConnected ? 'filled' : 'document-changed';
+    }
+    if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        const prototype = this instanceof HTMLInputElement
+            ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, value);
+    } else {
+        this.textContent = value;
+    }
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return this.isConnected ? 'filled' : 'document-changed';
+}"#;
+
+/// Isolated-world submit. Owns the click so a swapped document or overlay
+/// cannot receive it, and so the page cannot intercept the activation. Blurs
+/// any previously focused input first so blur/change-committed forms commit
+/// their values before clicking, and rejects disabled controls.
+const AUTH_LOGIN_SUBMIT_JS: &str = r#"function(expectedOrigin) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const active = doc.activeElement;
+    if (active && active !== this && typeof active.blur === 'function') {
+        active.blur();
+    }
+    if (typeof this.focus === 'function') {
+        this.focus({ preventScroll: true });
+    }
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    if (this.disabled || this.matches(':disabled') ||
+        (this.getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true') {
+        return 'disabled';
+    }
+    if (typeof this.click !== 'function') return 'unusable';
+    this.click();
+    return 'submitted';
+}"#;
+
+fn auth_login_argument(value: Value) -> super::cdp::types::CallArgument {
+    super::cdp::types::CallArgument {
+        value: Some(value),
+        object_id: None,
+    }
+}
+
+fn auth_login_call_object_ids(
+    base_object_id: String,
+    result: &Result<super::cdp::types::EvaluateResult, String>,
+) -> std::collections::HashSet<String> {
+    let mut object_ids = std::collections::HashSet::from([base_object_id]);
+    if let Ok(result) = result {
+        object_ids.extend(result.result.object_id.clone());
+        object_ids.extend(
+            result
+                .exception_details
+                .as_ref()
+                .and_then(|details| details.exception.as_ref())
+                .and_then(|exception| exception.object_id.clone()),
+        );
+    }
+    object_ids
+}
+
+/// Isolated world pinned to one authorized document. The context id is reused
+/// across fills and the submit; a document swap destroys it, so every later
+/// call fails instead of running against a replaced document.
+#[derive(Debug, Clone)]
+struct AuthLoginPinnedWorld {
+    execution_context_id: i64,
+    loader_id: String,
+}
+
+impl AuthLoginPinnedWorld {
+    fn still_pinned_to(&self, authorized_page: &AuthLoginLivePage) -> bool {
+        self.loader_id == authorized_page.loader_id
+    }
+}
+
+/// Create or reuse the isolated world for the authorized document, then confirm
+/// from the browser that the frame is still the authorized loader and security
+/// origin before any node in that world is resolved.
+async fn pin_auth_login_world(
+    client: &super::cdp::client::CdpClient,
+    authorized_page: &AuthLoginLivePage,
+    previous: Option<&AuthLoginPinnedWorld>,
+) -> Result<AuthLoginPinnedWorld, String> {
+    if let Some(previous) = previous {
+        if previous.still_pinned_to(authorized_page) {
+            return Ok(previous.clone());
+        }
+    }
+
+    let execution_context_id = super::element::create_frame_isolated_world(
+        client,
+        &authorized_page.session_id,
+        &authorized_page.frame_id,
+    )
+    .await
+    .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let bound_page = AuthLoginBoundPage {
+        target_id: authorized_page.target_id.clone(),
+        session_id: authorized_page.session_id.clone(),
+    };
+    let live_page = read_auth_login_live_page(client, &bound_page)
+        .await
+        .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    check_auth_login_live_page(
+        Some(&live_page),
+        &authorized_page.origin,
+        Some(authorized_page),
+    )?;
+
+    Ok(AuthLoginPinnedWorld {
+        execution_context_id,
+        loader_id: authorized_page.loader_id.clone(),
+    })
 }
 
 impl AuthLoginElement {
-    async fn fill(
+    /// Resolve the exact node into the page's main world (`None`) or into an
+    /// isolated world, where page globals and wrappers are separate.
+    async fn resolve_object(
         &self,
         client: &super::cdp::client::CdpClient,
         session_id: &str,
-        value: &str,
-    ) -> Result<(), String> {
-        let (object_id, effective_session_id) = super::element::resolve_element_object_id(
-            client,
-            session_id,
-            &self.ref_map,
-            AUTH_LOGIN_ELEMENT_REF,
-            &HashMap::new(),
-        )
-        .await?;
+        isolated_context: Option<i64>,
+    ) -> Result<String, String> {
+        let mut params = json!({
+            "backendNodeId": self.backend_node_id,
+            "objectGroup": "agent-browser-auth",
+        });
+        if let Some(context_id) = isolated_context {
+            params["executionContextId"] = json!(context_id);
+        }
+        let resolved = client
+            .send_command("DOM.resolveNode", Some(params), Some(session_id))
+            .await
+            .map_err(|_| AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string())?;
+        resolved
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string())
+    }
+
+    /// Run `function_declaration` against the exact node in the requested
+    /// world and return its string outcome. Exceptions and missing outcomes
+    /// return `None` so callers fail closed.
+    async fn call(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        isolated_context: Option<i64>,
+        function_declaration: &str,
+        arguments: Vec<super::cdp::types::CallArgument>,
+    ) -> Result<Option<String>, String> {
+        let object_id = self
+            .resolve_object(client, session_id, isolated_context)
+            .await?;
         let result = client
             .send_command_typed::<_, super::cdp::types::EvaluateResult>(
                 "Runtime.callFunctionOn",
                 &super::cdp::types::CallFunctionOnParams {
-                    function_declaration: r#"function(value) {
-                        const editable = () => this.isConnected &&
-                            !this.matches(':disabled') && !this.readOnly;
-                        const focused = () => editable() &&
-                            this.ownerDocument.activeElement === this;
-                        if (!editable()) return false;
-                        this.focus();
-                        if (!focused()) return false;
-                        if (typeof this.select === 'function') {
-                            this.select();
-                        } else if (this.isContentEditable ||
-                            this.contentEditable === 'true' ||
-                            this.contentEditable === 'plaintext-only') {
-                            const range = this.ownerDocument.createRange();
-                            range.selectNodeContents(this);
-                            const selection = this.ownerDocument.getSelection();
-                            selection.removeAllRanges();
-                            selection.addRange(range);
-                        } else {
-                            return false;
-                        }
-                        if (!focused()) return false;
-                        if (typeof this.ownerDocument.execCommand === 'function') {
-                            const inserted = this.ownerDocument.execCommand(
-                                value === '' ? 'delete' : 'insertText', false, value
-                            );
-                            return inserted && this.isConnected;
-                        }
-                        if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-                            const prototype = this instanceof HTMLInputElement
-                                ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-                            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, value);
-                        } else {
-                            this.textContent = value;
-                        }
-                        this.dispatchEvent(new Event('input', { bubbles: true }));
-                        return this.isConnected;
-                    }"#
-                    .to_string(),
+                    function_declaration: function_declaration.to_string(),
                     object_id: Some(object_id.clone()),
-                    arguments: Some(vec![super::cdp::types::CallArgument {
-                        value: Some(json!(value)),
-                        object_id: None,
-                    }]),
+                    arguments: Some(arguments),
                     return_by_value: Some(true),
                     await_promise: Some(false),
                 },
-                Some(&effective_session_id),
+                Some(session_id),
             )
             .await;
-        let mut object_ids = std::collections::HashSet::from([object_id]);
-        if let Ok(result) = &result {
-            object_ids.extend(result.result.object_id.clone());
-            object_ids.extend(
-                result
-                    .exception_details
-                    .as_ref()
-                    .and_then(|details| details.exception.as_ref())
-                    .and_then(|exception| exception.object_id.clone()),
-            );
-        }
-        for object_id in object_ids {
+        for object_id in auth_login_call_object_ids(object_id, &result) {
             let _ = client
                 .send_command(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
-                    Some(&effective_session_id),
+                    Some(session_id),
                 )
                 .await;
         }
         let result = result?;
-        if result.exception_details.is_some() || result.result.value != Some(json!(true)) {
-            return Err(
-                "Could not fill the selected login field; it may have changed or lost focus"
-                    .to_string(),
-            );
+        if result.exception_details.is_some() {
+            return Ok(None);
         }
-        Ok(())
+        Ok(result
+            .result
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(String::from))
+    }
+
+    /// Probe the page-visible behavior, then write through the pinned isolated
+    /// world so the page cannot forge the origin checks or intercept the
+    /// insertion.
+    async fn fill(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+        value: &str,
+    ) -> Result<(), String> {
+        let probe = self
+            .call(client, session_id, None, AUTH_LOGIN_PROBE_JS, Vec::new())
+            .await
+            .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+        let use_native_edit = match probe.as_deref() {
+            Some("ready-exec") => false,
+            Some("ready-native") => true,
+            Some("document-changed") => return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            _ => return Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+        };
+
+        let outcome = self
+            .call(
+                client,
+                session_id,
+                Some(world.execution_context_id),
+                AUTH_LOGIN_FILL_JS,
+                vec![
+                    auth_login_argument(json!(value)),
+                    auth_login_argument(json!(expected_origin.0)),
+                    auth_login_argument(json!(use_native_edit)),
+                ],
+            )
+            .await
+            .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+
+        match outcome.as_deref() {
+            Some("filled") => Ok(()),
+            Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
+            Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            _ => Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+        }
+    }
+
+    /// Click the exact submit node from the pinned isolated world so a swapped
+    /// document or overlay cannot receive the activation. Disabled controls are
+    /// rejected instead of being reported as a completed login.
+    async fn submit(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+    ) -> Result<(), String> {
+        let outcome = self
+            .call(
+                client,
+                session_id,
+                Some(world.execution_context_id),
+                AUTH_LOGIN_SUBMIT_JS,
+                vec![auth_login_argument(json!(expected_origin.0))],
+            )
+            .await
+            .map_err(|_| AUTH_LOGIN_SUBMIT_ERROR.to_string())?;
+
+        match outcome.as_deref() {
+            Some("submitted") => Ok(()),
+            Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
+            Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            Some("disabled") => Err(AUTH_LOGIN_SUBMIT_DISABLED_ERROR.to_string()),
+            _ => Err(AUTH_LOGIN_SUBMIT_ERROR.to_string()),
+        }
     }
 }
 
 /// Wait for any selector in `selectors` to match a usable element and retain
-/// that element's stable backend node identity for the subsequent interaction.
+/// that element's exact backend node identity for the subsequent interaction.
 ///
 /// This is used by `auth_login` auto-detection so SPA login forms can render
-/// after initial navigation without requiring global network-idle.
+/// after initial navigation without requiring global network-idle. Every CDP
+/// call is bounded by the remaining deadline, and terminal target or session
+/// errors stop the wait instead of looping past it.
 async fn wait_for_any_selector(
     client: &super::cdp::client::CdpClient,
     session_id: &str,
@@ -17974,9 +18330,14 @@ async fn wait_for_any_selector(
     timeout_ms: u64,
 ) -> Result<AuthLoginElement, String> {
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let poll_interval = tokio::time::Duration::from_millis(AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS);
+    let timed_out = || format!("Wait timed out after {}ms", timeout_ms);
 
     loop {
         for selector in selectors {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
             let expression = format!(
                 r#"(() => {{
                     return Array.from(document.querySelectorAll({sel})).find((el) => {{
@@ -17999,8 +18360,9 @@ async fn wait_for_any_selector(
                 sel = serde_json::to_string(selector).unwrap_or_default()
             );
 
-            let result: super::cdp::types::EvaluateResult = client
-                .send_command_typed(
+            let evaluated = tokio::time::timeout_at(
+                deadline,
+                client.send_command_typed::<_, super::cdp::types::EvaluateResult>(
                     "Runtime.evaluate",
                     &super::cdp::types::EvaluateParams {
                         expression,
@@ -18008,8 +18370,25 @@ async fn wait_for_any_selector(
                         await_promise: Some(true),
                     },
                     Some(session_id),
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            let result = match evaluated {
+                Ok(result) => result,
+                // A dead transport, target, or session cannot recover by
+                // polling, and a field-level diagnostic would hide the cause.
+                Err(error) if auth_login_session_gone(&error) => {
+                    return Err(AUTH_LOGIN_SESSION_CLOSED_ERROR.to_string());
+                }
+                // A navigation can destroy the execution context mid-poll.
+                // Retry only those transient errors: the live document guard
+                // rejects any document swap before credentials are written.
+                Err(error) if auth_login_transient_navigation_error(&error) => continue,
+                // Anything else stops the wait instead of polling to the
+                // deadline and reporting a missing field.
+                Err(error) => return Err(error),
+            };
 
             if result.exception_details.is_some()
                 || result.result.subtype.as_deref() != Some("node")
@@ -18023,13 +18402,15 @@ async fn wait_for_any_selector(
                         .and_then(|exception| exception.object_id),
                 );
                 for object_id in object_ids {
-                    let _ = client
-                        .send_command(
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        client.send_command(
                             "Runtime.releaseObject",
                             Some(json!({ "objectId": object_id })),
                             Some(session_id),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -18037,22 +18418,32 @@ async fn wait_for_any_selector(
             let Some(object_id) = result.result.object_id else {
                 continue;
             };
-            let describe = client
-                .send_command(
+            let described = tokio::time::timeout_at(
+                deadline,
+                client.send_command(
                     "DOM.describeNode",
                     Some(json!({ "objectId": object_id })),
                     Some(session_id),
-                )
-                .await;
-            let _ = client
-                .send_command(
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                client.send_command(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
                     Some(session_id),
-                )
-                .await;
-            let Ok(describe) = describe else {
-                continue;
+                ),
+            )
+            .await;
+            let describe = match described {
+                Ok(describe) => describe,
+                Err(error) if auth_login_session_gone(&error) => {
+                    return Err(AUTH_LOGIN_SESSION_CLOSED_ERROR.to_string());
+                }
+                Err(error) if auth_login_transient_navigation_error(&error) => continue,
+                Err(error) => return Err(error),
             };
             let Some(backend_node_id) = describe
                 .pointer("/node/backendNodeId")
@@ -18060,20 +18451,91 @@ async fn wait_for_any_selector(
             else {
                 continue;
             };
-            let mut ref_map = RefMap::new();
-            ref_map.add_exact_backend_node(AUTH_LOGIN_ELEMENT_REF.to_string(), backend_node_id);
-            return Ok(AuthLoginElement { ref_map });
+            return Ok(AuthLoginElement { backend_node_id });
         }
 
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(timed_out());
         }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(
-            AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS,
-        ))
-        .await;
+        tokio::time::sleep((deadline - now).min(poll_interval)).await;
     }
+}
+
+/// Terminal browser, transport, or session failures that polling cannot
+/// recover from, including the strings `CdpClient` emits when the connection or
+/// a session goes away mid-command.
+fn auth_login_session_gone(error: &str) -> bool {
+    if is_session_detached_error(error) || is_target_crashed_error(error) {
+        return true;
+    }
+    let error = error.to_ascii_lowercase();
+    [
+        "cdp connection closed",
+        "cdp response channel closed",
+        "cdp websocket",
+        "failed to send cdp command",
+        "target closed",
+        "target crashed",
+        "session closed",
+        "browser closed",
+        "inspector detached",
+        "not attached to an active page",
+        "no active page",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// CDP errors a document swap can raise while a selector poll is pending. The
+/// wait retries only these until the deadline.
+fn auth_login_transient_navigation_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "inspected target navigated or closed",
+        "execution context was destroyed",
+        "cannot find context with specified id",
+        "cannot find default execution context",
+        "execution context does not exist",
+        "frame was detached",
+        "frame with the given id was not found",
+        "node with given id does not belong",
+        "no node with given id found",
+        "could not find node with given id",
+        "no frame for given id",
+        "cdp command timed out",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// Navigate to the login page, folding transport and URL details into one fixed
+/// diagnostic.
+async fn auth_login_navigate(mgr: &mut BrowserManager, url: &str) -> Result<(), String> {
+    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL)
+        .await
+        .map(|_| ())
+        .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())
+}
+
+/// Wait for a login field and keep a dead session distinct from a missing
+/// field, so a mid-login disconnect is not reported as a layout problem.
+async fn auth_login_locate(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    selectors: &[&str],
+    timeout_ms: u64,
+    field_error: &str,
+) -> Result<AuthLoginElement, String> {
+    wait_for_any_selector(client, session_id, selectors, timeout_ms)
+        .await
+        .map_err(|error| {
+            if error == AUTH_LOGIN_SESSION_CLOSED_ERROR {
+                error
+            } else {
+                field_error.to_string()
+            }
+        })
 }
 
 async fn handle_auth_save(cmd: &Value) -> Result<Value, String> {
@@ -18116,9 +18578,30 @@ struct AuthLoginBoundPage {
     session_id: String,
 }
 
+/// Browser-authoritative identity of the top-level document. It comes from one
+/// `Page.getFrameTree` response, so page globals cannot forge the origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthLoginLivePage {
+    target_id: String,
+    session_id: String,
+    frame_id: String,
+    loader_id: String,
+    origin: AuthLoginOrigin,
+}
+
+/// Root frame fields reported by `Page.getFrameTree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthLoginFrame {
+    frame_id: String,
+    loader_id: String,
+    url: String,
+    security_origin: String,
+}
+
 /// Parse a URL into the normalized HTTP(S) origin used to constrain
-/// `auth login --no-navigate`. Paths, queries, and fragments are intentionally
-/// excluded, and URL serialization normalizes explicit default ports.
+/// `auth login`. Paths, queries, and fragments are intentionally excluded, and
+/// URL serialization normalizes explicit default ports. Non-HTTP(S) schemes
+/// such as `about:`, `data:`, and `blob:` are rejected.
 fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, String> {
     let has_unambiguous_authority = raw_url
         .split_once(':')
@@ -18143,10 +18626,60 @@ fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, Stri
     Ok(AuthLoginOrigin(parsed.origin().ascii_serialization()))
 }
 
+/// Resolve the URL the credentials belong to. A command override wins over the
+/// provider or stored profile URL, matching the existing precedence.
+fn auth_login_credential_url(url_override: Option<&str>, fallback: Option<String>) -> String {
+    url_override
+        .map(String::from)
+        .or(fallback)
+        .unwrap_or_default()
+}
+
+/// Build the authorized page from the root frame. The committed URL and the
+/// browser-reported security origin must both be HTTP(S) and must agree, which
+/// rejects `about:blank`, `data:`, `blob:`, and opaque origins.
+fn auth_login_live_page(
+    bound_page: &AuthLoginBoundPage,
+    frame: &AuthLoginFrame,
+) -> Result<AuthLoginLivePage, String> {
+    let unverifiable = || AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string();
+    if frame.frame_id.is_empty() || frame.loader_id.is_empty() {
+        return Err(unverifiable());
+    }
+    let url_origin = auth_login_origin(&frame.url, "current page").map_err(|_| unverifiable())?;
+    let security_origin =
+        auth_login_origin(&frame.security_origin, "current page").map_err(|_| unverifiable())?;
+    if url_origin != security_origin {
+        return Err(unverifiable());
+    }
+
+    Ok(AuthLoginLivePage {
+        target_id: bound_page.target_id.clone(),
+        session_id: bound_page.session_id.clone(),
+        frame_id: frame.frame_id.clone(),
+        loader_id: frame.loader_id.clone(),
+        origin: url_origin,
+    })
+}
+
+/// Capture the page `auth login` is bound to before it navigates or resolves a
+/// credential. Default navigation only needs the identity, so a blank initial
+/// page still works; the origin is enforced after navigation.
+fn bind_auth_login_navigation_target(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    Ok(AuthLoginBoundPage {
+        target_id: mgr.active_target_id()?.to_string(),
+        session_id: mgr.active_session_id()?.to_string(),
+    })
+}
+
 /// Bind no-navigation login to the current top-level page before any external
-/// credential provider is invoked. This rejects missing, blank, opaque, and
-/// otherwise unusable pages without reading a secret unnecessarily.
-async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
+/// credential provider is invoked, and keep that exact document bound while the
+/// provider runs. Missing, blank, and opaque pages are rejected without reading
+/// a secret unnecessarily.
+async fn bind_auth_login_active_page(
+    state: &DaemonState,
+) -> Result<(AuthLoginBoundPage, AuthLoginLivePage), String> {
     let mgr = state
         .browser
         .as_ref()
@@ -18154,57 +18687,105 @@ async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBou
     if mgr.page_count() == 0 {
         return Err(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string());
     }
-    let target_id = mgr
-        .active_target_id()
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
-        .to_string();
-    let session_id = mgr
-        .active_session_id()
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
-        .to_string();
-    let current_url = mgr
-        .get_url()
+    let bound_page = bind_auth_login_navigation_target(state)
+        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
+    let live_page = read_auth_login_live_page(&mgr.client, &bound_page)
         .await
         .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
-    auth_login_origin(&current_url, "current page")
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
 
-    Ok(AuthLoginBoundPage {
-        target_id,
-        session_id,
-    })
+    Ok((bound_page, live_page))
 }
 
-/// Ensure credential-bearing work still targets the page that was active
-/// when no-navigation login began, and that its live document remains on the
-/// expected origin. Diagnostics contain origins only, never URL paths or
-/// credential values.
-async fn validate_auth_login_active_page(
+/// Read the root frame from a single `Page.getFrameTree` call. The frame URL
+/// and the browser-reported security origin are the authority; nothing is read
+/// through page JavaScript.
+async fn read_auth_login_live_page(
+    client: &super::cdp::client::CdpClient,
+    bound_page: &AuthLoginBoundPage,
+) -> Result<AuthLoginLivePage, String> {
+    let frame_tree = client
+        .send_command("Page.getFrameTree", None, Some(&bound_page.session_id))
+        .await
+        .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let frame = frame_tree
+        .pointer("/frameTree/frame")
+        .ok_or_else(|| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let frame = AuthLoginFrame {
+        frame_id: frame
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        loader_id: frame
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        url: frame
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        security_origin: frame
+            .get("securityOrigin")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+
+    auth_login_live_page(bound_page, &frame)
+}
+
+/// Reject a live document that cannot be verified, moved to another origin, or
+/// was replaced since it was authorized. Diagnostics contain origins only,
+/// never URL paths, queries, fragments, or credential values.
+fn check_auth_login_live_page(
+    live_page: Option<&AuthLoginLivePage>,
+    expected_origin: &AuthLoginOrigin,
+    authorized_page: Option<&AuthLoginLivePage>,
+) -> Result<(), String> {
+    let Some(live_page) = live_page else {
+        return Err(AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string());
+    };
+    ensure_auth_login_origin_matches(&live_page.origin, expected_origin)?;
+    if let Some(authorized_page) = authorized_page {
+        if authorized_page.target_id != live_page.target_id
+            || authorized_page.session_id != live_page.session_id
+            || authorized_page.frame_id != live_page.frame_id
+            || authorized_page.loader_id != live_page.loader_id
+        {
+            return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Ensure credential-bearing work still targets the bound page and that its
+/// live top-level document is authorized. Returns the live page so the caller
+/// can pin later checks to the same frame and document.
+async fn validate_auth_login_live_page(
     mgr: &BrowserManager,
     bound_page: &AuthLoginBoundPage,
     expected_origin: &AuthLoginOrigin,
-) -> Result<(), String> {
-    let active_target_id = mgr.active_target_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    let active_session_id = mgr.active_session_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    if active_target_id != bound_page.target_id || active_session_id != bound_page.session_id {
-        return Err(
-            "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-                .to_string(),
-        );
+    authorized_page: Option<&AuthLoginLivePage>,
+) -> Result<AuthLoginLivePage, String> {
+    let active_target_id = mgr
+        .active_target_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?;
+    let active_session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?;
+    if active_target_id != bound_page.target_id.as_str()
+        || active_session_id != bound_page.session_id.as_str()
+    {
+        return Err(AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string());
     }
 
-    let current_url = mgr.get_url().await.map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    let current_origin = auth_login_origin(&current_url, "current page")?;
-    ensure_auth_login_origin_matches(&current_origin, expected_origin)
+    let live_page = read_auth_login_live_page(&mgr.client, bound_page)
+        .await
+        .ok();
+    check_auth_login_live_page(live_page.as_ref(), expected_origin, authorized_page)?;
+    live_page.ok_or_else(|| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())
 }
 
 fn ensure_auth_login_origin_matches(
@@ -18229,14 +18810,16 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .get("noNavigate")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let bound_page = if no_navigate {
-        Some(bind_auth_login_active_page(state).await?)
-    } else {
-        None
-    };
     if !no_navigate && state.browser.is_none() {
         return Err("Browser not launched".to_string());
     }
+    let (bound_page, bound_live_page): (AuthLoginBoundPage, Option<AuthLoginLivePage>) =
+        if no_navigate {
+            let (bound_page, live_page) = bind_auth_login_active_page(state).await?;
+            (bound_page, Some(live_page))
+        } else {
+            (bind_auth_login_navigation_target(state)?, None)
+        };
     let url_override = cmd.get("url").and_then(|v| v.as_str());
     let override_origin = if no_navigate {
         url_override
@@ -18245,12 +18828,13 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     } else {
         None
     };
-    if let (Some(bound_page), Some(override_origin)) = (&bound_page, &override_origin) {
+    if let Some(override_origin) = &override_origin {
         let mgr = state
             .browser
             .as_ref()
             .ok_or(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR)?;
-        validate_auth_login_active_page(mgr, bound_page, override_origin).await?;
+        validate_auth_login_live_page(mgr, &bound_page, override_origin, bound_live_page.as_ref())
+            .await?;
     }
     let cred = if let Some(provider) = cmd.get("credentialProvider").and_then(|v| v.as_str()) {
         let command_plugins = cmd
@@ -18271,10 +18855,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .await?;
         auth::AuthProfile {
             name: name.to_string(),
-            url: url_override
-                .map(String::from)
-                .or(resolved.url)
-                .unwrap_or_default(),
+            url: auth_login_credential_url(url_override, resolved.url),
             username: resolved.username,
             password: resolved.password,
             username_selector: resolved.username_selector,
@@ -18285,9 +18866,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         }
     } else {
         let mut profile = auth::credentials_get_full(name)?;
-        if let Some(url) = url_override {
-            profile.url = url.to_string();
-        }
+        profile.url = auth_login_credential_url(url_override, Some(profile.url));
         profile
     };
     if cred.url.is_empty() {
@@ -18302,32 +18881,44 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         submit_selector: stored_submit_selector,
         ..
     } = cred;
+    let expected_origin = auth_login_origin(&url, "credential")?;
 
     // The login fills this password itself; a capture must not keep it.
     state.flow.add_secret(&password);
     let auth_timeout_ms = state.timeout_ms(cmd);
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let expected_origin = if no_navigate {
-        let origin = auth_login_origin(&url, "credential")?;
-        validate_auth_login_active_page(
-            mgr,
-            bound_page
-                .as_ref()
-                .expect("no-navigation login must bind an active page"),
-            &origin,
+
+    // Auth login always locates its form in the top-level document. Ignore a
+    // prior `frame` selection for this command without mutating the caller's
+    // persistent frame selection.
+    super::element::set_active_frame(None);
+
+    // No-navigation login pins the document bound before any external
+    // credential provider ran. Default navigation rejects a cross-origin
+    // redirect as soon as it returns, but it pins the loader only once the
+    // username field exists, so a page that replaces itself with a same-origin
+    // login document after load can still render the form.
+    let pre_authorized_page = if no_navigate {
+        Some(
+            validate_auth_login_live_page(
+                mgr,
+                &bound_page,
+                &expected_origin,
+                bound_live_page.as_ref(),
+            )
+            .await?,
         )
-        .await?;
-        // Auth login always locates its form in the top-level document. Ignore
-        // a prior `frame` selection for this command without mutating the
-        // caller's persistent frame selection.
-        super::element::set_active_frame(None);
-        Some(origin)
     } else {
-        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
+        auth_login_navigate(mgr, &url).await?;
+        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?;
         None
     };
 
-    let session_id = mgr.active_session_id()?.to_string();
+    let session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?
+        .to_string();
+    let mut pinned_world: Option<AuthLoginPinnedWorld> = None;
 
     let preferred_user_selectors = [
         "input[type=email]",
@@ -18372,111 +18963,117 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
     // Find and fill username
     let user_element = if let Some(s) = username_sel {
-        wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
-            .await
-            .map_err(|_| format!("Timed out waiting for username selector '{}'", s))?
+        auth_login_locate(
+            &mgr.client,
+            &session_id,
+            &[s.as_str()],
+            auth_timeout_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        )
+        .await?
     } else {
         let preferred_window_ms = auth_timeout_ms.min(AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS);
         let fallback_window_ms = auth_timeout_ms.saturating_sub(preferred_window_ms);
 
-        match wait_for_any_selector(
+        match auth_login_locate(
             &mgr.client,
             &session_id,
             &preferred_user_selectors,
             preferred_window_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
         )
         .await
         {
-            Ok(selector) => selector,
+            Ok(element) => element,
+            Err(error) if error == AUTH_LOGIN_SESSION_CLOSED_ERROR => return Err(error),
             Err(_) => {
                 if fallback_window_ms == 0 {
-                    return Err(format!(
-                        "Timed out waiting for username field (preferred selectors for {}ms: {})",
-                        preferred_window_ms,
-                        preferred_user_selectors.join(", ")
-                    ));
+                    return Err(AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string());
                 }
 
-                wait_for_any_selector(
+                auth_login_locate(
                     &mgr.client,
                     &session_id,
                     &fallback_user_selectors,
                     fallback_window_ms,
+                    AUTH_LOGIN_USERNAME_FIELD_ERROR,
                 )
-                .await
-                .map_err(|_| {
-                    format!(
-                        "Timed out waiting for username field (preferred selectors for {}ms: {}; fallback selectors for {}ms: {})",
-                        preferred_window_ms,
-                        preferred_user_selectors.join(", "),
-                        fallback_window_ms,
-                        fallback_user_selectors.join(", ")
-                    )
-                })?
+                .await?
             }
         }
     };
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
+    // Pin the document that holds the form now that the username field is
+    // found. A same-origin replacement before this point is accepted; a
+    // replacement after it fails closed.
+    let authorized_page = validate_auth_login_live_page(
+        mgr,
+        &bound_page,
+        &expected_origin,
+        pre_authorized_page.as_ref(),
+    )
+    .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
     user_element
-        .fill(&mgr.client, &session_id, &username)
+        .fill(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            &username,
+        )
         .await?;
+    pinned_world = Some(world);
 
     // Find and fill password
     let pass_sel = password_sel.unwrap_or_else(|| "input[type=password]".to_string());
-    let pass_element = wait_for_any_selector(
+    let pass_element = auth_login_locate(
         &mgr.client,
         &session_id,
         &[pass_sel.as_str()],
         auth_timeout_ms,
+        AUTH_LOGIN_PASSWORD_FIELD_ERROR,
     )
-    .await
-    .map_err(|_| format!("Timed out waiting for password selector '{}'", pass_sel))?;
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    pass_element
-        .fill(&mgr.client, &session_id, &password)
+    .await?;
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
         .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    pass_element
+        .fill(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            &password,
+        )
+        .await?;
+    pinned_world = Some(world);
 
-    // Find and click submit
+    // Find and submit
     let submit_element = if let Some(s) = submit_sel {
-        wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
-            .await
-            .map_err(|_| format!("Timed out waiting for submit selector '{}'", s))?
+        auth_login_locate(
+            &mgr.client,
+            &session_id,
+            &[s.as_str()],
+            auth_timeout_ms,
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR,
+        )
+        .await?
     } else {
-        wait_for_any_selector(
+        auth_login_locate(
             &mgr.client,
             &session_id,
             &auto_submit_selectors,
             auth_timeout_ms,
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR,
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "Timed out waiting for submit button (tried selectors: {})",
-                auto_submit_selectors.join(", ")
-            )
-        })?
+        .await?
     };
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    let result = interaction::click(
-        &mgr.client,
-        &session_id,
-        &submit_element.ref_map,
-        AUTH_LOGIN_ELEMENT_REF,
-        ClickSpec::default(),
-        &state.iframe_sessions,
-    )
-    .await?;
-    record_click_animation(
-        &result,
-        &mut state.mouse_state,
-        &state.recording_state.shared_cursor,
-    );
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
+        .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    submit_element
+        .submit(&mgr.client, &session_id, &expected_origin, &world)
+        .await?;
 
     // Wait for navigation after submit (with fallback timeout)
     let mut rx = mgr.client.subscribe();
@@ -19351,7 +19948,15 @@ fn attach_webmcp_availability_from_tools(
     }
     let allowed: Vec<_> = tools
         .iter()
-        .filter(|tool| domain_filter.is_none_or(|filter| filter.check_url(&tool.origin).is_ok()))
+        .filter(|tool| {
+            let Some(filter) = domain_filter else {
+                return true;
+            };
+            // A passive advertisement follows the same rule as list and invoke:
+            // under an allowlist only a verified frame origin counts.
+            runtime.has_verified_origin(session, &tool.frame_id, &tool.name)
+                && filter.check_url(&tool.origin).is_ok()
+        })
         .cloned()
         .collect();
     if let Some(context) = runtime.context_update(session, &allowed) {
@@ -19497,6 +20102,215 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
+        use crate::native::cdp::types::{AXNode, AXValue};
+        use crate::native::element::RefMap;
+        use crate::native::snapshot::{
+            snapshot_from_ax_nodes, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
+        };
+        use std::collections::HashMap;
+
+        let ax = |id: &str, role: &str, name: &str, children: Vec<&str>, backend: i64| AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(json!(role)),
+            }),
+            name: Some(AXValue {
+                value_type: "name".to_string(),
+                value: Some(json!(name)),
+            }),
+            value: None,
+            description: None,
+            properties: None,
+            child_ids: Some(children.into_iter().map(str::to_string).collect()),
+            backend_d_o_m_node_id: Some(backend),
+            ignored: None,
+        };
+        let long = "Save".to_string() + &" detail".repeat(60);
+        let nodes = vec![
+            ax("0", "RootWebArea", "", vec!["1"], 0),
+            ax("1", "heading", &long, vec!["2"], 1),
+            ax("2", "button", &long, vec![], 2),
+        ];
+        let node_contexts: HashMap<i64, String> = HashMap::new();
+        let urls = HashMap::new();
+        let cursors = HashMap::new();
+        let context = || SnapshotRefContext {
+            node_contexts: &node_contexts,
+            session_id: "s",
+            frame_id: None,
+            document_is_known: true,
+        };
+        let hints = || |_| async { Vec::new() };
+
+        let mut ref_map = RefMap::new();
+        ref_map.observe_document("s", None, Some("loader-1"));
+
+        let full = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        assert_eq!(full.refs.len(), 2, "{}", full.tree);
+
+        let depth_zero = SnapshotOptions {
+            depth: Some(0),
+            ..SnapshotOptions::default()
+        };
+        let scoped = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &depth_zero,
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        let kept = scoped.refs.clone();
+        let dropped = full
+            .refs
+            .iter()
+            .find(|ref_id| !kept.contains(ref_id))
+            .expect("depth 0 hides the nested button")
+            .clone();
+        assert_eq!(kept, vec![full.refs[0].clone()]);
+        assert!(
+            ref_map.resolve_entry("s", &dropped).is_ok(),
+            "an out-of-scope ref must keep resolving"
+        );
+
+        let again = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        assert_eq!(again.refs, full.refs, "refs keep their identity and order");
+
+        // `snapshot_response` itself filters the refs it reports: an out-of-scope ref must not
+        // reach the response while staying resolvable in the page-wide map.
+        let mut state = super::DaemonState::new();
+        state.ref_map = ref_map.clone();
+        let previous_refs = state.ref_map.ref_ids();
+        let scoped_full = super::snapshot_response(
+            &json!({}),
+            &mut state,
+            "s".to_string(),
+            &depth_zero,
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        let reported = scoped_full["refs"].as_object().unwrap();
+        assert_eq!(reported.len(), 1, "{scoped_full}");
+        assert!(reported.contains_key(&kept[0]), "{scoped_full}");
+        assert!(!reported.contains_key(&dropped), "{scoped_full}");
+        assert_eq!(reported[&kept[0]]["role"], json!("heading"));
+        assert!(
+            scoped_full["removedRefs"].as_array().unwrap().is_empty(),
+            "a filtered ref is still live and must not be reported removed: {scoped_full}"
+        );
+        assert!(state.ref_map.resolve_entry("s", &dropped).is_ok());
+
+        // A full response first, then the scoped view as a delta of the same options: the
+        // response has to report the hidden ref as a removal and keep the visible one.
+        let mut state = super::DaemonState::new();
+        state.ref_map = ref_map.clone();
+        let previous_refs = state.ref_map.ref_ids();
+        let baseline = super::snapshot_response(
+            &json!({ "delta": true, "full": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: full.tree.clone(),
+                refs: full.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(baseline["snapshot"]["kind"], "full", "{baseline}");
+        assert_eq!(
+            baseline["snapshot"]["refs"].as_object().unwrap().len(),
+            full.refs.len(),
+            "{baseline}"
+        );
+        let previous_refs = state.ref_map.ref_ids();
+        let scoped_delta = super::snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(scoped_delta["snapshot"]["kind"], "delta", "{scoped_delta}");
+        let changes = scoped_delta["snapshot"]["changes"].as_array().unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["op"] == "remove"
+                    && change["ref"] == json!(format!("@{dropped}"))),
+            "{scoped_delta}"
+        );
+        assert!(
+            !changes.iter().any(|change| change["op"] == "remove"
+                && change["ref"] == json!(format!("@{}", kept[0]))),
+            "{scoped_delta}"
+        );
+        assert!(
+            changes
+                .iter()
+                .filter(|change| change["ref"] == json!(format!("@{dropped}")))
+                .all(|change| change["op"] == "remove"),
+            "the hidden ref may only appear as a removal: {scoped_delta}"
+        );
+        assert!(
+            scoped_delta["removedRefs"].is_null(),
+            "the scoped view removed nothing from the page: {scoped_delta}"
+        );
+        assert!(state.ref_map.resolve_entry("s", &dropped).is_ok());
+
+        // Repeating the same scoped view is reported as unchanged.
+        let previous_refs = state.ref_map.ref_ids();
+        let unchanged = super::snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(unchanged["snapshot"]["kind"], "unchanged", "{unchanged}");
+    }
+
     #[tokio::test]
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();
@@ -20597,51 +21411,80 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
-        for failure in ["selection", "describe", "fill-exception", "fill-protocol"] {
+        for failure in [
+            "ok",
+            "describe-transient",
+            "probe-exception",
+            "write-changed",
+            "write-exception",
+            "write-protocol",
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut releases = Vec::new();
-                let mut attempts = 0;
+                let mut issued: Vec<String> = Vec::new();
+                let mut evaluations = 0;
+                let mut calls = 0;
+                let mut resolves = 0;
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let mut response = json!({ "id": request["id"] });
                     response["result"] = match request["method"].as_str().unwrap() {
                         "Runtime.evaluate" => {
-                            attempts += 1;
-                            if failure == "selection" && attempts == 1 {
-                                json!({
-                                    "result": { "type": "object", "objectId": "rejected-result" },
-                                    "exceptionDetails": { "text": "Invalid selector",
-                                        "exception": { "type": "object", "objectId": "exception" } }
-                                })
-                            } else {
-                                json!({ "result": { "type": "object", "subtype": "node",
-                                    "objectId": format!("node-{attempts}") } })
-                            }
+                            evaluations += 1;
+                            let object_id = format!("node-{evaluations}");
+                            issued.push(object_id.clone());
+                            json!({ "result": { "type": "object", "subtype": "node",
+                                "objectId": object_id } })
                         }
-                        "DOM.describeNode" if failure == "describe" && attempts == 1 => {
+                        "DOM.describeNode"
+                            if failure == "describe-transient" && evaluations == 1 =>
+                        {
                             response["error"] =
-                                json!({ "code": -32000, "message": "Node unavailable" });
+                                json!({ "code": -32000, "message": "No node with given id found" });
                             Value::Null
                         }
                         "DOM.describeNode" => json!({ "node": { "backendNodeId": 42 } }),
                         "DOM.resolveNode" => {
-                            json!({ "object": { "type": "object", "objectId": "login-node" } })
-                        }
-                        "Runtime.callFunctionOn" if failure == "fill-exception" => json!({
-                            "result": { "type": "object", "objectId": "rejected-result" },
-                            "exceptionDetails": { "text": "Page exception",
-                                "exception": { "type": "object", "objectId": "exception" } }
-                        }),
-                        "Runtime.callFunctionOn" if failure == "fill-protocol" => {
-                            response["error"] = json!({ "code": -32000, "message": "CDP failure" });
-                            Value::Null
+                            resolves += 1;
+                            let object_id = format!("auth-node-{resolves}");
+                            issued.push(object_id.clone());
+                            json!({ "object": { "type": "object", "objectId": object_id } })
                         }
                         "Runtime.callFunctionOn" => {
-                            json!({ "result": { "type": "boolean", "value": true } })
+                            calls += 1;
+                            if calls == 1 {
+                                if failure == "probe-exception" {
+                                    issued.push("probe-result".to_string());
+                                    issued.push("probe-exception".to_string());
+                                    json!({
+                                        "result": { "type": "object", "objectId": "probe-result" },
+                                        "exceptionDetails": { "text": "Page exception",
+                                            "exception": { "type": "object", "objectId": "probe-exception" } }
+                                    })
+                                } else {
+                                    json!({ "result": { "type": "string", "value": "ready-exec" } })
+                                }
+                            } else if failure == "write-exception" {
+                                issued.push("write-result".to_string());
+                                issued.push("write-exception".to_string());
+                                json!({
+                                    "result": { "type": "object", "objectId": "write-result" },
+                                    "exceptionDetails": { "text": "Page exception",
+                                        "exception": { "type": "object", "objectId": "write-exception" } }
+                                })
+                            } else if failure == "write-protocol" {
+                                response["error"] =
+                                    json!({ "code": -32000, "message": "CDP failure" });
+                                Value::Null
+                            } else if failure == "write-changed" {
+                                json!({ "result": { "type": "string", "value": "document-changed" } })
+                            } else {
+                                json!({ "result": { "type": "string", "value": "filled" } })
+                            }
                         }
                         "Runtime.releaseObject" => {
                             releases
@@ -20652,27 +21495,351 @@ mod tests {
                     };
                     ws.send(Message::Text(response.to_string())).await.unwrap();
                 }
-                (attempts, releases)
+                (issued, releases)
             });
             let client = CdpClient::connect(&url).await.unwrap();
             let element = super::wait_for_any_selector(&client, "session", &["input"], 1_000)
                 .await
                 .unwrap();
-            let filled = element.fill(&client, "session", "test-value").await;
-            client.close().await;
-            let (attempts, mut releases) = server.await.unwrap();
-            assert_eq!(filled.is_ok(), !failure.starts_with("fill"), "{failure}");
-            assert_eq!(attempts, if failure.starts_with("fill") { 1 } else { 2 });
-            let mut expected = match failure {
-                "selection" => vec!["exception", "rejected-result", "node-2", "login-node"],
-                "describe" => vec!["node-1", "node-2", "login-node"],
-                "fill-exception" => vec!["node-1", "rejected-result", "exception", "login-node"],
-                _ => vec!["node-1", "login-node"],
+            let origin =
+                super::auth_login_origin("https://example.com/login", "credential").unwrap();
+            let world = super::AuthLoginPinnedWorld {
+                execution_context_id: 7,
+                loader_id: "loader-1".to_string(),
             };
+            let filled = element
+                .fill(&client, "session", &origin, &world, "test-value")
+                .await;
+            client.close().await;
+            let (mut issued, mut releases) = server.await.unwrap();
+            assert_eq!(
+                filled.is_ok(),
+                matches!(failure, "ok" | "describe-transient"),
+                "{failure}"
+            );
+            issued.sort();
             releases.sort();
-            expected.sort();
-            assert_eq!(releases, expected, "{failure}");
+            assert_eq!(releases, issued, "{failure}");
         }
+    }
+
+    /// Serves one mock CDP connection, replies to every request from `handler`,
+    /// and records each request. `Err(message)` becomes a CDP protocol error.
+    async fn mock_cdp(
+        handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(request.clone());
+                let mut response = json!({ "id": request["id"] });
+                match handler(&request) {
+                    Ok(result) => response["result"] = result,
+                    Err(message) => {
+                        response["error"] = json!({ "code": -32000, "message": message });
+                    }
+                }
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        (client, calls)
+    }
+
+    /// A mid-login CDP disconnect must stop the selector wait immediately with a
+    /// fixed diagnostic, not poll every selector to the deadline and then report
+    /// a missing field.
+    #[tokio::test]
+    async fn test_auth_login_wait_stops_on_dead_cdp_session() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let session_not_found = "Session with given id not found.";
+        let target_closed = "Target closed";
+        for (label, message) in [
+            ("channel-closed", None),
+            ("session-not-found", Some(session_not_found)),
+            ("target-closed", Some(target_closed)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let Some(message) = message else {
+                    // Drop the socket the way a crashed browser would.
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let response = json!({
+                        "id": request["id"],
+                        "error": { "code": -32000, "message": message },
+                    });
+                    if ws.send(Message::Text(response.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let error = super::wait_for_any_selector(&client, "session", &["input"], 5_000)
+                .await
+                .err()
+                .expect("a dead session should stop the wait");
+            let elapsed = started.elapsed();
+            assert_eq!(error, AUTH_LOGIN_SESSION_CLOSED_ERROR, "{label}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(1_500),
+                "{label} polled for {elapsed:?}"
+            );
+        }
+    }
+
+    /// A destroyed execution context is transient: the wait keeps polling.
+    #[tokio::test]
+    async fn test_auth_login_wait_retries_transient_navigation_errors() {
+        let (client, calls) =
+            mock_cdp(|_| Err("Execution context was destroyed.".to_string())).await;
+        let started = tokio::time::Instant::now();
+        let error = super::wait_for_any_selector(&client, "session", &["input"], 400)
+            .await
+            .err()
+            .expect("the wait should time out");
+        assert_eq!(error, "Wait timed out after 400ms");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        assert!(
+            calls.lock().unwrap().len() > 1,
+            "the wait should poll again after a transient navigation error"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auth_login_submit_outcomes_are_sanitized_and_release_objects() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (outcome, expected_error) in [
+            ("submitted", None),
+            ("disabled", Some(AUTH_LOGIN_SUBMIT_DISABLED_ERROR)),
+            ("document-changed", Some(AUTH_LOGIN_PAGE_CHANGED_ERROR)),
+            (
+                "origin-mismatch",
+                Some(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR),
+            ),
+            ("unusable", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+            ("exception", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+            ("protocol-error", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut releases = Vec::new();
+                let mut resolve_params = None;
+                let mut call_params = None;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let mut response = json!({ "id": request["id"] });
+                    response["result"] = match request["method"].as_str().unwrap() {
+                        "DOM.resolveNode" => {
+                            resolve_params = Some(request["params"].clone());
+                            json!({ "object": { "type": "object", "objectId": "auth-submit" } })
+                        }
+                        "Runtime.callFunctionOn" => {
+                            call_params = Some(request["params"].clone());
+                            match outcome {
+                                "exception" => json!({
+                                    "result": { "type": "object", "objectId": "submit-result" },
+                                    "exceptionDetails": {
+                                        "text": "Page exception",
+                                        "exception": { "type": "object", "objectId": "submit-exception" }
+                                    }
+                                }),
+                                "protocol-error" => {
+                                    response["error"] = json!({
+                                        "code": -32000,
+                                        "message": "submit failed: https://example.com/secret-path-sentinel?credential-query-sentinel#credential-fragment-sentinel"
+                                    });
+                                    Value::Null
+                                }
+                                other => json!({ "result": { "type": "string", "value": other } }),
+                            }
+                        }
+                        "Runtime.releaseObject" => {
+                            releases
+                                .push(request["params"]["objectId"].as_str().unwrap().to_string());
+                            json!({})
+                        }
+                        other => panic!("Unexpected command: {other}"),
+                    };
+                    ws.send(Message::Text(response.to_string())).await.unwrap();
+                }
+                (resolve_params, call_params, releases)
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let origin =
+                super::auth_login_origin("https://example.com/login", "credential").unwrap();
+            let world = super::AuthLoginPinnedWorld {
+                execution_context_id: 7,
+                loader_id: "loader-1".to_string(),
+            };
+            let element = super::AuthLoginElement {
+                backend_node_id: 42,
+            };
+            let submitted = element.submit(&client, "session", &origin, &world).await;
+            client.close().await;
+            let (resolve_params, call_params, releases) = server.await.unwrap();
+
+            let error = submitted.as_ref().err().map(String::as_str);
+            assert_eq!(error, expected_error, "{outcome}");
+            for sentinel in [
+                "secret-path-sentinel",
+                "credential-query-sentinel",
+                "credential-fragment-sentinel",
+                "submit-exception",
+                "CDP error",
+            ] {
+                if let Some(error) = error {
+                    assert!(
+                        !error.contains(sentinel),
+                        "{outcome} leaked {sentinel}: {error}"
+                    );
+                }
+            }
+
+            let resolve_params = resolve_params.expect("submit should resolve the node");
+            assert_eq!(resolve_params["backendNodeId"], 42, "{outcome}");
+            assert_eq!(resolve_params["executionContextId"], 7, "{outcome}");
+            let call_params = call_params.expect("submit should call the pinned node");
+            assert_eq!(
+                call_params["functionDeclaration"], AUTH_LOGIN_SUBMIT_JS,
+                "{outcome}"
+            );
+            assert_eq!(call_params["objectId"], "auth-submit", "{outcome}");
+            assert_eq!(call_params["arguments"][0]["value"], origin.0, "{outcome}");
+            assert!(releases.contains(&"auth-submit".to_string()), "{outcome}");
+            if outcome == "exception" {
+                assert!(
+                    releases.contains(&"submit-exception".to_string()),
+                    "{outcome}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auth_login_pinned_world_rechecks_frame_tree() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (case, expected_error) in [
+            ("matching", None),
+            ("loader-changed", Some(AUTH_LOGIN_PAGE_CHANGED_ERROR)),
+            ("security-changed", Some(AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let case = case.to_string();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let mut response = json!({ "id": request["id"] });
+                    response["result"] = match request["method"].as_str().unwrap() {
+                        "Page.createIsolatedWorld" => json!({ "executionContextId": 5 }),
+                        "Page.getFrameTree" => {
+                            let loader_id = if case == "loader-changed" {
+                                "loader-2"
+                            } else {
+                                "loader-1"
+                            };
+                            let security_origin = if case == "security-changed" {
+                                "https://attacker.example"
+                            } else {
+                                "https://example.com"
+                            };
+                            json!({ "frameTree": { "frame": {
+                                "id": "frame-1",
+                                "loaderId": loader_id,
+                                "url": "https://example.com/login",
+                                "securityOrigin": security_origin
+                            } } })
+                        }
+                        other => panic!("Unexpected command: {other}"),
+                    };
+                    ws.send(Message::Text(response.to_string())).await.unwrap();
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let bound = super::AuthLoginBoundPage {
+                target_id: "target-1".to_string(),
+                session_id: "session".to_string(),
+            };
+            let authorized = super::auth_login_live_page(
+                &bound,
+                &super::AuthLoginFrame {
+                    frame_id: "frame-1".to_string(),
+                    loader_id: "loader-1".to_string(),
+                    url: "https://example.com/login".to_string(),
+                    security_origin: "https://example.com".to_string(),
+                },
+            )
+            .unwrap();
+            let pinned = super::pin_auth_login_world(&client, &authorized, None).await;
+            client.close().await;
+            server.await.unwrap();
+            match expected_error {
+                None => assert_eq!(pinned.unwrap().execution_context_id, 5),
+                Some(expected) => assert_eq!(pinned.unwrap_err(), expected),
+            }
+        }
+    }
+
+    #[test]
+    fn test_auth_login_pinned_world_reuses_only_same_loader() {
+        let authorized = super::auth_login_live_page(
+            &super::AuthLoginBoundPage {
+                target_id: "target-1".to_string(),
+                session_id: "session".to_string(),
+            },
+            &super::AuthLoginFrame {
+                frame_id: "frame-1".to_string(),
+                loader_id: "loader-1".to_string(),
+                url: "https://example.com/login".to_string(),
+                security_origin: "https://example.com".to_string(),
+            },
+        )
+        .unwrap();
+        let mut world = super::AuthLoginPinnedWorld {
+            execution_context_id: 5,
+            loader_id: "loader-1".to_string(),
+        };
+        assert!(world.still_pinned_to(&authorized));
+        world.loader_id = "loader-2".to_string();
+        assert!(!world.still_pinned_to(&authorized));
     }
 
     #[tokio::test]
@@ -27922,17 +29089,297 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             webmcp_tool("search", "https://allowed.example"),
             webmcp_tool("secret", "https://blocked.example"),
         ];
+        let mut runtime = webmcp::RuntimeState::default();
+        runtime.update_main_frame("session", "frame-1", "https://allowed.example");
         attach_webmcp_availability_from_tools(
             &mut resp,
             "snapshot",
             &tools,
             Some(&DomainFilter::new("allowed.example")),
-            &mut webmcp::RuntimeState::default(),
+            &mut runtime,
             "session",
         );
         assert_eq!(resp["data"]["webmcp"]["toolCount"], 1);
         assert!(!resp.to_string().contains("secret"));
         assert!(!resp.to_string().contains("blocked.example"));
+    }
+
+    #[test]
+    fn test_proactive_catalog_excludes_unverified_frames_under_an_allowlist() {
+        let mut runtime = webmcp::RuntimeState::default();
+        runtime.update_main_frame("session", "frame-1", "https://allowed.example");
+        // The child frame never appears in a frame tree, so its tool only has
+        // the page origin for display.
+        runtime.apply_tools_added(
+            "session",
+            &json!({"tools": [
+                {"name": "top", "frameId": "frame-1"},
+                {"name": "child", "frameId": "child-frame"},
+            ]}),
+            "https://allowed.example",
+        );
+        let tools = runtime.tools("session").unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .find(|tool| tool.name == "child")
+                .unwrap()
+                .origin,
+            "https://allowed.example"
+        );
+
+        let mut resp = success_response("cmd", json!({}));
+        attach_webmcp_availability_from_tools(
+            &mut resp,
+            "snapshot",
+            &tools,
+            Some(&DomainFilter::new("allowed.example")),
+            &mut runtime,
+            "session",
+        );
+
+        assert_eq!(resp["data"]["webmcp"]["toolCount"], 1);
+        assert_eq!(resp["data"]["webmcp"]["tools"][0]["name"], "top");
+        assert!(
+            !resp.to_string().contains("child"),
+            "an unverified frame must not be advertised under an allowlist"
+        );
+    }
+
+    /// A mock external browser that serves the `collect_webmcp_tools` path:
+    /// page context, an optional frame tree, and the WebMCP handshake.
+    struct WebmcpMock {
+        /// When false, `Page.getFrameTree` fails.
+        frame_tree_ok: std::sync::Arc<std::sync::Mutex<bool>>,
+        /// How long `WebMCP.enable` takes to answer, for a busy renderer.
+        enable_delay: std::sync::Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+        methods: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl WebmcpMock {
+        fn count(&self, method: &str) -> usize {
+            self.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.as_str() == method)
+                .count()
+        }
+
+        fn fail_frame_tree(&self) {
+            *self.frame_tree_ok.lock().unwrap() = false;
+        }
+
+        fn delay_enable(&self, delay: std::time::Duration) {
+            *self.enable_delay.lock().unwrap() = Some(delay);
+        }
+    }
+
+    async fn webmcp_collect_state() -> (IsolatedEnv, DaemonState, WebmcpMock) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let frame_tree_ok = Arc::new(Mutex::new(true));
+        let enable_delay: Arc<Mutex<Option<std::time::Duration>>> = Arc::new(Mutex::new(None));
+        let recorded = methods.clone();
+        let tree_ok = frame_tree_ok.clone();
+        let enable_delay_for_server = enable_delay.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(message) = rx.next().await {
+                let text = match message {
+                    Ok(Message::Text(text)) => text,
+                    Ok(Message::Ping(payload)) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = command["id"].as_u64() else {
+                    continue;
+                };
+                let method = command["method"].as_str().unwrap_or("").to_string();
+                let session = command["sessionId"].as_str().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(method.clone());
+                let reply = match method.as_str() {
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": { "targetInfos": [{
+                            "targetId": "T1",
+                            "type": "page",
+                            "title": "T1",
+                            "url": "https://example.test/",
+                            "attached": true,
+                        }]},
+                    }),
+                    "Target.attachToTarget" => {
+                        json!({ "id": id, "result": { "sessionId": "S-T1" } })
+                    }
+                    "Runtime.evaluate" => json!({
+                        "id": id,
+                        "result": { "result": { "type": "string", "value": "https://example.test/" } },
+                    }),
+                    "Page.getFrameTree" => {
+                        if *tree_ok.lock().unwrap() {
+                            json!({
+                                "id": id,
+                                "result": { "frameTree": {
+                                    "frame": { "id": "F-TOP", "url": "https://example.test/" },
+                                }},
+                            })
+                        } else {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "frame tree unavailable" },
+                            })
+                        }
+                    }
+                    "WebMCP.enable" => {
+                        // A busy renderer answers late; the explicit discovery
+                        // window must outlast the optional probe window.
+                        let delay = *enable_delay_for_server.lock().unwrap();
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                        // Announce one tool in the page frame and one in a child
+                        // frame no frame tree confirms, then answer the handshake.
+                        for frame_id in ["F-TOP", "F-CHILD"] {
+                            let event = json!({
+                                "method": "WebMCP.toolsAdded",
+                                "params": { "tools": [{ "name": frame_id.to_ascii_lowercase(), "frameId": frame_id }] },
+                                "sessionId": session,
+                            });
+                            let _ = tx.send(Message::Text(event.to_string())).await;
+                        }
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(tab_page(1, "T1"));
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (
+            isolated,
+            state,
+            WebmcpMock {
+                frame_tree_ok,
+                enable_delay,
+                methods,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn collect_webmcp_tools_probes_once_then_fails_closed() {
+        let (_isolated, mut state, mock) = webmcp_collect_state().await;
+
+        // (a) The first call runs the probe: frame tree plus handshake.
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-child", "f-top"],
+            "the probe path collects both tools"
+        );
+        assert_eq!(mock.count("WebMCP.enable"), 1, "the probe enables WebMCP");
+        assert_eq!(mock.count("Page.getFrameTree"), 1);
+        assert_eq!(
+            state.webmcp.observations.get("S-T1"),
+            Some(&Ok(())),
+            "the session is observed as enabled"
+        );
+
+        // (b) An observed session skips the handshake and only refreshes the tree.
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            mock.count("WebMCP.enable"),
+            1,
+            "an enabled session must not re-run the short probe"
+        );
+        assert_eq!(mock.count("Page.getFrameTree"), 2);
+
+        // (c) An allowlist trusts only a frame origin a tree confirmed. The child
+        // tool's displayed origin is the page origin, but no tree lists it.
+        *state.domain_filter.write().await = Some(DomainFilter::new("example.test"));
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-top"],
+            "an unverified child frame is dropped from list and invoke"
+        );
+
+        // (d) No fresh tree means nothing is verified: fail closed.
+        mock.fail_frame_tree();
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert!(
+            tools.is_empty(),
+            "a failed frame tree must not keep stale verified origins trusted: {tools:?}"
+        );
+        assert!(
+            !state.webmcp.has_verified_origin("S-T1", "F-TOP", "f-top"),
+            "the cached frame origin is cleared"
+        );
+    }
+
+    /// A busy renderer that answers `WebMCP.enable` after the optional 1s init
+    /// window still exposes the domain on an explicit `webmcp list`.
+    #[tokio::test]
+    async fn collect_webmcp_tools_outlasts_a_busy_renderer() {
+        let (_isolated, mut state, mock) = webmcp_collect_state().await;
+        mock.delay_enable(std::time::Duration::from_millis(1_200));
+
+        let started = std::time::Instant::now();
+        let tools = super::collect_webmcp_tools(&mut state)
+            .await
+            .expect("a slow handshake on webmcp list must not read as unsupported");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1_200),
+            "the probe must wait for the delayed handshake: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-child", "f-top"],
+            "a handshake slower than the init window still exposes WebMCP"
+        );
+        assert_eq!(
+            state.webmcp.observations.get("S-T1"),
+            Some(&Ok(())),
+            "the slow session is observed as enabled"
+        );
     }
 
     #[tokio::test]
@@ -28864,7 +30311,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     async fn bare_websocket_root_uses_cdp_before_firefox_detection() {
         let (target, server) = bare_cdp_server().await;
 
-        let AttachConnection::Cdp(url) =
+        let AttachConnection::Cdp(prepared) =
             detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
                 .await
                 .unwrap()
@@ -28872,7 +30319,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             panic!("a local CDP server at a bare WebSocket root must win");
         };
 
-        assert_eq!(url, target);
+        assert_eq!(prepared.ws_url(), target);
         server.abort();
     }
 
@@ -28895,7 +30342,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             &crate::tls::TrustOptions::default(),
         )
         .await;
-        let error = connection.expect_err("invalid Firefox target must fail");
+        let error = connection.err().expect("invalid Firefox target must fail");
 
         assert!(accepted.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
@@ -31612,6 +33059,313 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         ] {
             assert!(!error.contains(sentinel));
         }
+    }
+
+    fn auth_login_test_bound_page() -> AuthLoginBoundPage {
+        AuthLoginBoundPage {
+            target_id: "target-1".to_string(),
+            session_id: "session-1".to_string(),
+        }
+    }
+
+    fn auth_login_test_frame(url: &str, security_origin: &str, loader_id: &str) -> AuthLoginFrame {
+        AuthLoginFrame {
+            frame_id: "frame-1".to_string(),
+            loader_id: loader_id.to_string(),
+            url: url.to_string(),
+            security_origin: security_origin.to_string(),
+        }
+    }
+
+    fn auth_login_test_live_page(origin: &str, loader_id: &str) -> AuthLoginLivePage {
+        auth_login_live_page(
+            &auth_login_test_bound_page(),
+            &auth_login_test_frame(&format!("{origin}/login"), origin, loader_id),
+        )
+        .expect("test frame should be authorized")
+    }
+
+    #[test]
+    fn test_auth_login_rejects_unverifiable_bound_document() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        assert_eq!(
+            check_auth_login_live_page(None, &expected, None).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR
+        );
+
+        for (url, security_origin) in [
+            ("about:blank", "null"),
+            ("data:text/html,login", "null"),
+            ("blob:https://example.com/id", "null"),
+            ("https://example.com/login", "null"),
+            ("https://example.com/login", "://"),
+            ("https://example.com/login", "file://"),
+            ("https://example.com/login", ""),
+            ("https://example.com/login", "https://attacker.example"),
+            ("blob:https://example.com/id", "https://example.com"),
+            ("https://attacker.example/login", "https://example.com"),
+        ] {
+            let frame = auth_login_test_frame(url, security_origin, "loader-1");
+            assert_eq!(
+                auth_login_live_page(&auth_login_test_bound_page(), &frame).unwrap_err(),
+                AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+                "{url} {security_origin}"
+            );
+        }
+
+        let frame = auth_login_test_frame("https://example.com/login", "https://example.com", "");
+        assert_eq!(
+            auth_login_live_page(&auth_login_test_bound_page(), &frame).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR
+        );
+    }
+
+    #[test]
+    fn test_auth_login_default_navigation_enforces_credential_origin() {
+        let provider_url = auth_login_credential_url(
+            None,
+            Some("https://id.example.com/provider/login".to_string()),
+        );
+        let provider_origin = auth_login_origin(&provider_url, "credential").unwrap();
+        assert_eq!(provider_origin.0, "https://id.example.com");
+        assert!(check_auth_login_live_page(
+            Some(&auth_login_test_live_page(
+                "https://id.example.com",
+                "loader-1"
+            )),
+            &provider_origin,
+            None,
+        )
+        .is_ok());
+
+        let override_url = auth_login_credential_url(
+            Some("https://login.example.com/override"),
+            Some("https://id.example.com/provider/login".to_string()),
+        );
+        assert_eq!(
+            auth_login_origin(&override_url, "credential").unwrap().0,
+            "https://login.example.com"
+        );
+    }
+
+    #[test]
+    fn test_auth_login_rejects_cross_origin_redirect() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let redirected = auth_login_test_live_page("https://attacker.example", "loader-2");
+        assert_eq!(
+            check_auth_login_live_page(Some(&redirected), &expected, None).unwrap_err(),
+            "Current page origin https://attacker.example does not match credential origin https://example.com"
+        );
+    }
+
+    #[test]
+    fn test_auth_login_rejects_document_change_between_checks() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let authorized = auth_login_test_live_page("https://example.com", "loader-1");
+        let replaced = auth_login_test_live_page("https://example.com", "loader-2");
+        assert_eq!(
+            check_auth_login_live_page(Some(&replaced), &expected, Some(&authorized)).unwrap_err(),
+            AUTH_LOGIN_PAGE_CHANGED_ERROR
+        );
+        assert!(
+            check_auth_login_live_page(Some(&authorized), &expected, Some(&authorized)).is_ok()
+        );
+    }
+
+    /// Every stage diagnostic comes from the function that produces it, driven
+    /// by CDP errors that carry URL, selector, and credential sentinels. None of
+    /// those sentinels may reach the caller.
+    #[tokio::test]
+    async fn test_auth_login_live_page_errors_are_sanitized() {
+        const SENTINELS: [&str; 8] = [
+            "credential-path-sentinel",
+            "credential-query-sentinel",
+            "credential-fragment-sentinel",
+            "current-path-sentinel",
+            "current-query-sentinel",
+            "username-secret-sentinel",
+            "password-secret-sentinel",
+            "selector-sentinel",
+        ];
+        fn assert_sanitized(error: &str, expected: &str) {
+            assert_eq!(error, expected);
+            for sentinel in SENTINELS {
+                assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+            }
+        }
+
+        let expected = auth_login_origin(
+            "https://example.com/credential-path-sentinel?credential-query-sentinel#credential-fragment-sentinel",
+            "credential",
+        )
+        .unwrap();
+        assert_sanitized(
+            &check_auth_login_live_page(None, &expected, None).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        assert_sanitized(
+            &check_auth_login_live_page(
+                Some(&auth_login_test_live_page(
+                    "https://login.example.com",
+                    "loader-2",
+                )),
+                &expected,
+                None,
+            )
+            .unwrap_err(),
+            "Current page origin https://login.example.com does not match credential origin https://example.com",
+        );
+        assert_sanitized(
+            &check_auth_login_live_page(
+                Some(&auth_login_test_live_page(
+                    "https://example.com",
+                    "loader-2",
+                )),
+                &expected,
+                Some(&auth_login_test_live_page(
+                    "https://example.com",
+                    "loader-1",
+                )),
+            )
+            .unwrap_err(),
+            AUTH_LOGIN_PAGE_CHANGED_ERROR,
+        );
+        assert_sanitized(
+            &auth_login_live_page(
+                &auth_login_test_bound_page(),
+                &auth_login_test_frame(
+                    "https://example.com/current-path-sentinel?current-query-sentinel",
+                    "null",
+                    "loader-2",
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+
+        let secret =
+            "https://example.com/current-path-sentinel?credential-query-sentinel#credential-fragment-sentinel";
+        let credential = "password-secret-sentinel";
+
+        // Live page read failure.
+        let (client, _) = mock_cdp(move |_| Err(format!("getFrameTree failed for {secret}"))).await;
+        assert_sanitized(
+            &read_auth_login_live_page(&client, &auth_login_test_bound_page())
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        client.close().await;
+
+        // Pinned isolated world failure.
+        let (client, _) =
+            mock_cdp(move |_| Err(format!("createIsolatedWorld failed for {secret}"))).await;
+        assert_sanitized(
+            &pin_auth_login_world(
+                &client,
+                &auth_login_test_live_page("https://example.com", "loader-1"),
+                None,
+            )
+            .await
+            .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        client.close().await;
+
+        // Navigation failure.
+        let (client, _) = mock_cdp(move |_| Err(format!("net::ERR_ABORTED at {secret}"))).await;
+        let mut mgr = BrowserManager::for_test(client, "ws://mock".to_string());
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "target-1".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/login".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        assert_sanitized(
+            &auth_login_navigate(&mut mgr, secret).await.unwrap_err(),
+            AUTH_LOGIN_NAVIGATION_ERROR,
+        );
+        mgr.client.close().await;
+
+        // Selector discovery failure, and the same failure for a dead session.
+        let (client, _) = mock_cdp(move |_| Err(format!("evaluate failed for {secret}"))).await;
+        assert_sanitized(
+            &auth_login_locate(
+                &client,
+                "session",
+                &["input.selector-sentinel"],
+                2_000,
+                AUTH_LOGIN_USERNAME_FIELD_ERROR,
+            )
+            .await
+            .err()
+            .expect("selector discovery should fail"),
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        );
+        client.close().await;
+
+        let (client, _) = mock_cdp(|_| Err("Session with given id not found.".to_string())).await;
+        assert_sanitized(
+            &auth_login_locate(
+                &client,
+                "session",
+                &["input.selector-sentinel"],
+                2_000,
+                AUTH_LOGIN_PASSWORD_FIELD_ERROR,
+            )
+            .await
+            .err()
+            .expect("a dead session should fail"),
+            AUTH_LOGIN_SESSION_CLOSED_ERROR,
+        );
+        client.close().await;
+
+        let origin = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let world = AuthLoginPinnedWorld {
+            execution_context_id: 7,
+            loader_id: "loader-1".to_string(),
+        };
+        let element = AuthLoginElement {
+            backend_node_id: 42,
+        };
+
+        // Fill failure.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-field" } })),
+            Some("Runtime.callFunctionOn") => Err(format!("probe failed for {credential}")),
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        assert_sanitized(
+            &element
+                .fill(&client, "session", &origin, &world, credential)
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_FILL_ERROR,
+        );
+        client.close().await;
+
+        // Submit failure.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-submit" } })),
+            Some("Runtime.callFunctionOn") => Err(format!("submit failed for {credential}")),
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        assert_sanitized(
+            &element
+                .submit(&client, "session", &origin, &world)
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_SUBMIT_ERROR,
+        );
+        client.close().await;
     }
 
     #[test]

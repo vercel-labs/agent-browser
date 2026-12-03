@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::native::cdp::chrome::LaunchOptions;
 #[cfg(windows)]
 pub(crate) use crate::native::cdp::windows_process::Child;
@@ -112,16 +114,24 @@ pub fn validate_firefox_settings(
 }
 
 /// Locates Firefox: `explicit`, then `AGENT_BROWSER_EXECUTABLE_PATH`, `PATH`, then standard install paths.
+/// Zen Browser, a Gecko fork, is only a fallback: an installed Firefox still
+/// wins, and an explicit executable is never treated as a fallback.
 pub fn find_firefox(explicit: Option<&str>) -> Result<PathBuf, String> {
     let env = std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok();
     let explicit = explicit.or(env.as_deref()).filter(|p| !p.is_empty());
-    find_firefox_with(explicit, std::env::var_os("PATH"), FIXED_PATHS)
+    find_firefox_with(
+        explicit,
+        std::env::var_os("PATH"),
+        FIXED_PATHS,
+        &zen_fixed_paths(),
+    )
 }
 
 fn find_firefox_with(
     explicit: Option<&str>,
     path: Option<OsString>,
     fixed: &[&str],
+    zen_fixed: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let exe = if cfg!(windows) {
         "firefox.exe"
@@ -137,6 +147,7 @@ fn find_firefox_with(
             .map(|d| d.join(exe))
             .chain(fixed.iter().map(PathBuf::from))
             .find(|p| p.is_file())
+            .or_else(|| zen_executable(path, zen_fixed))
             .ok_or_else(|| {
                 format!("Firefox not found. Install Firefox {MIN_MAJOR}+ from {DOWNLOAD_LINK} or pass --executable-path")
             })?,
@@ -147,6 +158,64 @@ fn find_firefox_with(
         ));
     }
     Ok(found)
+}
+
+/// A Zen Browser install: PATH first, then its standard GUI locations.
+fn zen_executable(path: Option<OsString>, fixed: &[PathBuf]) -> Option<PathBuf> {
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .find_map(|dir| zen_on_path(&dir))
+        .or_else(|| fixed.iter().find(|p| p.is_file()).cloned())
+}
+
+/// Where GUI installers put Zen Browser on each platform.
+fn zen_fixed_paths() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut paths: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let mut apps = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            apps.push(PathBuf::from(home).join("Applications"));
+        }
+        for app in apps {
+            paths.push(app.join("Zen Browser.app/Contents/MacOS/zen"));
+            paths.push(app.join("Zen.app/Contents/MacOS/zen"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        paths.extend(
+            [
+                "/usr/bin/zen-browser",
+                "/usr/bin/zen",
+                "/opt/zen/zen",
+                "/var/lib/flatpak/exports/bin/app.zen_browser.zen",
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    #[cfg(windows)]
+    {
+        paths.push(PathBuf::from(r"C:\Program Files\Zen Browser\zen.exe"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join(r"Zen Browser\zen.exe"));
+        }
+    }
+    paths
+}
+
+/// A Zen Browser install next to the PATH entries Firefox was looked up in.
+fn zen_on_path(dir: &Path) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["zen.exe", "zen-beta.exe"]
+    } else {
+        &["zen", "zen-beta"]
+    };
+    names
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 fn is_snap(p: &Path) -> bool {
@@ -168,10 +237,127 @@ pub fn check_firefox_version(version: &str) -> Result<(), String> {
         .and_then(|m| m.parse::<u32>().ok())
     {
         Some(m) if m >= MIN_MAJOR => Ok(()),
-        _ => Err(format!(
-            "Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
-        )),
+        _ => Err(firefox_version_error(version)),
     }
+}
+
+fn firefox_version_error(version: &str) -> String {
+    format!(
+        "Firefox {version} is not supported, need {MIN_MAJOR} or newer. Download it from {DOWNLOAD_LINK}"
+    )
+}
+
+fn gecko_version_error(reported: u32) -> String {
+    format!(
+        "Zen Browser (Gecko {reported}) is not supported, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+    )
+}
+
+fn gecko_version_missing_error() -> String {
+    format!(
+        "Zen Browser did not report a Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+    )
+}
+
+fn gecko_version_malformed_error() -> String {
+    format!(
+        "Zen Browser reported a malformed Gecko version, need Gecko {MIN_MAJOR} or newer. Download Firefox from {DOWNLOAD_LINK}"
+    )
+}
+
+/// Fails unless the `session.new` capabilities describe a supported Gecko
+/// browser.
+///
+/// Firefox is gated on `browserVersion`. Zen Browser reports its own release
+/// version there, so a recognized Zen build is gated on the Gecko version in
+/// its user agent instead (#2793). Zen is recognized only through
+/// `browserName`: a user agent is page data and never relabels Firefox as Zen.
+/// Missing, malformed or conflicting Gecko evidence fails closed.
+pub fn check_firefox_capabilities(capabilities: &Value) -> Result<(), String> {
+    if !is_zen_browser(capabilities) {
+        return check_firefox_version(
+            capabilities
+                .get("browserVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+    }
+    let user_agent = capabilities
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match gecko_version_from_ua(user_agent) {
+        Ok(major) if major >= MIN_MAJOR => Ok(()),
+        Ok(major) => Err(gecko_version_error(major)),
+        Err(GeckoEvidence::Missing) => Err(gecko_version_missing_error()),
+        Err(GeckoEvidence::Malformed) => Err(gecko_version_malformed_error()),
+    }
+}
+
+/// Zen Browser identifies itself through `browserName`. The user agent never
+/// decides this: a spoofed UA must not turn Firefox into Zen.
+fn is_zen_browser(capabilities: &Value) -> bool {
+    capabilities
+        .get("browserName")
+        .and_then(Value::as_str)
+        .is_some_and(|name| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("zen") || name.eq_ignore_ascii_case("zen browser")
+        })
+}
+
+/// Why a user agent did not yield a Gecko version.
+enum GeckoEvidence {
+    Missing,
+    Malformed,
+}
+
+/// The Gecko major version from a user agent.
+///
+/// `rv:` names the Gecko version and `Firefox/` its Firefox build. Every marker
+/// present must carry a full `major.minor` of ASCII digits, and all of them must
+/// match exactly: a malformed `rv:` is evidence of tampering, not a reason to
+/// trust `Firefox/`.
+fn gecko_version_from_ua(user_agent: &str) -> Result<u32, GeckoEvidence> {
+    let rv = ua_version(user_agent, "rv:")?;
+    let firefox = ua_version(user_agent, "Firefox/")?;
+    match (rv, firefox) {
+        (Some(rv), Some(firefox)) if rv != firefox => Err(GeckoEvidence::Malformed),
+        (Some((major, _)), _) => Ok(major),
+        (None, Some((major, _))) => Ok(major),
+        (None, None) => Err(GeckoEvidence::Missing),
+    }
+}
+
+/// The `(major, minor)` of a `marker<major>.<minor>` token: `Ok(None)` when the
+/// marker is absent, `Err` when it appears without a full numeric version.
+fn ua_version(user_agent: &str, marker: &str) -> Result<Option<(u32, u32)>, GeckoEvidence> {
+    fn digits(part: &str) -> bool {
+        !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+    }
+
+    let mut seen: Option<(u32, u32)> = None;
+    for rest in user_agent.split(marker).skip(1) {
+        let token = rest
+            .split(|c: char| c.is_ascii_whitespace() || c == ';' || c == ')')
+            .next()
+            .unwrap_or_default();
+        let Some((major, minor)) = token.split_once('.') else {
+            return Err(GeckoEvidence::Malformed);
+        };
+        if !digits(major) || !digits(minor) {
+            return Err(GeckoEvidence::Malformed);
+        }
+        let parsed = (
+            major.parse::<u32>().map_err(|_| GeckoEvidence::Malformed)?,
+            minor.parse::<u32>().map_err(|_| GeckoEvidence::Malformed)?,
+        );
+        if seen.is_some_and(|previous| previous != parsed) {
+            return Err(GeckoEvidence::Malformed);
+        }
+        seen = Some(parsed);
+    }
+    Ok(seen)
 }
 
 /// The prefs of an owned profile. `dom.confirm_repost` lets `reload` resend a POST the way Chrome
@@ -547,23 +733,181 @@ mod tests {
     }
 
     #[test]
+    fn firefox_version_gate_accepts_zen_gecko_160() {
+        // Zen reports its own release version, so its Gecko build decides.
+        let zen = serde_json::json!({
+            "browserName": "zen",
+            "browserVersion": "1.15.9b",
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:160.0) Gecko/20100101 Firefox/160.0",
+        });
+        assert!(check_firefox_capabilities(&zen).is_ok());
+
+        let long_name = serde_json::json!({
+            "browserName": "Zen Browser",
+            "browserVersion": "1.15.9b",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0 Zen/1.15.9b",
+        });
+        assert!(check_firefox_capabilities(&long_name).is_ok());
+
+        let firefox = serde_json::json!({ "browserName": "firefox", "browserVersion": "160.0" });
+        assert!(check_firefox_capabilities(&firefox).is_ok());
+    }
+
+    #[test]
+    fn firefox_version_gate_rejects_old_or_missing_gecko_and_spoofed_firefox_ua() {
+        let old_zen = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:149.0) Gecko/20100101 Firefox/149.0 Zen/1.0",
+        });
+        let error = check_firefox_capabilities(&old_zen).unwrap_err();
+        assert!(
+            error.contains("Gecko 149") && error.contains(DOWNLOAD_LINK),
+            "{error}"
+        );
+
+        // No Gecko evidence at all fails closed.
+        let bare_zen = serde_json::json!({ "browserName": "zen", "userAgent": "Zen/1.15.9b" });
+        let error = check_firefox_capabilities(&bare_zen).unwrap_err();
+        assert!(error.contains("did not report a Gecko version"), "{error}");
+
+        // A malformed rv: is tampering, even next to a valid Firefox/ token.
+        let malformed = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:16x.0) Gecko/20100101 Firefox/160.0",
+        });
+        let error = check_firefox_capabilities(&malformed).unwrap_err();
+        assert!(error.contains("malformed Gecko version"), "{error}");
+
+        // Disagreeing markers prove nothing.
+        let conflicting = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/120.0",
+        });
+        assert!(check_firefox_capabilities(&conflicting).is_err());
+
+        // A junk suffix is not a minor version.
+        let junk = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0junk) Gecko/20100101 Firefox/160.0junk",
+        });
+        let error = check_firefox_capabilities(&junk).unwrap_err();
+        assert!(error.contains("malformed Gecko version"), "{error}");
+
+        // Matching majors are not enough: the whole version must agree.
+        let minor_mismatch = serde_json::json!({
+            "browserName": "zen",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.9",
+        });
+        assert!(check_firefox_capabilities(&minor_mismatch).is_err());
+
+        // An old Firefox with a Zen UA marker is still an old Firefox.
+        let spoofed = serde_json::json!({
+            "browserName": "firefox",
+            "browserVersion": "149.0",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0 Zen/1.15.9b",
+        });
+        let error = check_firefox_capabilities(&spoofed).unwrap_err();
+        assert!(error.contains("Firefox 149.0"), "{error}");
+    }
+
+    #[test]
     fn find_prefers_explicit_and_rejects_snap() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir
             .path()
             .join(format!("firefox{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&bin, "").unwrap();
-        let on_path = find_firefox_with(None, Some(dir.path().into()), &[]).unwrap();
+        let on_path = find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap();
         assert_eq!(on_path, bin);
         let other = dir.path().join("other");
         std::fs::write(&other, "").unwrap();
-        let got = find_firefox_with(other.to_str(), Some(dir.path().into()), &[]).unwrap();
+        let got = find_firefox_with(other.to_str(), Some(dir.path().into()), &[], &[]).unwrap();
         assert_eq!(got, other);
-        let e = find_firefox_with(Some("/snap/bin/firefox"), None, &[]).unwrap_err();
+        let e = find_firefox_with(Some("/snap/bin/firefox"), None, &[], &[]).unwrap_err();
         assert!(e.contains("Snap") && e.contains(DOWNLOAD_LINK), "{e}");
-        assert!(find_firefox_with(None, None, &[])
+        assert!(find_firefox_with(None, None, &[], &[])
             .unwrap_err()
             .contains(DOWNLOAD_LINK));
+    }
+
+    #[test]
+    fn zen_on_path_is_only_a_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = |name: &str| {
+            let path = dir
+                .path()
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+
+        let zen = exe("zen");
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            zen,
+            "Zen is used when no Firefox is installed"
+        );
+
+        let firefox = exe("firefox");
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            firefox,
+            "an installed Firefox still wins over Zen"
+        );
+
+        let beta = {
+            std::fs::remove_file(&zen).unwrap();
+            exe("zen-beta")
+        };
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            firefox
+        );
+        std::fs::remove_file(&firefox).unwrap();
+        assert_eq!(
+            find_firefox_with(None, Some(dir.path().into()), &[], &[]).unwrap(),
+            beta,
+            "zen-beta is the last PATH fallback"
+        );
+        assert!(
+            find_firefox_with(Some("/nonexistent/zen"), Some(dir.path().into()), &[], &[]).is_err(),
+            "an explicit executable never falls back to Zen"
+        );
+    }
+
+    #[test]
+    fn zen_gui_install_paths_only_fall_back_behind_firefox() {
+        let dir = tempfile::tempdir().unwrap();
+        let firefox_fixed = dir.path().join("fixed/firefox");
+        let zen_path_dir = dir.path().join("path");
+        let zen_fixed_dir = dir.path().join("zen-fixed");
+        std::fs::create_dir_all(firefox_fixed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&zen_path_dir).unwrap();
+        std::fs::create_dir_all(&zen_fixed_dir).unwrap();
+        std::fs::write(&firefox_fixed, "").unwrap();
+        let zen_fixed = zen_fixed_dir.join("zen");
+        std::fs::write(&zen_fixed, "").unwrap();
+        let zen_on_path = zen_path_dir.join("zen");
+        std::fs::write(&zen_on_path, "").unwrap();
+
+        let fixed = [firefox_fixed.to_str().unwrap()];
+        assert_eq!(
+            find_firefox_with(None, None, &fixed, &[zen_fixed.clone()]).unwrap(),
+            firefox_fixed,
+            "a standard Firefox install still wins over a Zen GUI install"
+        );
+
+        std::fs::remove_file(&firefox_fixed).unwrap();
+        assert_eq!(
+            find_firefox_with(None, None, &fixed, &[zen_fixed.clone()]).unwrap(),
+            zen_fixed,
+            "Zen's GUI install location is found without --executable-path"
+        );
+        assert_eq!(
+            find_firefox_with(None, Some(zen_path_dir.into()), &fixed, &[zen_fixed]).unwrap(),
+            zen_on_path,
+            "PATH order still comes before the fixed Zen locations"
+        );
     }
 
     #[cfg(unix)]

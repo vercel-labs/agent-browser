@@ -3739,9 +3739,10 @@ Login Options:
   --submit-selector <s>     Submit selector override for this login
 
 Login behavior:
-  auth login navigates, then waits for form selectors before filling/clicking.
-  --no-navigate preserves the active top-level page and checks its origin
-  against the effective credential URL. Submit-triggered navigation is allowed.
+  auth login navigates, then checks the page origin against the effective
+  credential URL by scheme, host, and effective port before filling.
+  --no-navigate preserves the active top-level page and applies the same origin
+  check. Submit-triggered navigation is allowed.
   Matches are checked for size, computed visibility/opacity, and disabled/readonly
   state, including custom selectors.
   Replaced or focus-redirected credential fields fail without submitting.
@@ -5228,6 +5229,9 @@ Options:
                              --capture flow. Authenticated proxies work through --proxy with
                              credentials. Firefox takes http://, socks4://, and socks5:// proxies
                              and rejects https:// proxies instead of connecting to them without TLS.
+                             Zen Browser, a Gecko fork, is a fallback: an installed Firefox
+                             wins, and Zen is found on PATH and in its standard GUI install
+                             locations.
                              Obscura has accessibility, iframe, and screenshot fidelity gaps.
   --no-auto-dialog           Disable automatic dismissal of alert/beforeunload dialogs (or AGENT_BROWSER_NO_AUTO_DIALOG)
   --relaunch                 Relaunch the session's browser even when no setting changed

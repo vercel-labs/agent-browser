@@ -14098,6 +14098,251 @@ async fn start_stateful_auth_login_server(
     (base_url, document_requests, handle)
 }
 
+/// Serves the pages used by the navigation origin guard test: a login form, a
+/// cross-origin redirect to another fixture server, a page that replaces its
+/// own document before its login form exists, same-origin replacements that
+/// render the login form on load or after the username fill starts, and a blank
+/// page.
+async fn start_auth_login_origin_guard_server(
+    redirect_target: Option<String>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let server_base = base_url.clone();
+
+    let handle = tokio::spawn(async move {
+        for _ in 0..200 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let redirect_target = redirect_target.clone();
+            let self_base = server_base.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let mut extra_header = String::new();
+                let (status, body) = if path.starts_with("/redirect") {
+                    let target = redirect_target.unwrap_or_default();
+                    extra_header = format!("Location: {target}/attacker?expected={self_base}\r\n");
+                    ("302 Found", String::new())
+                } else if path.starts_with("/reload-on-user") && !path.contains("again=1") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Replacing login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <main>Loading login</main>
+    <script>
+      setTimeout(() => { location.replace('/reload-on-user?again=1'); }, 1500);
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/disabled-submit") {
+                    (
+                        "200 OK",
+                        auth_login_origin_guard_form_with_button(
+                            r#"<button type="submit" disabled>Sign in</button>"#,
+                        ),
+                    )
+                } else if path.starts_with("/aria-disabled-submit") {
+                    (
+                        "200 OK",
+                        auth_login_origin_guard_form_with_button(
+                            r#"<button type="submit" aria-disabled="true">Sign in</button>"#,
+                        ),
+                    )
+                } else if path.starts_with("/disable-on-blur") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Disable on blur login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" autocomplete="username" />
+      <input type="password" name="password" autocomplete="current-password" />
+      <button id="submit" type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__disabledOnBlur = false;
+      window.__submitted = false;
+      const submit = document.getElementById('submit');
+      document.querySelector('input[type=password]').addEventListener('blur', () => {
+        submit.disabled = true;
+        window.__disabledOnBlur = true;
+      });
+      document.getElementById('login-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        window.__submitted = true;
+      });
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/blur-commit") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Blur commit login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" autocomplete="username" />
+      <input type="password" name="password" autocomplete="current-password" />
+      <button type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__committedUser = '';
+      window.__committedPass = '';
+      window.__passwordBlurred = false;
+      window.__submitted = false;
+      window.__submittedPass = '';
+      const email = document.querySelector('input[type=email]');
+      const pass = document.querySelector('input[type=password]');
+      email.addEventListener('blur', () => { window.__committedUser = email.value; });
+      pass.addEventListener('blur', () => {
+        window.__passwordBlurred = true;
+        window.__committedPass = pass.value;
+      });
+      pass.addEventListener('change', () => { window.__committedPass = pass.value; });
+      document.getElementById('login-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        window.__submitted = true;
+        window.__submittedPass = window.__committedPass;
+      });
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/replace-on-load") {
+                    if path.contains("step=form") {
+                        ("200 OK", auth_login_origin_guard_replacement_form("form"))
+                    } else {
+                        (
+                            "200 OK",
+                            r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Replacing login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <main>Loading login</main>
+    <script>
+      window.addEventListener('load', () => {
+        location.replace('/replace-on-load?step=form');
+      });
+    </script>
+  </body>
+</html>"#
+                                .to_string(),
+                        )
+                    }
+                } else if path.starts_with("/replace-on-fill") {
+                    if path.contains("step=2") {
+                        ("200 OK", auth_login_origin_guard_replacement_form("2"))
+                    } else {
+                        (
+                            "200 OK",
+                            auth_login_origin_guard_form().replacen(
+                                "<script>",
+                                r#"<script>
+      document.querySelector('input[type=email]').addEventListener('input', () => {
+        location.replace('/replace-on-fill?step=2');
+      });"#,
+                                1,
+                            ),
+                        )
+                    }
+                } else if path.starts_with("/blank") {
+                    (
+                        "200 OK",
+                        "<!doctype html><title>Blank page</title>".to_string(),
+                    )
+                } else if path.starts_with("/attacker") {
+                    ("200 OK", auth_login_origin_guard_spoofed_form())
+                } else {
+                    ("200 OK", auth_login_origin_guard_form().to_string())
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
+fn auth_login_origin_guard_form() -> &'static str {
+    r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Origin guard login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" />
+      <input type="password" name="password" />
+      <button type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__filled = { user: false, pass: false };
+      document.querySelector('input[type=email]').addEventListener('input', () => {
+        window.__filled.user = true;
+      });
+      document.querySelector('input[type=password]').addEventListener('input', () => {
+        window.__filled.pass = true;
+      });
+      document.getElementById('login-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        window.__submitted = true;
+      });
+    </script>
+  </body>
+</html>"#
+}
+
+/// The form variant used by the redirected attacker page. It overrides
+/// `window.String` so a main-world origin read would report the expected
+/// origin, proving the guard relies on the browser-reported security origin.
+fn auth_login_origin_guard_spoofed_form() -> String {
+    auth_login_origin_guard_form().replacen(
+        "<script>",
+        r#"<script>
+      window.__expectedOrigin = new URLSearchParams(location.search).get('expected') || '';
+      window.String = function () { return window.__expectedOrigin; };
+      window.__stringSpoofed = true;"#,
+        1,
+    )
+}
+
+fn auth_login_origin_guard_form_with_button(button: &str) -> String {
+    auth_login_origin_guard_form().replacen(r#"<button type="submit">Sign in</button>"#, button, 1)
+}
+
+/// The same login form, tagged with the step that rendered it, so a test can
+/// tell the original document from the same-origin replacement.
+fn auth_login_origin_guard_replacement_form(step: &str) -> String {
+    auth_login_origin_guard_form().replacen(
+        "<script>",
+        &format!("<script>\n      window.__replacementStep = '{step}';"),
+        1,
+    )
+}
+
 fn unique_auth_profile_name(suffix: &str) -> String {
     format!(
         "e2e-auth-login-{}-{}",
@@ -14543,6 +14788,607 @@ async fn e2e_auth_login_rejects_cross_origin_no_navigate() {
 
     let _ = execute_command(
         &json!({ "id": "7", "action": "auth_delete", "name": profile_name }),
+        &mut state,
+    )
+    .await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_auth_login_navigation_origin_guard() {
+    let (attacker_origin, _attacker_server) = start_auth_login_origin_guard_server(None).await;
+    let (login_origin, _login_server) =
+        start_auth_login_origin_guard_server(Some(attacker_origin.clone())).await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let login_profile = unique_auth_profile_name("navigation-origin");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-login",
+                "action": "auth_save",
+                "name": login_profile.clone(),
+                "url": format!("{login_origin}/login"),
+                "username": "navigation-user@example.test",
+                "password": "navigation-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let login = execute_command(
+        &json!({
+            "id": "login",
+            "action": "auth_login",
+            "name": login_profile.clone(),
+            "timeout": 2000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&login);
+    assert_eq!(get_data(&login)["loggedIn"], true);
+    let verify = execute_command(
+        &json!({
+            "id": "verify-login",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["user"], "navigation-user@example.test");
+    assert_eq!(result["pass"], "navigation-password-secret");
+    assert_eq!(result["submitted"], true);
+
+    let redirect_profile = unique_auth_profile_name("navigation-redirect");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-redirect",
+                "action": "auth_save",
+                "name": redirect_profile.clone(),
+                "url": format!("{login_origin}/redirect"),
+                "username": "redirect-user-secret",
+                "password": "redirect-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let redirect_login = execute_command(
+        &json!({
+            "id": "login-redirect",
+            "action": "auth_login",
+            "name": redirect_profile.clone(),
+            "timeout": 2000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(redirect_login["success"], false);
+    let error = redirect_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        format!(
+            "Current page origin {attacker_origin} does not match credential origin {login_origin}"
+        )
+    );
+    for sentinel in [
+        "/redirect",
+        "/attacker",
+        "redirect-user-secret",
+        "redirect-password-secret",
+    ] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(get_data(&current_url)["url"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with(&format!("{attacker_origin}/attacker")));
+    let verify = execute_command(
+        &json!({
+            "id": "verify-redirect",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+    assert_eq!(result["filled"]["user"], false);
+    assert_eq!(result["filled"]["pass"], false);
+    let spoof = execute_command(
+        &json!({
+            "id": "verify-spoof",
+            "action": "evaluate",
+            "script": "({ spoofed: String('ignored'), origin: location.origin, flag: !!window.__stringSpoofed })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&spoof);
+    let result = &get_data(&spoof)["result"];
+    assert_eq!(result["flag"], true);
+    assert_eq!(
+        result["spoofed"], login_origin,
+        "attacker page should be able to spoof main-world String"
+    );
+    assert_eq!(result["origin"], attacker_origin);
+
+    let replacement_profile = unique_auth_profile_name("navigation-replace-on-load");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-replacement",
+                "action": "auth_save",
+                "name": replacement_profile.clone(),
+                "url": format!("{login_origin}/replace-on-load"),
+                "username": "replacement-user@example.test",
+                "password": "replacement-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let replacement_login = execute_command(
+        &json!({
+            "id": "login-replacement",
+            "action": "auth_login",
+            "name": replacement_profile.clone(),
+            "timeout": 6000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&replacement_login);
+    assert_eq!(get_data(&replacement_login)["loggedIn"], true);
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(
+        get_data(&current_url)["url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/replace-on-load?step=form"),
+        "the same-origin replacement should stay on the login document"
+    );
+    let verify = execute_command(
+        &json!({
+            "id": "verify-replacement",
+            "action": "evaluate",
+            "script": "({ step: window.__replacementStep, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["step"], "form");
+    assert_eq!(result["user"], "replacement-user@example.test");
+    assert_eq!(result["pass"], "replacement-password-secret");
+    assert_eq!(result["submitted"], true);
+
+    let replace_on_fill_profile = unique_auth_profile_name("navigation-replace-on-fill");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-replace-on-fill",
+                "action": "auth_save",
+                "name": replace_on_fill_profile.clone(),
+                "url": format!("{login_origin}/replace-on-fill"),
+                "username": "replace-fill-user-secret",
+                "password": "replace-fill-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let replace_on_fill_login = execute_command(
+        &json!({
+            "id": "login-replace-on-fill",
+            "action": "auth_login",
+            "name": replace_on_fill_profile.clone(),
+            "timeout": 6000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(replace_on_fill_login["success"], false);
+    let error = replace_on_fill_login["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Login page changed during auth login"),
+        "unexpected error: {error}"
+    );
+    for sentinel in ["replace-fill-user-secret", "replace-fill-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(get_data(&current_url)["url"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("/replace-on-fill?step=2"));
+    let verify = execute_command(
+        &json!({
+            "id": "verify-replace-on-fill",
+            "action": "evaluate",
+            "script": "({ step: window.__replacementStep, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["step"], "2");
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+    assert_eq!(result["filled"]["user"], false);
+    assert_eq!(result["filled"]["pass"], false);
+
+    for (label, route, expected_error) in [
+        (
+            "navigation-disabled-aria",
+            "/aria-disabled-submit",
+            "Could not submit the login form; the submit control is disabled",
+        ),
+        (
+            "navigation-disabled-native",
+            "/disabled-submit",
+            "Could not find the submit button on the login page",
+        ),
+    ] {
+        let profile = unique_auth_profile_name(label);
+        assert_success(
+            &execute_command(
+                &json!({
+                    "id": "save-disabled",
+                    "action": "auth_save",
+                    "name": profile.clone(),
+                    "url": format!("{login_origin}{route}"),
+                    "username": "disabled-user-secret",
+                    "password": "disabled-password-secret",
+                }),
+                &mut state,
+            )
+            .await,
+        );
+        let login = execute_command(
+            &json!({
+                "id": "login-disabled",
+                "action": "auth_login",
+                "name": profile.clone(),
+                "timeout": 1000,
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(login["success"], false, "{label}: {login}");
+        assert_ne!(login["data"]["loggedIn"], true, "{label}: {login}");
+        let error = login["error"].as_str().unwrap_or_default();
+        assert_eq!(error, expected_error, "{label}");
+        for sentinel in ["disabled-user-secret", "disabled-password-secret"] {
+            assert!(
+                !error.contains(sentinel),
+                "{label} leaked {sentinel}: {error}"
+            );
+        }
+        let _ = execute_command(
+            &json!({ "id": "delete-disabled", "action": "auth_delete", "name": profile }),
+            &mut state,
+        )
+        .await;
+    }
+
+    let disable_profile = unique_auth_profile_name("navigation-disable-on-blur");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-disable-on-blur",
+                "action": "auth_save",
+                "name": disable_profile.clone(),
+                "url": format!("{login_origin}/disable-on-blur"),
+                "username": "disable-user@example.com",
+                "password": "disable-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let disable_login = execute_command(
+        &json!({
+            "id": "login-disable-on-blur",
+            "action": "auth_login",
+            "name": disable_profile.clone(),
+            "timeout": 5000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(disable_login["success"], false, "{disable_login}");
+    assert_ne!(disable_login["data"]["loggedIn"], true);
+    let error = disable_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        "Could not submit the login form; the submit control is disabled"
+    );
+    for sentinel in ["disable-user@example.com", "disable-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let disable_verify = execute_command(
+        &json!({
+            "id": "verify-disable-on-blur",
+            "action": "evaluate",
+            "script": "({ disabledOnBlur: window.__disabledOnBlur, submitted: window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&disable_verify);
+    let result = &get_data(&disable_verify)["result"];
+    assert_eq!(
+        result["disabledOnBlur"], true,
+        "the password blur should disable the submit control"
+    );
+    assert_eq!(
+        result["submitted"], false,
+        "a disabled submit control must not submit"
+    );
+    let _ = execute_command(
+        &json!({ "id": "delete-disable-on-blur", "action": "auth_delete", "name": disable_profile }),
+        &mut state,
+    )
+    .await;
+
+    let blur_profile = unique_auth_profile_name("navigation-blur-commit");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-blur",
+                "action": "auth_save",
+                "name": blur_profile.clone(),
+                "url": format!("{login_origin}/blur-commit"),
+                "username": "blur-user@example.com",
+                "password": "blur-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let blur_login = execute_command(
+        &json!({ "id": "login-blur", "action": "auth_login", "name": blur_profile.clone() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blur_login);
+    let blur_verify = execute_command(
+        &json!({
+            "id": "verify-blur",
+            "action": "evaluate",
+            "script": "({ blurred: window.__passwordBlurred, submitted: window.__submitted, committedUser: window.__committedUser, submittedPass: window.__submittedPass })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blur_verify);
+    let blur_result = &get_data(&blur_verify)["result"];
+    assert_eq!(blur_result["blurred"], true);
+    assert_eq!(blur_result["submitted"], true);
+    assert_eq!(blur_result["committedUser"], "blur-user@example.com");
+    assert_eq!(blur_result["submittedPass"], "blur-password-secret");
+    let _ = execute_command(
+        &json!({ "id": "delete-blur", "action": "auth_delete", "name": blur_profile }),
+        &mut state,
+    )
+    .await;
+
+    let nav_profile = unique_auth_profile_name("navigation-error");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-nav-error",
+                "action": "auth_save",
+                "name": nav_profile.clone(),
+                "url": "http://127.0.0.1:1/secret-path-sentinel?credential-query-sentinel=1",
+                "username": "navigation-error-user-secret",
+                "password": "navigation-error-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let nav_login = execute_command(
+        &json!({
+            "id": "login-nav-error",
+            "action": "auth_login",
+            "name": nav_profile.clone(),
+            "timeout": 2000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(nav_login["success"], false);
+    let error = nav_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        "Could not navigate to the login page; verify the credential URL is reachable"
+    );
+    for sentinel in [
+        "127.0.0.1",
+        "secret-path-sentinel",
+        "credential-query-sentinel",
+        "navigation-error-user-secret",
+        "navigation-error-password-secret",
+    ] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+
+    let blank_profile = unique_auth_profile_name("navigation-selector");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-selector",
+                "action": "auth_save",
+                "name": blank_profile.clone(),
+                "url": format!("{login_origin}/blank"),
+                "username": "selector-user-secret",
+                "password": "selector-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let blank_login = execute_command(
+        &json!({
+            "id": "login-selector",
+            "action": "auth_login",
+            "name": blank_profile.clone(),
+            "timeout": 300,
+            "usernameSelector": "#secret-selector-sentinel",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(blank_login["success"], false);
+    let error = blank_login["error"].as_str().unwrap_or_default();
+    assert_eq!(error, "Could not find the username field on the login page");
+    for sentinel in [
+        "secret-selector-sentinel",
+        "selector-user-secret",
+        "selector-password-secret",
+    ] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+
+    for profile in [
+        login_profile,
+        redirect_profile,
+        replacement_profile,
+        replace_on_fill_profile,
+        nav_profile,
+        blank_profile,
+    ] {
+        let _ = execute_command(
+            &json!({ "id": "delete", "action": "auth_delete", "name": profile }),
+            &mut state,
+        )
+        .await;
+    }
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
+async fn e2e_auth_login_no_navigate_rejects_document_change_during_provider_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (login_origin, _login_server) = start_auth_login_origin_guard_server(None).await;
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let plugin_path = plugin_dir.path().join("slow-credential-provider");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"#!/bin/sh
+cat >/dev/null
+sleep 2.5
+printf '%s' '{{"protocol":"agent-browser.plugin.v1","success":true,"credential":{{"username":"provider-user-secret","password":"provider-password-secret","url":"{login_origin}/reload-on-user"}}}}'
+"#
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&plugin_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&plugin_path, permissions).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": format!("{login_origin}/reload-on-user"),
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let profile = unique_auth_profile_name("no-navigate-provider");
+
+    let login = execute_command(
+        &json!({
+            "id": "login",
+            "action": "auth_login",
+            "name": profile.clone(),
+            "noNavigate": true,
+            "timeout": 8000,
+            "credentialProvider": "mock",
+            "plugins": [{
+                "name": "mock",
+                "command": plugin_path.to_string_lossy(),
+                "capabilities": ["credential.read"]
+            }]
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(login["success"], false);
+    let error = login["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Login page changed during auth login"),
+        "unexpected error: {error}"
+    );
+    for sentinel in ["provider-user-secret", "provider-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(get_data(&current_url)["url"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("/reload-on-user?again=1"));
+    let verify = execute_command(
+        &json!({
+            "id": "verify",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+    assert_eq!(result["filled"]["user"], false);
+    assert_eq!(result["filled"]["pass"], false);
+
+    let _ = execute_command(
+        &json!({ "id": "delete", "action": "auth_delete", "name": profile }),
         &mut state,
     )
     .await;
