@@ -207,12 +207,12 @@ test('only_the_performed_work_bit_counts_as_a_render', () => {
   });
   const updatedPassiveOnly = fiber({
     type: passiveOnly,
-    flags: 512,
+    flags: 2048,
     alternate: mountedPassiveOnly,
   });
   const updatedPassiveWork = fiber({
     type: passiveWork,
-    flags: 513,
+    flags: 2049,
     alternate: mountedPassiveWork,
   });
   const updatedHidden = fiber({
@@ -223,7 +223,7 @@ test('only_the_performed_work_bit_counts_as_a_render', () => {
   const updatedShell = fiber({
     type: shell,
     flags: 0,
-    subtreeFlags: 512,
+    subtreeFlags: 2048,
     alternate: mountedShell,
     child: updatedHidden,
   });
