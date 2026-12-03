@@ -2235,9 +2235,37 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             return;
         }
 
+        if print_state_clear_result(data) {
+            return;
+        }
+
         // Default success
         println!("{} Done", color::success_indicator());
     }
+}
+
+fn print_state_clear_result(data: &serde_json::Value) -> bool {
+    let Some(deleted) = data.get("deleted").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    println!(
+        "{} Cleared {} saved state file(s)",
+        color::success_indicator(),
+        deleted
+    );
+    let skipped: Vec<&str> = data
+        .get("skipped")
+        .and_then(|v| v.as_array())
+        .map(|paths| paths.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    for path in skipped {
+        println!(
+            "{} Kept {} : another restore key could own this legacy file. Verify its owner before loading it.",
+            color::warning_indicator(),
+            path
+        );
+    }
+    true
 }
 
 fn print_lifecycle_note(data: &serde_json::Value) {
@@ -3571,6 +3599,12 @@ Tabs opened with `tab new` or `click --new-tab` inherit the session's user
 agent, headers, HTTP credentials, init scripts, routes, and emulation
 overrides before their first document loads.
 
+A new tab becomes the active tab only when the active tab opens it while an
+activating command runs, such as a click, key press, or `eval`. A tab that
+appears at any other time, including during `type`, `fill`, or `wait`, stays
+in the background and the response warning names it. Refs belong to the tab
+they were snapshotted on: when the active tab changes, run `snapshot` again.
+
 Each session remembers its active tab (bound by CDP target id) and returns
 to it after a daemon restart. With --pin-tab, commands fail with a
 `tab_gone` error instead of falling back to another tab when the bound tab
@@ -4025,7 +4059,8 @@ Operations:
   list                               List saved state files
   show <filename>                    Show state summary
   rename <old-name> <new-name>       Rename state file
-  clear [session-name] [--all]       Clear saved states
+  clear <session-name>               Clear saved states for one session name
+  clear --all                        Clear all saved states
   clean --older-than <days>          Delete expired state files
 
 Automatic State Persistence:
@@ -4034,6 +4069,10 @@ Automatic State Persistence:
   Or set AGENT_BROWSER_RESTORE environment variable.
   Firefox saves visited local storage and preserves previously saved session storage
   for origins no longer open. It cannot recover unsaved session storage after navigation.
+
+Ambiguous legacy state files are skipped by automatic restore and kept by named `state clear`,
+which lists them in `skipped`. Preserve the files, confirm their owners, and see
+https://agent-browser.dev/sessions for recovery steps.
 
 State Encryption:
   Set AGENT_BROWSER_ENCRYPTION_KEY (64-char hex) for AES-256-GCM encryption.
@@ -4047,8 +4086,9 @@ Examples:
   agent-browser state save ./auth-state.json
   agent-browser state load ./auth-state.json
   agent-browser state list
-  agent-browser state show myapp-default.json
+  agent-browser state show ~/.agent-browser/sessions/v2@.myapp.default.json
   agent-browser state rename old-name new-name
+  agent-browser state clear myapp
   agent-browser state clear --all
   agent-browser state clean --older-than 7
 "##
@@ -5155,6 +5195,9 @@ Options:
                              Explicit Obscura launches validate this invocation's resolved
                              bypass settings, even with an existing daemon; stale daemon
                              environment values are not reused when bypass is cleared.
+                             Owned Firefox launches are disabled on Windows because DevTools cannot
+                             be isolated from other local accounts. Use Chrome on Windows, or
+                             launch Firefox on macOS or Linux.
                              A Firefox agent-browser launches rejects --auto-connect, --provider,
                              profiles, extensions, --args, --allow-file-access, --webgpu, --ca-cert,
                              --enable, --init-script, and --capture flow. An attached Firefox

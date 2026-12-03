@@ -1731,7 +1731,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_STATE_CLEAR,
             "State clear",
-            "Clear saved state.",
+            "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
             json!({ "name": { "type": "string" }, "all": { "type": "boolean" } }),
             &[],
         ),
@@ -2232,7 +2232,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed).";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches are disabled on Windows because DevTools cannot isolate local accounts; use Chrome or launch Firefox on macOS or Linux.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -6811,6 +6811,27 @@ mod tests {
     }
 
     #[test]
+    fn firefox_extra_args_use_the_canonical_cli_parser() {
+        let arguments = json!({"extraArgs": ["--engine", "firefox"]});
+        let args = cli_tool_args(
+            &arguments,
+            vec!["open".to_string(), "https://example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.engine.as_deref(), Some("firefox"));
+        let clean = crate::flags::clean_args(&args);
+        let command = crate::commands::parse_command(&clean, &flags).unwrap();
+        assert_eq!(command["action"], "navigate");
+        use crate::session_settings::{Key, Patch};
+        assert_eq!(
+            Patch::from_flags(&flags).value(Key::Engine),
+            Some(&json!("firefox"))
+        );
+    }
+
+    #[test]
     fn obscura_extra_args_use_the_canonical_cli_parser() {
         let guard = crate::test_utils::EnvGuard::new(&[
             "AGENT_BROWSER_EXECUTABLE_PATH",
@@ -7462,6 +7483,24 @@ mod tests {
     fn required_string_reads_present_field() {
         let value = required_string(&json!({ "selector": "@e1" }), "selector").unwrap();
         assert_eq!(value, "@e1");
+    }
+
+    #[test]
+    fn state_clear_arguments_match_cli_parser() {
+        let parse = |arguments: Value| {
+            let (args, literal_start) = state_clear_args(&arguments).unwrap();
+            let cli = cli_tool_args_at(&arguments, args, literal_start, None).unwrap();
+            let flags = crate::flags::parse_flags(&cli);
+            crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap()
+        };
+        assert_eq!(parse(json!({"name": "auth"}))["sessionName"], "auth");
+        assert_eq!(parse(json!({"all": true}))["all"], true);
+        let bare = parse(json!({}));
+        assert!(bare.get("sessionName").is_none() && bare.get("all").is_none());
+        let err = crate::native::state::dispatch_state_command(&bare)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("needs a session name or --all"));
     }
 
     #[test]

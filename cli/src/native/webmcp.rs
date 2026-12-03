@@ -820,10 +820,10 @@ pub fn timeout_duration(timeout_ms: u64) -> Duration {
     Duration::from_millis(timeout_ms.max(1))
 }
 
-/// Window for the optional WebMCP handshake at browser init and explicit
-/// discovery. A backend without the experimental `WebMCP` domain never answers
-/// `WebMCP.enable`, so optional setup must not inherit the renderer command
-/// ceiling (#2071).
+/// Window for the optional WebMCP handshake at browser init. A backend without
+/// the experimental `WebMCP` domain never answers `WebMCP.enable`, so optional
+/// setup must not inherit the renderer command ceiling (#2071). Explicit
+/// `webmcp list` and `webmcp invoke` use [`DISCOVERY_PROBE_WINDOW_MS`] instead.
 pub const PROBE_WINDOW_MS: u64 = 1_000;
 
 /// What an optional WebMCP probe saw. `frame_tree` is `None` when the page did
@@ -837,7 +837,18 @@ pub fn probe_window() -> Duration {
     Duration::from_millis(PROBE_WINDOW_MS)
 }
 
-/// Runs the optional WebMCP setup for one page under a single short deadline.
+/// Window for the WebMCP handshake a user asked for with `webmcp list` or
+/// `webmcp invoke`. The renderer answers `WebMCP.enable` on its own thread, so a
+/// page that is busy for longer than the optional probe window still exposes the
+/// domain; capping this at [`PROBE_WINDOW_MS`] reported such pages as
+/// unsupported.
+pub const DISCOVERY_PROBE_WINDOW_MS: u64 = 10_000;
+
+pub fn discovery_probe_window() -> Duration {
+    Duration::from_millis(DISCOVERY_PROBE_WINDOW_MS)
+}
+
+/// Runs the WebMCP handshake for one page under a single deadline.
 ///
 /// `WebMCP.enable` and, when asked, `Page.getFrameTree` share one window and run
 /// concurrently, so a slow frame tree cannot eat the budget the handshake needs

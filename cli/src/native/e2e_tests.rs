@@ -1038,16 +1038,52 @@ async fn create_restore_state_with_cookie(
     assert_eq!(get_data(&resp)["saveStatus"], "saved");
 }
 
+#[cfg(not(windows))]
+fn isolated_restore_home() -> (EnvGuard<'static>, tempfile::TempDir) {
+    let env = EnvGuard::new(&[
+        "HOME",
+        "AGENT_BROWSER_NAMESPACE",
+        "AGENT_BROWSER_SESSION_NAME",
+        "AGENT_BROWSER_RESTORE_SAVE",
+        "AGENT_BROWSER_STATE",
+        "AGENT_BROWSER_ENCRYPTION_KEY",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_EXECUTABLE_PATH",
+    ]);
+    let chrome = std::env::var("AGENT_BROWSER_EXECUTABLE_PATH")
+        .ok()
+        .or_else(|| {
+            super::cdp::chrome::find_chrome().map(|path| path.to_string_lossy().into_owned())
+        });
+    let home = tempfile::tempdir().unwrap();
+    env.set("HOME", home.path().to_str().unwrap());
+    for key in [
+        "AGENT_BROWSER_NAMESPACE",
+        "AGENT_BROWSER_SESSION_NAME",
+        "AGENT_BROWSER_RESTORE_SAVE",
+        "AGENT_BROWSER_STATE",
+        "AGENT_BROWSER_ENCRYPTION_KEY",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+    ] {
+        env.remove(key);
+    }
+    if let Some(chrome) = chrome {
+        env.set("AGENT_BROWSER_EXECUTABLE_PATH", &chrome);
+    }
+    (env, home)
+}
+
 fn cleanup_restore_state_files(restore_key: &str) {
-    let Some(sessions_dir) = std::env::home_dir().map(|home| home.join(".agent-browser/sessions"))
-    else {
-        return;
-    };
+    let sessions_dir = super::state::get_sessions_dir();
 
     if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&format!("{}-", restore_key)) {
+            if fname.starts_with(&format!("v2@.{}.", restore_key)) {
                 let path = entry.path();
                 let _ = std::fs::remove_file(&path);
                 let _ = std::fs::remove_file(format!("{}.previous", path.to_string_lossy()));
@@ -15751,18 +15787,16 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
         .expect("background tab should navigate");
     expect_no_stream_url(&mut ws, tokio::time::Duration::from_millis(500)).await;
 
-    state
-        .browser
-        .as_ref()
-        .expect("browser should exist")
-        .client
-        .send_command(
-            "Target.createTarget",
-            Some(json!({ "url": format!("{base_url}/external") })),
-            None,
-        )
-        .await
-        .expect("external tab should open");
+    let resp = execute_command(
+        &json!({
+            "id": "popup-open",
+            "action": "evaluate",
+            "script": format!("window.open('{base_url}/external'); 1")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
     let resp = execute_command(&json!({ "id": "10", "action": "url" }), &mut state).await;
@@ -19783,17 +19817,75 @@ async fn e2e_session_name_auto_restores_cookies() {
     }
 
     // Clean up auto-saved state files
-    let sessions_dir = std::env::home_dir()
-        .unwrap()
-        .join(".agent-browser")
-        .join("sessions");
-    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.starts_with(&format!("{}-", session_name)) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+    cleanup_restore_state_files(&session_name);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+#[ignore]
+async fn e2e_ambiguous_legacy_state_is_skipped_and_migrated_to_v2_on_close() {
+    let (_env, _home) = isolated_restore_home();
+    let sessions = super::state::get_sessions_dir();
+    std::fs::create_dir_all(&sessions).unwrap();
+    let ambiguous = sessions.join("my-session-default.json");
+    let original = r#"{"cookies":[{"name":"legacy","value":"secret","domain":".example.com","path":"/","expires":2000000000,"size":12,"httpOnly":false,"secure":false,"session":false,"sameSite":"Lax"}],"origins":[]}"#;
+    std::fs::write(&ambiguous, original).unwrap();
+
+    for key in ["my", "my-session"] {
+        let mut state = DaemonState::new();
+        let response = execute_command(
+            &json!({
+                "id": "launch", "action": "launch", "headless": true,
+                "settings": { "restore-key": key }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&response);
+        assert_eq!(state.restore_status, "skipped_ambiguous");
+        assert!(state
+            .restore_status_detail
+            .as_deref()
+            .unwrap()
+            .contains(ambiguous.to_str().unwrap()));
+        let cookies = execute_command(
+            &json!({ "id": "cookies", "action": "cookies_get" }),
+            &mut state,
+        )
+        .await;
+        assert_success(&cookies);
+        assert!(get_data(&cookies)["cookies"].as_array().unwrap().is_empty());
+
+        let close = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+        assert_success(&close);
+        assert_eq!(get_data(&close)["restoreStatus"], "skipped_ambiguous");
+        assert_eq!(get_data(&close)["saveStatus"], "saved");
+        let saved_path = std::path::Path::new(get_data(&close)["statePath"].as_str().unwrap());
+        assert!(saved_path.is_file());
+        assert!(saved_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("v2@.{key}.")));
+        assert_eq!(std::fs::read_to_string(&ambiguous).unwrap(), original);
+
+        let mut reopened = DaemonState::new();
+        let response = execute_command(
+            &json!({
+                "id": "reopen", "action": "launch", "headless": true,
+                "settings": { "restore-key": key }
+            }),
+            &mut reopened,
+        )
+        .await;
+        assert_success(&response);
+        assert_eq!(reopened.restore_status, "loaded");
+        let close = execute_command(
+            &json!({ "id": "close-reopened", "action": "close" }),
+            &mut reopened,
+        )
+        .await;
+        assert_success(&close);
     }
 }
 
@@ -21686,22 +21778,28 @@ async fn e2e_a11y_preserves_nested_frame_sessions_across_tab_switches() {
     .await;
     assert_frame_violations(&resp);
 
-    // Simulate a popup created outside the tab commands. Target lifecycle
-    // events must move active iframe scoping to the popup and back when it is
-    // externally closed.
+    // Open a popup from the active page without a tab command. Target
+    // lifecycle events must move active iframe scoping to the popup and back
+    // when it is externally closed.
     let browser_client = state.browser.as_ref().unwrap().client.clone();
-    let created = browser_client
-        .send_command(
-            "Target.createTarget",
-            Some(json!({
-                "url": format!("http://localhost:{port}/background")
-            })),
-            None,
-        )
-        .await
-        .unwrap();
-    let external_target_id = created["targetId"].as_str().unwrap().to_string();
+    let resp = execute_command(
+        &json!({
+            "id": "popup-open",
+            "action": "evaluate",
+            "script": format!("window.open('http://localhost:{port}/background'); 1")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let external_target_id = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .active_target_id()
+        .unwrap()
+        .to_string();
     let resp = execute_command(
         &json!({ "id": "external-open", "action": "tab_list" }),
         &mut state,
@@ -22196,6 +22294,75 @@ async fn e2e_auto_attached_foreign_tab_does_not_steal_pinned_tab() {
     );
 
     let resp = execute_command(&json!({ "id": "host-99", "action": "close" }), &mut host).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_discovered_popup_following_resets_old_refs() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let page = concat!(
+        "data:text/html,<html><body>",
+        "<input id='name' aria-label='Name' />",
+        "<a href='data:text/html,click-popup' target='_blank'>Open tab</a>",
+        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 400)</script>",
+        "</body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": page }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let initial_url = get_data(&resp)["url"].clone();
+
+    let resp = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&resp);
+    let snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
+    assert!(snapshot.contains("ref=e1"));
+    assert!(snapshot.contains("ref=e2"));
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world", "delay": 100 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let warning = resp["warning"].as_str().unwrap_or_default();
+    assert_eq!(
+        warning,
+        "New tab t2 opened in the background. Switch to it with `tab t2`."
+    );
+
+    let resp = execute_command(&json!({ "id": "5", "action": "url" }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["url"], initial_url);
+
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "click", "selector": "e2" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "7", "action": "url" }), &mut state).await;
+    assert_success(&resp);
+    assert_ne!(get_data(&resp)["url"], initial_url);
+
+    let resp = execute_command(
+        &json!({ "id": "8", "action": "click", "selector": "e1" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false);
+
+    let resp = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
     assert_success(&resp);
 }
 
@@ -31628,7 +31795,7 @@ fn saved_restore_states(restore_key: &str) -> String {
     let mut saved = String::new();
     for entry in std::fs::read_dir(sessions).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(&format!("{restore_key}-")) && name.ends_with(".json") {
+        if name.starts_with(&format!("v2@.{restore_key}.")) && name.ends_with(".json") {
             saved.push_str(&std::fs::read_to_string(entry.path()).unwrap());
         }
     }
@@ -32242,26 +32409,35 @@ async fn e2e_eval_popup_clears_active_frame_and_rejects_foreign_frame() {
         .to_string();
 
     state.active_frame_id = Some(oopif_fid.clone());
-    let mgr = state.browser.as_ref().unwrap();
-    let _ = mgr
-        .evaluate_remote_object_in(
-            &format!("window.open('http://127.0.0.1:{p1}/popup.html', '_blank')"),
-            &tab1_sid,
-        )
-        .await;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        let _ = state.drain_cdp_events_background().await;
-        if state
+    let resp = execute_command(
+        &json!({
+            "id": "open-popup",
+            "action": "evaluate",
+            "script": format!("window.open('http://127.0.0.1:{p1}/popup.html', '_blank'); 1")
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_ne!(
+        state
             .browser
             .as_ref()
-            .and_then(|b| b.active_session_id().ok())
-            != Some(tab1_sid.as_str())
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+            .and_then(|b| b.active_session_id().ok()),
+        Some(tab1_sid.as_str()),
+        "eval-opened popup must become the active tab"
+    );
+    let wait_resp = execute_command(
+        &json!({
+            "id": "wait-popup",
+            "action": "wait",
+            "function": "window.__frameTag === 'popup'",
+            "timeout": 5000
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&wait_resp);
 
     let resp = execute_command(
         &json!({ "id": "3", "action": "evaluate", "script": "window.__frameTag" }),

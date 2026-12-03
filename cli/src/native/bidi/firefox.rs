@@ -398,25 +398,13 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// Reserves a loopback port for the DevTools server. Firefox on Windows cannot listen on a unix
-/// socket or authenticate DevTools clients before connection, so the daemon re-enables prompts and
-/// disables remote debugging immediately after verifying the launch nonce.
+/// Windows loopback TCP does not isolate DevTools from other local accounts. Refuse owned
+/// launches until an account-isolated transport is available; post-connect lockdown is too late.
 #[cfg(windows)]
 fn devtools_endpoint(
     _profile_dir: &Path,
 ) -> Result<(DevtoolsEndpoint, String, Option<PathBuf>), String> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map_err(|e| format!("Failed to reserve a DevTools port: {e}"))?
-        .port();
-    Ok((
-        DevtoolsEndpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port,
-        },
-        port.to_string(),
-        None,
-    ))
+    Err("Launching Firefox on Windows is not supported: its DevTools server cannot be isolated from other local accounts. Use Chrome or run Firefox on macOS or Linux.".into())
 }
 
 #[cfg(not(windows))]
@@ -482,6 +470,7 @@ fn prepare(
 
 impl FirefoxProcess {
     /// Spawns Firefox with a fresh temp profile and waits for the BiDi URL until `timeout`.
+    /// Windows launches fail before spawning because DevTools has no account-isolated transport.
     pub fn launch(
         path: &Path,
         headless: bool,
@@ -927,6 +916,33 @@ mod tests {
         p
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_devtools_tcp_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = devtools_endpoint(dir.path()).unwrap_err();
+        assert!(
+            error.contains("cannot be isolated from other local accounts"),
+            "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launch_fails_before_spawning_in_headless_and_headed_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("missing-firefox.exe");
+        for headless in [true, false] {
+            let error = FirefoxProcess::launch(&bin, headless, None, false, Duration::from_secs(1))
+                .err()
+                .unwrap();
+            assert!(
+                error.contains("Launching Firefox on Windows is not supported"),
+                "{error}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn launch_parses_url_and_drop_removes_profile() {
@@ -964,6 +980,11 @@ mod tests {
             sock.display()
         );
         let socket_dir = socket_dir.unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&socket_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert!(socket_dir.starts_with("/tmp"));
         assert!(socket_dir
             .file_name()
@@ -1004,6 +1025,7 @@ mod tests {
         assert!(e.contains("bad profile"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires FIREFOX_BIN"]
     fn real_firefox_smoke() {
