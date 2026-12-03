@@ -16,6 +16,14 @@ Owned Firefox launches are disabled on Windows because its DevTools transport ca
 
 On macOS and Linux, install Firefox 150 or newer. The Snap package is not supported because it cannot use temporary profiles; use the Mozilla tarball and pass `--executable-path`.
 
+## Zen Browser
+
+Zen Browser, a Gecko fork, works with `--engine firefox` when it reports the same WebDriver BiDi surface. agent-browser finds it on `PATH` and in its standard install locations (`/Applications/Zen Browser.app` on macOS, `/usr/bin/zen-browser` on Linux, `C:\Program Files\Zen Browser` on Windows). Zen is only a fallback: an installed Firefox always wins, and an explicit `--executable-path` bypasses discovery entirely.
+
+```bash
+agent-browser --engine firefox open example.com
+```
+
 ## Usage
 
 Set `--engine` on the command that launches the browser. Later commands in the same session use Firefox without the flag:

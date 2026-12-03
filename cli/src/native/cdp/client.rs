@@ -278,6 +278,15 @@ const WS_KEEPALIVE_INTERVAL_SECS: u64 = 30;
 const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CONNECTION_CLOSED_ERROR: &str = "CDP connection closed";
 
+/// Whether a `send_command` error reports the transport going away (closed
+/// socket, failed write, or a reader that stopped answering) rather than the
+/// browser answering with a protocol error.
+pub fn is_transport_failure_error(error: &str) -> bool {
+    error == CONNECTION_CLOSED_ERROR
+        || error == "CDP response channel closed"
+        || error.starts_with("Failed to send CDP command: ")
+}
+
 fn normalize_websocket_root_path(url: &str) -> String {
     let Some(scheme_end) = url.find("://").map(|index| index + 3) else {
         return url.to_string();
@@ -510,6 +519,9 @@ pub struct CdpClient {
     raw_pending: RawPendingMap,
     event_tx: broadcast::Sender<CdpEvent>,
     raw_tx: broadcast::Sender<RawCdpMessage>,
+    /// Payloads of the Pong frames the reader observed, so a caller can prove
+    /// the socket still round-trips while a command reply is slow.
+    pong_tx: broadcast::Sender<Vec<u8>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     keepalive_handle: Mutex<Option<JoinHandle<()>>>,
     private_sessions: PrivateSessions,
@@ -724,6 +736,7 @@ impl CdpClient {
         let raw_pending: RawPendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel(4096);
         let (raw_tx, _) = broadcast::channel(4096);
+        let (pong_tx, _) = broadcast::channel(16);
         let closed = Arc::new(AtomicBool::new(false));
 
         let private_sessions: PrivateSessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -740,6 +753,7 @@ impl CdpClient {
         let raw_pending_clone = raw_pending.clone();
         let event_tx_clone = event_tx.clone();
         let raw_tx_clone = raw_tx.clone();
+        let pong_tx_clone = pong_tx.clone();
         let closed_reader = closed.clone();
         let private_clone = private_sessions.clone();
         let taps_clone = method_taps.clone();
@@ -772,7 +786,10 @@ impl CdpClient {
                         }
                         break;
                     }
-                    Ok(Message::Pong(_)) => continue,
+                    Ok(Message::Pong(payload)) => {
+                        let _ = pong_tx_clone.send(payload);
+                        continue;
+                    }
                     Ok(_) => continue,
                     Err(e) => {
                         if std::env::var("AGENT_BROWSER_DEBUG").is_ok() {
@@ -990,8 +1007,9 @@ impl CdpClient {
 
         // Spawn a keepalive task that sends WebSocket Ping frames at a regular
         // interval. This prevents intermediate proxies (Envoy, nginx, OpenResty,
-        // cloud load balancers) from closing idle WebSocket connections. If the
-        // send fails, the connection is dead and we stop pinging.
+        // cloud load balancers) from closing idle WebSocket connections. A failed
+        // send means the socket is gone, so it is marked closed here instead of
+        // waiting for the reader, which may never see the drop.
         let keepalive_tx = ws_tx.clone();
         let closed_keepalive = closed.clone();
         let keepalive_handle = tokio::spawn(async move {
@@ -1006,6 +1024,7 @@ impl CdpClient {
                     break;
                 }
                 if tx.send(Message::Ping(Vec::new())).await.is_err() {
+                    closed_keepalive.store(true, Ordering::SeqCst);
                     break;
                 }
             }
@@ -1023,6 +1042,7 @@ impl CdpClient {
             raw_pending,
             event_tx,
             raw_tx,
+            pong_tx,
             reader_handle: Mutex::new(Some(reader_handle)),
             keepalive_handle: Mutex::new(Some(keepalive_handle)),
             private_sessions,
@@ -1119,6 +1139,59 @@ impl CdpClient {
             Err(CONNECTION_CLOSED_ERROR.to_string())
         } else {
             Ok(())
+        }
+    }
+
+    /// Whether the WebSocket transport is still open. A slow command reply or a
+    /// protocol error does not close it: only an observed EOF/close, a failed
+    /// keepalive Ping, or a failed probe Ping does.
+    pub fn is_transport_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Proves the socket still round-trips by sending a WebSocket Ping with a
+    /// unique payload and waiting for the matching Pong.
+    ///
+    /// A command reply can stall on a wedged renderer while the socket is fine,
+    /// and a silently dropped socket leaves `closed` false until the reader
+    /// notices. Only a Pong within `timeout` says the transport is alive; a
+    /// failed send marks the socket closed. The whole exchange is bounded, so a
+    /// socket that stops draining its write buffer cannot hang the caller.
+    pub async fn probe_transport_ping(&self, timeout: Duration) -> bool {
+        if !self.is_transport_open() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(timeout, self.ping_round_trip()).await,
+            Ok(true)
+        )
+    }
+
+    async fn ping_round_trip(&self) -> bool {
+        let payload = self
+            .next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .to_be_bytes()
+            .to_vec();
+        let mut pongs = self.pong_tx.subscribe();
+        {
+            let mut ws_tx = self.ws_tx.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            if ws_tx.send(Message::Ping(payload.clone())).await.is_err() {
+                self.closed.store(true, Ordering::SeqCst);
+                return false;
+            }
+        }
+        loop {
+            match pongs.recv().await {
+                Ok(seen) if seen == payload => return true,
+                // Keepalive pongs carry an empty payload and say nothing about
+                // this probe.
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return false,
+            }
         }
     }
 

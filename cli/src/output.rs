@@ -5220,6 +5220,9 @@ Options:
                              --capture flow. Authenticated proxies work through --proxy with
                              credentials. Firefox takes http://, socks4://, and socks5:// proxies
                              and rejects https:// proxies instead of connecting to them without TLS.
+                             Zen Browser, a Gecko fork, is a fallback: an installed Firefox
+                             wins, and Zen is found on PATH and in its standard GUI install
+                             locations.
                              Obscura has accessibility, iframe, and screenshot fidelity gaps.
   --no-auto-dialog           Disable automatic dismissal of alert/beforeunload dialogs (or AGENT_BROWSER_NO_AUTO_DIALOG)
   --relaunch                 Relaunch the session's browser even when no setting changed
