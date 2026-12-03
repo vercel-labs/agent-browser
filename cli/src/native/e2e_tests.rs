@@ -33307,6 +33307,32 @@ async fn e2e_poppy_join_refuses_ignore_https_errors_and_external_proxy() {
         "{resp}"
     );
 
+    state
+        .settings
+        .set(crate::session_settings::Key::Proxy, json!(null));
+    state.settings.set(
+        crate::session_settings::Key::Args,
+        json!(["--host-resolver-rules=MAP app.example.com 127.0.0.1"]),
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "4",
+            "action": "poppy_join",
+            "url": "http://127.0.0.1:1/",
+            "authorizer": "true",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_error_code(&resp, "join_failed");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--host-resolver-rules"),
+        "{resp}"
+    );
+
     let _ = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
 }
 

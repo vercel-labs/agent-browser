@@ -736,6 +736,19 @@ impl SessionSetup {
     }
 }
 
+/// Raw Chrome switches that would defeat the join's TLS verification or send
+/// its connections somewhere the egress proxy cannot pin.
+const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
+    "--ignore-certificate-errors",
+    "--ignore-certificate-errors-spki-list",
+    "--allow-insecure-localhost",
+    "--disable-web-security",
+    "--proxy-server",
+    "--proxy-pac-url",
+    "--proxy-auto-detect",
+    "--host-resolver-rules",
+];
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub appium: Option<AppiumManager>,
@@ -1003,6 +1016,19 @@ impl DaemonState {
     /// join must refuse because pinned addresses bypass it.
     pub(super) fn has_configured_proxy(&self) -> bool {
         self.settings.launch_options().proxy.is_some()
+    }
+
+    /// A raw launch switch that would defeat the join's TLS verification or
+    /// send its connections somewhere the egress proxy cannot pin.
+    pub(super) fn raw_launch_bypass(&self) -> Option<String> {
+        self.settings.launch_options().args.iter().find_map(|arg| {
+            let arg = arg.trim();
+            let name = arg.split('=').next().unwrap_or(arg);
+            REFUSED_LAUNCH_SWITCHES
+                .iter()
+                .find(|refused| name.eq_ignore_ascii_case(refused))
+                .map(|refused| (*refused).to_string())
+        })
     }
 
     /// Fails unless this session launched and owns its browser process.
@@ -5893,6 +5919,9 @@ async fn bounded_auto_attached_setup(
 enum AutoAttachedSetup {
     /// Controls (if any) are installed and the target was resumed.
     Resumed,
+    /// The target is the join tab, whose own attached session the join
+    /// prepares, controls and resumes, so nothing is installed here.
+    Skipped,
     /// The session detached during setup; its target is gone.
     Detached,
     /// Setup failed; the target stays paused so it cannot run uncontrolled.
@@ -5919,15 +5948,18 @@ async fn setup_auto_attached_session(
     // every control. A second auto-attach session for the same target must not
     // install them again: a duplicate Fetch interception on one request stops
     // Chrome from raising the proxy auth challenge.
-    if poppy_guard.is_some_and(|guard| {
-        target_info.is_some_and(|target| guard.owns_main_target(&target.target_id))
-    }) {
+    if poppy_guard.is_some_and(|guard| is_join_tab(guard, target_info)) {
+        // The join controls and navigates this tab through its own canonical
+        // session, so this one installs nothing. The tab has to be resumed here
+        // because Chrome applies the `waitForDebuggerOnStart` pause to the
+        // session that observed the attach, and it is still `about:blank`, so it
+        // cannot request anything before the join navigates it under the guard.
         if waiting_for_debugger {
             let _ = client
                 .send_command_no_params("Runtime.runIfWaitingForDebugger", Some(sid))
                 .await;
         }
-        return AutoAttachedSetup::Resumed;
+        return AutoAttachedSetup::Skipped;
     }
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
     // A join runs behind its own loopback proxy, so every session the guard
@@ -6119,6 +6151,24 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
         )
         .await;
     Ok(())
+}
+
+/// Whether an auto-attached session belongs to the join tab itself. The join
+/// tab is recognized by the browser context recorded before the tab existed,
+/// and claimed once so two attaches cannot both act as its canonical session.
+fn is_join_tab(guard: &super::poppy::JoinGuard, target_info: Option<&TargetInfo>) -> bool {
+    let Some(target) = target_info else {
+        return false;
+    };
+    if guard.is_main_target(&target.target_id) {
+        return true;
+    }
+    target.target_type == "page"
+        && target
+            .browser_context_id
+            .as_deref()
+            .is_some_and(|context| guard.main_context_id().as_deref() == Some(context))
+        && guard.claim_main_target(&target.target_id)
 }
 
 fn target_is_worker_like(target: &TargetInfo) -> bool {
@@ -25642,6 +25692,36 @@ mod tests {
             index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
             "Network.enable must come before the filtered Fetch.enable: {seen:?}"
         );
+    }
+
+    /// Raw launch switches can undo the checks a join depends on, so they are
+    /// refused like the flags that set them.
+    #[test]
+    fn raw_launch_switches_that_bypass_the_join_are_refused() {
+        let mut state = DaemonState::new();
+        for args in [
+            vec!["--ignore-certificate-errors"],
+            vec!["--ignore-certificate-errors-spki-list=abc"],
+            vec!["--allow-insecure-localhost"],
+            vec!["--disable-web-security"],
+            vec!["--proxy-server=http://127.0.0.1:9"],
+            vec!["--proxy-pac-url=http://example.com/pac"],
+            vec!["--proxy-auto-detect"],
+            vec!["--host-resolver-rules=MAP a 127.0.0.1"],
+            vec!["--no-first-run", "--ignore-certificate-errors"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            let refused = state.raw_launch_bypass();
+            assert!(refused.is_some(), "{args:?} is refused");
+        }
+        for args in [
+            vec!["--no-first-run"],
+            vec!["--window-size=1280,720"],
+            vec!["--disable-gpu"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            assert!(state.raw_launch_bypass().is_none(), "{args:?} is allowed");
+        }
     }
 
     /// The response-stage address check needs the Network domain, which the

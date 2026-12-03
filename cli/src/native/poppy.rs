@@ -380,8 +380,11 @@ pub struct JoinGuard {
     /// exactly `127.0.0.1:<port>` already passed the pinned address check
     /// before its socket opened.
     proxy_port: Arc<Mutex<Option<u16>>>,
-    /// Target id of the join tab, whose explicitly attached session already
-    /// carries every control.
+    /// Browser context the join tab lives in, recorded before the tab exists so
+    /// a browser-level auto-attach session for it is recognized as the join tab.
+    main_context: Arc<Mutex<Option<String>>>,
+    /// Target id of the join tab, claimed once by the first attach in that
+    /// context.
     main_target: Arc<Mutex<Option<String>>>,
     recorded: Arc<tokio::sync::Notify>,
     code: Arc<Mutex<Option<String>>>,
@@ -443,6 +446,7 @@ impl JoinGuard {
             spaces: Arc::default(),
             remotes: Arc::default(),
             proxy_port: Arc::default(),
+            main_context: Arc::default(),
             main_target: Arc::default(),
             recorded: Arc::default(),
             code: Arc::default(),
@@ -656,13 +660,21 @@ impl JoinGuard {
         self.recorded.notify_waiters();
     }
 
-    /// Records the join tab's target, so a second auto-attach session for the
-    /// same target installs no duplicate controls.
-    pub(super) fn set_main_target(&self, target_id: &str) {
-        *self.main_target.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id.to_string());
+    /// Records the browser context the join tab will be created in, before the
+    /// tab exists, so its first attach is recognized even when it arrives
+    /// before the join attaches its own canonical session.
+    pub(super) fn set_main_context(&self, context_id: &str) {
+        *self.main_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(context_id.to_string());
     }
 
-    pub(super) fn owns_main_target(&self, target_id: &str) -> bool {
+    pub(super) fn main_context_id(&self) -> Option<String> {
+        self.main_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn is_main_target(&self, target_id: &str) -> bool {
         !target_id.is_empty()
             && self
                 .main_target
@@ -670,6 +682,23 @@ impl JoinGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_deref()
                 == Some(target_id)
+    }
+
+    /// Claims the join tab for `target_id` if no attach claimed it yet, and
+    /// reports whether `target_id` is the join tab either way. The claim is
+    /// atomic, so two attaches cannot both believe they are the join tab.
+    pub(super) fn claim_main_target(&self, target_id: &str) -> bool {
+        if target_id.is_empty() {
+            return false;
+        }
+        let mut claimed = self.main_target.lock().unwrap_or_else(|e| e.into_inner());
+        match claimed.as_deref() {
+            Some(existing) => existing == target_id,
+            None => {
+                *claimed = Some(target_id.to_string());
+                true
+            }
+        }
     }
 
     pub(super) fn set_proxy_port(&self, port: u16) {
@@ -1107,6 +1136,14 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
             "poppy join cannot enforce pinned address checks through an external --proxy",
         ));
     }
+    if let Some(switch) = state.raw_launch_bypass() {
+        return Err(fail(
+            "join_failed",
+            format!(
+                "poppy join cannot run with the raw launch switch {switch} because it defeats TLS verification or the pinned address checks"
+            ),
+        ));
+    }
     // One deadline covers discovery, navigation, the authorizer and the submit.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let discovery = discover(cmd, state, deadline).await?;
@@ -1156,6 +1193,7 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
                 state,
                 &mut proxy,
                 &proxy_origin,
+                &guard,
                 context_id.as_deref(),
                 message,
             )
@@ -1324,7 +1362,7 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
         } else {
             // The browser keeps using the proxy, so it stays authenticating and
             // filtered, but it no longer validates addresses.
-            proxy.switch_to_passthrough().await;
+            proxy.switch_to_post_join(discovery.local).await;
             state.poppy_proxies.push(proxy);
             *state.poppy_guard.write().await = None;
             if let Err(error) = withdraw_join_controls(state, &guard).await {
@@ -1381,22 +1419,46 @@ async fn abandon_join_setup(
     state: &mut DaemonState,
     proxy: &mut super::poppy_proxy::PoppyProxy,
     proxy_origin: &str,
+    guard: &JoinGuard,
     context_id: Option<&str>,
     message: String,
 ) -> Result<Value, String> {
     stop_join_proxy(state, proxy, proxy_origin).await;
+    guard.begin_teardown().await;
     *state.poppy_guard.write().await = None;
-    if let Some(context_id) = context_id {
-        if let Some(mgr) = state.browser.as_ref() {
-            let _ = mgr
-                .client
-                .send_command(
+    let disposed = match context_id {
+        Some(context_id) => match state.browser.as_ref().map(|mgr| mgr.client.clone()) {
+            Some(client) => timeout(
+                Duration::from_secs(2),
+                client.send_command(
                     "Target.disposeBrowserContext",
                     Some(json!({ "browserContextId": context_id })),
                     None,
-                )
-                .await;
-        }
+                ),
+            )
+            .await
+            .map(|result| result.is_ok())
+            .unwrap_or(false),
+            None => false,
+        },
+        // A context that timed out while being created may still exist.
+        None => false,
+    };
+    if !disposed {
+        // A context that may still exist could hold a page the join cannot
+        // control, so the browser is killed instead of being left behind.
+        return match super::actions::close_browser_after_failed_join(state).await {
+            Ok(()) => Err(fail(
+                "join_failed",
+                format!(
+                    "{message}; closed the browser because the join's browser context could not be disposed"
+                ),
+            )),
+            Err(kill_error) => Err(fail(
+                "join_failed",
+                format!("{message}; could not confirm the browser was closed: {kill_error}"),
+            )),
+        };
     }
     Err(fail("join_failed", message))
 }
@@ -1409,30 +1471,69 @@ struct PreparedJoin {
 }
 
 /// Creates the isolated context whose connections use `proxy`, then the join
-/// tab inside it, and returns the tab's session once it is ready.
+/// tab inside it, and returns the tab's session once it is ready. Every step is
+/// bounded by the join deadline, so a browser that stops answering cannot hold
+/// the join open past it.
 async fn prepare_join_tab(
     state: &mut DaemonState,
     proxy: &super::poppy_proxy::PoppyProxy,
     guard: &JoinGuard,
     deadline: Instant,
 ) -> Result<PreparedJoin, (Option<String>, String)> {
-    let context_id = match create_join_context(state, proxy).await {
-        Ok(context_id) => context_id,
-        Err(message) => return Err((None, message)),
+    let context_id = match timeout_at(deadline, create_join_context(state, proxy)).await {
+        Ok(Ok(context_id)) => context_id,
+        Ok(Err(message)) => return Err((None, message)),
+        Err(_) => {
+            return Err((
+                None,
+                "Creating the join's browser context timed out".to_string(),
+            ))
+        }
     };
-    let session_id = match create_join_tab(state, &context_id, guard).await {
-        Ok(session_id) => session_id,
-        Err(message) => return Err((Some(context_id), message)),
+    guard.set_main_context(&context_id);
+    let session_id = match timeout_at(deadline, create_join_tab(state, &context_id)).await {
+        Ok(Ok(session_id)) => session_id,
+        Ok(Err(message)) => return Err((Some(context_id), message)),
+        Err(_) => {
+            return Err((
+                Some(context_id),
+                "Creating the join tab timed out".to_string(),
+            ))
+        }
     };
-    if let Err(message) = super::actions::apply_session_setup(state, &session_id).await {
-        return Err((Some(context_id), message));
+    let setup = timeout_at(
+        deadline,
+        super::actions::apply_session_setup(state, &session_id),
+    )
+    .await;
+    match setup {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return Err((Some(context_id), message)),
+        Err(_) => {
+            return Err((
+                Some(context_id),
+                "Applying the session setup to the join tab timed out".to_string(),
+            ))
+        }
     }
     let client = match state.browser.as_ref() {
         Some(mgr) => mgr.client.clone(),
         None => return Err((Some(context_id), "Browser not launched".to_string())),
     };
-    if let Err(message) = require_preloading_disabled(&client, &session_id, deadline).await {
-        return Err((Some(context_id), message));
+    let preloading = timeout_at(
+        deadline,
+        require_preloading_disabled(&client, &session_id, deadline),
+    )
+    .await;
+    match preloading {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return Err((Some(context_id), message)),
+        Err(_) => {
+            return Err((
+                Some(context_id),
+                "Checking the join tab's preloading state timed out".to_string(),
+            ))
+        }
     }
     Ok(PreparedJoin {
         context_id,
@@ -1464,11 +1565,7 @@ async fn create_join_context(
 }
 
 /// Creates the join tab in `context_id` and makes it the active tab.
-async fn create_join_tab(
-    state: &mut DaemonState,
-    context_id: &str,
-    guard: &JoinGuard,
-) -> Result<String, String> {
+async fn create_join_tab(state: &mut DaemonState, context_id: &str) -> Result<String, String> {
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
     let created: super::cdp::types::CreateTargetResult = mgr
         .client
@@ -1478,9 +1575,6 @@ async fn create_join_tab(
             None,
         )
         .await?;
-    // Recorded before the attach, so a browser-level auto-attach session for
-    // the same target installs no duplicate Fetch interception.
-    guard.set_main_target(&created.target_id);
     let attach: super::cdp::types::AttachToTargetResult = mgr
         .client
         .send_command_typed(
@@ -1492,6 +1586,10 @@ async fn create_join_tab(
             None,
         )
         .await?;
+    // Browser-level auto-attach may have paused the new tab, and a paused
+    // renderer cannot answer the domain commands below, so the join's own
+    // session resumes it first.
+    mgr.resume_if_waiting_pub(&attach.session_id).await?;
     mgr.prepare_domains_pub(&attach.session_id).await?;
     let tab_id = mgr.assign_tab_id();
     mgr.add_page(super::browser::PageInfo {
