@@ -2204,6 +2204,22 @@ impl BrowserManager {
         }
     }
 
+    /// Adds one controlled page so tests can drive paths that read the active
+    /// session of a mock client.
+    #[cfg(test)]
+    pub(crate) fn seed_page(&mut self, session_id: &str) {
+        let tab_id = self.assign_tab_id();
+        self.add_page(PageInfo {
+            tab_id,
+            label: None,
+            target_id: format!("T-{session_id}"),
+            session_id: session_id.to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+    }
+
     pub fn product_checked(&self) -> bool {
         self.product_checked
     }
@@ -3291,13 +3307,10 @@ impl BrowserManager {
         self.pages.iter().any(|p| p.target_id == target_id)
     }
 
-    /// Single decision point for both CDP target drains
-    /// (`Target.attachedToTarget` and `Target.targetCreated`). A tracked
-    /// target only has its metadata refreshed; a new one is appended and
-    /// activated per pin mode: a pinned session never lets a discovered tab
-    /// steal the active tab or pin binding, a legacy session follows it.
-    /// Explicit commands (`tab new`, `window new`, `click --new-tab`) take
-    /// their own `add_page` path. Covered by `test_register_discovered_page_*`.
+    /// Registers a discovered page. It becomes the active tab only when the
+    /// active tab opened it, `follow_opener` is set and the session is not
+    /// pinned. Returns the tab id when the page was left in the background.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_discovered_page(
         &mut self,
         target_id: &str,
@@ -3305,7 +3318,9 @@ impl BrowserManager {
         url: String,
         title: String,
         target_type: String,
-    ) -> bool {
+        opener_id: Option<&str>,
+        follow_opener: bool,
+    ) -> Option<u32> {
         let existing_is_observed = self
             .pages
             .iter()
@@ -3322,12 +3337,13 @@ impl BrowserManager {
             p.url = url;
             p.title = title;
             p.target_type = target_type;
-            return false;
+            return None;
         }
         let tab_id = self.assign_tab_id();
-        // Pinned sessions never activate a discovered tab (strict no-steal);
-        // legacy sessions follow it, matching pre-pin behavior.
-        let activate = !self.pin_tab;
+        let activate = follow_opener
+            && !self.pin_tab
+            && opener_id.is_some()
+            && opener_id == self.active_target_id().ok();
         self.add_page_with_activation(
             PageInfo {
                 tab_id,
@@ -3340,7 +3356,7 @@ impl BrowserManager {
             },
             activate,
         );
-        true
+        (self.active_target_id().ok() != Some(target_id)).then_some(tab_id)
     }
 
     /// Register a target another live session pinned with `--pin-tab` so this
@@ -4437,6 +4453,7 @@ mod tests {
             url: String::new(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(should_track_target(&target));
@@ -4451,6 +4468,7 @@ mod tests {
             url: "chrome://newtab/".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(!should_track_target(&target));
@@ -4474,6 +4492,7 @@ mod tests {
             url: "https://example.com/popup".to_string(),
             attached: None,
             browser_context_id: None,
+            opener_id: None,
         };
 
         assert!(update_page_target_info_in_pages(&mut pages, &target));
@@ -5694,14 +5713,41 @@ mod tests {
             "https://popup.example".to_string(),
             String::new(),
             "page".to_string(),
+            Some(TARGET_A),
+            true,
         );
 
-        assert!(newly_added, "an untracked target must be registered");
+        assert_eq!(newly_added, None, "a followed tab is not a background tab");
         assert_eq!(
             mgr.active_target_id().unwrap(),
             TARGET_B,
-            "a non-pin session must follow the newly discovered tab (legacy behavior)"
+            "a non-pin session must follow a tab its active tab opened"
         );
+    }
+
+    #[tokio::test]
+    async fn test_register_discovered_page_stays_put_unless_the_active_tab_opened_it() {
+        let mut mgr = test_manager(vec![page(1, TARGET_A, "https://a.example")]).await;
+        for (target, opener, follow_opener) in [
+            ("page-opened", Some(TARGET_A), false),
+            ("other-opener", Some("ELSEWHERE"), true),
+            ("no-opener", None, true),
+        ] {
+            let background = mgr.register_discovered_page(
+                target,
+                target,
+                "https://popup.example".to_string(),
+                String::new(),
+                "page".to_string(),
+                opener,
+                follow_opener,
+            );
+            assert!(
+                background.is_some(),
+                "{target} must be reported as a background tab"
+            );
+            assert_eq!(mgr.active_target_id().unwrap(), TARGET_A, "{target}");
+        }
     }
 
     #[tokio::test]
@@ -5720,9 +5766,14 @@ mod tests {
             "https://foreign.example".to_string(),
             String::new(),
             "page".to_string(),
+            None,
+            false,
         );
 
-        assert!(newly_added, "an untracked target must be registered");
+        assert!(
+            newly_added.is_some(),
+            "an untracked target must be registered"
+        );
         assert_eq!(
             mgr.active_target_id().unwrap(),
             TARGET_A,
@@ -5801,9 +5852,11 @@ mod tests {
             "https://foreign.example".to_string(),
             String::new(),
             "page".to_string(),
+            None,
+            false,
         );
         assert!(
-            newly_added,
+            newly_added.is_some(),
             "the foreign tab is still registered so it shows in `tab list`"
         );
 
@@ -5837,10 +5890,12 @@ mod tests {
             "https://mine.example/updated".to_string(),
             "Updated Title".to_string(),
             "page".to_string(),
+            None,
+            false,
         );
 
         assert!(
-            !newly_added,
+            newly_added.is_none(),
             "an already-tracked target must not be re-added"
         );
         assert_eq!(
@@ -6283,9 +6338,11 @@ mod tests {
             "https://peer.example/late".to_string(),
             String::new(),
             "page".to_string(),
+            None,
+            false,
         );
 
-        assert!(!added, "the row already exists");
+        assert!(added.is_none(), "the row already exists");
         assert_eq!(mgr.observed_control_session_for(TARGET_B), Some("S-LATE"));
         assert!(
             mgr.pages_list()[1].session_id.is_empty(),
@@ -6323,13 +6380,19 @@ mod tests {
         assert!(!mgr.has_controlled_page());
         assert_eq!(mgr.active_target_id().unwrap_err(), "No active page");
 
-        assert!(mgr.register_discovered_page(
-            TARGET_A,
-            "session-a",
-            "https://mine.example".to_string(),
-            String::new(),
-            "page".to_string(),
-        ));
+        assert_eq!(
+            mgr.register_discovered_page(
+                TARGET_A,
+                "session-a",
+                "https://mine.example".to_string(),
+                String::new(),
+                "page".to_string(),
+                None,
+                false,
+            ),
+            None,
+            "the first controlled page becomes active instead of background"
+        );
 
         assert_eq!(
             mgr.active_target_id().unwrap(),
@@ -6349,13 +6412,19 @@ mod tests {
             String::new(),
             "page".to_string(),
         ));
-        assert!(gone.register_discovered_page(
-            TARGET_A,
-            "session-new",
-            "https://mine.example".to_string(),
-            String::new(),
-            "page".to_string(),
-        ));
+        assert!(
+            gone.register_discovered_page(
+                TARGET_A,
+                "session-new",
+                "https://mine.example".to_string(),
+                String::new(),
+                "page".to_string(),
+                None,
+                false,
+            )
+            .is_some(),
+            "tab_gone leaves the discovered page in the background"
+        );
 
         assert!(
             gone.bound_target_is_gone(),
@@ -6488,11 +6557,14 @@ mod tests {
         // Keep sending requests so idle is never reached
         tokio::spawn(async move {
             for i in 0u64.. {
-                let _ = tx.send(cdp_event(
+                let sent = tx.send(cdp_event(
                     "Network.requestWillBeSent",
                     session,
                     json!({ "requestId": format!("r{}", i) }),
                 ));
+                if sent.is_err() {
+                    break;
+                }
                 sleep(Duration::from_millis(100)).await;
             }
         });
@@ -6558,11 +6630,14 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
         tokio::spawn(async move {
             for i in 0u64.. {
-                let _ = tx.send(cdp_event(
+                let sent = tx.send(cdp_event(
                     "Network.requestWillBeSent",
                     "s1",
                     json!({ "requestId": format!("r{}", i) }),
                 ));
+                if sent.is_err() {
+                    break;
+                }
                 sleep(Duration::from_millis(50)).await;
             }
         });

@@ -87,7 +87,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+      "description": "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
       "inputSchema": {
         "properties": {
           "name": {
@@ -2511,6 +2511,10 @@
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
           },
+          "smoothScrolling": {
+            "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults.",
+            "type": "boolean"
+          },
           "timeoutMs": {
             "default": 120000,
             "description": "Maximum time to wait for this tool call.",
@@ -3875,7 +3879,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Clear saved state.",
+      "description": "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
       "inputSchema": {
         "properties": {
           "all": {

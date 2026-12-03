@@ -1919,16 +1919,27 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         return m;
     };
+    const scrollInstant = (target, block) => {
+        try {
+            target.scrollIntoView({ block: block, inline: block, behavior: 'instant' });
+        } catch (e) {
+            target.scrollIntoView({ block: block, inline: block });
+        }
+    };
     let m = measure();
-    if (el.scrollIntoViewIfNeeded) {
-        el.scrollIntoViewIfNeeded(true);
+    if (m.box && m.inView && el.scrollIntoView) {
+        scrollInstant(el, 'nearest');
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
     }
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        m = await settle(measure());
+        scrollInstant(el, 'center');
+        m = measure();
+        if (!m.inView) {
+            for (const frame of [...m.frames].reverse()) scrollInstant(frame, 'center');
+            m = measure();
+        }
+        m = await settle(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;

@@ -1953,6 +1953,7 @@ fn main() {
         allow_file_access: flags.allow_file_access,
         hide_scrollbars: flags.hide_scrollbars,
         webgpu: flags.webgpu,
+        smooth_scrolling: flags.smooth_scrolling,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),
         provider: flags.provider.as_deref(),
@@ -3043,6 +3044,8 @@ mod tests {
         flags.cli_hide_scrollbars = false;
         flags.webgpu = false;
         flags.cli_webgpu = false;
+        flags.smooth_scrolling = false;
+        flags.cli_smooth_scrolling = false;
         flags.no_webmcp = false;
         flags.cli_no_webmcp = false;
         flags.color_scheme = None;
@@ -3144,6 +3147,30 @@ mod tests {
         assert_eq!(
             root_schema["properties"]["noWebmcp"],
             docs_schema["properties"]["noWebmcp"]
+        );
+    }
+
+    #[test]
+    fn test_published_schemas_define_matching_smooth_scrolling_boolean() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cli should have a repository parent");
+        let root_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("agent-browser.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let docs_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("docs/public/schema.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"],
+            docs_schema["properties"]["smoothScrolling"]
         );
     }
 
