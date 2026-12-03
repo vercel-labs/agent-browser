@@ -9,6 +9,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::actions::DaemonState;
+use super::bidi::client::SANDBOX;
+use super::bidi::session::FirefoxSession;
 use super::cdp::client::CdpClient;
 
 const SETTLED: &[&str] = &[
@@ -72,6 +74,17 @@ pub(crate) async fn after_input(
             Some(target) => Some(tokio::time::timeout(DEADLINE, settle_chrome(&target)).await),
             None => None,
         },
+        "firefox" => match state.firefox.as_ref() {
+            Some(firefox) => {
+                let tab = firefox.contexts.active_tab().to_string();
+                if tab.is_empty() {
+                    None
+                } else {
+                    Some(tokio::time::timeout(DEADLINE, settle_firefox(firefox, &tab)).await)
+                }
+            }
+            None => None,
+        },
         _ => None,
     };
     match settled {
@@ -122,6 +135,35 @@ fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
     })
 }
 
+/// Runs the settle check in every context of `tab`, ending early when a prompt opens there.
+async fn settle_firefox(firefox: &FirefoxSession, tab: &str) -> Settle {
+    let contexts = firefox.contexts.in_tab(tab);
+    let args = vec![
+        json!(CAP.as_millis() as u64),
+        json!(QUIET.as_millis() as u64),
+    ];
+    let pending = async {
+        let calls = futures_util::future::join_all(contexts.iter().map(|context| {
+            firefox
+                .bidi
+                .call_function_in_sandbox(context, SANDBOX, SETTLE_JS, args.clone())
+        }))
+        .await;
+        Ok(verdict(
+            calls
+                .into_iter()
+                .map(|call| match call {
+                    Ok(Value::String(verdict)) if verdict == "moving" => Settle::Moving,
+                    _ => Settle::Done,
+                })
+                .collect(),
+        ))
+    };
+    match firefox.race_prompt(tab, pending).await {
+        Ok(Some(settle)) => settle,
+        Ok(None) | Err(_) => Settle::Done,
+    }
+}
 /// Waits on every frame of the active tab, returning early if a dialog opens
 /// because a modal stops the page from reaching a quiet state.
 async fn settle_chrome(target: &SettleTarget) -> Settle {
@@ -223,6 +265,7 @@ fn verdict(results: Vec<Settle>) -> Settle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
     use serde_json::json;
 
     enum Call {
@@ -423,5 +466,126 @@ mod tests {
             assert!(started.elapsed() < Duration::from_millis(500), "{engine}");
             assert!(state.pending_action_warning().is_none(), "{engine}");
         }
+    }
+
+    fn firefox_state(firefox: FirefoxSession) -> DaemonState {
+        let mut state = DaemonState::new();
+        state.engine = "firefox".to_string();
+        state.firefox = Some(firefox);
+        state
+    }
+
+    #[tokio::test]
+    async fn firefox_tab_and_frame_contexts_decide_the_warning() {
+        let called = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&called);
+        let proper = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let checked = Arc::clone(&proper);
+        let (firefox, _tx, _) = fake_session_with_replies(move |message| {
+            if message["method"] != "script.callFunction" {
+                return FakeReply::Result(json!({}));
+            }
+            if message["params"]["awaitPromise"] != json!(true)
+                || message["params"]["target"]["sandbox"] != json!(SANDBOX)
+            {
+                checked.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            let context = message["params"]["target"]["context"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            log.lock().unwrap().push(context.clone());
+            let next = if context == "ctx-frame" {
+                "moving"
+            } else {
+                "settled"
+            };
+            FakeReply::Result(json!({ "result": { "type": "string", "value": next } }))
+        })
+        .await;
+        let mut state = firefox_state(firefox);
+        {
+            let ff = state.firefox.as_mut().unwrap();
+            ff.contexts
+                .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
+            ff.contexts.record(&json!({"context": "ctx-other"}));
+            ff.contexts
+                .record(&json!({"context": "ctx-other-frame", "parent": "ctx-other"}));
+        }
+
+        after_input(&mut state, "click", &ok_result()).await;
+
+        assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
+        let mut seen = called.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen, ["ctx-active", "ctx-frame"]);
+        assert!(
+            proper.load(std::sync::atomic::Ordering::SeqCst),
+            "the settle check must await the promise in the session sandbox"
+        );
+
+        let (firefox, _tx, _) = fake_session_with_replies(|message| {
+            if message["method"] == "script.callFunction" {
+                FakeReply::Result(json!({ "result": { "type": "string", "value": "idle" } }))
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        let mut state = firefox_state(firefox);
+        after_input(&mut state, "click", &ok_result()).await;
+        assert!(state.pending_action_warning().is_none());
+    }
+
+    #[tokio::test]
+    async fn prompt_during_firefox_settle_returns_promptly_without_warning() {
+        let (firefox, tx, _) = fake_session_with_replies(|message| {
+            if message["method"] == "script.callFunction" {
+                FakeReply::Silent
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        let mut state = firefox_state(firefox);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(json!({
+                "type": "event",
+                "method": "browsingContext.userPromptOpened",
+                "params": {
+                    "context": "ctx-active",
+                    "type": "confirm",
+                    "message": "sure?",
+                    "handler": "ignore",
+                },
+            }));
+        });
+
+        let started = std::time::Instant::now();
+        after_input(&mut state, "click", &ok_result()).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a prompt must end the wait instead of running to the deadline"
+        );
+        assert!(state.pending_action_warning().is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_firefox_settle_warns_at_deadline_without_error() {
+        let (firefox, _tx, _) = fake_session_with_replies(|_| FakeReply::Silent).await;
+        let mut state = firefox_state(firefox);
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        after_input(&mut state, "click", &ok_result()).await;
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+
+        assert!(elapsed >= DEADLINE, "{elapsed:?}");
+        assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
+        assert!(state.pending_dialog.is_none());
+        assert!(state.firefox.is_some());
     }
 }

@@ -81,6 +81,8 @@ agent-browser launches Firefox with the `general.smoothScroll` preference set to
 agent-browser --engine firefox --smooth-scrolling open https://example.com
 ```
 
+Input commands that can start a scroll of their own, including `click`, `scroll`, `press`, and the mouse wheel, return after that scrolling settles, so the next command reads the position the page came to rest at. That holds for wheel input too, even though Firefox fires no `scrollend` event for it. The wait is capped at 3 seconds. If the page is still scrolling at the cap, the response carries a `warning` that begins `The page was still scrolling 3s after this command`, and the command keeps its normal result. Run `snapshot` again before acting on refs or positions from a response with that warning.
+
 ## Form commands
 
 `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks and warnings as Chrome. A command that cannot safely act refuses with the same `code` and changes nothing: `not_editable`, `read_only`, `disabled`, `not_checkable`, `malformed_value`, `option_not_found`, `ambiguous`, or `not_multiple`. If the page rewrites or truncates a value after entry, the command still succeeds and returns a warning.
