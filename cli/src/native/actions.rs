@@ -4023,9 +4023,21 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     state.error_data = None;
     state.pending_action_warning = None;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let id = cmd
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     // Unlike normal auth login, no-navigation mode must never launch a
     // browser or manufacture an about:blank page to satisfy the command.
     let auth_login_no_navigate = is_auth_login_no_navigate(cmd);
+    // Reject malformed page headers before trust or input mode takes effect and
+    // before a browser launches. The converter never coerces or drops a member.
+    if let Some(headers) = cmd.get("headers") {
+        if let Err(err) = crate::validation::headers_from_value(headers) {
+            return error_response(&id, &err);
+        }
+    }
     if let Some(mode @ ("instant" | "smooth" | "human")) =
         cmd.get("defaultInputMode").and_then(Value::as_str)
     {
@@ -4033,11 +4045,6 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         // for this command, including --human and MCP's human argument.
         state.input_mode = mode.to_string();
     }
-    let id = cmd
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
 
     if cmd.get("tls").is_some() {
         match crate::tls::from_command(cmd) {
@@ -8526,21 +8533,19 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     // If --headers was passed, store them keyed by origin and enable Fetch
     // interception. The background fetch_handler_task (started on launch)
     // injects them into matching requests in real-time.
-    let scoped_headers = cmd
-        .get("headers")
-        .and_then(|v| v.as_object())
-        .filter(|m| !m.is_empty());
+    let scoped_headers = match cmd.get("headers") {
+        Some(value) => {
+            let headers = crate::validation::headers_from_value(value)?;
+            (!headers.is_empty()).then_some(headers)
+        }
+        None => None,
+    };
 
-    if let Some(headers_map) = scoped_headers {
+    if let Some(headers) = scoped_headers {
         if let Some(origin) = url::Url::parse(url)
             .ok()
             .map(|u| u.origin().ascii_serialization())
         {
-            let headers: HashMap<String, String> = headers_map
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect();
-
             let first_origin_header = {
                 let mut map = state.origin_headers.write().await;
                 let first = map.is_empty();
@@ -9359,7 +9364,8 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         annotate
     );
 
-    let mut options = screenshot_options(cmd);
+    let mut options = screenshot_options(cmd)?;
+    let format_warning = options.format_warning.take();
 
     let (session_id, result, staged_refs) = if let Some(wb) = state
         .webdriver_backend
@@ -9373,18 +9379,29 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
             );
         }
         options.path.get_or_insert_with(|| {
+            let ext = if options.format == "jpeg" {
+                "jpg"
+            } else {
+                "png"
+            };
             format!(
-                "/tmp/screenshot-{}.png",
+                "/tmp/screenshot-{}.{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
-                    .unwrap_or(0)
+                    .unwrap_or(0),
+                ext
             )
         });
+        // W3C WebDriver only returns PNG; encode JPEG when one was requested.
+        let mut base64 = wb.screenshot().await?;
+        if options.format == "jpeg" {
+            base64 = screenshot::png_screenshot_base64_to_jpeg(&base64, options.quality)?;
+        }
         (
             "webdriver-active".to_string(),
             screenshot::ScreenshotResult {
-                base64: wb.screenshot().await?,
+                base64,
                 annotations: Vec::new(),
             },
             None,
@@ -9440,6 +9457,9 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     }
     if let Some(refs) = staged_refs {
         state.ref_map.commit_snapshot(refs, &session_id);
+    }
+    if let Some(warning) = format_warning {
+        state.push_action_warning(&warning);
     }
 
     Ok(response)
@@ -10747,14 +10767,7 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
     let headers_value = cmd.get("headers").ok_or("Missing 'headers' parameter")?;
 
-    let headers: HashMap<String, String> = headers_value
-        .as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let headers: HashMap<String, String> = crate::validation::headers_from_value(headers_value)?;
 
     network::set_extra_headers(&mgr.client, &session_id, &headers).await?;
     // A fresh target already has no extra headers, so an empty map clears the
@@ -15728,6 +15741,7 @@ async fn handle_diff_screenshot(cmd: &Value, state: &DaemonState) -> Result<Valu
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         format: "png".to_string(),
+        format_warning: None,
         quality: None,
         annotate: false,
         output_dir: None,
@@ -20483,6 +20497,45 @@ mod tests {
         state
     }
 
+    async fn state_with_working_screenshot() -> DaemonState {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let id = &cmd["id"];
+                let response = match cmd["method"].as_str().unwrap() {
+                    // "PNG" base64, which a png path writes unread.
+                    "Page.captureScreenshot" => json!({"id": id, "result": {"data": "UE5H"}}),
+                    _ => json!({"id": id, "result": {}}),
+                };
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(browser);
+        state
+    }
+
     #[tokio::test]
     async fn a_failed_scoped_snapshot_keeps_the_previous_refs() {
         let mut state = state_with_snapshot_ref().await;
@@ -20523,6 +20576,70 @@ mod tests {
         state.browser = Some(super::BrowserManager::for_test(client, url.clone()));
         super::warn_if_browser_outdated(&mut state, &mut response).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn malformed_page_headers_are_rejected_before_any_browser_launch() {
+        for cmd in [
+            json!({
+                "id": "navigate",
+                "action": "navigate",
+                "url": "https://example.com",
+                "headers": { "X-Num": 123 }
+            }),
+            json!({
+                "id": "headers",
+                "action": "headers",
+                "headers": { "X-Num": 123 }
+            }),
+        ] {
+            let mut state = super::DaemonState::new();
+            let response = super::execute_command(&cmd, &mut state).await;
+
+            assert_eq!(response["success"], false, "{cmd}");
+            assert_eq!(
+                response["error"],
+                "Invalid headers value: expected a JSON object whose values are strings",
+                "{cmd}"
+            );
+            assert!(!response.to_string().contains("123"), "{response}");
+            assert!(state.browser.is_none(), "{cmd} launched a browser");
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_format_conflict_warns_only_after_a_successful_capture() {
+        // A failed capture writes nothing, so it must not promise a png.
+        let mut state = super::DaemonState::new();
+        let error = super::handle_screenshot(
+            &json!({"id": "shot", "action": "screenshot", "path": "out.png", "format": "jpeg"}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Browser not launched");
+        let mut response = super::success_response("shot", json!({}));
+        super::attach_action_warning(&mut response, &mut state);
+        assert!(response.get("warning").is_none(), "{response}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict.png");
+        let path_text = path.to_string_lossy().to_string();
+        let mut state = state_with_working_screenshot().await;
+        let captured = super::handle_screenshot(
+            &json!({"id": "shot", "action": "screenshot", "path": path_text, "format": "jpeg"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured["path"], json!(path_text), "{captured}");
+        assert!(path.exists(), "the capture wrote {path_text}");
+
+        let mut response = super::success_response("shot", json!({}));
+        super::attach_action_warning(&mut response, &mut state);
+        let warning = response["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("conflicts"), "{response}");
+        assert!(warning.contains("writing png"), "{response}");
     }
 
     #[tokio::test]

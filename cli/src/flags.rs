@@ -1756,7 +1756,17 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
 
 /// Reports whether a token is a global or top-level control flag.
 pub fn is_global_flag(arg: &str) -> bool {
-    matches!(arg, "--help" | "-h" | "--version" | "-V") || clean_args(&[arg.to_string()]).is_empty()
+    if matches!(arg, "--help" | "-h" | "--version" | "-V") {
+        return true;
+    }
+    // `--flag=value` names the same global flag as the space-separated form, so
+    // a batch item carrying one is rejected without echoing the payload.
+    if let Some((name, _)) = arg.split_once('=') {
+        if GLOBAL_FLAGS_WITH_VALUE.contains(&name) || GLOBAL_BOOL_FLAGS.contains(&name) {
+            return true;
+        }
+    }
+    clean_args(&[arg.to_string()]).is_empty()
 }
 
 #[cfg(test)]

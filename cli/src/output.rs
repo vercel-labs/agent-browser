@@ -137,6 +137,145 @@ fn format_storage_text(data: &serde_json::Value) -> Option<String> {
     Some(format!("{}: {}", key, format_storage_value(value)))
 }
 
+/// `get attr` reports a missing attribute as JSON null. Without this branch the
+/// generic string handler finds nothing and the command looks like a success.
+fn format_get_attribute_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if action != Some("getattribute") {
+        return None;
+    }
+    let value = data.get("value")?;
+    Some(match value {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+const REDACTED_HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+];
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+/// Escapes everything that can move the cursor or reorder text on a single
+/// line: tabs, CR/LF, ANSI controls, and Unicode bidi controls.
+fn escape_inline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() || is_bidi_control(ch) {
+            out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Keeps body newlines and tabs but escapes ANSI and bidi controls.
+fn escape_multiline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if is_bidi_control(ch) || (ch.is_control() && ch != '\n' && ch != '\t') {
+            out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_header_section(
+    lines: &mut Vec<String>,
+    label: &str,
+    headers: Option<&serde_json::Value>,
+) {
+    let Some(headers) = headers.and_then(|value| value.as_object()) else {
+        return;
+    };
+    lines.push(format!("  {label}:"));
+    for (name, value) in headers {
+        let name = escape_inline(name);
+        let shown = if REDACTED_HEADER_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+            "[redacted]".to_string()
+        } else {
+            match value {
+                serde_json::Value::String(text) => escape_inline(text),
+                other => escape_inline(&other.to_string()),
+            }
+        };
+        lines.push(format!("    {}: {}", name, shown));
+    }
+}
+
+fn format_request_body(label: &str, body: Option<&serde_json::Value>) -> String {
+    match body {
+        None | Some(serde_json::Value::Null) => format!("  {label}: (not captured)"),
+        Some(serde_json::Value::String(text)) if text.is_empty() => {
+            format!("  {label}: (empty)")
+        }
+        Some(serde_json::Value::String(text)) => {
+            format!("  {label}:\n{}", escape_multiline(text))
+        }
+        Some(other) => format!("  {label}:\n{}", escape_multiline(&other.to_string())),
+    }
+}
+
+/// Scheme, host, and non-default port only, so the content boundary marker
+/// cannot carry userinfo, paths, queries, or control characters.
+fn boundary_origin_for_url(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return "unknown".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "unknown".to_string();
+    };
+    let mut origin = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{}", port));
+    }
+    if origin.is_ascii() {
+        origin
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// One request from `network request <id>`: page-controlled values are escaped
+/// and credential headers are redacted in text output only.
+pub(crate) fn format_request_detail_text(data: &serde_json::Value) -> Option<String> {
+    let method = data.get("method").and_then(|v| v.as_str())?;
+    let url = data.get("url").and_then(|v| v.as_str())?;
+    let mut lines = vec![format!("{} {}", escape_inline(method), escape_inline(url))];
+    if let Some(id) = data.get("requestId").and_then(|v| v.as_str()) {
+        lines.push(format!("  request id: {}", escape_inline(id)));
+    }
+    if let Some(resource_type) = data.get("resourceType").and_then(|v| v.as_str()) {
+        lines.push(format!("  resource type: {}", escape_inline(resource_type)));
+    }
+    if let Some(status) = data.get("status").and_then(|v| v.as_i64()) {
+        lines.push(format!("  status: {}", status));
+    }
+    if let Some(mime_type) = data.get("mimeType").and_then(|v| v.as_str()) {
+        lines.push(format!("  mime type: {}", escape_inline(mime_type)));
+    }
+    format_header_section(&mut lines, "request headers", data.get("headers"));
+    format_header_section(&mut lines, "response headers", data.get("responseHeaders"));
+    lines.push(format_request_body("post data", data.get("postData")));
+    lines.push(format_request_body(
+        "response body",
+        data.get("responseBody"),
+    ));
+    Some(lines.join("\n"))
+}
+
 /// Formats the daemon's preformatted React tree, including an empty-tree hint.
 fn format_react_tree_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     if action != Some("react_tree") {
@@ -1295,6 +1434,16 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
             return;
         }
+        if action == Some("request_detail") {
+            if let Some(output) = format_request_detail_text(data) {
+                let origin = data
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(boundary_origin_for_url);
+                print_with_boundaries(&output, origin.as_deref(), opts);
+                return;
+            }
+        }
         // Navigation response
         if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
             if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
@@ -1389,6 +1538,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             return;
         }
         // Value
+        if let Some(output) = format_get_attribute_text(action, data) {
+            println!("{}", output);
+            return;
+        }
         if let Some(value) = data.get("value").and_then(|v| v.as_str()) {
             println!("{}", value);
             return;
@@ -5571,12 +5724,173 @@ mod tests {
     }
 
     use super::{
-        boundary_origin, format_a11y_text, format_diagnostic, format_react_tree_text,
+        boundary_origin, boundary_origin_for_url, format_a11y_text, format_diagnostic,
+        format_get_attribute_text, format_react_tree_text, format_request_detail_text,
         format_snapshot_delta, format_storage_text, format_vitals_text, format_webmcp_context,
         format_webmcp_text, format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff,
         OutputOptions,
     };
     use serde_json::json;
+
+    #[test]
+    fn get_attr_text_distinguishes_missing_empty_and_literal_null() {
+        let text = |value: serde_json::Value| {
+            format_get_attribute_text(Some("getattribute"), &json!({ "value": value }))
+        };
+        assert_eq!(text(serde_json::Value::Null).as_deref(), Some("null"));
+        assert_eq!(text(json!("")).as_deref(), Some(""));
+        assert_eq!(text(json!("null")).as_deref(), Some("null"));
+        assert_eq!(text(json!("button")).as_deref(), Some("button"));
+
+        assert_eq!(
+            format_get_attribute_text(Some("eval"), &json!({ "value": null })),
+            None
+        );
+        assert_eq!(
+            format_get_attribute_text(Some("storage_get"), &json!({ "value": "x" })),
+            None
+        );
+    }
+
+    #[test]
+    fn request_detail_text_redacts_headers_and_labels_bodies() {
+        let data = json!({
+            "method": "POST",
+            "url": "https://example.com/api",
+            "requestId": "42",
+            "resourceType": "Fetch",
+            "status": 201,
+            "mimeType": "application/json",
+            "headers": {
+                "Authorization": "Bearer sekret",
+                "cookie": "sid=1",
+                "Accept": "application/json"
+            },
+            "responseHeaders": {
+                "Set-Cookie": "sid=2",
+                "content-type": "application/json"
+            },
+            "postData": "{\"x\":1}",
+            "responseBody": ""
+        });
+
+        let text = format_request_detail_text(&data).unwrap();
+        assert!(text.starts_with("POST https://example.com/api"), "{text}");
+        assert!(text.contains("request id: 42"), "{text}");
+        assert!(text.contains("resource type: Fetch"), "{text}");
+        assert!(text.contains("status: 201"), "{text}");
+        assert!(text.contains("mime type: application/json"), "{text}");
+        assert!(text.contains("Accept: application/json"), "{text}");
+        assert!(text.contains("response body: (empty)"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains("sekret"), "{text}");
+        assert!(!text.contains("sid=1"), "{text}");
+        assert!(!text.contains("sid=2"), "{text}");
+
+        let mut missing = data.clone();
+        missing.as_object_mut().unwrap().remove("responseBody");
+        assert!(format_request_detail_text(&missing)
+            .unwrap()
+            .contains("response body: (not captured)"));
+
+        let mut binary = data.clone();
+        binary["responseBody"] = json!("[base64, 128 chars]");
+        assert!(format_request_detail_text(&binary)
+            .unwrap()
+            .contains("[base64, 128 chars]"));
+
+        let mut controlled = data;
+        controlled["headers"]["Accept"] = json!("text/html\u{1b}[2J");
+        let text = format_request_detail_text(&controlled).unwrap();
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("\\u{001b}"), "{text}");
+
+        assert_eq!(
+            format_request_detail_text(&json!({ "url": "https://example.com" })),
+            None
+        );
+    }
+
+    #[test]
+    fn request_detail_text_escapes_bidi_newlines_and_tabs_in_single_line_fields() {
+        let data = json!({
+            "method": "GET\u{202e}",
+            "url": "https://example.com/\u{202e}gpj.exe",
+            "requestId": "a\r\nb",
+            "resourceType": "Doc\t",
+            "mimeType": "text/html\u{2066}",
+            "headers": {
+                "X-Test": "a\r\nSet-Cookie: injected",
+                "X-Bidi": "\u{2066}evil\u{2069}\u{200e}\u{200f}\u{061c}\u{202a}\u{202b}\u{202c}\u{202d}"
+            },
+            "postData": "line1\nline2",
+            "responseBody": "body\r\nline"
+        });
+
+        let text = format_request_detail_text(&data).unwrap();
+        for control in [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2068}', '\u{2069}', '\r', '\t',
+        ] {
+            assert!(!text.contains(control), "{control:?} in {text}");
+        }
+        assert!(text.contains("GET\\u{202e}"), "{text}");
+        assert!(text.contains("a\\u{000d}\\u{000a}b"), "{text}");
+        assert!(text.contains("Doc\\u{0009}"), "{text}");
+        assert!(
+            text.contains("a\\u{000d}\\u{000a}Set-Cookie: injected"),
+            "{text}"
+        );
+        assert!(text.contains("\\u{2066}evil\\u{2069}"), "{text}");
+        // Bodies keep their newlines inside the boundary.
+        assert!(text.contains("post data:\nline1\nline2"), "{text}");
+        assert!(
+            text.contains("response body:\nbody\\u{000d}\nline"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn request_detail_boundary_origin_keeps_only_scheme_host_port() {
+        assert_eq!(
+            boundary_origin_for_url("https://user:secret@example.com:8443/path?token=1#frag"),
+            "https://example.com:8443"
+        );
+        assert_eq!(
+            boundary_origin_for_url("http://example.com/path"),
+            "http://example.com"
+        );
+        assert_eq!(boundary_origin_for_url("not a url"), "unknown");
+        assert_eq!(
+            boundary_origin_for_url("data:text/html,<b>x</b>"),
+            "unknown"
+        );
+        assert_eq!(
+            boundary_origin_for_url("https://example.com/\u{202e}gpj"),
+            "https://example.com"
+        );
+
+        let data = json!({
+            "method": "GET",
+            "url": "https://user:secret@example.com:8443/path?token=1",
+            "responseBody": "ok"
+        });
+        let output = format_request_detail_text(&data).unwrap();
+        let opts = OutputOptions {
+            content_boundaries: true,
+            ..OutputOptions::default()
+        };
+        let origin = boundary_origin_for_url("https://user:secret@example.com:8443/path?token=1");
+        let rendered = format_with_boundaries(&output, Some(&origin), &opts);
+        let marker = rendered.lines().next().unwrap();
+        assert!(
+            marker.contains("origin=https://example.com:8443 ---"),
+            "{marker}"
+        );
+        assert!(!marker.contains("secret"), "{marker}");
+        assert!(!marker.contains("token=1"), "{marker}");
+        assert!(!marker.contains("/path"), "{marker}");
+    }
 
     #[test]
     fn test_format_react_tree_text_preserves_populated_tree() {
