@@ -9086,10 +9086,12 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             const overlay = document.querySelector('#overlay');
             const useOverlay = mode.startsWith('overlay');
             const closed = mode === 'cover-closed-fractional';
-            const narrow = mode === 'narrow';
+            const narrow = mode.startsWith('narrow');
             if (narrow) {{
-                destination.style.cssText =
-                    'left:400.25px;top:120px;width:2px;height:80px;clip-path:inset(0 0 0 1px)';
+                destination.style.cssText = 'top:120px;width:2px;height:80px';
+                const integer = mode.startsWith('narrow-integer');
+                destination.style.left = integer ? '400px' : '400.25px';
+                destination.style.clipPath = integer ? 'inset(0 0 0 .75px)' : 'inset(0 0 0 1px)';
             }}
             if (closed) {{
                 frame.style.cssText = 'display:block;border:0;width:100%;height:100%';
@@ -9141,6 +9143,8 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
         ("cover-fractional-oopif", "#dest", "frame", None),
         ("cover-closed-fractional", "#dest", "overlay", None),
         ("narrow", "#dest", "dest", Some("dest")),
+        ("narrow-integer", "#dest", "dest", Some("dest")),
+        ("narrow-integer-human", "#dest", "dest", Some("dest")),
         ("target-frame", "#frame", "frame", Some("frame-drop")),
         ("target-oopif", "#frame", "frame", Some("frame-drop")),
     ] {
@@ -9164,7 +9168,13 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
         );
 
         let resp = execute_command(
-            &json!({ "id": "drag", "action": "drag", "source": "#source", "target": target }),
+            &json!({
+                "id": "drag",
+                "action": "drag",
+                "source": "#source",
+                "target": target,
+                "inputMode": if mode.ends_with("-human") { "human" } else { "instant" },
+            }),
             &mut state,
         )
         .await;
@@ -9178,12 +9188,12 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
             json!([expected_hit, drops]),
         )
         .await;
-        if mode == "narrow" {
+        if mode.starts_with("narrow") {
             assert_evaluate(
                 &mut state,
                 "drop-in-narrow-target",
                 "dragProbe.dropX",
-                json!(402),
+                json!(if mode == "narrow" { 402 } else { 401 }),
             )
             .await;
         }
