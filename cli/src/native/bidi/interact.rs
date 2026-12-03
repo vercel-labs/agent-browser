@@ -52,6 +52,21 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
                 return {{ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2), stableX: rect.x, stableY: rect.y, width: rect.width, height: rect.height, visible: true, inView: inView(rect), connected: connected }};
             }};
             let point = measure();
+            if (point.visible && point.inView && el.scrollIntoView) {{
+                el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
+                const next = measure();
+                if (next.stableX !== point.stableX || next.stableY !== point.stableY) {{
+                    const settled = await frameSettle(measure);
+                    if (!settled.stable) {{
+                        return {{ error: settled.value && settled.value.connected === false
+                            ? 'the target is no longer in the page'
+                            : 'the page kept moving while the target was scrolled into view' }};
+                    }}
+                    point = settled.value;
+                }} else {{
+                    point = next;
+                }}
+            }}
             for (let attempt = 0; attempt < 3 && point.visible && !point.inView; attempt++) {{
                 el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
                 const settled = await frameSettle(measure);

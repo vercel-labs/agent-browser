@@ -10087,7 +10087,7 @@ const REF_FIXTURE_ROUTES: &[(&str, &str)] = &[
     // click point is computed.
     (
         "/trap-point.html",
-        "<title>T</title><div style='height:3000px'></div><button id='b'>Continue</button>\
+        "<title>T</title><button id='b'>Continue</button>\
          <script>window.arm = () => {\
            const b = document.getElementById('b');\
            b.scrollIntoView = () => { location.href = '/b2.html'; };\
@@ -23726,6 +23726,11 @@ fn firefox_serve(
                     "",
                     TALL_SMOOTH_SCROLL_PAGE.to_string(),
                 ),
+                "/slotted-scroll.html" => (
+                    "text/html; charset=utf-8",
+                    "",
+                    SLOTTED_SHADOW_SCROLLER_PAGE.to_string(),
+                ),
                 "/slow" => {
                     slow_requests += 1;
                     (
@@ -33198,6 +33203,128 @@ async fn e2e_click_scrolls_iframe_clipped_by_outer_scroll_container() {
     );
 
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+const SLOTTED_SHADOW_SCROLLER_PAGE: &str = concat!(
+    "<!doctype html><html><body style='margin:0'>",
+    "<div id='underneath' style='position:fixed;top:340px;left:0;width:400px;height:140px;z-index:-1'>under</div>",
+    "<div id='open-host'><button id='open-slot' onclick='window.__open=true'>Open</button></div>",
+    "<div id='closed-host'><button id='closed-slot' onclick='window.__closed=true'>Closed</button></div>",
+    "<script>",
+    "const os = document.getElementById('open-host').attachShadow({ mode: 'open' });",
+    "os.innerHTML = \"<div style='width:240px;height:100px;overflow:auto;scroll-behavior:smooth'><div style='height:360px'></div><slot></slot></div>\";",
+    "const cs = document.getElementById('closed-host').attachShadow({ mode: 'closed' });",
+    "cs.innerHTML = \"<div style='width:240px;height:100px;overflow:auto;scroll-behavior:smooth'><div style='height:360px'></div><slot></slot></div>\";",
+    "</script></body></html>"
+);
+
+/// Clicking slotted targets clipped by open or closed shadow-root scrollers scrolls
+/// each shadow scroller into view even when the target sits within the window viewport.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_scrolls_slotted_target_in_shadow_scroller() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true, "smoothScrolling": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(SLOTTED_SHADOW_SCROLLER_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-open", "action": "click", "selector": "#open-slot" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-open", "action": "evaluate", "script": "window.__open === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a slotted button inside an open shadow scroller must reach it: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-closed", "action": "click", "selector": "#closed-slot" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-closed", "action": "evaluate", "script": "window.__closed === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a slotted button inside a closed shadow scroller must reach it: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// Firefox click preflight also scrolls slotted targets clipped by open or closed
+/// shadow-root scrollers when the target sits within the window viewport.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_click_scrolls_slotted_target_in_shadow_scroller() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({ "smoothScrolling": true })).await;
+    firefox_open(&mut state, &format!("{}slotted-scroll.html", fixture.url)).await;
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "click-open", "action": "click", "selector": "#open-slot" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(&mut state, "window.__open === true").await,
+        json!(true),
+        "Firefox must click a slotted button clipped by an open shadow scroller"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "click-closed", "action": "click", "selector": "#closed-slot" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(&mut state, "window.__closed === true").await,
+        json!(true),
+        "Firefox must click a slotted button clipped by a closed shadow scroller"
+    );
+
+    firefox_close(&mut state).await;
 }
 
 /// A Firefox the test started itself keeps Firefox's own smooth scrolling, and

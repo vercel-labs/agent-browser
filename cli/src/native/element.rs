@@ -1516,42 +1516,7 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         let x = lx;
         let y = ly;
         const own = doc.defaultView || window;
-        const nextAncestor = (node) => node.parentElement || (node.getRootNode ? node.getRootNode().host : null);
-        const establishesBlock = (cs, fixedOnly) =>
-            (!fixedOnly && cs.position !== 'static')
-            || (cs.transform && cs.transform !== 'none')
-            || (cs.filter && cs.filter !== 'none')
-            || (cs.perspective && cs.perspective !== 'none')
-            || (cs.backdropFilter && cs.backdropFilter !== 'none')
-            || /layout|paint|strict|content/.test(cs.contain || '')
-            || (cs.willChange && /\b(transform|filter|perspective|backdrop-filter)\b/.test(cs.willChange));
-        const unclipped = (target, px, py, view) => {
-            const docEl = target.ownerDocument.documentElement;
-            const body = target.ownerDocument.body;
-            let skipping = null;
-            for (let cur = target; cur; cur = nextAncestor(cur)) {
-                const cs = view.getComputedStyle(cur);
-                if (cur !== target) {
-                    if (skipping) {
-                        if (!establishesBlock(cs, skipping === 'fixed')) continue;
-                        skipping = null;
-                    }
-                    if (cur !== docEl && cur !== body) {
-                        const ar = cur.getBoundingClientRect();
-                        if (cs.overflowY !== 'visible' && cs.overflowY !== 'clip' && cur.scrollHeight > cur.clientHeight) {
-                            if (py < ar.top || py >= ar.bottom) return false;
-                        }
-                        if (cs.overflowX !== 'visible' && cs.overflowX !== 'clip' && cur.scrollWidth > cur.clientWidth) {
-                            if (px < ar.left || px >= ar.right) return false;
-                        }
-                    }
-                }
-                if (cs.position === 'fixed') skipping = 'fixed';
-                else if (cs.position === 'absolute') skipping = 'abs';
-            }
-            return true;
-        };
-        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight && unclipped(el, lx, ly, own);
+        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
         const frames = [];
         let win = own;
         while (win && win.frameElement) {
@@ -1583,8 +1548,7 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
                 && x >= contentLeft && x < contentLeft + renderedWidth
                 && y >= contentTop && y < contentTop + renderedHeight
                 && x >= 0 && y >= 0
-                && x < parentWin.innerWidth && y < parentWin.innerHeight
-                && unclipped(fe, x, y, ownerWin);
+                && x < parentWin.innerWidth && y < parentWin.innerHeight;
             frames.push(fe);
             win = parentWin;
         }
@@ -1605,12 +1569,24 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         return m;
     };
+    const scrollInstant = (target, block) => {
+        try {
+            target.scrollIntoView({ block: block, inline: block, behavior: 'instant' });
+        } catch (e) {
+            target.scrollIntoView({ block: block, inline: block });
+        }
+    };
     let m = measure();
+    if (m.box && m.inView && el.scrollIntoView) {
+        scrollInstant(el, 'nearest');
+        const next = measure();
+        m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
+    }
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        scrollInstant(el, 'center');
         m = measure();
         if (!m.inView) {
-            for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            for (const frame of [...m.frames].reverse()) scrollInstant(frame, 'center');
             m = measure();
         }
         m = await settle(m);
