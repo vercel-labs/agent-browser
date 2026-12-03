@@ -1082,10 +1082,15 @@ pub async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
 }
 
 /// The selector could not be resolved. A clean message replaces the page's own
-/// exception text, which is not a useful daemon error.
+/// exception text, which is not a useful daemon error. Every other error (a
+/// closed connection, a timeout, a stale or unknown ref) is the browser's answer
+/// and reaches the agent unchanged.
 fn scroll_target_error(selector: &str, error: String) -> String {
     let ours = ["Unknown ref", "Stale ref for", "Element not found"];
     if ours.iter().any(|prefix| error.starts_with(prefix)) {
+        return error;
+    }
+    if !error.starts_with("Could not resolve selector") {
         return error;
     }
     if selector.starts_with('@') {
@@ -2568,19 +2573,6 @@ mod tests {
             json!({ "dispatched": "click", "selector": "@e1" })
         );
         assert_eq!(
-            scroll(
-                &json!({ "selector": "@e1", "direction": "down", "amount": 120 }),
-                &mut state
-            )
-            .await
-            .unwrap(),
-            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
-        );
-        assert_eq!(
-            scroll(&json!({ "y": 80 }), &mut state).await.unwrap(),
-            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
-        );
-        assert_eq!(
             wheel(&json!({ "x": 5, "y": 6, "deltaY": 100 }), &mut state)
                 .await
                 .unwrap(),
@@ -2601,6 +2593,137 @@ mod tests {
                 .await
                 .unwrap(),
             json!({ "dragged": true, "source": "@e1", "target": "@e2" })
+        );
+    }
+
+    fn scrolled_reply(x: f64, y: f64) -> Value {
+        json!({ "type": "success", "result": { "type": "object", "value": [
+            ["scrolled", { "type": "boolean", "value": true }],
+            ["x", { "type": "number", "value": x }],
+            ["y", { "type": "number", "value": y }],
+        ] } })
+    }
+
+    fn found_node() -> Value {
+        json!({ "type": "success", "result": { "type": "node", "sharedId": "sid-1" } })
+    }
+
+    #[tokio::test]
+    async fn scroll_reports_the_deltas_the_page_measured() {
+        let (ff, _tx, _calls) =
+            fake_session_with_replies(|request| match request["method"].as_str() {
+                Some("script.callFunction") => {
+                    let function = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if function.contains("querySelector") {
+                        FakeReply::Result(found_node())
+                    } else {
+                        FakeReply::Result(scrolled_reply(0.0, 120.0))
+                    }
+                }
+                Some("script.evaluate") => FakeReply::Result(scrolled_reply(0.0, 120.0)),
+                _ => FakeReply::Result(json!({})),
+            })
+            .await;
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+
+        assert_eq!(
+            scroll(&json!({ "selector": "div.scroller", "y": 120 }), &mut state)
+                .await
+                .unwrap(),
+            json!({ "scrolled": true, "x": 0.0, "y": 120.0 }),
+            "an element scroll must report the delta it measured"
+        );
+        assert_eq!(
+            scroll(&json!({ "y": 120 }), &mut state).await.unwrap(),
+            json!({ "scrolled": true, "x": 0.0, "y": 120.0 }),
+            "a page scroll must report the delta it measured"
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_treats_a_page_exception_as_no_movement() {
+        let exception =
+            json!({ "type": "exception", "exceptionDetails": { "text": "cannot scroll" } });
+        let (ff, _tx, _calls) = {
+            let exception = exception.clone();
+            fake_session_with_replies(move |request| match request["method"].as_str() {
+                Some("script.callFunction") => {
+                    let function = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if function.contains("querySelector") {
+                        FakeReply::Result(found_node())
+                    } else {
+                        FakeReply::Result(exception.clone())
+                    }
+                }
+                Some("script.evaluate") => FakeReply::Result(exception.clone()),
+                _ => FakeReply::Result(json!({})),
+            })
+            .await
+        };
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+
+        assert_eq!(
+            scroll(&json!({ "selector": "div.scroller", "y": 120 }), &mut state)
+                .await
+                .unwrap(),
+            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
+        );
+        assert_eq!(
+            scroll(&json!({ "y": 120 }), &mut state).await.unwrap(),
+            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_keeps_a_bidi_failure_instead_of_calling_it_a_missing_element() {
+        let (ff, _tx, _calls) =
+            fake_session_with_replies(|request| match request["method"].as_str() {
+                Some("script.callFunction") | Some("script.evaluate") => FakeReply::Error {
+                    error: "no such frame",
+                    message: "Browsing context ctx-active not found",
+                },
+                _ => FakeReply::Result(json!({})),
+            })
+            .await;
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+
+        for command in [
+            json!({ "selector": "div.scroller", "y": 120 }),
+            json!({ "y": 120 }),
+        ] {
+            let error = scroll(&command, &mut state).await.unwrap_err();
+            assert_eq!(
+                error, "no such frame: Browsing context ctx-active not found",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_errors_keep_browser_failures_verbatim() {
+        assert_eq!(
+            scroll_target_error("div", "BiDi connection closed".into()),
+            "BiDi connection closed"
+        );
+        assert_eq!(
+            scroll_target_error("div", "BiDi command script.evaluate timed out".into()),
+            "BiDi command script.evaluate timed out"
+        );
+        let stale = "Stale ref for role=button name=OK: the page changed since the snapshot. Run snapshot again and use a fresh ref.";
+        assert_eq!(scroll_target_error("@e1", stale.into()), stale);
+        assert_eq!(
+            scroll_target_error(
+                "div",
+                "Could not resolve selector 'div': SyntaxError".into()
+            ),
+            "Element not found: div"
         );
     }
 

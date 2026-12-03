@@ -490,6 +490,18 @@ impl BidiClient {
             .await
     }
 
+    /// Runs a function in `context` with no `this`, telling a script that threw
+    /// apart from a failed command.
+    pub(crate) async fn run_function_in_context(
+        &self,
+        context: &str,
+        js: &str,
+        args: Vec<Value>,
+    ) -> Result<Script, BidiError> {
+        self.script_call(json!({"context": context}), js, None, args, DEFAULT_TIMEOUT)
+            .await
+    }
+
     /// Runs a function in `context` with `this` set to a remote object
     /// reference, telling a script that threw apart from a failed command.
     pub(crate) async fn run_function(

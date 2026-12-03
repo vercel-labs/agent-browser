@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 use super::client::SANDBOX;
 use super::firefox_devtools::{actor_is_gone, RdpClient, Tab};
 use super::session::FirefoxSession;
-use super::target::{current_document_id, find_element};
+use super::target::{current_document_id, find_element, FindError};
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::cdp::types::{AXNode, AXProperty, AXValue};
 use crate::native::element::RefMap;
@@ -811,10 +811,16 @@ pub async fn take_snapshot(
     let root = match &options.selector {
         None => &frame_root,
         Some(selector) => {
-            let shared_id = find_element(ff, &context, selector)
-                .await
-                .map_err(|e| format!("Invalid selector '{selector}': {e}"))?
-                .ok_or_else(|| format!("Selector '{selector}' did not match any element"))?;
+            let shared_id = match find_element(ff, &context, selector).await {
+                Ok(Some(shared_id)) => shared_id,
+                Ok(None) => {
+                    return Err(format!("Selector '{selector}' did not match any element"));
+                }
+                Err(FindError::Script(error)) => {
+                    return Err(format!("Invalid selector '{selector}': {error}"));
+                }
+                Err(FindError::Transport(error)) => return Err(error),
+            };
             find_node(&frame_root, &context, &shared_id)
                 .ok_or_else(|| format!("No accessibility node found for selector '{selector}'"))?
         }

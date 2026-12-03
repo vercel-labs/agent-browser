@@ -451,6 +451,10 @@ pub enum KeyRecovery {
     Done,
     /// A dialog on this session interrupted recovery; the rest is still owed.
     Interrupted(Option<String>),
+    /// A release never got an ack and no dialog opened. It is not retried, and
+    /// the releases behind it still go out instead of waiting on a dialog that
+    /// already closed.
+    TimedOut,
 }
 
 /// Longest one deferred release waits for its ack before recovery gives up for now.
@@ -476,9 +480,12 @@ impl PendingKeyReleases {
 
     /// Sends the owed releases in order. Each release leaves the debt as soon as
     /// it is written to the wire, so a second dialog or a timeout never sends the
-    /// same keyUp twice; only releases that never left stay owed.
+    /// same keyUp twice; only releases that never left stay owed. A timeout with
+    /// no dialog is not a reason to stop: the releases behind it still go out, so
+    /// a modifier is never stranded on a dialog that already closed.
     pub async fn flush(&mut self, client: &CdpClient, auto_dialog: bool) -> KeyRecovery {
         let mut events = client.subscribe();
+        let mut timed_out = false;
         while let Some(params) = self.releases.first().cloned() {
             let raced = tokio::time::timeout(
                 KEY_RECOVERY_DEADLINE,
@@ -503,14 +510,21 @@ impl PendingKeyReleases {
                     self.releases.clear();
                     return KeyRecovery::Done;
                 }
-                // The write may have landed without an ack: never retry it.
+                // The write may have landed without an ack, so it is never
+                // retried. No dialog opened, so nothing else will release the
+                // keys behind it: send them now instead of parking them on a
+                // dialog that will never emit another close.
                 Err(_) => {
                     self.releases.remove(0);
-                    return KeyRecovery::Interrupted(self.dialog_session.clone());
+                    timed_out = true;
                 }
             }
         }
-        KeyRecovery::Done
+        if timed_out {
+            KeyRecovery::TimedOut
+        } else {
+            KeyRecovery::Done
+        }
     }
 
     /// Whether the dialog that closed is the one this debt waits on.
@@ -927,6 +941,16 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
     const position = (node) => node === win
         ? { x: win.scrollX, y: win.scrollY }
         : { x: node.scrollLeft, y: node.scrollTop };
+    const scrollable = (value) => value === 'auto' || value === 'scroll' || value === 'overlay';
+    // A box that hides its overflow still scrolls when told to, so an
+    // overflow: hidden wrapper would stop the walk before the real scroller.
+    const canScroll = (node) => {
+        if (node === win) return true;
+        const style = win ? win.getComputedStyle(node) : null;
+        if (!style) return true;
+        return (dx === 0 || scrollable(style.overflowX))
+            && (dy === 0 || scrollable(style.overflowY));
+    };
     const attempt = (node) => {
         const before = position(node);
         const options = { left: before.x + dx, top: before.y + dy, behavior: 'instant' };
@@ -940,7 +964,7 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy) {
     const rootScroller = doc ? doc.scrollingElement : null;
     let node = el;
     while (node && node.nodeType === 1) {
-        if (node !== rootScroller) {
+        if (node !== rootScroller && canScroll(node)) {
             const delta = attempt(node);
             if (delta) return { scrolled: true, x: delta.x, y: delta.y };
         }

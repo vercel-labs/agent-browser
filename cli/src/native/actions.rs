@@ -1157,6 +1157,24 @@ impl DaemonState {
         self.pending_key_releases.clear();
     }
 
+    /// Whether a pending dialog blocks work on `session_id`. A dialog in a
+    /// background tab must not stop the active tab, the same rule
+    /// `dialog_block_error` applies to commands.
+    pub(crate) fn has_pending_dialog_for_session(&self, session_id: &str) -> bool {
+        let Some(dialog) = self.pending_dialog.as_ref() else {
+            return false;
+        };
+        match dialog
+            .owner_context
+            .as_deref()
+            .or(dialog.session_id.as_deref())
+        {
+            // No session on the event means a top-level page dialog: fail safe.
+            None => true,
+            Some(dialog_session) => session_matches(Some(session_id), Some(dialog_session)),
+        }
+    }
+
     /// Keeps the releases a press still owes for its own tab and dialog.
     pub(crate) fn owe_key_releases(
         &mut self,
@@ -2788,6 +2806,19 @@ impl DaemonState {
                             // that closes in a background tab still frees the
                             // releases its own press owes there.
                             closed_dialog_sessions.push(event.session_id.clone());
+                        }
+                        "Page.javascriptDialogOpening" => {
+                            // A close that precedes a newer opening for the same
+                            // session in this batch is not the dialog the debt
+                            // waits on: the press behind it opened a second
+                            // dialog, and replaying the first close would flush
+                            // that debt against a blocked page and drop it.
+                            if let Some(position) = closed_dialog_sessions
+                                .iter()
+                                .position(|session| session == &event.session_id)
+                            {
+                                closed_dialog_sessions.remove(position);
+                            }
                         }
                         _ => {}
                     }
@@ -9834,8 +9865,9 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         return Ok(json!({ "pressed": key, "dialogOpened": true }));
     }
     // The next frame's work belongs to this press; a page that blocks on one
-    // must not hold the command open.
-    if state.pending_dialog.is_none() {
+    // must not hold the command open. A dialog in another tab does not block
+    // this one, so its settle still runs.
+    if !state.has_pending_dialog_for_session(&session_id) {
         settle_after_input(&client, &session_id, auto_dialog, &mut events).await;
     }
     Ok(json!({ "pressed": key }))
@@ -11620,7 +11652,7 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
             let mut events = mgr.client.subscribe();
             interaction::type_text_into_active_context(&mgr.client, &session_id, text, None)
                 .await?;
-            if state.pending_dialog.is_none() {
+            if !state.has_pending_dialog_for_session(&session_id) {
                 settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
             }
             return Ok(json!({ "typed": text }));
@@ -11638,7 +11670,7 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                     Some(&session_id),
                 )
                 .await?;
-            if state.pending_dialog.is_none() {
+            if !state.has_pending_dialog_for_session(&session_id) {
                 settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
             }
             return Ok(json!({ "inserted": true }));
@@ -18943,7 +18975,7 @@ async fn handle_inserttext(cmd: &Value, state: &DaemonState) -> Result<Value, St
             Some(&session_id),
         )
         .await?;
-    if state.pending_dialog.is_none() {
+    if !state.has_pending_dialog_for_session(&session_id) {
         settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
     }
     Ok(json!({ "inserted": true }))
@@ -22754,6 +22786,254 @@ mod tests {
             .map(|(_, key)| key)
             .collect();
         assert_eq!(ups, ["a", "Meta"]);
+    }
+
+    #[tokio::test]
+    async fn campaign_silent_ack_does_not_strand_the_modifier_on_a_closed_dialog() {
+        let (url, seen) = silent_key_server().await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        // A `Meta+a` press owed both releases, and the first one timed out with
+        // no new dialog, so no close event will ever name this debt again.
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: "S-OWNER".to_string(),
+                target_id: Some("T-OWNER".to_string()),
+                dialog_session: Some("S-OWNER".to_string()),
+                releases: vec![key_up_params("a"), key_up_params("Meta")],
+            });
+
+        state.flush_key_releases_for_dialog(Some("S-OWNER")).await;
+
+        // The Meta release still reaches the wire, and the debt does not stay
+        // parked on a dialog that already closed.
+        let ups: Vec<String> = sent_key_events(&seen)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(ups, ["a", "Meta"]);
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    /// Serves CDP for a dismissal whose deferred keyUp opens a second dialog:
+    /// `Page.handleJavaScriptDialog` closes dialog 1, the `a` keyUp emits
+    /// dialog 2 and stays unacknowledged, and every other command is acked.
+    /// Records every request; the returned sender injects later events.
+    async fn second_dialog_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::sync::mpsc::UnboundedSender<Value>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let (events, mut injected) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    message = ws.next() => {
+                        let Some(Ok(Message::Text(text))) = message else {
+                            break;
+                        };
+                        let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                        recorded.lock().unwrap().push(request.clone());
+                        if request["method"] == "Page.handleJavaScriptDialog" {
+                            let closed = json!({
+                                "method": "Page.javascriptDialogClosed",
+                                "params": {},
+                                "sessionId": "S-PAGE",
+                            });
+                            if ws.send(Message::Text(closed.to_string())).await.is_err() {
+                                break;
+                            }
+                        } else if request["method"] == "Input.dispatchKeyEvent"
+                            && request["params"]["type"] == "keyUp"
+                            && request["params"]["key"] == "a"
+                        {
+                            // The blocked press opens dialog 2; its keyUp never
+                            // gets an ack.
+                            let opened = json!({
+                                "method": "Page.javascriptDialogOpening",
+                                "params": { "type": "confirm", "message": "again?", "url": "" },
+                                "sessionId": "S-PAGE",
+                            });
+                            if ws.send(Message::Text(opened.to_string())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let reply = json!({ "id": request["id"], "result": {} });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(event) = injected.recv() => {
+                        if ws.send(Message::Text(event.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (url, seen, events)
+    }
+
+    #[tokio::test]
+    async fn campaign_dialog_close_before_a_newer_opening_keeps_its_debt() {
+        let (url, seen, events) = second_dialog_server().await;
+        let mut state = DaemonState::new();
+        let mut browser =
+            BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url.clone());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "T-PAGE".to_string(),
+            session_id: "S-PAGE".to_string(),
+            url: "https://example.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: Some("S-PAGE".to_string()),
+            owner_context: None,
+        });
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: "S-PAGE".to_string(),
+                target_id: Some("T-PAGE".to_string()),
+                dialog_session: Some("S-PAGE".to_string()),
+                releases: vec![key_up_params("a"), key_up_params("Meta")],
+            });
+
+        // Dismissing dialog 1 sends the `a` release, which opens dialog 2, so
+        // only the Meta release stays owed and now waits on dialog 2.
+        handle_dialog(&json!({ "response": "accept" }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.pending_key_releases.len(), 1);
+        let debt = &state.pending_key_releases[0];
+        assert_eq!(debt.releases.len(), 1, "Meta is still owed");
+        assert_eq!(debt.releases[0].key.as_deref(), Some("Meta"));
+        assert_eq!(debt.dialog_session.as_deref(), Some("S-PAGE"));
+
+        // The drained batch has dialog 1's close and dialog 2's opening, so the
+        // close must not replay against dialog 2's debt.
+        state.drain_cdp_events_background().await.unwrap();
+        assert_eq!(
+            sent_key_events(&seen)
+                .into_iter()
+                .filter(|(_, key)| key == "Meta")
+                .count(),
+            0,
+            "Meta must wait for dialog 2, not go into a blocked page: {:?}",
+            sent_key_events(&seen)
+        );
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // Dialog 2 closing releases it.
+        events
+            .send(json!({
+                "method": "Page.javascriptDialogClosed",
+                "params": {},
+                "sessionId": "S-PAGE",
+            }))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        state.drain_cdp_events_background().await.unwrap();
+
+        assert_eq!(
+            sent_key_events(&seen)
+                .into_iter()
+                .filter(|(_, key)| key == "Meta")
+                .count(),
+            1,
+            "dialog 2 closing must release Meta: {:?}",
+            sent_key_events(&seen)
+        );
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn campaign_settle_survives_a_dialog_in_a_background_tab() {
+        let (url, seen) = press_server(Vec::new()).await;
+        let mut state = DaemonState::new();
+        let mut browser =
+            BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url.clone());
+        for (tab_id, target_id, session_id, active) in
+            [(1, "T-FG", "S-FG", true), (2, "T-BG", "S-BG", false)]
+        {
+            let page = super::super::browser::PageInfo {
+                tab_id,
+                label: None,
+                target_id: target_id.to_string(),
+                session_id: session_id.to_string(),
+                url: "https://example.test/".to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            };
+            if active {
+                browser.add_page(page);
+            } else {
+                browser.add_page_without_activation(page);
+            }
+        }
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: Some("S-BG".to_string()),
+            owner_context: None,
+        });
+
+        // A dialog in the background tab must not disable the settle on the
+        // tab being driven.
+        handle_inserttext(&json!({ "text": "x" }), &state)
+            .await
+            .unwrap();
+        assert!(
+            sent_methods(&seen)
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "the foreground settle must still run: {:?}",
+            sent_methods(&seen)
+        );
+
+        // The dialog on the tab being driven still holds the settle back.
+        state.pending_dialog.as_mut().unwrap().session_id = Some("S-FG".to_string());
+        seen.lock().unwrap().clear();
+        handle_inserttext(&json!({ "text": "x" }), &state)
+            .await
+            .unwrap();
+        assert!(
+            !sent_methods(&seen)
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "a dialog on the active tab must keep the settle barrier: {:?}",
+            sent_methods(&seen)
+        );
     }
 
     #[tokio::test]

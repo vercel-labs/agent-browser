@@ -2829,6 +2829,8 @@ agent-browser press - Press a key or key combination
 Usage: agent-browser press <key>
 
 Presses a key or key combination. Supports special keys and modifiers.
+A press interrupted by a page dialog returns `dialogOpened: true`; the keys
+it still owes are released once the dialog closes.
 
 Aliases: key
 
@@ -2933,6 +2935,10 @@ agent-browser scroll - Scroll the page
 Usage: agent-browser scroll [direction] [amount] [options]
 
 Scrolls the page or a specific element in the specified direction.
+
+Reports the movement it measured, for example
+`{"scrolled": true, "x": 0, "y": 120}`. An ancestor that hides its overflow
+is skipped, so the command reaches the element or page that really scrolls.
 
 Arguments:
   direction            up, down, left, right (default: down)
@@ -4022,6 +4028,8 @@ agent-browser clipboard - Read and write clipboard
 Usage: agent-browser clipboard <operation> [text]
 
 Read from or write to the browser clipboard.
+`copy` and `paste` return `dialogOpened: true` when a page dialog interrupts
+them; the keys they still owe are released once the dialog closes.
 
 Operations:
   read                 Read text from clipboard

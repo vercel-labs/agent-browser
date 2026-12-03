@@ -2,6 +2,14 @@
   "pages": {
     "/commands": [
       {
+        "from": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key)",
+        "to": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key); dialogOpened: true if a dialog interrupts it"
+      },
+      {
+        "from": "agent-browser scroll <dir> [px]       # Scroll (up/down/left/right, --selector <sel>)",
+        "to": "agent-browser scroll <dir> [px]       # Scroll (up/down/left/right, --selector <sel>); reports the deltas that moved"
+      },
+      {
         "from": "--engine <name>          # Browser engine: chrome (default), lightpanda, obscura (experimental)",
         "to": "--engine <name>          # Browser engine: chrome (default), lightpanda, obscura, firefox"
       },
