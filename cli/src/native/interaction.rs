@@ -973,6 +973,20 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy, smooth) {
         return (dx !== 0 && scrollable(style.overflowX))
             || (dy !== 0 && scrollable(style.overflowY));
     };
+    const smoothPendingDelta = (node, before) => {
+        if (!smooth || !win) return null;
+        const target = node === win ? (doc ? doc.scrollingElement || doc.documentElement : null) : node;
+        if (!target) return null;
+        const style = win.getComputedStyle(target);
+        if (!style || style.scrollBehavior !== 'smooth') return null;
+        const clientW = node === win ? win.innerWidth : target.clientWidth;
+        const clientH = node === win ? win.innerHeight : target.clientHeight;
+        const maxX = Math.max(0, (target.scrollWidth || 0) - (clientW || 0));
+        const maxY = Math.max(0, (target.scrollHeight || 0) - (clientH || 0));
+        const estX = Math.min(maxX, Math.max(0, before.x + dx)) - before.x;
+        const estY = Math.min(maxY, Math.max(0, before.y + dy)) - before.y;
+        return (Math.abs(estX) > eps || Math.abs(estY) > eps) ? { x: estX, y: estY } : null;
+    };
     const attempt = (node) => {
         const before = position(node);
         const options = smooth
@@ -983,7 +997,8 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy, smooth) {
         const mx = after.x - before.x;
         const my = after.y - before.y;
         const moved = (dx !== 0 || dy !== 0) && (Math.abs(mx) > eps || Math.abs(my) > eps);
-        return moved ? { x: mx, y: my } : null;
+        if (moved) return { x: mx, y: my };
+        return smoothPendingDelta(node, before);
     };
     const rootScroller = doc ? doc.scrollingElement : null;
     // The target is always tried first, even when it hides its overflow, so a
@@ -1008,14 +1023,26 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy, smooth) {
 /// selector.
 pub(crate) fn page_scroll_js(delta_x: f64, delta_y: f64, smooth: bool) -> String {
     let behavior = if smooth { "" } else { ", behavior: 'instant'" };
+    let smooth_js = if smooth { "true" } else { "false" };
     format!(
         r#"(() => {{
-            const dx = {delta_x}, dy = {delta_y};
+            const dx = {delta_x}, dy = {delta_y}, smooth = {smooth_js};
             const x0 = window.scrollX, y0 = window.scrollY;
             window.scrollTo({{ left: x0 + dx, top: y0 + dy{behavior} }});
-            const mx = window.scrollX - x0;
-            const my = window.scrollY - y0;
-            const moved = (dx !== 0 || dy !== 0) && (Math.abs(mx) > 0.5 || Math.abs(my) > 0.5);
+            let mx = window.scrollX - x0;
+            let my = window.scrollY - y0;
+            let moved = (dx !== 0 || dy !== 0) && (Math.abs(mx) > 0.5 || Math.abs(my) > 0.5);
+            if (!moved && smooth) {{
+                const el = document.scrollingElement || document.documentElement;
+                const style = el ? window.getComputedStyle(el) : null;
+                if (el && style && style.scrollBehavior === 'smooth') {{
+                    const maxX = Math.max(0, (el.scrollWidth || 0) - window.innerWidth);
+                    const maxY = Math.max(0, (el.scrollHeight || 0) - window.innerHeight);
+                    mx = Math.min(maxX, Math.max(0, x0 + dx)) - x0;
+                    my = Math.min(maxY, Math.max(0, y0 + dy)) - y0;
+                    moved = Math.abs(mx) > 0.5 || Math.abs(my) > 0.5;
+                }}
+            }}
             return {{ scrolled: moved, x: mx, y: my }};
         }})()"#
     )
@@ -2514,6 +2541,20 @@ results.diagonalPanelTop = vertical.scrollTop;
 results.diagonalPanelLeft = vertical.scrollLeft;
 results.diagonalWindowY = win.scrollY;
 
+// With smooth scrolling enabled and CSS scroll-behavior: smooth, an async
+// animation leaves scrollTop unchanged synchronously: stop at this panel
+// instead of scrolling ancestors or window.
+const smoothPanel = box('hidden', 'auto', null, 0, 800);
+smoothPanel.clientWidth = 200;
+smoothPanel.scrollWidth = 200;
+smoothPanel.clientHeight = 200;
+smoothPanel.scrollHeight = 1000;
+styles.get(smoothPanel).scrollBehavior = 'smooth';
+smoothPanel.scrollTo = () => {};
+reset();
+results.smoothAsync = scroll.call(smoothPanel, 0, 120, true);
+results.smoothWindowY = win.scrollY;
+
 console.log(JSON.stringify(results));
 "#;
         let node_available = std::process::Command::new("node")
@@ -2549,5 +2590,8 @@ console.log(JSON.stringify(results));
         assert_eq!(results["diagonal"]["y"], 120.0);
         assert_eq!(results["diagonalPanelTop"], 120.0);
         assert_eq!(results["diagonalWindowY"], 0.0);
+        assert_eq!(results["smoothAsync"]["scrolled"], true);
+        assert_eq!(results["smoothAsync"]["y"], 120.0);
+        assert_eq!(results["smoothWindowY"], 0.0);
     }
 }
