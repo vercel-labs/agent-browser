@@ -33047,6 +33047,108 @@ async fn e2e_poppy_join_blocks_dedicated_workers() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
+async fn e2e_poppy_join_blocks_prototype_constructor_recovery_and_proto_send_beacon() {
+    let _public = PublicAddressForTest::set("::1".parse().unwrap());
+
+    // 1. Neither top-level nor fresh-iframe blocked constructors may expose the
+    // native constructor through `.prototype.constructor`, and mutating
+    // `Function.prototype.apply` or using a TOCTOU `keepalive` getter cannot
+    // steal or bypass `fetch`.
+    let target = poppy_forbidden_target().await;
+    let page = format!(
+        r#"{POPPY_FORM}<script>
+        (() => {{
+            const issues = [];
+            for (const name of ['WebSocket', 'Worker', 'SharedWorker', 'RTCPeerConnection']) {{
+                const ctor = window[name];
+                if (typeof ctor !== 'function') {{
+                    issues.push('missing:' + name);
+                }} else if (ctor.prototype && ctor.prototype.constructor) {{
+                    issues.push('leaked:' + name);
+                }}
+            }}
+            for (const name of ['WebTransport', 'WebSocketStream']) {{
+                const ctor = window[name];
+                if (ctor && ctor.prototype && ctor.prototype.constructor) {{
+                    issues.push('leaked:' + name);
+                }}
+            }}
+            const frame = document.createElement('iframe');
+            document.body.appendChild(frame);
+            const fw = frame.contentWindow;
+            for (const name of ['WebTransport', 'WebSocket']) {{
+                const ctor = fw && fw[name];
+                if (ctor && ctor.prototype && ctor.prototype.constructor) {{
+                    issues.push('leaked:iframe.' + name);
+                }}
+            }}
+            // Function.prototype.apply hijack must not steal OrigFetch.
+            let stolen = null;
+            const origApply = Function.prototype.apply;
+            Function.prototype.apply = function() {{ stolen = this; return origApply.apply(this, arguments); }};
+            let reads = 0;
+            const init = {{ get keepalive() {{ reads += 1; return reads > 1; }} }};
+            fetch('/join', init).catch(() => {{}});
+            Function.prototype.apply = origApply;
+            if (stolen !== null) {{
+                issues.push('stolen-fetch');
+            }}
+            if (issues.length > 0) {{
+                // Force an unmistakable failure if any wrapper leaked or was stolen.
+                document.querySelector('input[name=code]').value = '';
+                return;
+            }}
+            if (typeof WebTransport === 'function') {{
+                try {{ new WebTransport('{}/wt'); }} catch (_) {{}}
+            }} else {{
+                try {{ new WebSocket('{}/ws'); }} catch (_) {{}}
+            }}
+        }})();
+        </script>"#,
+        target.origin, target.origin
+    );
+    let (origin, site) =
+        poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
+    let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
+    site.abort();
+    target.server.abort();
+    assert_eq!(target.connections.load(Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
+    assert_error_code(&resp, "request_blocked");
+
+    // 2. Calling `Navigator.prototype.sendBeacon.call(navigator, ...)` directly
+    // must return `false`, open zero connections, and trigger the Beacon block.
+    let target = poppy_forbidden_target().await;
+    let page = format!(
+        r#"{POPPY_FORM}<script>
+        const sent = Navigator.prototype.sendBeacon.call(navigator, '{}/beacon');
+        if (sent !== false) {{
+            document.querySelector('input[name=code]').value = '';
+        }}
+        </script>"#,
+        target.origin
+    );
+    let (origin, site) =
+        poppy_site("[::1]:0", PoppyJoinPage::Html(page), "/done".to_string()).await;
+    let resp = run_poppy_join_with(&origin, "sleep 1; echo '{\"signed_in\":true}'").await;
+    site.abort();
+    target.server.abort();
+    assert_eq!(target.connections.load(Ordering::SeqCst), 0, "{resp}");
+    assert_eq!(target.requests.load(Ordering::SeqCst), 0, "{resp}");
+    assert_error_code(&resp, "request_blocked");
+    let err = resp
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        err.contains(&target.origin),
+        "expected Beacon wrapper to report target origin, got: {resp}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
 async fn e2e_poppy_join_blocked_request_errors_never_carry_the_code() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
     let target = poppy_forbidden_target().await;

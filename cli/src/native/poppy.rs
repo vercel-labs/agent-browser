@@ -112,27 +112,50 @@ fn poppy_join_guard_script(release_token: &str) -> String {
                 _notify('WebSocket', _resolveUrl(url, true));
                 throw _securityError('WebSocket blocked during join');
             }};
-            BlockedWS.prototype = OrigWS.prototype;
+            Object.defineProperty(BlockedWS, 'prototype', {{
+                value: Object.freeze(Object.create(null)),
+                writable: false
+            }});
             BlockedWS.CONNECTING = 0;
             BlockedWS.OPEN = 1;
             BlockedWS.CLOSING = 2;
             BlockedWS.CLOSED = 3;
-            _global.WebSocket = BlockedWS;
-        }}
-        if (typeof _global.WebTransport === 'function') {{
-            const OrigWT = _global.WebTransport;
-            _remember('WebTransport', OrigWT);
-            const BlockedWT = function(url) {{
-                _notify('WebTransport', _resolveUrl(url, false));
-                throw _securityError('WebTransport blocked during join');
-            }};
-            BlockedWT.prototype = OrigWT.prototype;
-            _global.WebTransport = BlockedWT;
+            try {{
+                Object.defineProperty(_global, 'WebSocket', {{
+                    value: BlockedWS,
+                    writable: false,
+                    configurable: true
+                }});
+            }} catch (_) {{
+                _global.WebSocket = BlockedWS;
+            }}
         }}
         if (typeof _global.fetch === 'function') {{
             const OrigFetch = _global.fetch;
+            const OrigRequest = typeof _global.Request === 'function' ? _global.Request : null;
+            const reflectApply = Reflect.apply;
+            const reqKeepaliveGet = OrigRequest
+                ? (Object.getOwnPropertyDescriptor(OrigRequest.prototype, 'keepalive') || {{}}).get
+                : null;
+            const reqUrlGet = OrigRequest
+                ? (Object.getOwnPropertyDescriptor(OrigRequest.prototype, 'url') || {{}}).get
+                : null;
             _remember('fetch', OrigFetch);
-            _global.fetch = function(input, init) {{
+            const guardedFetch = function(input, init) {{
+                // Materialize a single Request when possible so a getter on
+                // `init.keepalive` cannot flip from false to true between our
+                // check and native `fetch`, and invoke `OrigFetch` through the
+                // captured `Reflect.apply` so mutating `Function.prototype.apply`
+                // cannot steal `OrigFetch`.
+                if (OrigRequest && reqKeepaliveGet) {{
+                    const req = init !== undefined ? new OrigRequest(input, init) : new OrigRequest(input);
+                    if (reflectApply(reqKeepaliveGet, req, [])) {{
+                        const url = reqUrlGet ? reflectApply(reqUrlGet, req, []) : String(input);
+                        _notify('Fetch', _resolveUrl(url, false));
+                        return Promise.reject(_securityError('keepalive fetch blocked during join'));
+                    }}
+                    return reflectApply(OrigFetch, _global, [req]);
+                }}
                 const keepalive = Boolean(
                     (init && typeof init === 'object' && init.keepalive) ||
                     (input && typeof input === 'object' && input.keepalive)
@@ -144,36 +167,53 @@ fn poppy_join_guard_script(release_token: &str) -> String {
                     _notify('Fetch', _resolveUrl(rawUrl, false));
                     return Promise.reject(_securityError('keepalive fetch blocked during join'));
                 }}
-                return OrigFetch.apply(this, arguments);
+                return reflectApply(OrigFetch, _global, arguments);
             }};
+            try {{
+                Object.defineProperty(_global, 'fetch', {{
+                    value: guardedFetch,
+                    writable: false,
+                    configurable: true
+                }});
+            }} catch (_) {{
+                _global.fetch = guardedFetch;
+            }}
         }}
-        if (_global.navigator && typeof _global.navigator.sendBeacon === 'function') {{
-            const nav = _global.navigator;
-            const beaconDesc = Object.getOwnPropertyDescriptor(nav, 'sendBeacon');
+        function _guardProtoMethod(target, name, replacement) {{
+            if (!target || typeof target[name] !== 'function') return;
+            const desc = Object.getOwnPropertyDescriptor(target, name);
             _restorers.push(() => {{
-                if (beaconDesc) {{
-                    Object.defineProperty(nav, 'sendBeacon', beaconDesc);
+                if (desc) {{
+                    Object.defineProperty(target, name, desc);
                 }} else {{
-                    delete nav.sendBeacon;
+                    delete target[name];
                 }}
             }});
-            nav.sendBeacon = function(url) {{
-                _notify('Beacon', _resolveUrl(url, false));
-                return false;
-            }};
+            try {{
+                Object.defineProperty(target, name, {{
+                    value: replacement,
+                    writable: false,
+                    configurable: true
+                }});
+            }} catch (_) {{
+                target[name] = replacement;
+            }}
         }}
-        if (_global.ServiceWorkerContainer && _global.ServiceWorkerContainer.prototype && typeof _global.ServiceWorkerContainer.prototype.register === 'function') {{
-            const swProto = _global.ServiceWorkerContainer.prototype;
-            const swDesc = Object.getOwnPropertyDescriptor(swProto, 'register');
-            _restorers.push(() => {{
-                if (swDesc) {{
-                    Object.defineProperty(swProto, 'register', swDesc);
-                }}
-            }});
-            swProto.register = function(scriptURL) {{
+        const blockedBeacon = function(url) {{
+            _notify('Beacon', _resolveUrl(url, false));
+            return false;
+        }};
+        if (_global.Navigator && _global.Navigator.prototype) {{
+            _guardProtoMethod(_global.Navigator.prototype, 'sendBeacon', blockedBeacon);
+        }}
+        if (_global.navigator && Object.prototype.hasOwnProperty.call(_global.navigator, 'sendBeacon')) {{
+            _guardProtoMethod(_global.navigator, 'sendBeacon', blockedBeacon);
+        }}
+        if (_global.ServiceWorkerContainer && _global.ServiceWorkerContainer.prototype) {{
+            _guardProtoMethod(_global.ServiceWorkerContainer.prototype, 'register', function(scriptURL) {{
                 _notify('ServiceWorker', _resolveUrl(scriptURL, false));
                 return Promise.reject(_securityError('ServiceWorker registration blocked during join'));
-            }};
+            }});
         }}
         function _blockCtor(name, api) {{
             if (typeof _global[name] !== 'function') return;
@@ -199,6 +239,8 @@ fn poppy_join_guard_script(release_token: &str) -> String {
                 _global[name] = Blocked;
             }}
         }}
+        _blockCtor('WebTransport', 'WebTransport');
+        _blockCtor('WebSocketStream', 'WebSocket');
         _blockCtor('RTCPeerConnection', null);
         _blockCtor('webkitRTCPeerConnection', null);
         _blockCtor('SharedWorker', 'SharedWorker');
