@@ -36,6 +36,7 @@ pub mod pointer;
 #[allow(dead_code)]
 pub mod policy;
 pub mod poppy;
+pub(crate) mod poppy_proxy;
 #[allow(dead_code)]
 pub mod providers;
 #[allow(dead_code)]

@@ -65,7 +65,12 @@ fn assert_error_code(resp: &Value, code: &str) {
         "Expected failure but got: {}",
         serde_json::to_string_pretty(resp).unwrap_or_default()
     );
-    assert_eq!(resp.get("code").and_then(Value::as_str), Some(code));
+    assert_eq!(
+        resp.get("code").and_then(Value::as_str),
+        Some(code),
+        "{}",
+        serde_json::to_string_pretty(resp).unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -33197,7 +33202,9 @@ async fn e2e_poppy_join_refuses_an_endpoint_that_rebinds_to_loopback() {
     })
     .to_string();
     let loaded = Arc::new(AtomicUsize::new(0));
+    let join_hits = Arc::new(AtomicUsize::new(0));
     let seen = loaded.clone();
+    let joined = join_hits.clone();
     let site = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -33206,6 +33213,9 @@ async fn e2e_poppy_join_refuses_an_endpoint_that_rebinds_to_loopback() {
             let request = read_http_request(&mut stream).await;
             if request.starts_with("GET /loaded ") {
                 seen.fetch_add(1, Ordering::SeqCst);
+            }
+            if request.starts_with("GET /join ") {
+                joined.fetch_add(1, Ordering::SeqCst);
             }
             let response = if request.starts_with("GET /.well-known/poppy.json ") {
                 http_response("200 OK", "Content-Type: application/json\r\n", &discovery)
@@ -33227,6 +33237,77 @@ async fn e2e_poppy_join_refuses_an_endpoint_that_rebinds_to_loopback() {
     assert_error_code(&resp, "request_blocked");
     assert!(!ran.exists(), "the authorizer ran: {resp}");
     assert_eq!(loaded.load(Ordering::SeqCst), 0, "the page loaded: {resp}");
+    // The rebound address is refused before a socket opens, so the server never
+    // receives the join page either.
+    assert_eq!(
+        join_hits.load(Ordering::SeqCst),
+        0,
+        "the join page was requested from the rebound server: {resp}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_poppy_join_refuses_ignore_https_errors_and_external_proxy() {
+    // Both settings are refused before discovery, so no endpoint has to exist.
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    state
+        .settings
+        .set(crate::session_settings::Key::IgnoreHttpsErrors, json!(true));
+    let resp = execute_command(
+        &json!({
+            "id": "2",
+            "action": "poppy_join",
+            "url": "http://127.0.0.1:1/",
+            "authorizer": "true",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_error_code(&resp, "join_failed");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--ignore-https-errors"),
+        "{resp}"
+    );
+
+    state.settings.set(
+        crate::session_settings::Key::IgnoreHttpsErrors,
+        json!(false),
+    );
+    state.settings.set(
+        crate::session_settings::Key::Proxy,
+        json!("http://127.0.0.1:9"),
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "3",
+            "action": "poppy_join",
+            "url": "http://127.0.0.1:1/",
+            "authorizer": "true",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_error_code(&resp, "join_failed");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--proxy"),
+        "{resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
 }
 
 #[cfg(unix)]

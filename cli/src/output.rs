@@ -5178,12 +5178,14 @@ Personal Agent Protocol (experimental):
                              started on a loopback host. Until the join ends, every request
                              the tab and the popups it opens make, redirects included, is
                              held to the same rules before it is sent, and a refused
-                             request fails the join with request_blocked. The browser
-                             resolves hosts again, so a response it receives directly
-                             from a loopback or private address is also refused before
-                             the page sees it. Errors show only the scheme and host of a
+                             request fails the join with request_blocked. The join tab
+                             runs in its own browser context whose connections go through
+                             a local authenticated proxy that checks every address before
+                             it opens a socket, so a rebinding host cannot reach a
+                             non-public address. Errors show only the scheme and host of a
                              refused URL, never the code. Requires a Chrome browser
-                             launched by this session (no --cdp or --auto-connect). Once
+                             launched by this session (no --cdp or --auto-connect), and
+                             refuses --ignore-https-errors and an external --proxy. Once
                              the join guard is installed, any failure closes the browser
 
 Saved flows (experimental, open the session with --capture flow):

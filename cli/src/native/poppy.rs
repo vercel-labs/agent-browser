@@ -331,20 +331,24 @@ async fn require_preloading_disabled(
     check
 }
 
-pub(super) fn fetch_enable_params(handle_auth_requests: bool) -> Value {
+pub(super) fn fetch_enable_params(_handle_auth_requests: bool) -> Value {
     let mut params = json!({
         "patterns": [
             { "urlPattern": "*" },
             { "urlPattern": "*", "requestStage": "Response" },
         ]
     });
-    if handle_auth_requests {
-        params["handleAuthRequests"] = json!(true);
-    }
+    // Every join tab, popup, out-of-process iframe and worker authenticates to
+    // the loopback egress proxy, so the auth challenge always has to be handled.
+    params["handleAuthRequests"] = json!(true);
     params
 }
 
 const RESPONSE_WAIT: Duration = Duration::from_secs(1);
+
+/// Marks a response the browser fetched through the join's egress proxy, whose
+/// destination the proxy validated before connecting.
+const PROXIED_ADDRESS: &str = "poppy-proxy";
 
 fn fail(code: &str, message: impl std::fmt::Display) -> String {
     format!("{}{}: {}", ERROR_PREFIX, code, message)
@@ -372,6 +376,13 @@ pub struct JoinGuard {
     /// The address the browser connected to for a response, keyed the same way,
     /// so a missing address-space report still has evidence.
     remotes: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// Port of the loopback egress proxy the join tab uses. A connection to
+    /// exactly `127.0.0.1:<port>` already passed the pinned address check
+    /// before its socket opened.
+    proxy_port: Arc<Mutex<Option<u16>>>,
+    /// Target id of the join tab, whose explicitly attached session already
+    /// carries every control.
+    main_target: Arc<Mutex<Option<String>>>,
     recorded: Arc<tokio::sync::Notify>,
     code: Arc<Mutex<Option<String>>>,
     phase: Arc<Mutex<GuardPhase>>,
@@ -406,9 +417,22 @@ impl JoinGuard {
         Self::new(session_id, false, Instant::now() + Duration::from_secs(30))
     }
 
+    #[cfg(test)]
     fn new(session_id: &str, local: bool, deadline: Instant) -> Self {
+        let guard = Self::pending(local, deadline);
+        guard
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string());
+        guard
+    }
+
+    /// A guard that tracks no session yet, for a join whose tab does not exist
+    /// until the egress proxy is running.
+    fn pending(local: bool, deadline: Instant) -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(HashSet::from([session_id.to_string()]))),
+            sessions: Arc::default(),
             blocked_other_sessions: Arc::default(),
             guard_scripts: Arc::default(),
             release_token: generate_release_token(),
@@ -418,6 +442,8 @@ impl JoinGuard {
             blocked: Arc::default(),
             spaces: Arc::default(),
             remotes: Arc::default(),
+            proxy_port: Arc::default(),
+            main_target: Arc::default(),
             recorded: Arc::default(),
             code: Arc::default(),
             phase: Arc::new(Mutex::new(GuardPhase::Active)),
@@ -630,23 +656,58 @@ impl JoinGuard {
         self.recorded.notify_waiters();
     }
 
-    /// Records the address the browser connected to for one response.
+    /// Records the join tab's target, so a second auto-attach session for the
+    /// same target installs no duplicate controls.
+    pub(super) fn set_main_target(&self, target_id: &str) {
+        *self.main_target.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_id.to_string());
+    }
+
+    pub(super) fn owns_main_target(&self, target_id: &str) -> bool {
+        !target_id.is_empty()
+            && self
+                .main_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(target_id)
+    }
+
+    pub(super) fn set_proxy_port(&self, port: u16) {
+        *self.proxy_port.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+    }
+
+    fn is_proxy_connection(&self, remote: &str, remote_port: Option<u64>) -> bool {
+        let Some(port) = *self.proxy_port.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return false;
+        };
+        let host = remote.trim_start_matches('[').trim_end_matches(']');
+        host == "127.0.0.1" && remote_port == Some(u64::from(port))
+    }
+
+    /// Records the address the browser connected to for one response. A
+    /// connection to the join's own egress proxy is marked as validated, since
+    /// the proxy checked its destination before the socket opened.
     fn record_remote_address(&self, session_id: &str, params: &Value) {
         let Some(network_id) = params.get("requestId").and_then(Value::as_str) else {
             return;
         };
-        let Some(remote) = params
-            .get("response")
-            .and_then(|response| response.get("remoteIPAddress"))
-            .and_then(Value::as_str)
-        else {
+        let Some(response) = params.get("response") else {
             return;
+        };
+        let Some(remote) = response.get("remoteIPAddress").and_then(Value::as_str) else {
+            return;
+        };
+        let remote_port = response.get("remotePort").and_then(Value::as_u64);
+        let recorded = if self.is_proxy_connection(remote, remote_port) {
+            PROXIED_ADDRESS.to_string()
+        } else {
+            remote.to_string()
         };
         self.remotes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry((session_id.to_string(), network_id.to_string()))
-            .or_insert_with(|| remote.to_string());
+            .or_insert(recorded);
     }
 
     /// The refusal for a response whose address the join must not reach, from
@@ -654,6 +715,9 @@ impl JoinGuard {
     fn refused_remote(&self, session_id: &str, network_id: &str) -> Option<String> {
         let remotes = self.remotes.lock().unwrap_or_else(|e| e.into_inner());
         let remote = remotes.get(&(session_id.to_string(), network_id.to_string()))?;
+        if remote == PROXIED_ADDRESS {
+            return None;
+        }
         crate::poppy::connected_address_refused(remote, self.local).map(|ip| {
             format!("The browser connected to the non-public address {ip} during the join")
         })
@@ -1022,29 +1086,90 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
     state
         .require_owned_browser()
         .map_err(|e| fail("browser_not_owned", e))?;
+    // A join depends on certificate verification and on every connection going
+    // through its pinned egress proxy, so settings that defeat either are
+    // refused before discovery starts.
+    let tls_ignored = state.ignore_https_errors()
+        || cmd
+            .get("tls")
+            .and_then(|value| value.get("ignore_https_errors"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    if tls_ignored {
+        return Err(fail(
+            "join_failed",
+            "poppy join cannot run with --ignore-https-errors because TLS certificate verification is required",
+        ));
+    }
+    if state.has_configured_proxy() || state.proxy_credentials.read().await.is_some() {
+        return Err(fail(
+            "join_failed",
+            "poppy join cannot enforce pinned address checks through an external --proxy",
+        ));
+    }
     // One deadline covers discovery, navigation, the authorizer and the submit.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let discovery = discover(cmd, state, deadline).await?;
-    let session_id = state
-        .browser
-        .as_ref()
-        .ok_or("Browser not launched")?
-        .active_session_id()?
-        .to_string();
 
     super::actions::ensure_browser_auto_attach(state)
         .await
         .map_err(|e| fail("join_failed", e))?;
-    let guard = JoinGuard::new(&session_id, discovery.local, deadline);
+    // Chrome reaches every address of this join through a loopback proxy that
+    // validates it before the socket opens, so a rebinding name cannot be
+    // checked against one address and connected to another.
+    let guard = JoinGuard::pending(discovery.local, deadline);
+    let mut proxy = super::poppy_proxy::PoppyProxy::start(
+        discovery.local,
+        state.domain_filter.clone(),
+        guard.clone(),
+        deadline,
+    )
+    .await
+    .map_err(|e| fail("join_failed", e))?;
+    guard.set_proxy_port(proxy.port());
+    let proxy_origin = proxy.origin();
+    state
+        .poppy_proxy_auth
+        .write()
+        .await
+        .insert(proxy_origin.clone(), proxy.credentials());
+    // The join runs in its own browser context so nothing else in the session
+    // is routed through the validating proxy or the join's guard.
+    let previous_blank_target = {
+        let pages = state
+            .browser
+            .as_ref()
+            .map(|mgr| mgr.pages_list())
+            .unwrap_or_default();
+        match pages.as_slice() {
+            [page] if page.url == "about:blank" => Some(page.target_id.clone()),
+            _ => None,
+        }
+    };
+    // Registered before the tab exists, so a browser-level auto-attach session
+    // for the join tab sees the guard and installs no duplicate controls.
+    *state.poppy_guard.write().await = Some(guard.clone());
+    let prepared = match prepare_join_tab(state, &proxy, &guard, deadline).await {
+        Ok(prepared) => prepared,
+        Err((context_id, message)) => {
+            return abandon_join_setup(
+                state,
+                &mut proxy,
+                &proxy_origin,
+                context_id.as_deref(),
+                message,
+            )
+            .await;
+        }
+    };
+    let session_id = prepared.session_id.clone();
+    let _ = guard.adopt(&session_id);
     let client = state
         .browser
         .as_ref()
         .ok_or("Browser not launched")?
         .client
         .clone();
-    require_preloading_disabled(&client, &session_id, deadline)
-        .await
-        .map_err(|e| fail("join_failed", e))?;
     let mut infos = client.subscribe_methods_bounded(
         &[
             "Network.responseReceivedExtraInfo",
@@ -1192,15 +1317,36 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
         };
         if let Some(failure) = finalize_failure {
             let err = Err(guard.redact(failure));
+            stop_join_proxy(state, &mut proxy, &proxy_origin).await;
             guard.begin_teardown().await;
             let closed = super::actions::close_browser_after_failed_join(state).await;
             finish_failed_join_cleanup(state, &guard, closed, err).await
         } else {
+            // The browser keeps using the proxy, so it stays authenticating and
+            // filtered, but it no longer validates addresses.
+            proxy.switch_to_passthrough().await;
+            state.poppy_proxies.push(proxy);
             *state.poppy_guard.write().await = None;
             if let Err(error) = withdraw_join_controls(state, &guard).await {
                 eprintln!(
                     "Joined the browser but could not remove the join's network controls: {error}"
                 );
+            }
+            // The session's own blank tab is not part of the join, so it is
+            // closed once the join tab is the landing page.
+            if let Some(target_id) = previous_blank_target {
+                let closed = client
+                    .send_command(
+                        "Target.closeTarget",
+                        Some(json!({ "targetId": target_id.clone() })),
+                        None,
+                    )
+                    .await;
+                if closed.is_ok() {
+                    if let Some(mgr) = state.browser.as_mut() {
+                        mgr.remove_page_by_target_id(&target_id);
+                    }
+                }
             }
             result
         }
@@ -1208,12 +1354,156 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
         // A failure after the guard was installed can leave a page or popup that
         // ran without it, so the only safe end is a confirmed browser kill: the
         // whole process tree dies before the guard is cleared.
+        stop_join_proxy(state, &mut proxy, &proxy_origin).await;
         guard.begin_teardown().await;
         let closed = super::actions::close_browser_after_failed_join(state).await;
         finish_failed_join_cleanup(state, &guard, closed, result).await
     };
     recorder.abort();
     result
+}
+
+/// Stops a join's egress proxy and forgets its credentials, so the browser can
+/// no longer reach anything through it.
+async fn stop_join_proxy(
+    state: &DaemonState,
+    proxy: &mut super::poppy_proxy::PoppyProxy,
+    proxy_origin: &str,
+) {
+    proxy.stop();
+    state.poppy_proxy_auth.write().await.remove(proxy_origin);
+}
+
+/// Undoes a join setup that failed before its guard was installed: the proxy
+/// stops, its credentials go away, and the isolated context is disposed, so the
+/// session's browser is left untouched.
+async fn abandon_join_setup(
+    state: &mut DaemonState,
+    proxy: &mut super::poppy_proxy::PoppyProxy,
+    proxy_origin: &str,
+    context_id: Option<&str>,
+    message: String,
+) -> Result<Value, String> {
+    stop_join_proxy(state, proxy, proxy_origin).await;
+    *state.poppy_guard.write().await = None;
+    if let Some(context_id) = context_id {
+        if let Some(mgr) = state.browser.as_ref() {
+            let _ = mgr
+                .client
+                .send_command(
+                    "Target.disposeBrowserContext",
+                    Some(json!({ "browserContextId": context_id })),
+                    None,
+                )
+                .await;
+        }
+    }
+    Err(fail("join_failed", message))
+}
+
+/// The browser context and tab a join runs in.
+struct PreparedJoin {
+    #[allow(dead_code)]
+    context_id: String,
+    session_id: String,
+}
+
+/// Creates the isolated context whose connections use `proxy`, then the join
+/// tab inside it, and returns the tab's session once it is ready.
+async fn prepare_join_tab(
+    state: &mut DaemonState,
+    proxy: &super::poppy_proxy::PoppyProxy,
+    guard: &JoinGuard,
+    deadline: Instant,
+) -> Result<PreparedJoin, (Option<String>, String)> {
+    let context_id = match create_join_context(state, proxy).await {
+        Ok(context_id) => context_id,
+        Err(message) => return Err((None, message)),
+    };
+    let session_id = match create_join_tab(state, &context_id, guard).await {
+        Ok(session_id) => session_id,
+        Err(message) => return Err((Some(context_id), message)),
+    };
+    if let Err(message) = super::actions::apply_session_setup(state, &session_id).await {
+        return Err((Some(context_id), message));
+    }
+    let client = match state.browser.as_ref() {
+        Some(mgr) => mgr.client.clone(),
+        None => return Err((Some(context_id), "Browser not launched".to_string())),
+    };
+    if let Err(message) = require_preloading_disabled(&client, &session_id, deadline).await {
+        return Err((Some(context_id), message));
+    }
+    Ok(PreparedJoin {
+        context_id,
+        session_id,
+    })
+}
+
+/// Creates the isolated browser context whose connections go through `proxy`.
+async fn create_join_context(
+    state: &DaemonState,
+    proxy: &super::poppy_proxy::PoppyProxy,
+) -> Result<String, String> {
+    let client = &state.browser.as_ref().ok_or("Browser not launched")?.client;
+    let created = client
+        .send_command(
+            "Target.createBrowserContext",
+            Some(json!({
+                "proxyServer": proxy.origin(),
+                "proxyBypassList": "<-loopback>",
+            })),
+            None,
+        )
+        .await?;
+    created
+        .get("browserContextId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "Failed to create the join's browser context".to_string())
+}
+
+/// Creates the join tab in `context_id` and makes it the active tab.
+async fn create_join_tab(
+    state: &mut DaemonState,
+    context_id: &str,
+    guard: &JoinGuard,
+) -> Result<String, String> {
+    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    let created: super::cdp::types::CreateTargetResult = mgr
+        .client
+        .send_command_typed(
+            "Target.createTarget",
+            &json!({ "url": "about:blank", "browserContextId": context_id }),
+            None,
+        )
+        .await?;
+    // Recorded before the attach, so a browser-level auto-attach session for
+    // the same target installs no duplicate Fetch interception.
+    guard.set_main_target(&created.target_id);
+    let attach: super::cdp::types::AttachToTargetResult = mgr
+        .client
+        .send_command_typed(
+            "Target.attachToTarget",
+            &super::cdp::types::AttachToTargetParams {
+                target_id: created.target_id.clone(),
+                flatten: true,
+            },
+            None,
+        )
+        .await?;
+    mgr.prepare_domains_pub(&attach.session_id).await?;
+    let tab_id = mgr.assign_tab_id();
+    mgr.add_page(super::browser::PageInfo {
+        tab_id,
+        label: None,
+        target_id: created.target_id,
+        session_id: attach.session_id.clone(),
+        url: "about:blank".to_string(),
+        title: String::new(),
+        target_type: "page".to_string(),
+    });
+    Ok(attach.session_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1503,6 +1793,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_public_join_refuses_a_response_from_a_non_public_address() {
+        let _hooks = crate::poppy::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = JoinGuard::new("s1", false, in_ms(5_000));
         guard.record_remote_address(
             "s1",
@@ -1531,6 +1824,9 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_stops_at_first_block_and_bounds_binding_flood() {
+        let _hooks = crate::poppy::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = JoinGuard::new("s1", false, in_ms(5_000));
         let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
         for i in 0..GUARD_EVENT_CAPACITY {

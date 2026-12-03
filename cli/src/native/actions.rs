@@ -845,6 +845,12 @@ pub struct DaemonState {
     pub quarantined_poppy_process: Option<super::browser::BrowserProcess>,
     /// Why the last confirmed-kill attempt failed, for the refusal message.
     pub poppy_quarantine_error: Option<String>,
+    /// Egress proxies a successful join keeps alive, so Chrome can keep using
+    /// them until the browser closes.
+    pub(super) poppy_proxies: Vec<super::poppy_proxy::PoppyProxyHandle>,
+    /// Basic credentials per poppy proxy origin, answered only for a proxy
+    /// authentication challenge from that exact origin.
+    pub(super) poppy_proxy_auth: Arc<RwLock<HashMap<String, (String, String)>>>,
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
@@ -985,6 +991,18 @@ impl DaemonState {
             );
         }
         Ok(())
+    }
+
+    /// Whether the session launched Chrome to ignore TLS errors, which a join
+    /// must refuse because it depends on certificate verification.
+    pub(super) fn ignore_https_errors(&self) -> bool {
+        self.settings.launch_options().ignore_https_errors
+    }
+
+    /// Whether the session launched Chrome behind an external proxy, which a
+    /// join must refuse because pinned addresses bypass it.
+    pub(super) fn has_configured_proxy(&self) -> bool {
+        self.settings.launch_options().proxy.is_some()
     }
 
     /// Fails unless this session launched and owns its browser process.
@@ -1171,6 +1189,8 @@ impl DaemonState {
             poppy_guard: Arc::new(RwLock::new(None)),
             quarantined_poppy_process: None,
             poppy_quarantine_error: None,
+            poppy_proxies: Vec::new(),
+            poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
             fetch_handler_task: None,
             dialog_handler_task: None,
@@ -1420,6 +1440,7 @@ impl DaemonState {
         let blocked_documents = self.blocked_documents.clone();
         let poppy_guard = self.poppy_guard.clone();
         let proxy_credentials = self.proxy_credentials.clone();
+        let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
@@ -1433,8 +1454,29 @@ impl DaemonState {
                             .unwrap_or("")
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
-                        let creds = proxy_credentials.read().await;
-                        if let Some((ref user, ref pass)) = *creds {
+                        let challenge = event.params.get("authChallenge");
+                        let proxy_challenge = challenge
+                            .and_then(|c| c.get("source"))
+                            .and_then(Value::as_str)
+                            == Some("Proxy");
+                        let poppy = if proxy_challenge {
+                            let origin = challenge
+                                .and_then(|c| c.get("origin"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            poppy_proxy_auth.read().await.get(&origin).cloned()
+                        } else {
+                            None
+                        };
+                        // Poppy's proxy secret is only ever sent to the proxy
+                        // origin that issued this challenge, never to a server
+                        // authentication prompt.
+                        let creds = match poppy {
+                            Some(creds) => Some(creds),
+                            None => proxy_credentials.read().await.clone(),
+                        };
+                        if let Some((ref user, ref pass)) = creds {
                             let _ = client
                                 .send_command(
                                     "Fetch.continueWithAuth",
@@ -3831,7 +3873,16 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.update_stream_client().await;
 }
 
+/// Stops every egress proxy a join left running and forgets its credentials.
+pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
+    for mut proxy in state.poppy_proxies.drain(..) {
+        proxy.stop();
+    }
+    state.poppy_proxy_auth.write().await.clear();
+}
+
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
     if let Some(ff) = state.firefox.take() {
         state.firefox_poller = None;
         state.pending_dialog = None;
@@ -3877,6 +3928,7 @@ pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
 /// `poppy join` uses this, because a browser that is still alive keeps its
 /// unguarded page running.
 pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
     let killed = match state.browser.as_mut() {
         Some(mgr) => mgr.kill_and_reap().await,
         None => Ok(()),
@@ -5863,7 +5915,24 @@ async fn setup_auto_attached_session(
     has_proxy_creds: bool,
     poppy_guard: Option<&super::poppy::JoinGuard>,
 ) -> AutoAttachedSetup {
+    // The join tab is attached explicitly, and that session already carries
+    // every control. A second auto-attach session for the same target must not
+    // install them again: a duplicate Fetch interception on one request stops
+    // Chrome from raising the proxy auth challenge.
+    if poppy_guard.is_some_and(|guard| {
+        target_info.is_some_and(|target| guard.owns_main_target(&target.target_id))
+    }) {
+        if waiting_for_debugger {
+            let _ = client
+                .send_command_no_params("Runtime.runIfWaitingForDebugger", Some(sid))
+                .await;
+        }
+        return AutoAttachedSetup::Resumed;
+    }
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
+    // A join runs behind its own loopback proxy, so every session the guard
+    // covers has to answer proxy auth challenges too.
+    let has_proxy_creds = has_proxy_creds || poppy_guard.is_some();
     let controls_active = domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some();
     // Take the join gate before reading the phase and hold it through the
     // resume, so teardown either sees this setup finish or this setup sees the
@@ -6365,7 +6434,10 @@ async fn session_setup_pending(state: &DaemonState) -> bool {
 /// first navigation, so init scripts, UA, and headers cover the initial
 /// document. Emulation failures are ignored: a call the engine rejects
 /// should not abort creating the tab.
-async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Result<(), String> {
+pub(super) async fn apply_session_setup(
+    state: &mut DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
     apply_session_setup_reporting(state, session_id)
         .await
         .map(|_| ())
@@ -18180,7 +18252,8 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
 /// Build the full Fetch.enable params object, including `handleAuthRequests`
 /// when proxy credentials are configured.
 async fn build_fetch_enable_params(state: &DaemonState, patterns: Vec<Value>) -> Value {
-    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+    let has_proxy_creds =
+        state.proxy_credentials.read().await.is_some() || state.poppy_guard.read().await.is_some();
     if has_proxy_creds {
         json!({ "patterns": patterns, "handleAuthRequests": true })
     } else {

@@ -68,6 +68,11 @@ pub(crate) static TEST_PUBLIC_ADDRESS: std::sync::Mutex<Option<IpAddr>> =
 pub(crate) static TEST_REBOUND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Serializes the tests that read or write the address test hooks above, since
+/// they are process-wide.
+#[cfg(test)]
+pub(crate) static TEST_ADDRESS_HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 fn public_for_test(ip: IpAddr) -> bool {
     *TEST_PUBLIC_ADDRESS
@@ -78,6 +83,18 @@ fn public_for_test(ip: IpAddr) -> bool {
 
 #[cfg(not(test))]
 fn public_for_test(_ip: IpAddr) -> bool {
+    false
+}
+
+/// Whether a test marked this address as public but then rebound it, which the
+/// egress check must treat as non-public again.
+#[cfg(test)]
+fn is_rebound_for_test() -> bool {
+    TEST_REBOUND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn is_rebound_for_test() -> bool {
     false
 }
 
@@ -502,6 +519,52 @@ pub fn check_address_space(space: &str, local: bool) -> Result<(), JoinError> {
     }
 }
 
+/// Refuses an address the join must not open a socket to. Link-local and cloud
+/// metadata addresses are refused even for a local join, and a join that did
+/// not start locally also refuses every non-public address.
+fn check_egress_address(host: &str, ip: IpAddr, local: bool) -> Result<(), JoinError> {
+    let ip = ip.to_canonical();
+    if is_link_local_or_metadata(ip) {
+        return Err(request_blocked(format!(
+            "{} resolves to the link-local or cloud metadata address {}",
+            host, ip
+        )));
+    }
+    if !local && is_non_public(ip) && !(public_for_test(ip) && !is_rebound_for_test()) {
+        return Err(request_blocked(format!(
+            "{} resolves to the non-public address {}",
+            host, ip
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves `host` once and validates every address it reaches, returning the
+/// exact addresses to connect to. The caller connects to these addresses, so
+/// the check and the connection cannot disagree, and a rebound name is refused
+/// before any socket is opened.
+pub async fn resolve_and_validate_egress_host(
+    host: &str,
+    port: u16,
+    local: bool,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<SocketAddr>, JoinError> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs = match bare.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => resolve(bare, port, deadline).await?,
+    };
+    for addr in &addrs {
+        check_egress_address(host, addr.ip(), local)?;
+    }
+    Ok(addrs)
+}
+
+/// Refuses a plain-HTTP egress URL unless the join may use it.
+pub fn check_egress_scheme(url: &Url, local: bool) -> Result<(), JoinError> {
+    check_scheme(url, local)
+}
+
 /// Refuses a connection whose address a public join must not reach. Returns the
 /// address when it is link-local, cloud metadata, or non-public for a join that
 /// did not start locally, and `None` when the address is allowed.
@@ -737,8 +800,74 @@ mod tests {
         assert!(super::target("http://example.com/").is_err());
     }
 
+    #[tokio::test]
+    async fn egress_checks_refuse_addresses_that_must_not_be_reached() {
+        let _hooks = super::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Loopback is not a public join's egress, and needs no socket to refuse.
+        assert!(
+            resolve_and_validate_egress_host("127.0.0.1", 443, false, deadline)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_egress_host("127.0.0.1", 443, true, deadline)
+                .await
+                .is_ok()
+        );
+        // Link-local and metadata addresses are refused even for a local join.
+        for host in ["169.254.169.254", "[169.254.169.254]"] {
+            assert!(
+                resolve_and_validate_egress_host(host, 80, true, deadline)
+                    .await
+                    .is_err(),
+                "{host} is link-local"
+            );
+        }
+        // An IPv6 literal is validated without a lookup.
+        assert!(
+            resolve_and_validate_egress_host("[::1]", 443, true, deadline)
+                .await
+                .is_ok()
+        );
+        assert!(
+            check_egress_scheme(&Url::parse("http://127.0.0.1/").unwrap(), false).is_err(),
+            "plain HTTP needs a local start"
+        );
+        assert!(check_egress_scheme(&Url::parse("https://example.com/").unwrap(), false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_rebound_test_address_never_passes_the_egress_check() {
+        let _hooks = super::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        *TEST_PUBLIC_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some("::1".parse().unwrap());
+        let allowed = resolve_and_validate_egress_host("::1", 443, false, deadline).await;
+        TEST_REBOUND.store(true, std::sync::atomic::Ordering::SeqCst);
+        let rebound = resolve_and_validate_egress_host("::1", 443, false, deadline).await;
+        TEST_REBOUND.store(false, std::sync::atomic::Ordering::SeqCst);
+        *TEST_PUBLIC_ADDRESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        assert!(
+            allowed.is_ok(),
+            "the test address is public until it is rebound"
+        );
+        assert!(rebound.is_err(), "a rebound address never reaches a socket");
+    }
+
     #[test]
     fn a_public_join_refuses_a_non_public_connected_address() {
+        let _hooks = super::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(super::connected_address_refused("127.0.0.1", true).is_none());
         assert_eq!(
             super::connected_address_refused("127.0.0.1", false).map(|ip| ip.to_string()),
@@ -753,6 +882,9 @@ mod tests {
 
     #[test]
     fn plain_http_is_only_for_a_local_join_on_a_loopback_host() {
+        let _hooks = super::TEST_ADDRESS_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(check_scheme(&Url::parse("http://127.0.0.1:3000/").unwrap(), true).is_ok());
         assert!(check_scheme(&Url::parse("http://localhost/").unwrap(), true).is_ok());
 
