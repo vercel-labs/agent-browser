@@ -9143,9 +9143,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     );
 
     let mut options = screenshot_options(cmd)?;
-    if let Some(warning) = options.format_warning.clone() {
-        state.push_action_warning(&warning);
-    }
+    let format_warning = options.format_warning.take();
 
     let (session_id, result, staged_refs) = if let Some(wb) = state
         .webdriver_backend
@@ -9237,6 +9235,9 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     }
     if let Some(refs) = staged_refs {
         state.ref_map.commit_snapshot(refs, &session_id);
+    }
+    if let Some(warning) = format_warning {
+        state.push_action_warning(&warning);
     }
 
     Ok(response)
@@ -19495,6 +19496,45 @@ mod tests {
         state
     }
 
+    async fn state_with_working_screenshot() -> DaemonState {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let id = &cmd["id"];
+                let response = match cmd["method"].as_str().unwrap() {
+                    // "PNG" base64, which a png path writes unread.
+                    "Page.captureScreenshot" => json!({"id": id, "result": {"data": "UE5H"}}),
+                    _ => json!({"id": id, "result": {}}),
+                };
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(browser);
+        state
+    }
+
     #[tokio::test]
     async fn a_failed_scoped_snapshot_keeps_the_previous_refs() {
         let mut state = state_with_snapshot_ref().await;
@@ -19567,7 +19607,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn screenshot_format_conflict_becomes_a_response_warning() {
+    async fn screenshot_format_conflict_warns_only_after_a_successful_capture() {
+        // A failed capture writes nothing, so it must not promise a png.
         let mut state = super::DaemonState::new();
         let error = super::handle_screenshot(
             &json!({"id": "shot", "action": "screenshot", "path": "out.png", "format": "jpeg"}),
@@ -19576,6 +19617,23 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, "Browser not launched");
+        let mut response = super::success_response("shot", json!({}));
+        super::attach_action_warning(&mut response, &mut state);
+        assert!(response.get("warning").is_none(), "{response}");
+
+        let path =
+            std::env::temp_dir().join(format!("ab-format-conflict-{}.png", std::process::id()));
+        let path_text = path.to_string_lossy().to_string();
+        let mut state = state_with_working_screenshot().await;
+        let captured = super::handle_screenshot(
+            &json!({"id": "shot", "action": "screenshot", "path": path_text, "format": "jpeg"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured["path"], json!(path_text), "{captured}");
+        assert!(path.exists(), "the capture wrote {path_text}");
+        let _ = std::fs::remove_file(&path);
 
         let mut response = super::success_response("shot", json!({}));
         super::attach_action_warning(&mut response, &mut state);

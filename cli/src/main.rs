@@ -2296,21 +2296,28 @@ fn redact_command_operands(command: &mut [String], start: usize) {
     }
 }
 
+/// The `--flag=` prefix of a `--flag=<value>` argument that carries a payload.
+fn header_equals_form_flag(argument: &str) -> Option<&'static str> {
+    ["--headers=", "--cdp-headers="].into_iter().find(|flag| {
+        argument
+            .strip_prefix(flag)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
 /// Header payloads can carry tokens, and batch errors echo the command array.
-/// Replace every operand after `set headers` or `--headers` before that echo.
+/// Replace every operand after `set headers`, `--headers`, or `--cdp-headers`
+/// before that echo.
 fn redact_batch_command(command: &[String]) -> Vec<String> {
     let mut redacted = command.to_vec();
     let mut index = 0;
     while index < redacted.len() {
-        if redacted[index] == "--headers" {
+        if redacted[index] == "--headers" || redacted[index] == "--cdp-headers" {
             redact_command_operands(&mut redacted, index + 1);
             break;
         }
-        if redacted[index]
-            .strip_prefix("--headers=")
-            .is_some_and(|value| !value.is_empty())
-        {
-            redacted[index] = format!("--headers={REDACTED_COMMAND_ARG}");
+        if let Some(flag) = header_equals_form_flag(&redacted[index]) {
+            redacted[index] = format!("{flag}{REDACTED_COMMAND_ARG}");
         } else if redacted[index] == "set"
             && redacted.get(index + 1).map(String::as_str) == Some("headers")
         {
@@ -2530,6 +2537,41 @@ mod tests {
                     .contains("[redacted]"),
                 "{output}"
             );
+        }
+    }
+
+    #[test]
+    fn batch_cdp_headers_forms_never_echo_the_payload() {
+        let secret = "cdp-secret-token";
+        let space_form: Vec<String> = ["open", "example.com", "--cdp-headers", secret]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let equals_form: Vec<String> = ["open", &format!("--cdp-headers={secret}"), "example.com"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+
+        let space_redacted = super::redact_batch_command(&space_form);
+        assert_eq!(space_redacted[3], "[redacted]", "{space_redacted:?}");
+        let equals_redacted = super::redact_batch_command(&equals_form);
+        assert_eq!(
+            equals_redacted[1], "--cdp-headers=[redacted]",
+            "{equals_redacted:?}"
+        );
+        for redacted in [&space_redacted, &equals_redacted] {
+            assert!(!redacted.iter().any(|part| part.contains(secret)));
+        }
+
+        let flags = super::parse_flags(&[]);
+        for command in [space_form, equals_form] {
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+            assert!(!output.contains(secret), "{output}");
+            assert!(!error.format().contains(secret), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
         }
     }
 
