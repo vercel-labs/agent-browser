@@ -860,8 +860,9 @@ fn tools() -> Vec<Value> {
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
-                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." }
-                ,"webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." }
+                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
+                "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
+                "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
             }),
             &[],
         ),
@@ -1677,7 +1678,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_AUTH_LOGIN,
             "Auth login",
-            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
             json!({
                 "name": { "type": "string" },
                 "noNavigate": {
@@ -2811,6 +2812,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--no-webmcp",
     "--debug",
     "--hide-scrollbars",
+    "--smooth-scrolling",
     "--annotate",
     "--pin-tab",
     "--no-pin-tab",
@@ -3188,6 +3190,10 @@ fn open_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
     if let Some(webmcp) = optional_bool(arguments, "webmcp")? {
         options.push("--no-webmcp".to_string());
         options.push((!webmcp).to_string());
+    }
+    if let Some(smooth_scrolling) = optional_bool(arguments, "smoothScrolling")? {
+        options.push("--smooth-scrolling".to_string());
+        options.push(smooth_scrolling.to_string());
     }
     options.push("open".to_string());
     let positionals: Vec<String> = optional_string(arguments, "url")?
@@ -5171,6 +5177,14 @@ fn response_text(value: &Value) -> Option<String> {
             {
                 return Some(crate::output::format_a11y_text(data));
             }
+            // `network request <id>` carries a full request record. Format it
+            // the same way the CLI does, before the generic key list below
+            // turns the text content into only the bare `url`.
+            if data.get("requestId").is_some() && data.get("method").is_some() {
+                if let Some(text) = crate::output::format_request_detail_text(data) {
+                    return Some(text);
+                }
+            }
             if data.get("verified").is_some() && data.get("steps").is_some() {
                 return crate::output::format_flow_text(Some("flow_run"), data);
             }
@@ -5587,6 +5601,7 @@ mod tests {
         assert!(props.get("headed").is_some());
         assert!(props.get("webgpu").is_some());
         assert!(props.get("webmcp").is_some());
+        assert!(props.get("smoothScrolling").is_some());
     }
 
     #[test]
@@ -5619,6 +5634,20 @@ mod tests {
         assert_eq!(
             open_args(&json!({ "webmcp": true })).unwrap().0,
             vec!["--no-webmcp", "false", "open"]
+        );
+    }
+
+    #[test]
+    fn open_args_forwards_smooth_scrolling() {
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": true, "url": "https://example.com" }))
+                .unwrap()
+                .0,
+            vec!["--smooth-scrolling", "true", "open", "https://example.com"]
+        );
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": false })).unwrap().0,
+            vec!["--smooth-scrolling", "false", "open"]
         );
     }
 
@@ -6101,6 +6130,35 @@ mod tests {
         assert!(text.contains("[critical] image-alt"));
         assert!(text.contains("  - #hero"));
         assert_ne!(text, "https://example.com");
+    }
+
+    #[test]
+    fn response_text_formats_network_request_details() {
+        let text = response_text(&json!({
+            "success": true,
+            "data": {
+                "method": "GET",
+                "url": "https://example.com/api",
+                "requestId": "42",
+                "resourceType": "Fetch",
+                "status": 200,
+                "mimeType": "application/json",
+                "headers": {
+                    "Authorization": "Bearer secret-token",
+                    "Accept": "application/json"
+                },
+                "responseBody": "{\"ok\":true}"
+            }
+        }))
+        .unwrap();
+
+        assert!(text.starts_with("GET https://example.com/api"), "{text}");
+        assert!(text.contains("request id: 42"), "{text}");
+        assert!(text.contains("status: 200"), "{text}");
+        assert!(text.contains("Accept: application/json"), "{text}");
+        assert!(text.contains("Authorization: [redacted]"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+        assert_ne!(text, "https://example.com/api");
     }
 
     #[test]

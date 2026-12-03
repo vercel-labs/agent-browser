@@ -78,7 +78,7 @@ agent-browser click "a[href='/login']"
 agent-browser auth login work --no-navigate
 ```
 
-No-navigation mode requires an existing active top-level HTTP(S) page. It compares the page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and rechecks before each credential-bearing fill. Paths, queries, and fragments may differ. The flag suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.
+`auth login` checks the origin in both modes. Default navigation compares the loaded page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and `--no-navigate` applies the same check to the existing active top-level HTTP(S) page. Both recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. `--no-navigate` suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.
 
 Custom selectors can be specified if auto-detection fails:
 

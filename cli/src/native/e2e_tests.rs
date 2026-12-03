@@ -10090,7 +10090,7 @@ const REF_FIXTURE_ROUTES: &[(&str, &str)] = &[
         "<title>T</title><button id='b'>Continue</button>\
          <script>window.arm = () => {\
            const b = document.getElementById('b');\
-           b.scrollIntoViewIfNeeded = () => { location.href = '/b2.html'; };\
+           b.scrollIntoView = () => { location.href = '/b2.html'; };\
            let n = 0; const orig = b.getBoundingClientRect.bind(b);\
            b.getBoundingClientRect = () => { const r = orig(); n++; return new DOMRect(r.x + n, r.y, r.width, r.height); };\
            window.setTimeout = () => 0; window.requestAnimationFrame = () => 0;\
@@ -14098,6 +14098,251 @@ async fn start_stateful_auth_login_server(
     (base_url, document_requests, handle)
 }
 
+/// Serves the pages used by the navigation origin guard test: a login form, a
+/// cross-origin redirect to another fixture server, a page that replaces its
+/// own document before its login form exists, same-origin replacements that
+/// render the login form on load or after the username fill starts, and a blank
+/// page.
+async fn start_auth_login_origin_guard_server(
+    redirect_target: Option<String>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let server_base = base_url.clone();
+
+    let handle = tokio::spawn(async move {
+        for _ in 0..200 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let redirect_target = redirect_target.clone();
+            let self_base = server_base.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let mut extra_header = String::new();
+                let (status, body) = if path.starts_with("/redirect") {
+                    let target = redirect_target.unwrap_or_default();
+                    extra_header = format!("Location: {target}/attacker?expected={self_base}\r\n");
+                    ("302 Found", String::new())
+                } else if path.starts_with("/reload-on-user") && !path.contains("again=1") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Replacing login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <main>Loading login</main>
+    <script>
+      setTimeout(() => { location.replace('/reload-on-user?again=1'); }, 1500);
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/disabled-submit") {
+                    (
+                        "200 OK",
+                        auth_login_origin_guard_form_with_button(
+                            r#"<button type="submit" disabled>Sign in</button>"#,
+                        ),
+                    )
+                } else if path.starts_with("/aria-disabled-submit") {
+                    (
+                        "200 OK",
+                        auth_login_origin_guard_form_with_button(
+                            r#"<button type="submit" aria-disabled="true">Sign in</button>"#,
+                        ),
+                    )
+                } else if path.starts_with("/disable-on-blur") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Disable on blur login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" autocomplete="username" />
+      <input type="password" name="password" autocomplete="current-password" />
+      <button id="submit" type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__disabledOnBlur = false;
+      window.__submitted = false;
+      const submit = document.getElementById('submit');
+      document.querySelector('input[type=password]').addEventListener('blur', () => {
+        submit.disabled = true;
+        window.__disabledOnBlur = true;
+      });
+      document.getElementById('login-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        window.__submitted = true;
+      });
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/blur-commit") {
+                    (
+                        "200 OK",
+                        r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Blur commit login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" autocomplete="username" />
+      <input type="password" name="password" autocomplete="current-password" />
+      <button type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__committedUser = '';
+      window.__committedPass = '';
+      window.__passwordBlurred = false;
+      window.__submitted = false;
+      window.__submittedPass = '';
+      const email = document.querySelector('input[type=email]');
+      const pass = document.querySelector('input[type=password]');
+      email.addEventListener('blur', () => { window.__committedUser = email.value; });
+      pass.addEventListener('blur', () => {
+        window.__passwordBlurred = true;
+        window.__committedPass = pass.value;
+      });
+      pass.addEventListener('change', () => { window.__committedPass = pass.value; });
+      document.getElementById('login-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        window.__submitted = true;
+        window.__submittedPass = window.__committedPass;
+      });
+    </script>
+  </body>
+</html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/replace-on-load") {
+                    if path.contains("step=form") {
+                        ("200 OK", auth_login_origin_guard_replacement_form("form"))
+                    } else {
+                        (
+                            "200 OK",
+                            r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Replacing login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <main>Loading login</main>
+    <script>
+      window.addEventListener('load', () => {
+        location.replace('/replace-on-load?step=form');
+      });
+    </script>
+  </body>
+</html>"#
+                                .to_string(),
+                        )
+                    }
+                } else if path.starts_with("/replace-on-fill") {
+                    if path.contains("step=2") {
+                        ("200 OK", auth_login_origin_guard_replacement_form("2"))
+                    } else {
+                        (
+                            "200 OK",
+                            auth_login_origin_guard_form().replacen(
+                                "<script>",
+                                r#"<script>
+      document.querySelector('input[type=email]').addEventListener('input', () => {
+        location.replace('/replace-on-fill?step=2');
+      });"#,
+                                1,
+                            ),
+                        )
+                    }
+                } else if path.starts_with("/blank") {
+                    (
+                        "200 OK",
+                        "<!doctype html><title>Blank page</title>".to_string(),
+                    )
+                } else if path.starts_with("/attacker") {
+                    ("200 OK", auth_login_origin_guard_spoofed_form())
+                } else {
+                    ("200 OK", auth_login_origin_guard_form().to_string())
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
+fn auth_login_origin_guard_form() -> &'static str {
+    r#"<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Origin guard login</title><link rel="icon" href="data:," /></head>
+  <body>
+    <form id="login-form">
+      <input type="email" name="email" />
+      <input type="password" name="password" />
+      <button type="submit">Sign in</button>
+    </form>
+    <script>
+      window.__filled = { user: false, pass: false };
+      document.querySelector('input[type=email]').addEventListener('input', () => {
+        window.__filled.user = true;
+      });
+      document.querySelector('input[type=password]').addEventListener('input', () => {
+        window.__filled.pass = true;
+      });
+      document.getElementById('login-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        window.__submitted = true;
+      });
+    </script>
+  </body>
+</html>"#
+}
+
+/// The form variant used by the redirected attacker page. It overrides
+/// `window.String` so a main-world origin read would report the expected
+/// origin, proving the guard relies on the browser-reported security origin.
+fn auth_login_origin_guard_spoofed_form() -> String {
+    auth_login_origin_guard_form().replacen(
+        "<script>",
+        r#"<script>
+      window.__expectedOrigin = new URLSearchParams(location.search).get('expected') || '';
+      window.String = function () { return window.__expectedOrigin; };
+      window.__stringSpoofed = true;"#,
+        1,
+    )
+}
+
+fn auth_login_origin_guard_form_with_button(button: &str) -> String {
+    auth_login_origin_guard_form().replacen(r#"<button type="submit">Sign in</button>"#, button, 1)
+}
+
+/// The same login form, tagged with the step that rendered it, so a test can
+/// tell the original document from the same-origin replacement.
+fn auth_login_origin_guard_replacement_form(step: &str) -> String {
+    auth_login_origin_guard_form().replacen(
+        "<script>",
+        &format!("<script>\n      window.__replacementStep = '{step}';"),
+        1,
+    )
+}
+
 fn unique_auth_profile_name(suffix: &str) -> String {
     format!(
         "e2e-auth-login-{}-{}",
@@ -14543,6 +14788,607 @@ async fn e2e_auth_login_rejects_cross_origin_no_navigate() {
 
     let _ = execute_command(
         &json!({ "id": "7", "action": "auth_delete", "name": profile_name }),
+        &mut state,
+    )
+    .await;
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_auth_login_navigation_origin_guard() {
+    let (attacker_origin, _attacker_server) = start_auth_login_origin_guard_server(None).await;
+    let (login_origin, _login_server) =
+        start_auth_login_origin_guard_server(Some(attacker_origin.clone())).await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let login_profile = unique_auth_profile_name("navigation-origin");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-login",
+                "action": "auth_save",
+                "name": login_profile.clone(),
+                "url": format!("{login_origin}/login"),
+                "username": "navigation-user@example.test",
+                "password": "navigation-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let login = execute_command(
+        &json!({
+            "id": "login",
+            "action": "auth_login",
+            "name": login_profile.clone(),
+            "timeout": 2000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&login);
+    assert_eq!(get_data(&login)["loggedIn"], true);
+    let verify = execute_command(
+        &json!({
+            "id": "verify-login",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["user"], "navigation-user@example.test");
+    assert_eq!(result["pass"], "navigation-password-secret");
+    assert_eq!(result["submitted"], true);
+
+    let redirect_profile = unique_auth_profile_name("navigation-redirect");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-redirect",
+                "action": "auth_save",
+                "name": redirect_profile.clone(),
+                "url": format!("{login_origin}/redirect"),
+                "username": "redirect-user-secret",
+                "password": "redirect-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let redirect_login = execute_command(
+        &json!({
+            "id": "login-redirect",
+            "action": "auth_login",
+            "name": redirect_profile.clone(),
+            "timeout": 2000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(redirect_login["success"], false);
+    let error = redirect_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        format!(
+            "Current page origin {attacker_origin} does not match credential origin {login_origin}"
+        )
+    );
+    for sentinel in [
+        "/redirect",
+        "/attacker",
+        "redirect-user-secret",
+        "redirect-password-secret",
+    ] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(get_data(&current_url)["url"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with(&format!("{attacker_origin}/attacker")));
+    let verify = execute_command(
+        &json!({
+            "id": "verify-redirect",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+    assert_eq!(result["filled"]["user"], false);
+    assert_eq!(result["filled"]["pass"], false);
+    let spoof = execute_command(
+        &json!({
+            "id": "verify-spoof",
+            "action": "evaluate",
+            "script": "({ spoofed: String('ignored'), origin: location.origin, flag: !!window.__stringSpoofed })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&spoof);
+    let result = &get_data(&spoof)["result"];
+    assert_eq!(result["flag"], true);
+    assert_eq!(
+        result["spoofed"], login_origin,
+        "attacker page should be able to spoof main-world String"
+    );
+    assert_eq!(result["origin"], attacker_origin);
+
+    let replacement_profile = unique_auth_profile_name("navigation-replace-on-load");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-replacement",
+                "action": "auth_save",
+                "name": replacement_profile.clone(),
+                "url": format!("{login_origin}/replace-on-load"),
+                "username": "replacement-user@example.test",
+                "password": "replacement-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let replacement_login = execute_command(
+        &json!({
+            "id": "login-replacement",
+            "action": "auth_login",
+            "name": replacement_profile.clone(),
+            "timeout": 6000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&replacement_login);
+    assert_eq!(get_data(&replacement_login)["loggedIn"], true);
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(
+        get_data(&current_url)["url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/replace-on-load?step=form"),
+        "the same-origin replacement should stay on the login document"
+    );
+    let verify = execute_command(
+        &json!({
+            "id": "verify-replacement",
+            "action": "evaluate",
+            "script": "({ step: window.__replacementStep, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["step"], "form");
+    assert_eq!(result["user"], "replacement-user@example.test");
+    assert_eq!(result["pass"], "replacement-password-secret");
+    assert_eq!(result["submitted"], true);
+
+    let replace_on_fill_profile = unique_auth_profile_name("navigation-replace-on-fill");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-replace-on-fill",
+                "action": "auth_save",
+                "name": replace_on_fill_profile.clone(),
+                "url": format!("{login_origin}/replace-on-fill"),
+                "username": "replace-fill-user-secret",
+                "password": "replace-fill-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let replace_on_fill_login = execute_command(
+        &json!({
+            "id": "login-replace-on-fill",
+            "action": "auth_login",
+            "name": replace_on_fill_profile.clone(),
+            "timeout": 6000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(replace_on_fill_login["success"], false);
+    let error = replace_on_fill_login["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Login page changed during auth login"),
+        "unexpected error: {error}"
+    );
+    for sentinel in ["replace-fill-user-secret", "replace-fill-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(get_data(&current_url)["url"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("/replace-on-fill?step=2"));
+    let verify = execute_command(
+        &json!({
+            "id": "verify-replace-on-fill",
+            "action": "evaluate",
+            "script": "({ step: window.__replacementStep, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["step"], "2");
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+    assert_eq!(result["filled"]["user"], false);
+    assert_eq!(result["filled"]["pass"], false);
+
+    for (label, route, expected_error) in [
+        (
+            "navigation-disabled-aria",
+            "/aria-disabled-submit",
+            "Could not submit the login form; the submit control is disabled",
+        ),
+        (
+            "navigation-disabled-native",
+            "/disabled-submit",
+            "Could not find the submit button on the login page",
+        ),
+    ] {
+        let profile = unique_auth_profile_name(label);
+        assert_success(
+            &execute_command(
+                &json!({
+                    "id": "save-disabled",
+                    "action": "auth_save",
+                    "name": profile.clone(),
+                    "url": format!("{login_origin}{route}"),
+                    "username": "disabled-user-secret",
+                    "password": "disabled-password-secret",
+                }),
+                &mut state,
+            )
+            .await,
+        );
+        let login = execute_command(
+            &json!({
+                "id": "login-disabled",
+                "action": "auth_login",
+                "name": profile.clone(),
+                "timeout": 1000,
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(login["success"], false, "{label}: {login}");
+        assert_ne!(login["data"]["loggedIn"], true, "{label}: {login}");
+        let error = login["error"].as_str().unwrap_or_default();
+        assert_eq!(error, expected_error, "{label}");
+        for sentinel in ["disabled-user-secret", "disabled-password-secret"] {
+            assert!(
+                !error.contains(sentinel),
+                "{label} leaked {sentinel}: {error}"
+            );
+        }
+        let _ = execute_command(
+            &json!({ "id": "delete-disabled", "action": "auth_delete", "name": profile }),
+            &mut state,
+        )
+        .await;
+    }
+
+    let disable_profile = unique_auth_profile_name("navigation-disable-on-blur");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-disable-on-blur",
+                "action": "auth_save",
+                "name": disable_profile.clone(),
+                "url": format!("{login_origin}/disable-on-blur"),
+                "username": "disable-user@example.com",
+                "password": "disable-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let disable_login = execute_command(
+        &json!({
+            "id": "login-disable-on-blur",
+            "action": "auth_login",
+            "name": disable_profile.clone(),
+            "timeout": 5000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(disable_login["success"], false, "{disable_login}");
+    assert_ne!(disable_login["data"]["loggedIn"], true);
+    let error = disable_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        "Could not submit the login form; the submit control is disabled"
+    );
+    for sentinel in ["disable-user@example.com", "disable-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let disable_verify = execute_command(
+        &json!({
+            "id": "verify-disable-on-blur",
+            "action": "evaluate",
+            "script": "({ disabledOnBlur: window.__disabledOnBlur, submitted: window.__submitted })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&disable_verify);
+    let result = &get_data(&disable_verify)["result"];
+    assert_eq!(
+        result["disabledOnBlur"], true,
+        "the password blur should disable the submit control"
+    );
+    assert_eq!(
+        result["submitted"], false,
+        "a disabled submit control must not submit"
+    );
+    let _ = execute_command(
+        &json!({ "id": "delete-disable-on-blur", "action": "auth_delete", "name": disable_profile }),
+        &mut state,
+    )
+    .await;
+
+    let blur_profile = unique_auth_profile_name("navigation-blur-commit");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-blur",
+                "action": "auth_save",
+                "name": blur_profile.clone(),
+                "url": format!("{login_origin}/blur-commit"),
+                "username": "blur-user@example.com",
+                "password": "blur-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let blur_login = execute_command(
+        &json!({ "id": "login-blur", "action": "auth_login", "name": blur_profile.clone() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blur_login);
+    let blur_verify = execute_command(
+        &json!({
+            "id": "verify-blur",
+            "action": "evaluate",
+            "script": "({ blurred: window.__passwordBlurred, submitted: window.__submitted, committedUser: window.__committedUser, submittedPass: window.__submittedPass })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blur_verify);
+    let blur_result = &get_data(&blur_verify)["result"];
+    assert_eq!(blur_result["blurred"], true);
+    assert_eq!(blur_result["submitted"], true);
+    assert_eq!(blur_result["committedUser"], "blur-user@example.com");
+    assert_eq!(blur_result["submittedPass"], "blur-password-secret");
+    let _ = execute_command(
+        &json!({ "id": "delete-blur", "action": "auth_delete", "name": blur_profile }),
+        &mut state,
+    )
+    .await;
+
+    let nav_profile = unique_auth_profile_name("navigation-error");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-nav-error",
+                "action": "auth_save",
+                "name": nav_profile.clone(),
+                "url": "http://127.0.0.1:1/secret-path-sentinel?credential-query-sentinel=1",
+                "username": "navigation-error-user-secret",
+                "password": "navigation-error-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let nav_login = execute_command(
+        &json!({
+            "id": "login-nav-error",
+            "action": "auth_login",
+            "name": nav_profile.clone(),
+            "timeout": 2000,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(nav_login["success"], false);
+    let error = nav_login["error"].as_str().unwrap_or_default();
+    assert_eq!(
+        error,
+        "Could not navigate to the login page; verify the credential URL is reachable"
+    );
+    for sentinel in [
+        "127.0.0.1",
+        "secret-path-sentinel",
+        "credential-query-sentinel",
+        "navigation-error-user-secret",
+        "navigation-error-password-secret",
+    ] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+
+    let blank_profile = unique_auth_profile_name("navigation-selector");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "save-selector",
+                "action": "auth_save",
+                "name": blank_profile.clone(),
+                "url": format!("{login_origin}/blank"),
+                "username": "selector-user-secret",
+                "password": "selector-password-secret",
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let blank_login = execute_command(
+        &json!({
+            "id": "login-selector",
+            "action": "auth_login",
+            "name": blank_profile.clone(),
+            "timeout": 300,
+            "usernameSelector": "#secret-selector-sentinel",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(blank_login["success"], false);
+    let error = blank_login["error"].as_str().unwrap_or_default();
+    assert_eq!(error, "Could not find the username field on the login page");
+    for sentinel in [
+        "secret-selector-sentinel",
+        "selector-user-secret",
+        "selector-password-secret",
+    ] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+
+    for profile in [
+        login_profile,
+        redirect_profile,
+        replacement_profile,
+        replace_on_fill_profile,
+        nav_profile,
+        blank_profile,
+    ] {
+        let _ = execute_command(
+            &json!({ "id": "delete", "action": "auth_delete", "name": profile }),
+            &mut state,
+        )
+        .await;
+    }
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
+async fn e2e_auth_login_no_navigate_rejects_document_change_during_provider_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (login_origin, _login_server) = start_auth_login_origin_guard_server(None).await;
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let plugin_path = plugin_dir.path().join("slow-credential-provider");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"#!/bin/sh
+cat >/dev/null
+sleep 2.5
+printf '%s' '{{"protocol":"agent-browser.plugin.v1","success":true,"credential":{{"username":"provider-user-secret","password":"provider-password-secret","url":"{login_origin}/reload-on-user"}}}}'
+"#
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&plugin_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&plugin_path, permissions).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": format!("{login_origin}/reload-on-user"),
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let profile = unique_auth_profile_name("no-navigate-provider");
+
+    let login = execute_command(
+        &json!({
+            "id": "login",
+            "action": "auth_login",
+            "name": profile.clone(),
+            "noNavigate": true,
+            "timeout": 8000,
+            "credentialProvider": "mock",
+            "plugins": [{
+                "name": "mock",
+                "command": plugin_path.to_string_lossy(),
+                "capabilities": ["credential.read"]
+            }]
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(login["success"], false);
+    let error = login["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Login page changed during auth login"),
+        "unexpected error: {error}"
+    );
+    for sentinel in ["provider-user-secret", "provider-password-secret"] {
+        assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+    }
+    let current_url = execute_command(&json!({ "id": "url", "action": "url" }), &mut state).await;
+    assert_success(&current_url);
+    assert!(get_data(&current_url)["url"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("/reload-on-user?again=1"));
+    let verify = execute_command(
+        &json!({
+            "id": "verify",
+            "action": "evaluate",
+            "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted, filled: window.__filled })",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&verify);
+    let result = &get_data(&verify)["result"];
+    assert_eq!(result["user"], "");
+    assert_eq!(result["pass"], "");
+    assert_eq!(result["submitted"], false);
+    assert_eq!(result["filled"]["user"], false);
+    assert_eq!(result["filled"]["pass"], false);
+
+    let _ = execute_command(
+        &json!({ "id": "delete", "action": "auth_delete", "name": profile }),
         &mut state,
     )
     .await;
@@ -23721,6 +24567,16 @@ fn firefox_serve(
                     "",
                     include_str!("test_fixtures/firefox_history.html").to_string(),
                 ),
+                "/scroll.html" => (
+                    "text/html; charset=utf-8",
+                    "",
+                    TALL_SMOOTH_SCROLL_PAGE.to_string(),
+                ),
+                "/slotted-scroll.html" => (
+                    "text/html; charset=utf-8",
+                    "",
+                    SLOTTED_SHADOW_SCROLLER_PAGE.to_string(),
+                ),
                 "/slow" => {
                     slow_requests += 1;
                     (
@@ -23834,6 +24690,7 @@ fn firefox_test_environment(tmp: &std::path::Path) -> EnvGuard<'static> {
                 "TEMP",
                 "HOME",
                 "AGENT_BROWSER_ENCRYPTION_KEY",
+                "AGENT_BROWSER_SMOOTH_SCROLLING",
             ],
         ]
         .concat(),
@@ -23841,6 +24698,7 @@ fn firefox_test_environment(tmp: &std::path::Path) -> EnvGuard<'static> {
     for key in ENGINE_TEST_ENV_KEYS {
         env.remove(key);
     }
+    env.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
     // Unix reads TMPDIR for the temp dir, Windows reads TMP, then TEMP.
     for key in ["TMPDIR", "TMP", "TEMP"] {
         env.set(key, tmp.to_str().unwrap());
@@ -33786,4 +34644,2430 @@ async fn e2e_profiler_stop_does_not_consume_active_trace() {
     );
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+}
+
+/// Default Chrome launches pass `--disable-smooth-scrolling` so keyboard and CSS
+/// smooth scrolls land in one jump instead of animating across many frames.
+#[tokio::test]
+#[ignore]
+async fn e2e_default_launch_disables_smooth_scrolling() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = concat!(
+        "data:text/html,<!doctype html><html><head><style>",
+        "html{scroll-behavior:smooth}body{margin:0;height:5000px}",
+        "</style></head><body><script>",
+        "window.__scrollEvents=0;",
+        "document.addEventListener('scroll',()=>{window.__scrollEvents++;},true);",
+        "</script></body></html>"
+    );
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "press", "key": "PageDown" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "evaluate", "script": "({ y: Math.round(window.scrollY), events: window.__scrollEvents })" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let data = &get_data(&resp)["result"];
+    assert!(
+        data["y"].as_i64().unwrap_or(0) > 200,
+        "expected PageDown to scroll synchronously, got: {data}"
+    );
+    assert!(
+        data["events"].as_i64().unwrap_or(99) <= 2,
+        "expected <= 2 scroll events with --disable-smooth-scrolling, got: {data}"
+    );
+
+    let resp = execute_command(
+        &json!({
+            "id": "5",
+            "action": "evaluate",
+            "script": "(() => { window.scrollTo({top:0,behavior:'instant'}); window.__scrollEvents = 0; window.scrollBy(0, 1500); return { y: Math.round(window.scrollY), events: window.__scrollEvents }; })()"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let data = &get_data(&resp)["result"];
+    assert_eq!(
+        data["y"].as_i64(),
+        Some(1500),
+        "expected window.scrollBy to land in one step on a CSS scroll-behavior: smooth page, got: {data}"
+    );
+    assert!(
+        data["events"].as_i64().unwrap_or(99) <= 2,
+        "expected <= 2 scroll events from a CSS smooth scroll with --disable-smooth-scrolling, got: {data}"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+}
+
+/// A tall page that animates its own scrolls, with `#deep` far below the fold.
+const TALL_SMOOTH_SCROLL_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+    "#deep{position:absolute;top:2800px;left:8px;width:120px;height:40px}",
+    "</style></head><body><button id='deep'>Deep</button></body></html>"
+);
+
+/// A scrollable iframe inside a tall page, so a frame scroll and a top scroll
+/// are told apart by their own offsets.
+const FRAME_SCROLL_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html,body{margin:0}body{height:3000px}#f{width:300px;height:200px;border:0}",
+    "</style></head><body><iframe id='f' srcdoc=\"",
+    "<!doctype html><style>html,body{margin:0}div{height:3000px}</style><div></div>",
+    "\"></iframe></body></html>"
+);
+
+/// A button clipped below an overflow container that also scrolls smoothly.
+const CLIPPED_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html,#box{scroll-behavior:smooth}body{margin:0;height:3000px}",
+    "#box{width:300px;height:200px;overflow:auto}",
+    "#deep-btn{display:block;margin-top:1200px;width:200px;height:40px}",
+    "</style></head><body><div id='box'>",
+    "<button id='deep-btn' onclick=\"window.__clicked = true\">Deep</button>",
+    "</div></body></html>"
+);
+
+/// An absolute button that escapes a static overflow container's clip, and one
+/// that a positioned overflow container really clips.
+const ABSOLUTE_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>body{margin:0;height:2000px}",
+    "#escape{position:static;width:200px;height:80px;overflow:auto}",
+    "#clip{position:relative;width:200px;height:80px;overflow:auto;margin-top:240px}",
+    "</style></head><body><div id='escape'><div style='height:1000px'></div>",
+    "<button id='escaped' style='position:absolute;top:260px;left:20px' ",
+    "onclick=\"window.__escaped = true\">Escaped</button></div>",
+    "<div id='clip'>",
+    "<button id='contained' style='position:absolute;top:600px;left:10px' ",
+    "onclick=\"window.__contained = true\">Contained</button>",
+    "</div></body></html>"
+);
+
+/// Returns the page to the top without animating, and reports the offset it landed on.
+const RESET_SCROLL_SCRIPT: &str =
+    "window.scrollTo({ top: 0, behavior: 'instant' }), Math.round(window.scrollY)";
+
+fn scroll_page_url(html: &str) -> String {
+    format!("data:text/html;base64,{}", STANDARD.encode(html))
+}
+
+/// The process environment a scroll test needs: an isolated socket dir and no
+/// ambient smooth scrolling, CDP target, engine choice, or tab pin from the shell.
+fn scroll_test_environment() -> (EnvGuard<'static>, tempfile::TempDir) {
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_SESSION",
+        "AGENT_BROWSER_SOCKET_DIR",
+        "AGENT_BROWSER_SMOOTH_SCROLLING",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_ENGINE",
+        "AGENT_BROWSER_PIN_TAB",
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+    for key in [
+        "AGENT_BROWSER_SMOOTH_SCROLLING",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_ENGINE",
+        "AGENT_BROWSER_PIN_TAB",
+    ] {
+        guard.remove(key);
+    }
+    (guard, dir)
+}
+
+/// The active document's vertical scroll offset, in whole pixels.
+async fn scroll_offset(state: &mut DaemonState, id: &str) -> i64 {
+    let resp = execute_command(
+        &json!({ "id": id, "action": "evaluate", "script": "Math.round(window.scrollY)" }),
+        state,
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["result"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("scrollY must be a number: {resp}"))
+}
+
+/// The active Firefox tab's vertical scroll offset, in whole pixels.
+async fn firefox_scroll_offset(state: &mut DaemonState, id: &str) -> i64 {
+    let resp = firefox_command(
+        state,
+        json!({ "id": id, "action": "evaluate", "script": "Math.round(window.scrollY)" }),
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["result"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("scrollY must be a number: {resp}"))
+}
+
+/// An attached browser keeps its native smooth scrolling, and instant commands
+/// still land before the next read reads the page.
+#[tokio::test]
+#[ignore]
+async fn e2e_attached_scroll_and_scrollintoview_are_instant() {
+    let (env, _dir) = scroll_test_environment();
+    env.set("AGENT_BROWSER_SESSION", "e2e-instant-scroll-host");
+    let mut host = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "host-launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut host,
+        )
+        .await,
+    );
+    let resp = execute_command(&json!({ "id": "host-cdp", "action": "cdp_url" }), &mut host).await;
+    assert_success(&resp);
+    let ws_url = get_data(&resp)["cdpUrl"]
+        .as_str()
+        .expect("cdpUrl should be a string")
+        .to_string();
+
+    env.set("AGENT_BROWSER_SESSION", "e2e-instant-scroll-page");
+    let mut page = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "attach", "action": "launch", "settings": { "cdp": ws_url } }),
+            &mut page,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(TALL_SMOOTH_SCROLL_PAGE)
+            }),
+            &mut page,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1200 }),
+            &mut page,
+        )
+        .await,
+    );
+    assert_eq!(
+        scroll_offset(&mut page, "read-scroll").await,
+        1200,
+        "scroll must land in one jump on an attached browser whose page scrolls smoothly"
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "reset", "action": "evaluate", "script": RESET_SCROLL_SCRIPT }),
+        &mut page,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        0,
+        "the reset must land at the top: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "scrollintoview", "action": "scrollintoview", "selector": "#deep" }),
+            &mut page,
+        )
+        .await,
+    );
+    assert!(
+        scroll_offset(&mut page, "read-scrollintoview").await > 1500,
+        "scrollintoview must reach #deep in one jump on an attached browser"
+    );
+
+    let _ = execute_command(&json!({ "id": "page-close", "action": "close" }), &mut page).await;
+    let _ = execute_command(&json!({ "id": "host-close", "action": "close" }), &mut host).await;
+}
+
+/// `scroll` without a selector moves the frame the `frame` command selected,
+/// and leaves the top window where it was.
+#[tokio::test]
+#[ignore]
+async fn e2e_scroll_without_selector_honors_active_frame() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(FRAME_SCROLL_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#f" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 500 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_eq!(
+        scroll_offset(&mut state, "read-frame").await,
+        500,
+        "scroll without a selector must move the frame selected by frame"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "mainframe", "action": "mainframe" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_eq!(
+        scroll_offset(&mut state, "read-top").await,
+        0,
+        "scroll inside a frame must leave the top window at rest"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click reaches a button clipped below an overflow container, and scrolls
+/// that container to it, even when both scroll smoothly.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_scrolls_clipped_item_in_overflow_container() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true, "smoothScrolling": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(CLIPPED_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click", "action": "click", "selector": "#deep-btn" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "read",
+            "action": "evaluate",
+            "script": "({ clicked: window.__clicked === true, scrolled: document.getElementById('box').scrollTop })"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let data = &get_data(&resp)["result"];
+    assert_eq!(
+        data["clicked"], true,
+        "the click must reach the clipped button: {resp}"
+    );
+    assert!(
+        data["scrolled"].as_f64().unwrap_or(0.0) > 500.0,
+        "the click must scroll the overflow container to the button: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click reaches an absolutely positioned button that escapes its static
+/// overflow ancestor's clip, and still scrolls one that a positioned ancestor
+/// really clips.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_reaches_absolute_target_escaping_overflow_ancestor() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(ABSOLUTE_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-escaped", "action": "click", "selector": "#escaped" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "read-escaped",
+            "action": "evaluate",
+            "script": "window.__escaped === true"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "the click must reach a button painted outside its static overflow ancestor: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-contained", "action": "click", "selector": "#contained" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({
+            "id": "read-contained",
+            "action": "evaluate",
+            "script": "window.__contained === true"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "the click must scroll a button its positioned overflow ancestor clips: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click inside an iframe whose target sits within the window viewport but is
+/// clipped by an outer scroll container scrolls that container into view first.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_scrolls_iframe_clipped_by_outer_scroll_container() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let page = concat!(
+        "<!doctype html><html><body style='margin:0'>",
+        "<div id='outer' style='width:400px;height:200px;overflow:auto;border:1px solid #000'>",
+        "<iframe id='f' style='width:360px;height:800px;border:0;display:block' srcdoc=\"",
+        "<!doctype html><html><body style='margin:0;height:800px'>",
+        "<button id='mid' style='position:absolute;top:400px;left:20px' onclick='window.__mid=true'>Mid</button>",
+        "<button id='low' style='position:absolute;top:700px;left:20px' onclick='window.__low=true'>Low</button>",
+        "</body></html>\"></iframe>",
+        "</div></body></html>"
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": scroll_page_url(page) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#f" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-mid", "action": "click", "selector": "#mid" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-mid", "action": "evaluate", "script": "window.__mid === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a clipped iframe target within the viewport must scroll the outer container: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-low", "action": "click", "selector": "#low" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-low", "action": "evaluate", "script": "window.__low === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a target near the bottom of a tall clipped iframe must reach it: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+const SLOTTED_SHADOW_SCROLLER_PAGE: &str = concat!(
+    "<!doctype html><html><body style='margin:0'>",
+    "<div id='underneath' style='position:fixed;top:340px;left:0;width:400px;height:140px;z-index:-1'>under</div>",
+    "<div id='open-host'><button id='open-slot' onclick='window.__open=true'>Open</button></div>",
+    "<div id='closed-host'><button id='closed-slot' onclick='window.__closed=true'>Closed</button></div>",
+    "<script>",
+    "const os = document.getElementById('open-host').attachShadow({ mode: 'open' });",
+    "os.innerHTML = \"<div style='width:240px;height:100px;overflow:auto;scroll-behavior:smooth'><div style='height:360px'></div><slot></slot></div>\";",
+    "const cs = document.getElementById('closed-host').attachShadow({ mode: 'closed' });",
+    "cs.innerHTML = \"<div style='width:240px;height:100px;overflow:auto;scroll-behavior:smooth'><div style='height:360px'></div><slot></slot></div>\";",
+    "</script></body></html>"
+);
+
+/// Clicking slotted targets clipped by open or closed shadow-root scrollers scrolls
+/// each shadow scroller into view even when the target sits within the window viewport.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_scrolls_slotted_target_in_shadow_scroller() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true, "smoothScrolling": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(SLOTTED_SHADOW_SCROLLER_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-open", "action": "click", "selector": "#open-slot" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-open", "action": "evaluate", "script": "window.__open === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a slotted button inside an open shadow scroller must reach it: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "click-closed", "action": "click", "selector": "#closed-slot" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "read-closed", "action": "evaluate", "script": "window.__closed === true" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        true,
+        "clicking a slotted button inside a closed shadow scroller must reach it: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// Firefox click preflight also scrolls slotted targets clipped by open or closed
+/// shadow-root scrollers when the target sits within the window viewport.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_click_scrolls_slotted_target_in_shadow_scroller() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({ "smoothScrolling": true })).await;
+    firefox_open(&mut state, &format!("{}slotted-scroll.html", fixture.url)).await;
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "click-open", "action": "click", "selector": "#open-slot" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(&mut state, "window.__open === true").await,
+        json!(true),
+        "Firefox must click a slotted button clipped by an open shadow scroller"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "click-closed", "action": "click", "selector": "#closed-slot" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_eval(&mut state, "window.__closed === true").await,
+        json!(true),
+        "Firefox must click a slotted button clipped by a closed shadow scroller"
+    );
+
+    firefox_close(&mut state).await;
+}
+
+/// A Firefox the test started itself keeps Firefox's own smooth scrolling, and
+/// the attached session still lands each scroll in one jump.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_attached_scroll_is_instant() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let firefox = start_running_firefox(&["about:blank"]);
+    let target = format!(
+        "http://127.0.0.1:{}?devtools={}",
+        firefox.bidi_port, firefox.devtools_port
+    );
+    let mut state = DaemonState::new();
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "attach", "action": "launch", "cdpUrl": target }),
+        )
+        .await,
+    );
+    firefox_open(&mut state, &format!("{}scroll.html", fixture.url)).await;
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1200 }),
+        )
+        .await,
+    );
+    assert_eq!(
+        firefox_scroll_offset(&mut state, "read-scroll").await,
+        1200,
+        "scroll must land in one jump on an attached Firefox whose page scrolls smoothly"
+    );
+
+    assert_eq!(
+        firefox_eval(&mut state, RESET_SCROLL_SCRIPT).await,
+        json!(0),
+        "the reset must land at the top"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "scrollintoview", "action": "scrollintoview", "selector": "#deep" }),
+        )
+        .await,
+    );
+    assert!(
+        firefox_scroll_offset(&mut state, "read-scrollintoview").await > 1500,
+        "scrollintoview must reach #deep in one jump on an attached Firefox"
+    );
+
+    firefox_close(&mut state).await;
+}
+
+/// A page whose click starts a smooth scroll and then opens `confirm()`, so the
+/// click returns while the page is still animating and a dialog waits.
+const SMOOTH_SCROLL_CONFIRM_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+    "</style></head><body>",
+    "<button id='go' onclick=\"window.scrollBy(0, 1500); confirm('Proceed?')\">Go</button>",
+    "</body></html>"
+);
+
+/// A page whose click starts a smooth scroll and opens `confirm()` from a timer,
+/// so the click returns before the dialog exists.
+const SMOOTH_SCROLL_DEFERRED_CONFIRM_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+    "</style></head><body>",
+    "<button id='go' onclick=\"window.scrollBy(0, 1500); setTimeout(() => confirm('Later?'), 50)\">Go</button>",
+    "</body></html>"
+);
+
+/// A page whose click never stops scrolling: every animation frame moves it.
+const ENDLESS_SCROLL_CLICK_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0;height:100000px}",
+    "</style></head><body><button id='spin'>Spin</button><script>",
+    "document.getElementById('spin').addEventListener('click', () => {",
+    "const step = () => { window.scrollBy(0, 5); requestAnimationFrame(step); };",
+    "requestAnimationFrame(step);",
+    "});",
+    "</script></body></html>"
+);
+
+/// Fails when a response carries a warning, printing it for diagnosis.
+fn assert_no_warning(resp: &Value) {
+    assert!(resp["warning"].is_null(), "unexpected warning: {resp}");
+}
+
+/// A parent page on `127.0.0.1` with a tall cross-origin child on `localhost`
+/// that animates its own scrolls.
+async fn start_smooth_oopif_server() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        for _ in 0..200 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/" => format!(
+                        "<!doctype html><html><head><style>body{{margin:0;height:4000px}}\
+                         </style></head><body>\
+                         <iframe id='oopif' src='http://localhost:{port}/child.html' \
+                         style='width:600px;height:400px'></iframe>\
+                         </body></html>"
+                    ),
+                    "/child.html" => concat!(
+                        "<!doctype html><html><head><style>",
+                        "html{scroll-behavior:smooth}body{margin:0;height:5000px}",
+                        "</style></head><body></body></html>"
+                    )
+                    .to_string(),
+                    _ => "not found".to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (port, handle)
+}
+
+/// A page whose click starts a smooth scroll and navigates away mid-animation.
+async fn start_mid_scroll_navigation_server() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        for _ in 0..200 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/start" => concat!(
+                        "<!doctype html><html><head><style>",
+                        "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+                        "</style></head><body><button id='go'>Go</button><script>",
+                        "document.getElementById('go').addEventListener('click', () => {",
+                        "window.scrollBy(0, 1500);",
+                        "location.href = '/done';",
+                        "});",
+                        "</script></body></html>"
+                    ),
+                    "/done" => "<!doctype html><html><body><p id='done'>done</p></body></html>",
+                    _ => "not found",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (port, handle)
+}
+
+/// With native smooth scrolling kept on, `scroll` and `wheel` return only once
+/// the animation they started has settled.
+#[tokio::test]
+#[ignore]
+async fn e2e_smooth_wheel_and_scroll_settle_before_return() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(TALL_SMOOTH_SCROLL_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1200 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        scroll_offset(&mut state, "read-scroll").await,
+        1200,
+        "scroll must return once its smooth animation has settled"
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "reset", "action": "evaluate", "script": RESET_SCROLL_SCRIPT }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        0,
+        "the reset must land at the top: {resp}"
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "wheel", "action": "wheel", "x": 300, "y": 300, "deltaY": 700 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        scroll_offset(&mut state, "read-wheel").await,
+        700,
+        "wheel must return once its smooth animation has settled"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A scroll inside a cross-origin frame waits for that frame's own smooth
+/// animation, so the frame is at its target offset when the command returns.
+#[tokio::test]
+#[ignore]
+async fn e2e_oopif_smooth_scroll_settles_before_return() {
+    let (port, server) = start_smooth_oopif_server().await;
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": format!("http://127.0.0.1:{port}/")
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    wait_for_oopif_frame(&mut state, "/child.html").await;
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#oopif" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1000 }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    let resp = execute_command(
+        &json!({ "id": "read", "action": "evaluate", "script": "Math.round(window.scrollY)" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        1000,
+        "the cross-origin frame must settle on its target offset: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// Input sent to a tab the browser no longer shows returns promptly and without
+/// a warning, because a hidden document never animates its scrolls. The session
+/// is pinned first, so the tab created below is registered without becoming the
+/// session's target.
+#[tokio::test]
+#[ignore]
+async fn e2e_hidden_tab_input_returns_promptly_without_warning() {
+    let (env, _dir) = scroll_test_environment();
+    env.set("AGENT_BROWSER_SESSION", "e2e-hidden-tab-input");
+    env.remove("AGENT_BROWSER_PIN_TAB");
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(TALL_SMOOTH_SCROLL_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "pin", "action": "tab_list", "settings": { "pin-tab": true } }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let browser_client = state.browser.as_ref().unwrap().client.clone();
+    let created = browser_client
+        .send_command(
+            "Target.createTarget",
+            Some(json!({ "url": "data:text/html,<p id='fg'>foreground tab</p>" })),
+            None,
+        )
+        .await
+        .expect("Target.createTarget should succeed");
+    let foreground_target = created["targetId"]
+        .as_str()
+        .expect("targetId should be a string")
+        .to_string();
+    browser_client
+        .send_command(
+            "Target.activateTarget",
+            Some(json!({ "targetId": foreground_target })),
+            None,
+        )
+        .await
+        .expect("Target.activateTarget should succeed");
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let resp = execute_command(&json!({ "id": "tabs", "action": "tab_list" }), &mut state).await;
+    assert_success(&resp);
+    let scrolling_tab = get_data(&resp)["tabs"]
+        .as_array()
+        .and_then(|tabs| {
+            tabs.iter().find(|tab| {
+                tab["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("data:text/html;base64,"))
+            })
+        })
+        .unwrap_or_else(|| panic!("the scrolling tab must still be listed: {resp}"));
+    assert_eq!(
+        scrolling_tab["active"], true,
+        "the session must stay on its own tab while the foreground tab takes over: {resp}"
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "visibility", "action": "evaluate", "script": "document.visibilityState" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        "hidden",
+        "the session's tab must be hidden for this test to mean anything: {resp}"
+    );
+
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 600 }),
+        &mut state,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "scroll on a hidden tab took {elapsed:?}: {resp}"
+    );
+
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "id": "press", "action": "press", "key": "PageDown" }),
+        &mut state,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "press on a hidden tab took {elapsed:?}: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click that starts a smooth scroll and leaves `confirm()` open returns
+/// promptly with `dialogOpened`, instead of waiting on the still-moving page.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_starting_scroll_and_confirm_dialog_returns_promptly() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true,
+                "settings": { "no-auto-dialog": true }
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(SMOOTH_SCROLL_CONFIRM_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert!(
+        elapsed < std::time::Duration::from_millis(2000),
+        "a click that opens a dialog took {elapsed:?}: {resp}"
+    );
+    assert_eq!(
+        get_data(&resp)["dialogOpened"],
+        json!(true),
+        "the click must report the open dialog: {resp}"
+    );
+    assert!(
+        !resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still scrolling"),
+        "an open dialog must not be reported as a still-scrolling warning: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "dismiss", "action": "dialog", "response": "dismiss" }),
+            &mut state,
+        )
+        .await,
+    );
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click that starts a smooth scroll and opens `confirm()` from a timer
+/// returns before the dialog exists, so the settle wait has to notice the
+/// dialog opening and end the wait without a still-scrolling warning.
+#[tokio::test]
+#[ignore]
+async fn e2e_async_confirm_dialog_during_scroll_ends_settle_promptly() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true,
+                "settings": { "no-auto-dialog": true }
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(SMOOTH_SCROLL_DEFERRED_CONFIRM_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert!(
+        get_data(&resp)["dialogOpened"].is_null(),
+        "the click must return before the timer opens the dialog: {resp}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "the dialog that opens during the scroll must end the wait, which took {elapsed:?}: {resp}"
+    );
+    assert!(
+        !resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still scrolling"),
+        "a dialog that opens during the settle must not be reported as still scrolling: {resp}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "dismiss", "action": "dialog", "response": "dismiss" }),
+            &mut state,
+        )
+        .await,
+    );
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click whose scroll is cut short by a navigation returns cleanly, with no
+/// still-scrolling warning and no wedged page.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_navigating_mid_scroll_gives_no_warning() {
+    let (port, server) = start_mid_scroll_navigation_server().await;
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": format!("http://127.0.0.1:{port}/start")
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// A page that scrolls on every frame only costs the click its settle budget:
+/// the command warns after the cap and the page stays usable.
+#[tokio::test]
+#[ignore]
+async fn e2e_endless_scroll_loop_warns_after_cap_without_wedge() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(ENDLESS_SCROLL_CLICK_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#spin" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert!(
+        resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still scrolling 3s"),
+        "a page that never stops scrolling must warn after the cap: {resp}"
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "read", "action": "evaluate", "script": "1 + 1" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        2,
+        "the page must stay responsive after the warning: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A parent page whose iframe holds room to scroll and animates the move.
+const SMOOTH_FRAME_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html,body{margin:0}body{height:3000px}#f{width:300px;height:200px;border:0}",
+    "</style></head><body><iframe id='f' src='/frame.html'></iframe></body></html>"
+);
+
+/// The iframe document the parent loads, with smooth scrolling of its own.
+const SMOOTH_FRAME_CHILD_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}html,body{margin:0}div{height:3000px}",
+    "</style></head><body><div></div></body></html>"
+);
+
+/// Serves the given path and body pairs on one loopback origin, for a test that
+/// needs real HTTP documents instead of a data URL.
+async fn start_firefox_page_server(
+    pages: &'static [(&'static str, &'static str)],
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        for _ in 0..200 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = pages
+                    .iter()
+                    .find(|entry| entry.0 == path)
+                    .map(|entry| entry.1)
+                    .unwrap_or("not found");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    (port, handle)
+}
+
+/// A wheel and a keyboard scroll settle before they return, so the offset is
+/// readable on the very next command even though Firefox fires no `scrollend`.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_wheel_and_pagedown_settle_before_return() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &format!("{}scroll.html", fixture.url)).await;
+
+    let started = std::time::Instant::now();
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "wheel", "action": "wheel", "x": 300, "y": 300, "deltaY": 700 }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "a wheel must settle well inside the cap, not run to it: {elapsed:?} {resp}"
+    );
+    assert_eq!(
+        firefox_scroll_offset(&mut state, "read-wheel").await,
+        700,
+        "wheel must return once its scrolling has settled"
+    );
+
+    assert_eq!(
+        firefox_eval(&mut state, RESET_SCROLL_SCRIPT).await,
+        json!(0),
+        "the reset must land at the top"
+    );
+
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "pagedown", "action": "press", "key": "PageDown" }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert!(
+        firefox_scroll_offset(&mut state, "read-pagedown").await > 200,
+        "PageDown must move the page before the command returns"
+    );
+
+    firefox_close(&mut state).await;
+}
+
+/// With native smooth scrolling kept on, `scroll` returns only once its
+/// animation reaches the target offset, so the next read sees the new position.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_smooth_scrolling_opt_in_settles_before_return() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({ "smoothScrolling": true })).await;
+    firefox_open(&mut state, &format!("{}scroll.html", fixture.url)).await;
+
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 1200 }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        firefox_scroll_offset(&mut state, "read-scroll").await,
+        1200,
+        "scroll must return once its smooth animation has settled: {resp}"
+    );
+
+    firefox_close(&mut state).await;
+}
+
+/// A scroll inside a frame waits for that frame's own smooth animation, so the
+/// frame rests on the target offset before the top window is read again.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_frame_smooth_scroll_settles_before_return() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let (port, server) = start_firefox_page_server(&[
+        ("/", SMOOTH_FRAME_PAGE),
+        ("/frame.html", SMOOTH_FRAME_CHILD_PAGE),
+    ])
+    .await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({ "smoothScrolling": true })).await;
+    firefox_open(&mut state, &format!("http://127.0.0.1:{port}/")).await;
+
+    assert_success(&firefox_act(&mut state, "frame", "#f", json!({})).await);
+    let resp = firefox_command(
+        &mut state,
+        json!({ "id": "scroll", "action": "scroll", "direction": "down", "amount": 800 }),
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        firefox_scroll_offset(&mut state, "read-frame").await,
+        800,
+        "the frame must settle on its target offset: {resp}"
+    );
+
+    assert_success(
+        &firefox_command(&mut state, json!({ "id": "main", "action": "mainframe" })).await,
+    );
+    assert_eq!(
+        firefox_scroll_offset(&mut state, "read-top").await,
+        0,
+        "the top window must stay where it was"
+    );
+
+    firefox_close(&mut state).await;
+    server.abort();
+}
+
+/// A click that starts a smooth scroll and leaves `confirm()` open returns
+/// promptly with `dialogOpened`, instead of waiting on the moving page.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_click_starting_scroll_and_prompt_returns_promptly() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let (port, server) =
+        start_firefox_page_server(&[("/", SMOOTH_SCROLL_CONFIRM_CLICK_PAGE)]).await;
+    let mut state = DaemonState::new();
+    launch_firefox(
+        &mut state,
+        json!({ "smoothScrolling": true, "settings": { "no-auto-dialog": true } }),
+    )
+    .await;
+    firefox_open(&mut state, &format!("http://127.0.0.1:{port}/")).await;
+
+    let started = std::time::Instant::now();
+    let resp = firefox_act(&mut state, "click", "#go", json!({})).await;
+    let elapsed = started.elapsed();
+    assert_success(&resp);
+    assert!(
+        elapsed < std::time::Duration::from_millis(2000),
+        "a click that opens a dialog took {elapsed:?}: {resp}"
+    );
+    assert_eq!(
+        get_data(&resp)["dialogOpened"],
+        json!(true),
+        "the click must report the open dialog: {resp}"
+    );
+    assert!(
+        !resp["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("still scrolling"),
+        "an open prompt must not be reported as a still-scrolling warning: {resp}"
+    );
+
+    assert_success(
+        &firefox_command(
+            &mut state,
+            json!({ "id": "dismiss", "action": "dialog", "response": "dismiss" }),
+        )
+        .await,
+    );
+    firefox_close(&mut state).await;
+    server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Campaign: click and element resolution
+// ---------------------------------------------------------------------------
+
+/// Serves one static page for every request on an ephemeral loopback port.
+async fn campaign_serve(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/",
+        listener.local_addr().unwrap().port()
+    );
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (url, server)
+}
+
+async fn campaign_open(state: &mut DaemonState, url: &str) {
+    assert_success(
+        &execute_command(
+            &json!({"id": "launch", "action": "launch", "headless": true}),
+            state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "nav", "action": "navigate", "url": url}),
+            state,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_pseudo_element_own_and_foreign_overlay() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        "#own{position:relative;width:120px;height:40px;margin:20px;border:0}",
+        "#own::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "#covered{position:relative;width:120px;height:40px;margin:20px}",
+        "#cover{position:absolute;inset:0}",
+        "#cover::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "#own-check{position:relative;width:24px;height:24px;margin:20px;appearance:none;background:#eee}",
+        "#own-check::after{content:'';position:absolute;inset:0;background:rgba(0,0,0,.15)}",
+        "</style><body style='margin:0'>",
+        "<button id='own' onclick=\"window.__own=(window.__own||0)+1\">Own</button>",
+        "<div id='covered'><button id='under' onclick=\"window.__under=(window.__under||0)+1\">Under</button>",
+        "<div id='cover'></div></div>",
+        "<label for='own-check'>Own check</label>",
+        "<input id='own-check' type='checkbox'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // The element's own ::after covers its center: the press still reaches it.
+    assert_success(
+        &execute_command(
+            &json!({"id": "own", "action": "click", "selector": "#own"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "own-count", "window.__own || 0", json!(1)).await;
+
+    // The same presses through snapshot refs: the ref path resolves the node
+    // with DOM.resolveNode and runs the receiver relation in the isolated world.
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let ref_for = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| metadata["name"].as_str() == Some(name))
+            .map(|(reference, _)| reference.clone())
+            .unwrap_or_else(|| panic!("no ref named {name}: {snapshot}"))
+    };
+    let own_ref = ref_for("Own");
+    let under_ref = ref_for("Under");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-ref", "action": "click", "selector": format!("@{own_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "own-ref-count", "window.__own || 0", json!(2)).await;
+
+    // Another element's ::after covers the button: the press is refused.
+    let covered = execute_command(
+        &json!({"id": "under", "action": "click", "selector": "#under"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        covered["success"], false,
+        "expected a covered button to be refused: {covered}"
+    );
+    assert!(
+        covered["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div#cover>"),
+        "expected the cover in the refusal: {covered}"
+    );
+    assert_evaluate(&mut state, "under-count", "window.__under || 0", json!(0)).await;
+
+    let covered_ref = execute_command(
+        &json!({"id": "under-ref", "action": "click", "selector": format!("@{under_ref}")}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        covered_ref["success"], false,
+        "expected the ref press to be refused: {covered_ref}"
+    );
+    // The ref path hit-tests through CDP, which reports the covering
+    // pseudo-element itself; the refusal names it and never presses it.
+    assert!(
+        covered_ref["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <::after>"),
+        "expected the pseudo overlay in the ref refusal: {covered_ref}"
+    );
+    assert_evaluate(
+        &mut state,
+        "under-ref-count",
+        "window.__under || 0",
+        json!(0),
+    )
+    .await;
+
+    // A native checkbox covered by its own ::after: CDP names the pseudo-element
+    // as the receiver, so the strict form relation only accepts it once the
+    // pseudo is normalized to the control that generates it.
+    let checkbox_ref = refs
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("checkbox")
+                && metadata["name"].as_str() == Some("Own check")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no checkbox ref named Own check: {snapshot}"));
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-check", "action": "check", "selector": format!("@{checkbox_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    let checked = execute_command(
+        &json!({"id": "own-check-state", "action": "ischecked", "selector": "#own-check"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&checked);
+    assert_eq!(get_data(&checked)["checked"], true, "{checked}");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "own-check-click", "action": "click", "selector": format!("@{checkbox_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    let unchecked = execute_command(
+        &json!({"id": "own-check-click-state", "action": "ischecked", "selector": "#own-check"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&unchecked);
+    assert_eq!(get_data(&unchecked)["checked"], false, "{unchecked}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_clipped_checkbox_wrapper_and_canceled_label_press() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='wrapped' style='position:absolute;left:20px;top:20px;width:120px;height:40px;background:#ddd'>",
+        "<input id='clip' type='checkbox' style='position:absolute;left:0;top:0;width:40px;height:40px;clip:rect(0,0,0,0);margin:0'>",
+        "</div>",
+        "<label id='vislabel' for='vis' style='position:absolute;left:20px;top:100px;display:block;width:160px;height:40px;background:#eee'>",
+        "<input id='vis' type='checkbox' onclick=\"if (!window.__vis) { window.__vis = 1; event.preventDefault(); }\" ",
+        "style='position:absolute;left:20px;top:100px;width:40px;height:40px;margin:0'>",
+        "<span style='position:absolute;left:20px;top:100px;width:160px;height:40px;display:block'>Covered label</span>",
+        "</label>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // A clipped nonzero-size checkbox takes no pointer press, and the wrapper
+    // around it must never become the press target.
+    let clipped = execute_command(
+        &json!({"id": "clip", "action": "click", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        clipped["success"], false,
+        "expected the wrapper press to be refused: {clipped}"
+    );
+    assert!(
+        clipped["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div#wrapped>"),
+        "expected the wrapper in the refusal: {clipped}"
+    );
+    let clip_state = execute_command(
+        &json!({"id": "clip-state", "action": "ischecked", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&clip_state);
+    assert_eq!(get_data(&clip_state)["checked"], false);
+
+    // A visible checkbox whose press point lands on its label: the label
+    // activates it once, so a page that cancels that click must not get a
+    // second, DOM-level click.
+    let canceled = execute_command(
+        &json!({"id": "vis", "action": "check", "selector": "#vis"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled);
+    assert!(
+        canceled
+            .get("warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("effect_not_observed")),
+        "expected an effect warning: {canceled}"
+    );
+    let vis_state = execute_command(
+        &json!({"id": "vis-state", "action": "ischecked", "selector": "#vis"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&vis_state);
+    assert_eq!(get_data(&vis_state)["checked"], false);
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_click_reaches_hidden_checkbox_label() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><style>",
+        ".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}",
+        "</style><body style='margin:0'>",
+        "<label for='clip' style='position:absolute;left:20px;top:20px;display:block;width:160px;height:32px;background:#eee'>Clipped terms</label>",
+        "<input id='clip' type='checkbox' style='position:absolute;left:20px;top:20px;width:40px;height:32px;margin:0;clip:rect(0,0,0,0)'>",
+        "<label for='zero' style='position:absolute;left:20px;top:80px;display:block;width:160px;height:32px;background:#eee'>Zero terms</label>",
+        "<input id='zero' type='checkbox' style='position:absolute;left:20px;top:80px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label class='sr-only' for='sr'>Screen reader only</label>",
+        "<input id='sr' type='checkbox' style='position:absolute;left:20px;top:140px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label for='inset' style='position:absolute;left:20px;top:200px;display:block;width:160px;height:32px;background:#eee;clip-path:inset(0)'>Inset terms</label>",
+        "<input id='inset' type='checkbox' style='position:absolute;left:20px;top:200px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label for='poly' style='position:absolute;left:20px;top:260px;display:block;width:160px;height:32px;background:#eee;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)'>Polygon terms</label>",
+        "<input id='poly' type='checkbox' style='position:absolute;left:20px;top:260px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // `click` reaches the hidden control's label by CSS selector: a clipped
+    // control, a 0x0 one, and a label whose own box a clip-path still paints.
+    for (id, selector) in [
+        ("clip", "#clip"),
+        ("zero", "#zero"),
+        ("inset", "#inset"),
+        ("poly", "#poly"),
+    ] {
+        assert_success(
+            &execute_command(
+                &json!({"id": id, "action": "click", "selector": selector}),
+                &mut state,
+            )
+            .await,
+        );
+        let checked = execute_command(
+            &json!({"id": format!("{id}-state"), "action": "ischecked", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_success(&checked);
+        assert_eq!(get_data(&checked)["checked"], true, "{selector}: {checked}");
+    }
+
+    // The same fallback runs for a snapshot ref.
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object");
+    let checkbox_ref = refs
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("checkbox")
+                && metadata["name"].as_str() == Some("Clipped terms")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no checkbox ref named Clipped terms: {snapshot}"));
+    assert_success(
+        &execute_command(
+            &json!({"id": "clip-ref", "action": "click", "selector": format!("@{checkbox_ref}")}),
+            &mut state,
+        )
+        .await,
+    );
+    let unchecked = execute_command(
+        &json!({"id": "clip-ref-state", "action": "ischecked", "selector": "#clip"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&unchecked);
+    assert_eq!(get_data(&unchecked)["checked"], false, "{unchecked}");
+
+    // An `sr-only` label is clipped to a 1px stub, so it is never picked: the
+    // press on the wrapper is refused instead of toggling the control.
+    let sr = execute_command(
+        &json!({"id": "sr", "action": "click", "selector": "#sr"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        sr["success"], false,
+        "expected the sr-only press refusal: {sr}"
+    );
+    assert!(
+        sr["error"].as_str().unwrap_or("").contains("not visible"),
+        "expected the control's own refusal, not a label press: {sr}"
+    );
+    let sr_state = execute_command(
+        &json!({"id": "sr-state", "action": "ischecked", "selector": "#sr"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&sr_state);
+    assert_eq!(get_data(&sr_state)["checked"], false, "{sr_state}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_hidden_checkbox_label_geometry() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<label id='lbl' for='hid' style='position:absolute;left:20px;top:20px;display:block;width:160px;height:32px;background:#eee'>Accept terms</label>",
+        "<input id='hid' type='checkbox' style='position:absolute;left:20px;top:20px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<div style='height:3000px'></div>",
+        "<label id='lbl2' for='hid2' style='position:absolute;left:20px;top:3200px;display:block;width:160px;height:32px;background:#eee'>Far terms</label>",
+        "<input id='hid2' type='checkbox' style='position:absolute;left:20px;top:3200px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label id='lbl3' for='hid3' style='position:absolute;left:200px;top:20px;display:block;width:160px;height:32px;background:#eee'>",
+        "<a id='nav' href='/nav' style='display:block;width:160px;height:32px;background:#ddd'>Go</a></label>",
+        "<input id='hid3' type='checkbox' style='position:absolute;left:200px;top:20px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "<label id='lbl4' for='hid4' style='position:absolute;left:200px;top:80px;display:block;width:160px;height:32px;background:#eee'>Canceled</label>",
+        "<input id='hid4' type='checkbox' onclick=\"if (!window.__first) { window.__first = 1; event.preventDefault(); }\" style='position:absolute;left:200px;top:80px;width:0;height:0;opacity:0;margin:0;border:0;padding:0'>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    // A 0x0 checkbox is checked through its visible label.
+    assert_success(
+        &execute_command(
+            &json!({"id": "check1", "action": "check", "selector": "#hid"}),
+            &mut state,
+        )
+        .await,
+    );
+    let checked = execute_command(
+        &json!({"id": "state1", "action": "ischecked", "selector": "#hid"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&checked);
+    assert_eq!(get_data(&checked)["checked"], true);
+
+    // A label below the fold is scrolled into view before its quads are read.
+    assert_success(
+        &execute_command(
+            &json!({"id": "check2", "action": "check", "selector": "#hid2"}),
+            &mut state,
+        )
+        .await,
+    );
+    let far = execute_command(
+        &json!({"id": "state2", "action": "ischecked", "selector": "#hid2"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&far);
+    assert_eq!(get_data(&far)["checked"], true);
+
+    // An interactive child inside the label at the press point is refused.
+    let blocked = execute_command(
+        &json!({"id": "check3", "action": "check", "selector": "#hid3"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        blocked["success"], false,
+        "expected the label's link to block the press: {blocked}"
+    );
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <a#nav>"),
+        "expected the link in the refusal: {blocked}"
+    );
+    assert_evaluate(&mut state, "path", "location.pathname", json!("/")).await;
+
+    // A label press the page cancels with preventDefault() is not retried as a
+    // DOM click: the checkbox stays unchecked with an effect warning.
+    let canceled = execute_command(
+        &json!({"id": "check4", "action": "check", "selector": "#hid4"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled);
+    assert!(
+        canceled
+            .get("warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("effect_not_observed")),
+        "expected an effect warning: {canceled}"
+    );
+    let canceled_state = execute_command(
+        &json!({"id": "state4", "action": "ischecked", "selector": "#hid4"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&canceled_state);
+    assert_eq!(get_data(&canceled_state)["checked"], false);
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_semantic_locator_shadow_preorder() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<div id='host' style='display:block;height:40px'></div>",
+        "<button id='late' style='display:block;height:40px'>Dup</button>",
+        "<div id='mixed' style='display:block;height:40px'><button id='light' style='height:40px'>Order</button></div>",
+        "<div id='attrs' style='display:block;height:40px'></div>",
+        "<script>",
+        "const host = document.getElementById('host');",
+        "const shadow = host.attachShadow({mode:'open'});",
+        "const inner = document.createElement('button');",
+        "inner.id = 'inner';",
+        "inner.textContent = 'Dup';",
+        "inner.onclick = () => { inner.textContent = 'Inner clicked'; };",
+        "shadow.appendChild(inner);",
+        "document.getElementById('late').onclick = () => { document.getElementById('late').textContent = 'Late clicked'; };",
+        // A host with light-DOM children and a shadow root: the shadow content
+        // must come first in shadow-including preorder.
+        "const mixed = document.getElementById('mixed');",
+        "const mixedShadow = mixed.attachShadow({mode:'open'});",
+        "const shadowOrder = document.createElement('button');",
+        "shadowOrder.id = 'shadow-order';",
+        "shadowOrder.textContent = 'Order';",
+        "shadowOrder.onclick = () => { mixed.dataset.hit = 'shadow'; };",
+        "mixedShadow.appendChild(shadowOrder);",
+        "document.getElementById('light').onclick = () => { mixed.dataset.hit = 'light'; };",
+        // Every semantic strategy resolved inside one shadow root.
+        "const attrs = document.getElementById('attrs');",
+        "const as = attrs.attachShadow({mode:'open'});",
+        "as.innerHTML = [",
+        "\"<label for='cb' style='display:block;height:24px'>Shadow terms</label>\",",
+        "\"<input id='cb' type='checkbox' style='width:16px;height:16px;margin:0'>\",",
+        "\"<span id='ref-name'>Referenced name</span>\",",
+        "\"<button id='aria' aria-labelledby='ref-name' style='display:block;width:120px;height:24px'>x</button>\",",
+        "\"<input id='ph' placeholder='Shadow placeholder' style='display:block;width:160px;height:24px'>\",",
+        "\"<label for='ed' style='display:block;height:24px'>Editor label</label>\",",
+        "\"<div id='ed' contenteditable='true' style='display:block;width:160px;height:24px'>editable</div>\",",
+        "\"<img id='logo' alt='Shadow logo' style='display:block;width:40px;height:24px'>\",",
+        "\"<div id='titled' title='Shadow title' style='display:block;height:24px'>titled</div>\",",
+        "\"<div id='tid' data-testid='shadow-testid' style='display:block;height:24px'>testid</div>\"",
+        "].join('');",
+        "as.getElementById('aria').onclick = () => { attrs.dataset.aria = 'clicked'; };",
+        "as.getElementById('logo').onclick = () => { attrs.dataset.logo = 'clicked'; };",
+        "as.getElementById('ed').onclick = () => { attrs.dataset.ed = 'clicked'; };",
+        "as.getElementById('titled').onclick = () => { attrs.dataset.titled = 'clicked'; };",
+        "as.getElementById('tid').onclick = () => { attrs.dataset.tid = 'clicked'; };",
+        "</script>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "text", "action": "getbytext", "text": "Dup", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "inner",
+        "document.getElementById('host').shadowRoot.getElementById('inner').textContent",
+        json!("Inner clicked"),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "late",
+        "document.getElementById('late').textContent",
+        json!("Dup"),
+    )
+    .await;
+
+    // The host's light child also says "Order": shadow-including preorder must
+    // reach the shadow button first.
+    assert_success(
+        &execute_command(
+            &json!({"id": "order", "action": "getbytext", "text": "Order", "exact": true, "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "order-hit",
+        "document.getElementById('mixed').dataset.hit || ''",
+        json!("shadow"),
+    )
+    .await;
+
+    // getbylabel through a <label> inside the shadow root, using `control`.
+    assert_success(
+        &execute_command(
+            &json!({"id": "label", "action": "getbylabel", "label": "Shadow terms", "subaction": "check"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "label-checked",
+        "document.getElementById('attrs').shadowRoot.getElementById('cb').checked",
+        json!(true),
+    )
+    .await;
+
+    // A label whose `for` targets an element that is not labelable (here a
+    // contenteditable editor) has no `control`, so the id is resolved in the
+    // label's own root instead.
+    assert_success(
+        &execute_command(
+            &json!({"id": "label-editor", "action": "getbylabel", "label": "Editor label", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "label-editor-hit",
+        "document.getElementById('attrs').dataset.ed || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    // getbylabel through aria-labelledby, resolved with the root's own
+    // getElementById.
+    assert_success(
+        &execute_command(
+            &json!({"id": "labelledby", "action": "getbylabel", "label": "Referenced name", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "labelledby-hit",
+        "document.getElementById('attrs').dataset.aria || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "placeholder", "action": "getbyplaceholder", "placeholder": "Shadow placeholder", "subaction": "fill", "value": "typed"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "placeholder-value",
+        "document.getElementById('attrs').shadowRoot.getElementById('ph').value",
+        json!("typed"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "alt", "action": "getbyalttext", "text": "Shadow logo", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "alt-hit",
+        "document.getElementById('attrs').dataset.logo || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "title", "action": "getbytitle", "text": "Shadow title", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "title-hit",
+        "document.getElementById('attrs').dataset.titled || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "testid", "action": "getbytestid", "testId": "shadow-testid", "subaction": "click"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "testid-hit",
+        "document.getElementById('attrs').dataset.tid || ''",
+        json!("clicked"),
+    )
+    .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_text_selector_and_scoped_count() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<span class='item'>top</span>",
+        "<div id='needle' style='display:block;height:24px' onclick=\"this.textContent='Clicked'\">Target text</div>",
+        // Non-content leaves that also contain the needle: script, style,
+        // template, and the SVG twins of the first two.
+        "<script>window.__decoy = 'Target text';</script>",
+        "<style>.decoy::before{content:'Target text'}</style>",
+        "<template>Target text</template>",
+        "<svg width='0' height='0'><script>var decoy = 'Target text';</script><style>.d{}</style></svg>",
+        "<iframe id='f' srcdoc=\"<span class='item'>one</span><span class='item'>two</span><span>Inner only</span>\"></iframe>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let top = execute_command(
+        &json!({"id": "top", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&top);
+    assert_eq!(get_data(&top)["count"], 1);
+
+    // Decoys in script, style, template and SVG never answer `text=`.
+    let needle_count = execute_command(
+        &json!({"id": "needle-count", "action": "count", "selector": "text=Target text"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&needle_count);
+    assert_eq!(get_data(&needle_count)["count"], 1, "{needle_count}");
+
+    let needle_text = execute_command(
+        &json!({"id": "needle-text", "action": "gettext", "selector": "text=Target text"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&needle_text);
+    assert_eq!(
+        get_data(&needle_text)["text"],
+        "Target text",
+        "{needle_text}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "needle-click", "action": "click", "selector": "text=Target text"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "needle-clicked",
+        "document.getElementById('needle').textContent",
+        json!("Clicked"),
+    )
+    .await;
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "frame", "action": "frame", "selector": "#f"}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // Count, lookup and wait share the selected frame's document.
+    let scoped = execute_command(
+        &json!({"id": "scoped", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&scoped);
+    assert_eq!(get_data(&scoped)["count"], 2, "{scoped}");
+
+    let text_count = execute_command(
+        &json!({"id": "text-count", "action": "count", "selector": "text=Inner only"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&text_count);
+    assert_eq!(get_data(&text_count)["count"], 1, "{text_count}");
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "wait", "action": "wait", "selector": "text=Inner only", "state": "visible", "timeout": 2000}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A blank text= needle matches nothing and never becomes a CSS query.
+    let blank = execute_command(
+        &json!({"id": "blank", "action": "wait", "selector": "text=   ", "state": "visible", "timeout": 300}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(blank["success"], false, "{blank}");
+    let blank_error = blank["error"].as_str().unwrap_or("");
+    assert!(
+        blank_error.contains("Wait timed out"),
+        "expected a plain timeout: {blank_error}"
+    );
+    assert!(
+        !blank_error.to_lowercase().contains("evaluation error"),
+        "blank text= must not reach CSS evaluation: {blank_error}"
+    );
+
+    assert_success(
+        &execute_command(&json!({"id": "main", "action": "mainframe"}), &mut state).await,
+    );
+    let restored = execute_command(
+        &json!({"id": "restored", "action": "count", "selector": ".item"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&restored);
+    assert_eq!(get_data(&restored)["count"], 1, "{restored}");
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_aria_disabled_is_enabled() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<button id='ok'>OK</button>",
+        "<button id='off' disabled>Off</button>",
+        "<div id='m1' role='menuitem' aria-disabled='true'>Save</div>",
+        "<div id='m2' role='menuitem' aria-disabled='FALSE'>Edit</div>",
+        "<div id='m3' role='menuitem' aria-disabled='TRUE'>Delete</div>",
+        "<div id='m4' role='menuitem' aria-disabled='false'>Open</div>",
+        "<div aria-disabled='true'><div id='m5' role='menuitem'>Nested</div></div>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    for (id, selector, expected) in [
+        ("disabled", "#m1", false),
+        ("enabled-upper-value", "#m2", true),
+        ("disabled-uppercase", "#m3", false),
+        ("enabled-lower", "#m4", true),
+        ("enabled-ancestor-only", "#m5", true),
+        ("native", "#ok", true),
+        ("native-disabled", "#off", false),
+    ] {
+        let resp = execute_command(
+            &json!({"id": id, "action": "isenabled", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["enabled"], expected, "{selector}: {resp}");
+    }
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
 }

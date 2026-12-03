@@ -9,8 +9,8 @@ use super::client::ELEMENT_KEY;
 use crate::native::cdp::types::{AXNode, AXProperty, AXValue};
 use crate::native::element::RefMap;
 use crate::native::snapshot::{
-    cursor_info_from_value, snapshot_from_ax_nodes, SnapshotOptions, SnapshotRefContext,
-    CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH,
+    cursor_info_from_value, snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput,
+    SnapshotRefContext, CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH,
     MAX_SNAPSHOT_TREE_DEPTH, TABLE_CELL_ROLES,
 };
 
@@ -215,6 +215,15 @@ const push = (parent, r, n, el, props, val, c, href) => {
   return idx;
 };
 const inline = (n) => !!n && (n.nodeType === 3 ? /\S/.test(n.data) : n.nodeType === 1 && !SKIP.has(n.localName) && /^inline/.test(style(n).display));
+let matched = null;
+const scoped = [];
+const withinMatch = (el) => {
+  if (!matched) return false;
+  for (let n = el.parentNode || el.host; n; n = n.parentNode || n.host) {
+    if (n.nodeType === 1 && matched.has(n)) return true;
+  }
+  return false;
+};
 const walk = (n, parent, depth, domDepth) => {
   if (nodes.length >= MAX_NODES || domDepth > MAX_DEPTH) return;
   const list = kids(n);
@@ -240,11 +249,12 @@ const visit = (el, parent, depth, domDepth) => {
   const c = visible ? cursor(el, s, r) : null;
   const n = r && visible ? name(el, r) : '';
   if (!visible || (r === 'generic' && !n && !c && /^(inline|contents)$/.test(s.display))) r = null;
-  if (!r) { if (!LEAF.has(el.localName)) walk(el, parent, depth, domDepth); return; }
+  if (!r) { if (!LEAF.has(el.localName)) { const before = nodes.length; walk(el, parent, depth, domDepth); if (matched && matched.has(el) && !withinMatch(el)) { for (let i = before; i < nodes.length; i++) if (nodes[i][0] === parent) scoped.push(i); } } return; }
   const wantsRef = REF.has(r) || !!c || (CONTENT.has(r) && !!n);
   const href = withUrls && r === 'link' ? el.href || null : null;
   const idx = push(parent, r, n, wantsRef ? el : null, properties(el, r, depth), value(el, r), c, href);
   if (idx < 0) return;
+  if (matched && matched.has(el) && !withinMatch(el)) scoped.push(idx);
   if (r === 'listitem') {
     const type = s.listStyleType;
     const marker = MARKERS[type] || (type === 'decimal' ? ([...el.parentElement.children].filter((k) => k.localName === 'li').indexOf(el) + (el.parentElement.start || 1)) + '. ' : null);
@@ -267,22 +277,17 @@ const visit = (el, parent, depth, domDepth) => {
   walk(el, idx, r === 'list' ? depth + 1 : depth, domDepth);
 };
 const root = push(-1, 'RootWebArea', ws(document.title), document.documentElement, null, null, null, null);
+const rootEl = document.body || document.documentElement;
 if (selector) {
-  const all = [...document.querySelectorAll(selector)].slice(0, MAX_NODES);
-  const matched = new Set(all);
-  const within = (el) => {
-    for (let n = el.parentNode || el.host; n; n = n.parentNode || n.host) {
-      if (n.nodeType === 1 && matched.has(n)) return true;
-    }
-    return false;
-  };
-  const outer = all.filter((m) => !within(m));
-  if (!outer.length) return null;
-  for (const m of outer) visit(m, root, 0, 1);
-} else {
-  walk(document.body || document.documentElement, root, 0, 1);
+  matched = new Set([...document.querySelectorAll(selector)].slice(0, MAX_NODES));
+  if (!matched.size) return null;
+  if (matched.has(document.documentElement) || (rootEl && matched.has(rootEl))) {
+    scoped.push(root);
+    matched = null;
+  }
 }
-return { nodes, doc: document.documentElement };
+walk(rootEl, root, 0, 1);
+return { nodes, doc: document.documentElement, scoped };
 "#;
 
 /// One walked node, with the element it came from when it can take a ref.
@@ -304,9 +309,9 @@ impl WebDriverBackend {
         &mut self,
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(SnapshotOutput, String), String> {
         self.client.switch_to_frame(None).await?;
-        let (mut walked, document) = self.walk_frame(&[], options).await?;
+        let (mut walked, document, scoped) = self.walk_frame(&[], options).await?;
         let mut frames = 0;
         let result = self
             .walk_child_frames(&mut walked, 0, 0, &mut frames, options)
@@ -343,10 +348,12 @@ impl WebDriverBackend {
             ids.push(id);
         }
         let nodes = ax_nodes(&walked, &ids);
+        let scope_ids: Option<Vec<String>> =
+            scoped.map(|indices| indices.into_iter().map(|index| index.to_string()).collect());
         let known = ref_map.observe_document(&session, None, Some(&document));
         let handles = &self.handles;
         let client = &self.client;
-        let tree = snapshot_from_ax_nodes(
+        let tree = snapshot_from_ax_nodes_scoped(
             &nodes,
             &urls,
             &cursor_elements,
@@ -358,6 +365,7 @@ impl WebDriverBackend {
                 frame_id: None,
                 document_is_known: known,
             },
+            scope_ids.as_deref(),
             |targets| async move {
                 let mut by_frame: HashMap<&[String], Vec<(usize, &str)>> = HashMap::new();
                 for (idx, id) in targets {
@@ -385,8 +393,8 @@ impl WebDriverBackend {
                             .await
                         {
                             for ((idx, _), hint) in targets.iter().zip(values) {
-                                if let Some(hint) = hint.as_str().filter(|h| !h.is_empty()) {
-                                    hints.push((*idx, hint.to_string()));
+                                if hint.is_object() {
+                                    hints.push((*idx, hint));
                                 }
                             }
                         }
@@ -413,13 +421,13 @@ impl WebDriverBackend {
         Ok((tree, root["url"].as_str().unwrap_or_default().to_string()))
     }
 
-    /// Runs the walker in the frame the session is switched to and returns its nodes and the
-    /// element id of its document root.
+    /// Runs the walker in the frame the session is switched to and returns its nodes, the
+    /// element id of its document root, and the node indices the selector matched.
     async fn walk_frame(
         &self,
         frames: &[String],
         options: &SnapshotOptions,
-    ) -> Result<(Vec<WalkedNode>, String), String> {
+    ) -> Result<(Vec<WalkedNode>, String, Option<Vec<usize>>), String> {
         let selector = if frames.is_empty() {
             options.selector.as_deref()
         } else {
@@ -449,7 +457,21 @@ impl WebDriverBackend {
             .as_array()
             .ok_or("The snapshot returned no nodes")?;
         let nodes = parse_walked_nodes(raw_nodes, frames)?;
-        Ok((nodes, document))
+        // The walker always captures the whole frame; `scoped` names the nodes the selector
+        // matched so rendering can narrow without shrinking the ref table.
+        let scoped = selector.map(|_| {
+            result["scoped"]
+                .as_array()
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|index| index as usize)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        Ok((nodes, document, scoped))
     }
 
     /// Walks every iframe found from `start` on, at most `MAX_IFRAME_SNAPSHOT_DEPTH` levels down,
@@ -481,7 +503,7 @@ impl WebDriverBackend {
             }
             let mut path = frame.frames.clone();
             path.push(frame.id.clone());
-            if let Ok((child, _)) = self.walk_frame(&path, options).await {
+            if let Ok((child, _, _)) = self.walk_frame(&path, options).await {
                 if walked.len() + child.len() <= MAX_WALKED_NODES {
                     let offset = walked.len();
                     walked.extend(child.into_iter().map(|mut node| {
@@ -643,6 +665,7 @@ fn ax_nodes(walked: &[WalkedNode], ids: &[Option<i64>]) -> Vec<AXNode> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::client::WebDriverClient;
     use super::*;
 
     #[test]
@@ -680,5 +703,158 @@ mod tests {
             json!(["bad", "button", "Ok"]),
         ];
         assert!(parse_walked_nodes(&raw, &[]).is_err());
+    }
+
+    const KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
+
+    fn element(id: &str) -> Value {
+        json!({ KEY: id })
+    }
+
+    /// Serves one HTTP response per request and records the request line and JSON body.
+    async fn mock_webdriver(responses: Vec<Value>) -> (u16, tokio::task::JoinHandle<Vec<Value>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(hdr_end) = text.find("\r\n\r\n") {
+                        let content_len = text[..hdr_end]
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+                let request_line = headers.lines().next().unwrap().to_string();
+                let payload: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                requests.push(json!({ "line": request_line, "body": payload }));
+                let reply_body = response.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                    reply_body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (port, handle)
+    }
+
+    /// Node arrays as the walker returns them: document order, parent index first.
+    fn walk_response(scoped: Value) -> Value {
+        json!({"value": {
+            "nodes": [
+                [-1, "RootWebArea", "Fixture", element("doc")],
+                [0, "generic", "", Value::Null],
+                [1, "button", "Keep", element("el-keep")],
+                [1, "button", "Other", element("el-other")],
+            ],
+            "scoped": scoped,
+            "doc": element("doc"),
+        }})
+    }
+
+    /// `snapshot` must send the selector to the walker and render only the nodes the walker
+    /// scoped, while the refs of the nodes outside the scope keep resolving.
+    #[tokio::test]
+    async fn snapshot_with_selector_renders_the_scoped_subtree_only() {
+        for (selector, scoped) in [
+            ("body", json!([0])),
+            ("html", json!([0])),
+            ("*", json!([0])),
+            ("#keep", json!([2])),
+        ] {
+            let (port, server) = mock_webdriver(vec![
+                json!({"value": Value::Null}),
+                walk_response(scoped),
+                json!({"value": {
+                    "doc": element("doc"),
+                    "url": "https://example.test/",
+                }}),
+            ])
+            .await;
+            let mut backend =
+                WebDriverBackend::new(WebDriverClient::new_with_session(port, "s1".into()));
+            let options = SnapshotOptions {
+                selector: Some(selector.to_string()),
+                ..SnapshotOptions::default()
+            };
+            let mut ref_map = RefMap::new();
+            let (output, url) = backend.snapshot(&options, &mut ref_map).await.unwrap();
+            assert_eq!(url, "https://example.test/");
+
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 3, "{selector}: {requests:?}");
+            assert!(requests[0]["line"].as_str().unwrap().contains("/frame"));
+            let walker = &requests[1]["body"];
+            assert_eq!(
+                walker["args"][0],
+                json!(selector),
+                "the walker must receive the selector"
+            );
+            assert!(walker["script"]
+                .as_str()
+                .unwrap()
+                .contains("scoped.push(root)"));
+
+            let entries = ref_map.entries_sorted();
+            let ref_of = |name: &str| {
+                entries
+                    .iter()
+                    .find(|(_, entry)| entry.name == name)
+                    .map(|(ref_id, _)| ref_id.clone())
+                    .unwrap_or_else(|| panic!("no {name} ref: {entries:?}"))
+            };
+            let keep = ref_of("Keep");
+            let other = ref_of("Other");
+            if selector == "#keep" {
+                assert_eq!(
+                    output.refs,
+                    vec![keep.clone()],
+                    "{selector}: {}",
+                    output.tree
+                );
+                assert!(
+                    output.tree.contains("Keep") && !output.tree.contains("Other"),
+                    "{selector}: {}",
+                    output.tree
+                );
+                assert!(!output.refs.contains(&other));
+            } else {
+                assert!(
+                    output.tree.contains("Keep") && output.tree.contains("Other"),
+                    "{selector}: {}",
+                    output.tree
+                );
+                assert_eq!(output.refs.len(), 2, "{selector}: {:?}", output.refs);
+            }
+            assert!(
+                ref_map.resolve_entry("s1", &other).is_ok(),
+                "{selector}: an out-of-scope ref must keep resolving"
+            );
+        }
     }
 }

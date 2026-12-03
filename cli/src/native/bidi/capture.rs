@@ -32,7 +32,7 @@ fn reject_unsupported_screenshot_options(cmd: &Value) -> Result<(), String> {
 /// The BiDi parameters for a viewport or full-page screenshot of `context`.
 fn screenshot_params(cmd: &Value, context: &str) -> Result<Value, String> {
     reject_unsupported_screenshot_options(cmd)?;
-    let format = screenshot_format(cmd);
+    let format = screenshot_format(cmd)?;
     let mime = match format.as_str() {
         "png" => "image/png",
         "jpeg" => "image/jpeg",
@@ -182,7 +182,10 @@ async fn collect_annotations(
 /// Must return what Chrome's `handle_screenshot` returns for the same flags.
 pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     screenshot_params(cmd, "validate")?;
-    let options = screenshot_options(cmd);
+    let options = screenshot_options(cmd)?;
+    if let Some(warning) = options.format_warning.as_deref() {
+        state.push_action_warning(warning);
+    }
     let annotate = options.annotate;
     let full_page = options.full_page;
 
@@ -337,7 +340,7 @@ mod tests {
         assert_eq!(element["origin"], "viewport");
         let annotated = screenshot_params(&json!({"annotate": true}), "c").unwrap();
         assert_eq!(annotated["origin"], "viewport");
-        let options = screenshot_options(&json!({"selector": "#main", "annotate": true}));
+        let options = screenshot_options(&json!({"selector": "#main", "annotate": true})).unwrap();
         assert_eq!(options.selector.as_deref(), Some("#main"));
         assert!(options.annotate);
     }

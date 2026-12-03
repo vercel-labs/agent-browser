@@ -466,6 +466,20 @@ impl Contexts {
         matches!(self.nodes.get(context), Some(Node::Frame { parent: recorded }) if recorded == parent)
     }
 
+    /// Returns `tab` followed by every known frame context belonging to it.
+    pub fn in_tab(&self, tab: &str) -> Vec<String> {
+        let mut frames: Vec<&str> = self
+            .nodes
+            .keys()
+            .filter(|context| self.is_frame_of(context, tab))
+            .map(String::as_str)
+            .collect();
+        frames.sort_unstable();
+        std::iter::once(tab.to_string())
+            .chain(frames.into_iter().map(str::to_string))
+            .collect()
+    }
+
     /// Every tab with its context id.
     pub fn tabs(&self) -> impl Iterator<Item = (&str, &Tab)> {
         self.nodes.iter().filter_map(|(context, node)| match node {
@@ -710,6 +724,28 @@ mod tests {
         assert!(contexts.is_child_of("frame-a-inner", "frame-a"));
         assert!(!contexts.is_child_of("frame-a-inner", "tab-a"));
         assert!(!contexts.is_child_of("tab-a", "tab-a"));
+    }
+
+    #[test]
+    fn in_tab_lists_the_tab_first_then_its_frames_only() {
+        let mut contexts = Contexts::from_tree(&tree()).unwrap();
+        assert_eq!(
+            contexts.in_tab("tab-a"),
+            ["tab-a", "frame-a", "frame-a-inner"]
+        );
+        assert_eq!(contexts.in_tab("tab-b"), ["tab-b"]);
+        assert_eq!(
+            contexts.in_tab("unknown"),
+            ["unknown"],
+            "the requested context always leads the list"
+        );
+        contexts.record(&json!({"context": "popup", "parent": null, "originalOpener": "tab-a"}));
+        contexts.record(&json!({"context": "popup-frame", "parent": "popup"}));
+        assert_eq!(
+            contexts.in_tab("popup"),
+            ["popup", "popup-frame"],
+            "a popup frame never joins another tab"
+        );
     }
 
     #[test]

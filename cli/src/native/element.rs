@@ -4,7 +4,9 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
-use super::click_point::{place_in_dispatch_viewport, ClickPoint};
+use super::click_point::{
+    place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Relation,
+};
 
 const BFCACHE_LRU_CAPACITY: usize = 6;
 
@@ -96,6 +98,16 @@ impl RefMap {
 
     /// Add a ref that must keep resolving to this exact backend node.
     pub fn add_exact_backend_node(&mut self, ref_id: String, backend_node_id: i64) {
+        self.add_exact_backend_node_in_frame(ref_id, backend_node_id, None);
+    }
+
+    /// Add a ref that must keep resolving to this exact backend node in `frame_id`.
+    pub fn add_exact_backend_node_in_frame(
+        &mut self,
+        ref_id: String,
+        backend_node_id: i64,
+        frame_id: Option<&str>,
+    ) {
         self.map.insert(
             ref_id,
             RefEntry {
@@ -104,7 +116,7 @@ impl RefMap {
                 name: String::new(),
                 nth: None,
                 selector: None,
-                frame_id: None,
+                frame_id: frame_id.map(str::to_string),
                 allow_role_fallback: false,
                 loader_id: None,
             },
@@ -582,7 +594,7 @@ pub(super) async fn find_frame_host_session(
 
 /// Find a selector inside a same-process iframe (same-origin or same-site
 /// cross-origin) and return its click point in the host session's viewport,
-/// verified with `click_point::place_in_dispatch_viewport`.
+/// verified with the receiver checks in `click_point`.
 async fn resolve_center_in_same_process_frame(
     client: &CdpClient,
     host_session: &str,
@@ -594,16 +606,6 @@ async fn resolve_center_in_same_process_frame(
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
     let result = async {
-        let mut point = node_click_point(
-            client,
-            host_session,
-            &object_id,
-            selector,
-            require_actionable,
-        )
-        .await?
-        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
-
         let describe: Value = client
             .send_command(
                 "DOM.describeNode",
@@ -616,16 +618,19 @@ async fn resolve_center_in_same_process_frame(
             .and_then(|v| v.as_i64())
             .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
 
-        place_in_dispatch_viewport(
+        let placed = placed_node_click_point(
             client,
             host_session,
             Some(frame_id),
             backend_node_id,
-            &mut point,
+            &object_id,
             selector,
+            require_actionable,
+            Relation::Element,
         )
-        .await?;
-        Ok((point.x, point.y))
+        .await?
+        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
+        Ok((placed.point.x, placed.point.y))
     }
     .await;
 
@@ -832,25 +837,23 @@ async fn resolve_ref_center(
         if let Some(object_id) =
             resolve_node_object_id(client, effective_session_id, backend_node_id).await
         {
-            if let Some(mut point) = node_click_point(
+            if let Some(placed) = placed_node_click_point(
                 client,
                 effective_session_id,
+                entry.frame_id.as_deref(),
+                backend_node_id,
                 &object_id,
                 selector_or_ref,
                 require_actionable,
+                Relation::Element,
             )
             .await?
             {
-                place_in_dispatch_viewport(
-                    client,
-                    effective_session_id,
-                    entry.frame_id.as_deref(),
-                    backend_node_id,
-                    &mut point,
-                    selector_or_ref,
-                )
-                .await?;
-                return Ok((point.x, point.y, effective_session_id.to_string()));
+                return Ok((
+                    placed.point.x,
+                    placed.point.y,
+                    effective_session_id.to_string(),
+                ));
             }
         }
         // backend_node_id is stale; re-query the accessibility tree below
@@ -873,25 +876,23 @@ async fn resolve_ref_center(
     let object_id = resolve_node_object_id(client, effective_session_id, fresh_id)
         .await
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    let mut point = node_click_point(
-        client,
-        effective_session_id,
-        &object_id,
-        selector_or_ref,
-        require_actionable,
-    )
-    .await?
-    .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    place_in_dispatch_viewport(
+    let placed = placed_node_click_point(
         client,
         effective_session_id,
         entry.frame_id.as_deref(),
         fresh_id,
-        &mut point,
+        &object_id,
         selector_or_ref,
+        require_actionable,
+        Relation::Element,
     )
-    .await?;
-    Ok((point.x, point.y, effective_session_id.to_string()))
+    .await?
+    .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
+    Ok((
+        placed.point.x,
+        placed.point.y,
+        effective_session_id.to_string(),
+    ))
 }
 
 pub async fn resolve_element_center(
@@ -1092,6 +1093,289 @@ async fn node_click_point(
         _ => Err(format!("Element not found: {}", target)),
     }
 }
+
+/// A press point and whether the browser would deliver it to an associated
+/// label rather than the element's own box.
+pub(crate) struct PlacedClickPoint {
+    pub point: ClickPoint,
+    pub through_label: bool,
+}
+
+/// The press point for a resolved node, placed in `session_id`'s viewport.
+/// `None` means the node is gone from the page. A native checkbox or radio is
+/// held to the strict form relation (never a wrapper that only shares a label),
+/// and a zero-area or clipped one is pressed through its associated label
+/// instead; that point is validated against this same node.
+#[allow(clippy::too_many_arguments)]
+async fn placed_node_click_point(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    object_id: &str,
+    target: &str,
+    require_actionable: bool,
+    relation: Relation,
+) -> Result<Option<PlacedClickPoint>, String> {
+    let relation = match relation {
+        Relation::Element
+            if require_actionable
+                && is_native_check_control(client, session_id, object_id).await =>
+        {
+            Relation::FormControl
+        }
+        relation => relation,
+    };
+    let mut point =
+        match node_click_point(client, session_id, object_id, target, require_actionable).await {
+            Ok(Some(point)) => point,
+            Ok(None) => return Ok(None),
+            Err(error) if require_actionable => {
+                return label_geometry_point(
+                    client,
+                    session_id,
+                    frame_id,
+                    backend_node_id,
+                    object_id,
+                    target,
+                    error,
+                )
+                .await
+                .map(|point| {
+                    Some(PlacedClickPoint {
+                        point,
+                        through_label: true,
+                    })
+                });
+            }
+            Err(error) => return Err(error),
+        };
+    match place_with_relation(
+        client,
+        session_id,
+        frame_id,
+        backend_node_id,
+        &mut point,
+        target,
+        relation,
+    )
+    .await
+    {
+        Ok(through_label) => Ok(Some(PlacedClickPoint {
+            point,
+            through_label,
+        })),
+        Err(error) if require_actionable => label_geometry_point(
+            client,
+            session_id,
+            frame_id,
+            backend_node_id,
+            object_id,
+            target,
+            error,
+        )
+        .await
+        .map(|point| {
+            Some(PlacedClickPoint {
+                point,
+                through_label: true,
+            })
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the resolved node is a native checkbox or radio, whose presses only
+/// the strict form relation may accept.
+async fn is_native_check_control(client: &CdpClient, session_id: &str, object_id: &str) -> bool {
+    client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": NATIVE_CHECK_CONTROL_JS,
+                "returnByValue": true,
+                "awaitPromise": false,
+            })),
+            Some(session_id),
+        )
+        .await
+        .ok()
+        .and_then(|result| result.pointer("/result/value").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+const NATIVE_CHECK_CONTROL_JS: &str = "function() { return Boolean(this && this.nodeType === 1 && this.localName === 'input' && (this.type === 'checkbox' || this.type === 'radio')); }";
+
+/// A zero-area or clipped native checkbox or radio is pressed through its
+/// associated label's geometry, and the browser must still deliver the press to
+/// the control. `original` is the refusal this replaces when the element is not
+/// such a control.
+#[allow(clippy::too_many_arguments)]
+async fn label_geometry_point(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    object_id: &str,
+    target: &str,
+    original: String,
+) -> Result<ClickPoint, String> {
+    match hidden_control_label_point(
+        client,
+        session_id,
+        frame_id,
+        backend_node_id,
+        object_id,
+        target,
+    )
+    .await
+    {
+        Ok(Some(point)) => Ok(point),
+        Ok(None) => Err(original),
+        Err(error) => Err(error),
+    }
+}
+
+/// Press point on the associated label of a hidden native checkbox or radio, or
+/// `None` when `object_id` is not one (or has no usable label). `backend_node_id`
+/// is the control's own node, so the label can only ever supply geometry. The
+/// label candidate is scrolled into view and the point is accepted only when the
+/// browser would deliver the press to the control.
+pub(crate) async fn hidden_control_label_point(
+    client: &CdpClient,
+    session_id: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    object_id: &str,
+    target: &str,
+) -> Result<Option<ClickPoint>, String> {
+    let label = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": HIDDEN_CONTROL_LABEL_JS,
+                "returnByValue": false,
+                "awaitPromise": true,
+            })),
+            Some(session_id),
+        )
+        .await?;
+    let Some(label_object) = label
+        .pointer("/result/objectId")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
+        return Ok(None);
+    };
+    let result = async {
+        let label_node = object_backend_node(client, session_id, &label_object).await?;
+        place_label_in_dispatch_viewport(
+            client,
+            session_id,
+            frame_id,
+            backend_node_id,
+            label_node,
+            target,
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": label_object })),
+            Some(session_id),
+        )
+        .await;
+    result
+}
+
+/// The backend node id of a resolved object handle.
+pub(super) async fn object_backend_node(
+    client: &CdpClient,
+    session_id: &str,
+    object_id: &str,
+) -> Result<i64, String> {
+    let described = client
+        .send_command(
+            "DOM.describeNode",
+            Some(serde_json::json!({ "objectId": object_id, "depth": 0 })),
+            Some(session_id),
+        )
+        .await?;
+    described
+        .pointer("/node/backendNodeId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Element not found: the browser named no node".to_string())
+}
+
+/// Finds the label of a hidden native checkbox or radio: the first associated
+/// `<label>` whose `control` is this input and that takes the pointer after
+/// being scrolled into view the way a click scrolls (ancestor frames included,
+/// then a double frame wait so the hit test reads current coordinates).
+/// `sr-only` labels are skipped: their box is a 1px stub, so a press on it
+/// would land on the wrapper instead of the control. A whole-box clip such as
+/// `clip-path: inset(0)` still paints, so it does not disqualify a label.
+/// `null` for anything else, so the caller keeps refusing.
+const HIDDEN_CONTROL_LABEL_JS: &str = r#"async function() {
+    const el = this;
+    if (!el || el.nodeType !== 1 || el.localName !== 'input') return null;
+    const type = (el.type || '').toLowerCase();
+    if (type !== 'checkbox' && type !== 'radio') return null;
+    if (el.disabled || (el.matches && el.matches(':disabled'))) return null;
+    const rect = el.getBoundingClientRect();
+    const zeroArea = rect.width === 0 || rect.height === 0;
+    const style = getComputedStyle(el);
+    const clippedBox = (boxStyle) =>
+        (boxStyle.clip && boxStyle.clip !== 'auto' && boxStyle.clip !== 'none')
+        || (boxStyle.clipPath && boxStyle.clipPath !== 'none');
+    if (!zeroArea && !clippedBox(style)) return null;
+    // Only a 1px stub is unpressedable: `clip-path: inset(0)` or a shaping
+    // polygon still paints the whole box, so the label's own box decides.
+    const stubBox = (box) => box.width <= 1 && box.height <= 1;
+    const visible = (label) => {
+        const box = label.getBoundingClientRect();
+        if (!(box.width > 0 && box.height > 0) || stubBox(box)) return false;
+        const labelStyle = getComputedStyle(label);
+        return labelStyle.display !== 'none' && labelStyle.visibility !== 'hidden'
+            && parseFloat(labelStyle.opacity) !== 0 && labelStyle.pointerEvents !== 'none';
+    };
+    const settle = async () => {
+        await new Promise((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(resolve));
+            setTimeout(resolve, 100);
+        });
+    };
+    const scroll = (label) => {
+        if (label.scrollIntoViewIfNeeded) label.scrollIntoViewIfNeeded(true);
+        else if (label.scrollIntoView) label.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const doc = label.ownerDocument || document;
+        let win = doc.defaultView || window;
+        const frames = [];
+        while (win && win.frameElement) {
+            frames.push(win.frameElement);
+            win = win.parent;
+        }
+        for (const frame of frames.reverse()) {
+            if (frame.scrollIntoView) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        }
+    };
+    const labels = [];
+    for (const label of (el.labels || [])) {
+        if (!label || label.tagName !== 'LABEL' || label.control !== el) continue;
+        labels.push(label);
+    }
+    for (const label of labels) {
+        if (!visible(label)) continue;
+        scroll(label);
+        await settle();
+        if (visible(label)) return label;
+    }
+    return null;
+}"#;
 
 async fn resolve_ref_object_id(
     client: &CdpClient,
@@ -1377,7 +1661,66 @@ pub(super) fn extract_ax_string(value: &Option<AXValue>) -> String {
     }
 }
 
-/// Build a JS expression that finds a DOM element by CSS selector or XPath.
+/// The needle of a `text=` selector, or `None` when the selector is not one or
+/// the needle is empty or only whitespace: those match nothing.
+pub(crate) fn text_selector_needle(selector: &str) -> Option<&str> {
+    let needle = selector.strip_prefix("text=")?;
+    (!needle.trim().is_empty()).then_some(needle)
+}
+
+/// The raw needle of any `text=` selector, blank included. A caller that answers
+/// "nothing matches" instead of falling through to CSS uses this to tell a blank
+/// `text=` selector from a non-text one.
+pub(crate) fn split_text_selector(selector: &str) -> Option<&str> {
+    selector.strip_prefix("text=")
+}
+
+/// JS arrow function `(root) => Element[]` returning, in document order, the
+/// leaf elements whose text contains `needle` literally (case-sensitive).
+/// Elements whose text is not page content (`script`, `style`, `noscript`,
+/// `template`) are skipped, matching on the lowercase local name so SVG ones are
+/// skipped too. The needle is JSON-encoded, never spliced into the script as
+/// source.
+pub(crate) fn text_matcher_js(needle: &str) -> String {
+    format!(
+        r#"(root) => {{
+            const needle = {needle};
+            const nonContent = {{ script: true, style: true, noscript: true, template: true }};
+            const found = [];
+            for (const el of root.querySelectorAll('*')) {{
+                if (el.children.length > 0) continue;
+                if (nonContent[(el.localName || '').toLowerCase()]) continue;
+                if ((el.textContent || '').includes(needle)) found.push(el);
+            }}
+            return found;
+        }}"#,
+        needle = serde_json::to_string(needle).unwrap_or_default(),
+    )
+}
+
+/// The JS expression that finds a `text=` selector in `root`, or `None` when the
+/// selector is not a `text=` one. A blank needle is `null`: it never falls
+/// through to a CSS `querySelector` that would throw.
+pub(crate) fn text_selector_lookup_js(root: &str, selector: &str) -> Option<String> {
+    split_text_selector(selector)?;
+    Some(match text_selector_needle(selector) {
+        Some(needle) => format!("({})({root})[0] || null", text_matcher_js(needle)),
+        None => "null".to_string(),
+    })
+}
+
+/// The JS expression that counts a `text=` selector, or `None` when the selector
+/// is not a `text=` one. A blank needle counts zero.
+pub(crate) fn text_selector_count_js(selector: &str) -> Option<String> {
+    split_text_selector(selector)?;
+    Some(match text_selector_needle(selector) {
+        Some(needle) => format!("({})(document).length", text_matcher_js(needle)),
+        None => "0".to_string(),
+    })
+}
+
+/// Build a JS expression that finds a DOM element by CSS selector, XPath or the
+/// documented `text=` selector.
 pub(crate) fn build_find_element_js(selector: &str) -> String {
     build_find_element_js_in("document", selector)
 }
@@ -1385,6 +1728,9 @@ pub(crate) fn build_find_element_js(selector: &str) -> String {
 /// Same as build_find_element_js but rooted at an arbitrary Document
 /// expression (e.g. an iframe's contentDocument).
 fn build_find_element_js_in(root: &str, selector: &str) -> String {
+    if let Some(lookup) = text_selector_lookup_js(root, selector) {
+        return lookup;
+    }
     if let Some(xpath) = selector.strip_prefix("xpath=") {
         format!(
             "{root}.evaluate({xpath}, {root}, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue",
@@ -1398,8 +1744,12 @@ fn build_find_element_js_in(root: &str, selector: &str) -> String {
     }
 }
 
-/// Build a JS expression that counts matching DOM elements by CSS selector or XPath.
+/// Build a JS expression that counts matching DOM elements by CSS selector,
+/// XPath or the documented `text=` selector.
 pub(crate) fn build_count_elements_js(selector: &str) -> String {
+    if let Some(count) = text_selector_count_js(selector) {
+        return count;
+    }
     if let Some(xpath) = selector.strip_prefix("xpath=") {
         format!(
             "document.evaluate({}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength",
@@ -1569,16 +1919,27 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         return m;
     };
+    const scrollInstant = (target, block) => {
+        try {
+            target.scrollIntoView({ block: block, inline: block, behavior: 'instant' });
+        } catch (e) {
+            target.scrollIntoView({ block: block, inline: block });
+        }
+    };
     let m = measure();
-    if (el.scrollIntoViewIfNeeded) {
-        el.scrollIntoViewIfNeeded(true);
+    if (m.box && m.inView && el.scrollIntoView) {
+        scrollInstant(el, 'nearest');
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
     }
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        m = await settle(measure());
+        scrollInstant(el, 'center');
+        m = measure();
+        if (!m.inView) {
+            for (const frame of [...m.frames].reverse()) scrollInstant(frame, 'center');
+            m = measure();
+        }
+        m = await settle(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;
@@ -1595,19 +1956,20 @@ pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
     return null;
 }"#;
 
-fn build_selector_js(selector: &str) -> String {
-    let find_expr = build_find_element_js(selector);
+/// Measures a resolved node by handle: its click point, why it cannot be
+/// pressed, and what covers it. It never re-runs a selector, so the node
+/// measured is the node that was resolved.
+fn measure_click_point_js() -> String {
     format!(
-        r#"(async () => {{
-            const el = {find_expr};
-            if (!el) return null;
+        r#"async function() {{
+            const el = this;
             const clickPoint = {CLICK_POINT_JS};
             const point = await clickPoint(el, document);
             const blockerAt = {BLOCKER_AT_JS};
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
             return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
-        }})()"#,
+        }}"#
     )
 }
 
@@ -1617,36 +1979,96 @@ async fn resolve_by_selector(
     selector: &str,
     require_actionable: bool,
 ) -> Result<(f64, f64), String> {
-    let js = build_selector_js(selector);
-
-    let result: EvaluateResult = client
-        .send_command_typed(
+    // Resolve the selector once. Measurement scrolls the page, so re-running it
+    // afterwards could name a different node; this handle is measured and, for a
+    // hidden control, is the only node its label press may reach.
+    let found = client
+        .send_command(
             "Runtime.evaluate",
-            &EvaluateParams {
-                expression: js,
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
+            Some(serde_json::json!({
+                "expression": build_find_element_js(selector),
+                "returnByValue": false,
+                "awaitPromise": false,
+            })),
             Some(session_id),
         )
         .await?;
+    if found.get("exceptionDetails").is_some() {
+        return Err(format!("Element not found: {}", selector));
+    }
+    let Some(object_id) = found
+        .pointer("/result/objectId")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
+        return Err(format!("Element not found: {}", selector));
+    };
 
-    let val = result.result.value.unwrap_or(Value::Null);
-    if require_actionable {
-        if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
-            return Err(not_actionable_error(selector, reason));
+    let result = async {
+        let backend_node_id = object_backend_node(client, session_id, &object_id)
+            .await
+            .map_err(|_| format!("Element not found: {}", selector))?;
+        // A native checkbox or radio must be validated with the strict form
+        // relation: the page-script blocker check accepts a wrapper that only
+        // surrounds the control, which a clipped nonzero-size input would turn
+        // into a click on the wrapper.
+        if is_native_check_control(client, session_id, &object_id).await {
+            let placed = placed_node_click_point(
+                client,
+                session_id,
+                None,
+                backend_node_id,
+                &object_id,
+                selector,
+                require_actionable,
+                Relation::FormControl,
+            )
+            .await?
+            .ok_or_else(|| format!("Element not found: {}", selector))?;
+            return Ok((placed.point.x, placed.point.y));
+        }
+        let measured = client
+            .send_command(
+                "Runtime.callFunctionOn",
+                Some(serde_json::json!({
+                    "objectId": object_id,
+                    "functionDeclaration": measure_click_point_js(),
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                })),
+                Some(session_id),
+            )
+            .await?;
+        let val = measured
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if require_actionable {
+            if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
+                return Err(not_actionable_error(selector, reason));
+            }
+        }
+        if let Some(blocker) = val.get("blocker").and_then(|v| v.as_str()) {
+            return Err(intercepted_error(selector, blocker));
+        }
+        let x = val.get("x").and_then(|v| v.as_f64());
+        let y = val.get("y").and_then(|v| v.as_f64());
+
+        match (x, y) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(format!("Element not found: {}", selector)),
         }
     }
-    if let Some(blocker) = val.get("blocker").and_then(|v| v.as_str()) {
-        return Err(intercepted_error(selector, blocker));
-    }
-    let x = val.get("x").and_then(|v| v.as_f64());
-    let y = val.get("y").and_then(|v| v.as_f64());
+    .await;
 
-    match (x, y) {
-        (Some(x), Some(y)) => Ok((x, y)),
-        _ => Err(format!("Element not found: {}", selector)),
-    }
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(session_id),
+        )
+        .await;
+    result
 }
 
 pub(crate) fn intercepted_error(target: &str, blocker: &str) -> String {
@@ -1830,8 +2252,11 @@ pub async fn is_element_visible(
         .unwrap_or(false))
 }
 
-pub(crate) const ELEMENT_ENABLED_JS: &str =
-    "function() { return !this.disabled && !(this.matches && this.matches(':disabled')); }";
+/// Whether `this` is enabled. Native `disabled` and `:disabled` are checked on
+/// the element, plus an element-local `aria-disabled="true"` (ASCII
+/// case-insensitive) for controls such as menu items that the page disables
+/// only through ARIA.
+pub(crate) const ELEMENT_ENABLED_JS: &str = "function() { const ariaDisabled = ((this.getAttribute && this.getAttribute('aria-disabled')) || '').trim(); return !this.disabled && !(this.matches && this.matches(':disabled')) && ariaDisabled.toLowerCase() !== 'true'; }";
 
 pub async fn is_element_enabled(
     client: &CdpClient,
@@ -1959,31 +2384,23 @@ pub(crate) async fn place_object_click_point(
     frame_id: Option<&str>,
     object_id: &str,
     target: &str,
-) -> Result<(f64, f64), String> {
-    let mut point = node_click_point(client, session_id, object_id, target, true)
-        .await?
-        .ok_or_else(|| format!("Element not found: {target}"))?;
-    let describe: Value = client
-        .send_command(
-            "DOM.describeNode",
-            Some(serde_json::json!({ "objectId": object_id, "depth": 0 })),
-            Some(session_id),
-        )
-        .await?;
-    let backend_node_id = describe
-        .pointer("/node/backendNodeId")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| format!("Element not found: {target}"))?;
-    super::click_point::place_form_control_in_dispatch_viewport(
+) -> Result<(f64, f64, bool), String> {
+    let backend_node_id = object_backend_node(client, session_id, object_id)
+        .await
+        .map_err(|_| format!("Element not found: {target}"))?;
+    let placed = placed_node_click_point(
         client,
         session_id,
         frame_id,
         backend_node_id,
-        &mut point,
+        object_id,
         target,
+        true,
+        Relation::FormControl,
     )
-    .await?;
-    Ok((point.x, point.y))
+    .await?
+    .ok_or_else(|| format!("Element not found: {target}"))?;
+    Ok((placed.point.x, placed.point.y, placed.through_label))
 }
 
 pub(crate) const ELEMENT_INNER_TEXT_JS: &str = "function() { return this.innerText || ''; }";
@@ -2184,26 +2601,44 @@ pub async fn get_element_bounding_box(
         .ok_or_else(|| format!("Could not get bounding box for: {}", selector_or_ref))
 }
 
-pub async fn get_element_count(
+/// Counts elements matching a selector in the selected frame, the same way
+/// lookup and wait do: the frame's own document, or an isolated world for a
+/// same-process child frame.
+pub(super) async fn get_element_count(
     client: &CdpClient,
-    session_id: &str,
+    top_session: &str,
+    active_frame_id: Option<&str>,
     selector: &str,
+    iframe_sessions: &HashMap<String, String>,
 ) -> Result<i64, String> {
     let js = build_count_elements_js(selector);
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &EvaluateParams {
-                expression: js,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(session_id),
-        )
+    let (host_session, context_id) = match active_frame_id {
+        Some(fid) => {
+            let host = find_frame_host_session(client, top_session, fid, iframe_sessions).await?;
+            if iframe_sessions.get(fid).map(String::as_str) == Some(host.as_str()) {
+                (host, None)
+            } else {
+                let context_id = create_frame_isolated_world(client, &host, fid).await?;
+                (host, Some(context_id))
+            }
+        }
+        None => (top_session.to_string(), None),
+    };
+    let mut params = serde_json::json!({
+        "expression": js,
+        "returnByValue": true,
+        "awaitPromise": false,
+    });
+    if let Some(context_id) = context_id {
+        params["contextId"] = serde_json::json!(context_id);
+    }
+    let result = client
+        .send_command("Runtime.evaluate", Some(params), Some(&host_session))
         .await?;
-
-    Ok(result.result.value.and_then(|v| v.as_i64()).unwrap_or(0))
+    Ok(result
+        .pointer("/result/value")
+        .and_then(Value::as_i64)
+        .unwrap_or(0))
 }
 
 pub(crate) const ELEMENT_STYLES_ALL_JS: &str = r#"function() {
@@ -2679,29 +3114,29 @@ mod tests {
     }
 
     #[test]
-    fn test_build_selector_js_css() {
-        let js = build_selector_js("#submit-btn");
+    fn test_build_find_element_js_css() {
+        let js = build_find_element_js("#submit-btn");
         assert!(js.contains("document.querySelector(\"#submit-btn\")"));
         assert!(!js.contains("document.evaluate"));
     }
 
     #[test]
-    fn test_build_selector_js_xpath() {
-        let js = build_selector_js("xpath=//button[@id='ok']");
+    fn test_build_find_element_js_xpath() {
+        let js = build_find_element_js("xpath=//button[@id='ok']");
         assert!(js.contains("document.evaluate(\"//button[@id='ok']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)"));
         assert!(!js.contains("document.querySelector"));
     }
 
     #[test]
-    fn test_build_selector_js_xpath_empty() {
-        let js = build_selector_js("xpath=");
+    fn test_build_find_element_js_xpath_empty() {
+        let js = build_find_element_js("xpath=");
         assert!(js.contains("document.evaluate"));
     }
 
     #[test]
-    fn test_build_selector_js_not_xpath_prefix() {
+    fn test_build_find_element_js_not_xpath_prefix() {
         // "xpath" without "=" should be treated as CSS selector
-        let js = build_selector_js("xpath//div");
+        let js = build_find_element_js("xpath//div");
         assert!(js.contains("document.querySelector"));
     }
 
@@ -2761,5 +3196,127 @@ mod tests {
         let session = resolve_frame_session(None, "parent-session", &iframe_sessions);
 
         assert_eq!(session, "parent-session");
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: click and element resolution
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn campaign_text_selector_needle_rejects_empty_and_whitespace() {
+        assert_eq!(text_selector_needle("text=Save"), Some("Save"));
+        assert_eq!(text_selector_needle("text= Save "), Some(" Save "));
+        assert_eq!(text_selector_needle("text="), None);
+        assert_eq!(text_selector_needle("text=  \t\n"), None);
+        assert_eq!(text_selector_needle("#save"), None);
+        assert_eq!(text_selector_needle("xpath=//b"), None);
+    }
+
+    #[test]
+    fn campaign_text_selector_encodes_the_needle() {
+        let js = build_find_element_js("text=a\"b\\c</script>");
+        assert!(
+            js.contains(r#""a\"b\\c</script>""#),
+            "the needle must be JSON encoded: {js}"
+        );
+        assert!(!js.contains(".querySelector("));
+        assert!(!js.contains("document.evaluate"));
+    }
+
+    #[test]
+    fn campaign_text_selector_matches_leaves_and_counts_the_same() {
+        let matcher = text_matcher_js("Save");
+        assert!(matcher.contains("script: true, style: true, noscript: true, template: true"));
+        assert!(
+            matcher.contains("nonContent[(el.localName || '').toLowerCase()]"),
+            "non-content filtering must use the lowercase local name so SVG matches too: {matcher}"
+        );
+        assert!(matcher.contains("el.children.length > 0"));
+        assert!(matcher.contains(".includes(needle)"));
+
+        let find = build_find_element_js("text=Save");
+        assert!(find.contains("[0] || null"), "{find}");
+        let count = build_count_elements_js("text=a\"b");
+        assert!(count.ends_with(").length"), "{count}");
+        assert_eq!(build_find_element_js("text=   "), "null");
+        assert_eq!(build_count_elements_js("text="), "0");
+    }
+
+    #[test]
+    fn campaign_css_and_xpath_selectors_are_unchanged() {
+        assert!(build_find_element_js("#save").contains("document.querySelector(\"#save\")"));
+        assert!(build_find_element_js("xpath=//b").contains("document.evaluate"));
+        assert!(build_count_elements_js(".x").contains("document.querySelectorAll(\".x\").length"));
+        assert!(build_count_elements_js("xpath=//li").contains("snapshotLength"));
+    }
+
+    #[test]
+    fn campaign_hidden_control_label_is_geometry_only() {
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("el.localName !== 'input'"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("type !== 'checkbox' && type !== 'radio'"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("el.disabled"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("rect.width === 0 || rect.height === 0"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("boxStyle.clip && boxStyle.clip !== 'auto'"));
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS.contains("boxStyle.clipPath && boxStyle.clipPath !== 'none'")
+        );
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("clippedBox(style)"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("for (const label of (el.labels || []))"));
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS.contains("label.control !== el"),
+            "only a label whose control is the input may supply geometry"
+        );
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS
+                .contains("const stubBox = (box) => box.width <= 1 && box.height <= 1;"),
+            "the sr-only stub is judged by the label's own box"
+        );
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS.contains("|| stubBox(box)) return false;"),
+            "a 1px label stub is never a press target"
+        );
+        assert!(
+            !HIDDEN_CONTROL_LABEL_JS.contains("!clippedBox(labelStyle)"),
+            "a whole-box clip-path still paints, so it must not reject the label"
+        );
+        assert!(
+            HIDDEN_CONTROL_LABEL_JS
+                .contains("requestAnimationFrame(() => requestAnimationFrame(resolve))"),
+            "the label scroll must wait a double frame like a click does"
+        );
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("win.frameElement"));
+        assert!(HIDDEN_CONTROL_LABEL_JS.contains("return label;"));
+        assert!(!HIDDEN_CONTROL_LABEL_JS.contains("return el;"));
+    }
+
+    #[test]
+    fn campaign_exact_temp_ref_keeps_frame_and_has_no_fallback() {
+        let mut map = RefMap::new();
+        map.add_exact_backend_node_in_frame("e9".to_string(), 42, Some("frame-1"));
+        let entry = map.get("e9").unwrap();
+        assert_eq!(entry.backend_node_id, Some(42));
+        assert_eq!(entry.frame_id.as_deref(), Some("frame-1"));
+        assert!(!entry.allow_role_fallback);
+        assert!(entry.loader_id.is_none());
+
+        map.bind_document("e9", "loader-1");
+        assert_eq!(
+            map.get("e9").unwrap().loader_id.as_deref(),
+            Some("loader-1")
+        );
+    }
+
+    #[test]
+    fn campaign_enabled_predicate_reads_aria_disabled_on_the_element() {
+        assert!(ELEMENT_ENABLED_JS.contains("aria-disabled"));
+        assert!(ELEMENT_ENABLED_JS.contains("toLowerCase() !== 'true'"));
+        assert!(ELEMENT_ENABLED_JS.contains("!this.disabled"));
+        assert!(ELEMENT_ENABLED_JS.contains(":disabled"));
+        assert!(!ELEMENT_ENABLED_JS.contains("parentElement"));
+        assert!(!ELEMENT_ENABLED_JS.contains("closest"));
+        assert!(
+            !ACTIONABILITY_JS.contains("aria-disabled"),
+            "click actionability must not change"
+        );
     }
 }

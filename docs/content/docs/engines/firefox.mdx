@@ -16,6 +16,14 @@ Owned Firefox launches are disabled on Windows because its DevTools transport ca
 
 On macOS and Linux, install Firefox 150 or newer. The Snap package is not supported because it cannot use temporary profiles; use the Mozilla tarball and pass `--executable-path`.
 
+## Zen Browser
+
+Zen Browser, a Gecko fork, works with `--engine firefox` when it reports the same WebDriver BiDi surface. agent-browser finds it on `PATH` and in its standard install locations (`/Applications/Zen Browser.app` on macOS, `/usr/bin/zen-browser` on Linux, `C:\Program Files\Zen Browser` on Windows). Zen is only a fallback: an installed Firefox always wins, and an explicit `--executable-path` bypasses discovery entirely.
+
+```bash
+agent-browser --engine firefox open example.com
+```
+
 ## Usage
 
 Set `--engine` on the command that launches the browser. Later commands in the same session use Firefox without the flag:
@@ -72,6 +80,16 @@ Pointer commands inside an iframe that has a CSS transform can miss their target
 Media emulation on Firefox supports only `prefers-color-scheme` and print media. Other media features return an error that lists the supported ones.
 
 `find text` and `find label` search the main document only, like Chrome. The dashboard live view polls screenshots of the active tab and forwards mouse and keyboard input, so it works without screencast.
+
+## Smooth scrolling
+
+agent-browser launches Firefox with the `general.smoothScroll` preference set to `false`, so a page's animated scrolls, including CSS `scroll-behavior: smooth`, finish immediately. Add `--smooth-scrolling` on the command that launches the browser to keep Firefox's native smooth scrolling:
+
+```bash
+agent-browser --engine firefox --smooth-scrolling open https://example.com
+```
+
+Input commands that can start a scroll of their own, including `click`, `scroll`, `press`, and the mouse wheel, return after that scrolling settles, so the next command reads the position the page came to rest at. That holds for wheel input too, even though Firefox fires no `scrollend` event for it. The wait is capped at 3 seconds. If the page is still scrolling at the cap, the response carries a `warning` that begins `The page was still scrolling 3s after this command`, and the command keeps its normal result. Run `snapshot` again before acting on refs or positions from a response with that warning.
 
 ## Form commands
 

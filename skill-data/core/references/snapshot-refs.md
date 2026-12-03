@@ -241,6 +241,15 @@ agent-browser wait 1000
 agent-browser snapshot -i
 ```
 
+### "Still scrolling 3s" Warning
+
+```bash
+# The page was still moving when the command returned; re-snapshot before acting
+agent-browser snapshot -i
+```
+
+In Chrome and Firefox, input commands such as `click`, `scroll`, `press`, and `mouse wheel` wait for the scrolling they start to settle before they return, capped at 3 seconds. When the cap expires while the page is still moving, the response carries a `warning` that begins `The page was still scrolling 3s after this command`. Refs, positions, and screenshots from that response can be stale, so run `snapshot` again before acting on them. Scrollers inside shadow roots are not tracked, because `scroll` events do not cross shadow boundaries.
+
 ### Too Many Elements
 
 ```bash

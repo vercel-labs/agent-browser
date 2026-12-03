@@ -8,13 +8,13 @@ use tokio::sync::broadcast;
 use super::client::SANDBOX;
 use super::firefox_devtools::{actor_is_gone, RdpClient, Tab};
 use super::session::FirefoxSession;
-use super::target::{current_document_id, find_element};
+use super::target::{current_document_id, find_element, FindError};
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::cdp::types::{AXNode, AXProperty, AXValue};
 use crate::native::element::RefMap;
 use crate::native::snapshot::{
-    cursor_info_from_value, snapshot_from_ax_nodes, SnapshotOptions, SnapshotRefContext,
-    CURSOR_DETECTION_JS, HINT_FUNCTION,
+    cursor_info_from_value, snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput,
+    SnapshotRefContext, CURSOR_DETECTION_JS, HINT_FUNCTION,
 };
 
 const PAINT_WAIT: Duration = Duration::from_millis(500);
@@ -607,6 +607,25 @@ fn find_node<'a>(node: &'a Value, context: &str, shared_id: &str) -> Option<&'a 
         .find_map(|c| find_node(c, context, shared_id))
 }
 
+/// Pre-order position of `target` in a snapshot tree, matching `ax_nodes_from_snapshot` node ids.
+fn snapshot_node_index(root: &Value, target: &Value) -> Option<usize> {
+    fn walk(node: &Value, target: &Value, next: &mut usize) -> Option<usize> {
+        let index = *next;
+        *next += 1;
+        if std::ptr::eq(node, target) {
+            return Some(index);
+        }
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(found) = walk(child, target, next) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut next = 0;
+    walk(root, target, &mut next)
+}
+
 fn find_context_root<'a>(node: &'a Value, context: &str) -> Option<&'a Value> {
     if node["abCtx"] == context {
         return Some(node);
@@ -805,18 +824,29 @@ pub async fn take_snapshot(
     ff: &mut FirefoxSession,
     options: &SnapshotOptions,
     ref_map: &mut RefMap,
-) -> Result<String, String> {
+) -> Result<SnapshotOutput, String> {
     let context = ff.contexts.active().to_string();
     let frame_root = capture_tree(ff, &context).await?;
-    let root = match &options.selector {
-        None => &frame_root,
+    // Resolve the selector to a node of the full capture; refs are still assigned over the
+    // whole tree below, so narrowing for rendering never drops live refs.
+    let scope_ids: Option<Vec<String>> = match &options.selector {
+        None => None,
         Some(selector) => {
-            let shared_id = find_element(ff, &context, selector)
-                .await
-                .map_err(|e| format!("Invalid selector '{selector}': {e}"))?
-                .ok_or_else(|| format!("Selector '{selector}' did not match any element"))?;
-            find_node(&frame_root, &context, &shared_id)
-                .ok_or_else(|| format!("No accessibility node found for selector '{selector}'"))?
+            let shared_id = match find_element(ff, &context, selector).await {
+                Ok(Some(shared_id)) => shared_id,
+                Ok(None) => {
+                    return Err(format!("Selector '{selector}' did not match any element"));
+                }
+                Err(FindError::Script(error)) => {
+                    return Err(format!("Invalid selector '{selector}': {error}"));
+                }
+                Err(FindError::Transport(error)) => return Err(error),
+            };
+            let scoped = find_node(&frame_root, &context, &shared_id)
+                .ok_or_else(|| format!("No accessibility node found for selector '{selector}'"))?;
+            let index = snapshot_node_index(&frame_root, scoped)
+                .ok_or_else(|| format!("No accessibility node found for selector '{selector}'"))?;
+            Some(vec![index.to_string()])
         }
     };
     let mut urls = HashMap::new();
@@ -860,11 +890,11 @@ pub async fn take_snapshot(
         }
         Some(id)
     };
-    let nodes = ax_nodes_from_snapshot(root, &mut durable_id);
+    let nodes = ax_nodes_from_snapshot(&frame_root, &mut durable_id);
     // Firefox has no CDP loaderId; the document root's sharedId scopes durable refs.
     let document_id = frame_root["abSid"].as_str();
     let known = ref_map.observe_document(&context, None, document_id);
-    Ok(snapshot_from_ax_nodes(
+    Ok(snapshot_from_ax_nodes_scoped(
         &nodes,
         &urls,
         &cursor_elements,
@@ -876,6 +906,7 @@ pub async fn take_snapshot(
             frame_id: None,
             document_is_known: known,
         },
+        scope_ids.as_deref(),
         |targets| async {
             let calls = targets.into_iter().map(|(idx, id)| {
                 let (bidi, node_contexts, shared_ids) = (&bidi, &node_contexts, &shared_ids);
@@ -885,9 +916,7 @@ pub async fn take_snapshot(
                         .call_function(node_contexts.get(&id)?, HINT_FUNCTION, Some(this), vec![])
                         .await
                         .ok()?;
-                    hint.as_str()
-                        .filter(|hint| !hint.is_empty())
-                        .map(|hint| (idx, hint.to_string()))
+                    hint.is_object().then_some((idx, hint))
                 }
             });
             futures_util::future::join_all(calls)
@@ -1301,12 +1330,13 @@ mod tests {
             |targets| async move {
                 targets
                     .into_iter()
-                    .map(|(idx, id)| (idx, format!("id:{id}")))
+                    .map(|(idx, id)| (idx, json!({ "key": format!("id:{id}") })))
                     .collect::<Vec<_>>()
             },
         )
         .now_or_never()
         .unwrap()
+        .tree
     }
 
     #[test]
@@ -1506,6 +1536,7 @@ mod tests {
             )
             .now_or_never()
             .unwrap()
+            .tree
         };
         assert_eq!(render(false), "- link \"Docs\" [ref=e1]");
         assert_eq!(
@@ -1894,6 +1925,68 @@ mod tests {
         assert_eq!(
             chained["arguments"][1]["value"][0]["value"][1]["sharedId"],
             "sr-1"
+        );
+    }
+
+    /// `snapshot_node_index` must number nodes exactly like `ax_nodes_from_snapshot`, including
+    /// unnamed nodes, text leaves, shadow roots and iframe subtrees; any drift makes a selector
+    /// snapshot render the wrong subtree or fail with "No accessibility node found".
+    #[test]
+    fn snapshot_node_index_matches_ax_nodes_from_snapshot() {
+        let tree = page(vec![
+            json!({"role": "heading", "name": "Title", "level": "1", "children": []}),
+            json!({"role": "generic", "name": "", "children": [
+                json!({"role": "text leaf", "name": "Body text", "children": []}),
+                json!({"role": "button", "name": "", "states": ["focusable"], "children": []}),
+                json!({"role": "generic", "name": "", "children": [
+                    json!({"role": "generic", "name": "", "shadow": true, "children": [
+                        json!({"role": "text leaf", "name": "in shadow", "children": []})
+                    ]})
+                ]}),
+            ]}),
+            json!({"role": "internal frame", "name": "", "children": [
+                json!({"role": "button", "name": "Framed", "children": []})
+            ]}),
+            json!({"role": "list", "name": "", "children": [
+                json!({"role": "listitem", "name": "", "children": [
+                    json!({"role": "link", "name": "One", "children": []})
+                ]})
+            ]}),
+        ]);
+        let mut next = 0_i64;
+        let nodes = ax_nodes_from_snapshot(&tree, &mut |_| {
+            next += 1;
+            Some(next)
+        });
+
+        fn preorder<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+            out.push(node);
+            for child in node["children"].as_array().into_iter().flatten() {
+                preorder(child, out);
+            }
+        }
+        let mut ordered = Vec::new();
+        preorder(&tree, &mut ordered);
+        assert_eq!(
+            ordered.len(),
+            nodes.len(),
+            "every captured node becomes one AX node"
+        );
+
+        for (index, node) in ordered.iter().enumerate() {
+            assert_eq!(nodes[index].node_id, index.to_string());
+            assert_eq!(nodes[index].backend_d_o_m_node_id, Some(index as i64 + 1));
+            assert_eq!(
+                snapshot_node_index(&tree, node),
+                Some(index),
+                "node {index} ({}) must keep its pre-order position",
+                node["role"]
+            );
+        }
+        assert_eq!(
+            snapshot_node_index(&tree, &json!({"role": "button", "name": "Elsewhere"})),
+            None,
+            "a node outside the capture has no index"
         );
     }
 }

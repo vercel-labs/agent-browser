@@ -483,6 +483,9 @@ pub struct LaunchOptions {
     /// Hide native scrollbars in headless Chromium screenshots by launching
     /// Chrome with `--hide-scrollbars`.
     pub hide_scrollbars: bool,
+    /// Keep native smooth scrolling enabled instead of launching with
+    /// `--disable-smooth-scrolling` (or `general.smoothScroll = false` on Firefox).
+    pub smooth_scrolling: bool,
     /// Initial viewport dimensions used for `--window-size` so the content
     /// area matches the desired viewport from the start.
     pub viewport_size: Option<(u32, u32)>,
@@ -545,6 +548,7 @@ impl Default for LaunchOptions {
             color_scheme: None,
             download_path: None,
             hide_scrollbars: true,
+            smooth_scrolling: false,
             viewport_size: None,
             use_real_keychain: false,
             webgpu: false,
@@ -612,6 +616,10 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         format!("--enable-features={}", enable_features.join(",")),
         "--metrics-recording-only".to_string(),
     ];
+
+    if !options.smooth_scrolling {
+        args.push("--disable-smooth-scrolling".to_string());
+    }
 
     if options.webgpu {
         // WebGPU is not exposed in headless or GPU-blocklisted environments
@@ -3365,6 +3373,56 @@ exec sleep 60
             .args
             .iter()
             .any(|a| a == "--ignore-certificate-errors"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_smooth_scrolling_opt_in_omits_flag() {
+        let opts = LaunchOptions {
+            smooth_scrolling: true,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_smooth_scrolling_headless_by_default() {
+        let opts = LaunchOptions {
+            headless: true,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(result.args.iter().any(|a| a == "--headless=new"));
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_smooth_scrolling_headed_by_default() {
+        let opts = LaunchOptions {
+            headless: false,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result.args.iter().any(|a| a.contains("--headless")));
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
