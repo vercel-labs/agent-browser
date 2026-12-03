@@ -983,7 +983,10 @@ pub(crate) const SCROLL_BY_JS: &str = r#"function(dx, dy, smooth) {
         const clientH = node === win ? win.innerHeight : target.clientHeight;
         const maxX = Math.max(0, (target.scrollWidth || 0) - (clientW || 0));
         const maxY = Math.max(0, (target.scrollHeight || 0) - (clientH || 0));
-        const estX = Math.min(maxX, Math.max(0, before.x + dx)) - before.x;
+        const rtl = style.direction === 'rtl';
+        const minX = rtl ? -maxX : 0;
+        const hiX = rtl ? 0 : maxX;
+        const estX = Math.min(hiX, Math.max(minX, before.x + dx)) - before.x;
         const estY = Math.min(maxY, Math.max(0, before.y + dy)) - before.y;
         return (Math.abs(estX) > eps || Math.abs(estY) > eps) ? { x: estX, y: estY } : null;
     };
@@ -1038,7 +1041,10 @@ pub(crate) fn page_scroll_js(delta_x: f64, delta_y: f64, smooth: bool) -> String
                 if (el && style && style.scrollBehavior === 'smooth') {{
                     const maxX = Math.max(0, (el.scrollWidth || 0) - window.innerWidth);
                     const maxY = Math.max(0, (el.scrollHeight || 0) - window.innerHeight);
-                    mx = Math.min(maxX, Math.max(0, x0 + dx)) - x0;
+                    const rtl = style.direction === 'rtl';
+                    const minX = rtl ? -maxX : 0;
+                    const hiX = rtl ? 0 : maxX;
+                    mx = Math.min(hiX, Math.max(minX, x0 + dx)) - x0;
                     my = Math.min(maxY, Math.max(0, y0 + dy)) - y0;
                     moved = Math.abs(mx) > 0.5 || Math.abs(my) > 0.5;
                 }}
@@ -2555,6 +2561,20 @@ reset();
 results.smoothAsync = scroll.call(smoothPanel, 0, 120, true);
 results.smoothWindowY = win.scrollY;
 
+// In an RTL smooth-scrolling panel, leftward (negative) horizontal scroll has
+// negative scrollLeft range [-maxX, 0] and must not be clamped to 0.
+const rtlSmooth = box('auto', 'hidden', null, 800, 0);
+rtlSmooth.clientWidth = 200;
+rtlSmooth.scrollWidth = 1000;
+rtlSmooth.clientHeight = 200;
+rtlSmooth.scrollHeight = 200;
+styles.get(rtlSmooth).scrollBehavior = 'smooth';
+styles.get(rtlSmooth).direction = 'rtl';
+rtlSmooth.scrollTo = () => {};
+reset();
+results.rtlSmoothAsync = scroll.call(rtlSmooth, -120, 0, true);
+results.rtlSmoothWindowX = win.scrollX;
+
 console.log(JSON.stringify(results));
 "#;
         let node_available = std::process::Command::new("node")
@@ -2593,5 +2613,8 @@ console.log(JSON.stringify(results));
         assert_eq!(results["smoothAsync"]["scrolled"], true);
         assert_eq!(results["smoothAsync"]["y"], 120.0);
         assert_eq!(results["smoothWindowY"], 0.0);
+        assert_eq!(results["rtlSmoothAsync"]["scrolled"], true);
+        assert_eq!(results["rtlSmoothAsync"]["x"], -120.0);
+        assert_eq!(results["rtlSmoothWindowX"], 0.0);
     }
 }
