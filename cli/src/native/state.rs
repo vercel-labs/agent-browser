@@ -1676,6 +1676,7 @@ mod tests {
 
     #[test]
     fn test_state_list_returns_json() {
+        let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
         let result = state_list().unwrap();
         assert!(result.get("files").is_some());
         assert!(result.get("directory").is_some());
@@ -1683,13 +1684,14 @@ mod tests {
 
     #[test]
     fn test_sessions_dir_path() {
+        let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
         let dir = get_sessions_dir();
         assert!(dir.to_string_lossy().contains("sessions"));
     }
 
     #[test]
     fn test_get_state_dir_namespace_scopes_sessions() {
-        let _guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_NAMESPACE"]);
+        let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
         _guard.set("AGENT_BROWSER_NAMESPACE", "Worktree: One");
 
         let dir = get_state_dir();
@@ -1746,6 +1748,7 @@ mod tests {
 
     #[test]
     fn test_dispatch_state_command_routes_state_list() {
+        let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
         let cmd = serde_json::json!({ "action": "state_list" });
         let result = dispatch_state_command(&cmd);
         assert!(result.is_some());
