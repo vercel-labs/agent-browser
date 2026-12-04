@@ -737,6 +737,19 @@ impl SessionSetup {
     }
 }
 
+/// Raw Chrome switches that would defeat the join's TLS verification or send
+/// its connections somewhere the egress proxy cannot pin.
+const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
+    "--ignore-certificate-errors",
+    "--ignore-certificate-errors-spki-list",
+    "--allow-insecure-localhost",
+    "--disable-web-security",
+    "--proxy-server",
+    "--proxy-pac-url",
+    "--proxy-auto-detect",
+    "--host-resolver-rules",
+];
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub appium: Option<AppiumManager>,
@@ -838,6 +851,20 @@ pub struct DaemonState {
     /// Last document URL the domain filter blocked, keyed by frame ID, so
     /// navigation can report a redirect that landed on the blocked page.
     pub blocked_documents: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Address rules for the tab a `poppy join` is running in, checked by the
+    /// fetch handler before each of its requests is sent.
+    pub poppy_guard: Arc<RwLock<Option<super::poppy::JoinGuard>>>,
+    /// A failed join's browser process whose death could not be confirmed. While
+    /// this is set, every browser command is refused until the kill succeeds.
+    pub quarantined_poppy_process: Option<super::browser::BrowserProcess>,
+    /// Why the last confirmed-kill attempt failed, for the refusal message.
+    pub poppy_quarantine_error: Option<String>,
+    /// Egress proxies a successful join keeps alive, so Chrome can keep using
+    /// them until the browser closes.
+    pub(super) poppy_proxies: Vec<super::poppy_proxy::PoppyProxyHandle>,
+    /// Basic credentials per poppy proxy origin, answered only for a proxy
+    /// authentication challenge from that exact origin.
+    pub(super) poppy_proxy_auth: Arc<RwLock<HashMap<String, (String, String)>>>,
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
@@ -966,6 +993,87 @@ fn record_har_entry_into(
 }
 
 impl DaemonState {
+    /// Fails when this session is attached through `--auto-connect`, which
+    /// is the user's own browser, not one the agent controls.
+    pub(super) fn refuse_auto_connect(&self) -> Result<(), String> {
+        if self.attached_target == Some(AttachedTarget::AutoConnect)
+            || self.settings.connection() == Connection::AutoConnect
+        {
+            return Err(
+                "This session is attached through --auto-connect; start a dedicated session without --cdp or --auto-connect"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the session launched Chrome to ignore TLS errors, which a join
+    /// must refuse because it depends on certificate verification.
+    pub(super) fn ignore_https_errors(&self) -> bool {
+        self.settings.launch_options().ignore_https_errors
+    }
+
+    /// Whether the session launched Chrome behind an external proxy, which a
+    /// join must refuse because pinned addresses bypass it.
+    pub(super) fn has_configured_proxy(&self) -> bool {
+        self.settings.launch_options().proxy.is_some()
+    }
+
+    /// A raw launch switch that would defeat the join's TLS verification or
+    /// send its connections somewhere the egress proxy cannot pin. Checks both
+    /// configured settings args and the final argv passed to launched Chrome
+    /// (covering launch mutators and Chromium's single-dash `-flag` syntax).
+    pub(super) fn raw_launch_bypass(&self) -> Option<String> {
+        let launched = self
+            .browser
+            .as_ref()
+            .map_or(&[][..], |mgr| mgr.launched_chrome_args());
+        self.settings
+            .launch_options()
+            .args
+            .iter()
+            .chain(launched.iter())
+            .find_map(|arg| {
+                let arg = arg.trim();
+                let name = arg.split('=').next().unwrap_or(arg);
+                let normalized = name.strip_prefix("--").or_else(|| name.strip_prefix('-'))?;
+                REFUSED_LAUNCH_SWITCHES
+                    .iter()
+                    .find(|refused| {
+                        let expected = refused.strip_prefix("--").unwrap_or(refused);
+                        normalized.eq_ignore_ascii_case(expected)
+                    })
+                    .map(|refused| (*refused).to_string())
+            })
+    }
+
+    /// Fails unless this session launched and owns its browser process.
+    /// External `--cdp`, `--auto-connect`, provider, and direct-page
+    /// connections cannot be terminated cleanly if a join page fails to unload.
+    pub(super) fn require_owned_browser(&self) -> Result<(), String> {
+        // Only Chrome has a process tree the daemon can kill and confirm dead,
+        // which a failed join depends on.
+        let other_backend = self.firefox.is_some()
+            || self.webdriver_backend.is_some()
+            || self.local_driver.is_some()
+            || self.appium.is_some();
+        if self.attached_target.is_some()
+            || !matches!(self.settings.connection(), Connection::Local)
+            || other_backend
+            || self.browser.as_ref().is_some_and(|mgr| !mgr.owns_browser())
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|mgr| !mgr.launches_chrome())
+        {
+            return Err(
+                "poppy join requires a Chrome browser launched by this session; start a dedicated session without --cdp or --auto-connect"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn tracked_snapshot_tabs(&self) -> usize {
         self.last_snapshots.len()
@@ -1120,6 +1228,11 @@ impl DaemonState {
             active_iframe_sessions: HashSet::new(),
             origin_headers: Arc::new(RwLock::new(HashMap::new())),
             blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            poppy_guard: Arc::new(RwLock::new(None)),
+            quarantined_poppy_process: None,
+            poppy_quarantine_error: None,
+            poppy_proxies: Vec::new(),
+            poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
             fetch_handler_task: None,
             dialog_handler_task: None,
@@ -1371,7 +1484,9 @@ impl DaemonState {
         let routes = self.routes.clone();
         let origin_headers = self.origin_headers.clone();
         let blocked_documents = self.blocked_documents.clone();
+        let poppy_guard = self.poppy_guard.clone();
         let proxy_credentials = self.proxy_credentials.clone();
+        let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
@@ -1385,8 +1500,29 @@ impl DaemonState {
                             .unwrap_or("")
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
-                        let creds = proxy_credentials.read().await;
-                        if let Some((ref user, ref pass)) = *creds {
+                        let challenge = event.params.get("authChallenge");
+                        let proxy_challenge = challenge
+                            .and_then(|c| c.get("source"))
+                            .and_then(Value::as_str)
+                            == Some("Proxy");
+                        let poppy = if proxy_challenge {
+                            let origin = challenge
+                                .and_then(|c| c.get("origin"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            poppy_proxy_auth.read().await.get(&origin).cloned()
+                        } else {
+                            None
+                        };
+                        // Poppy's proxy secret is only ever sent to the proxy
+                        // origin that issued this challenge, never to a server
+                        // authentication prompt.
+                        let creds = match poppy {
+                            Some(creds) => Some(creds),
+                            None => proxy_credentials.read().await.clone(),
+                        };
+                        if let Some((ref user, ref pass)) = creds {
                             let _ = client
                                 .send_command(
                                     "Fetch.continueWithAuth",
@@ -1451,6 +1587,23 @@ impl DaemonState {
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
+                        // Decide under the guard lock, which drops before any CDP
+                        // I/O so a slow setup never blocks this Fetch loop.
+                        let adoption = {
+                            let slot = poppy_guard.read().await;
+                            slot.as_ref()
+                                .map(|guard| (guard.clone(), guard.adopt(&sid)))
+                        };
+                        let joining_guard = match adoption {
+                            None => None,
+                            Some((_guard, super::poppy::AdoptOutcome::TearingDown)) => {
+                                // The join is unloading and the browser is about to
+                                // be killed, so leave this target paused.
+                                continue;
+                            }
+                            Some((_guard, super::poppy::AdoptOutcome::Released)) => None,
+                            Some((guard, super::poppy::AdoptOutcome::Active)) => Some(guard),
+                        };
                         setup_auto_attached_session(
                             &client,
                             &sid,
@@ -1458,8 +1611,57 @@ impl DaemonState {
                             waiting_for_debugger,
                             df.as_ref(),
                             has_proxy_creds,
+                            joining_guard.as_ref(),
                         )
                         .await;
+                    }
+                    Some(event)
+                        if event.method == "Fetch.requestPaused"
+                            && (event.params.get("responseStatusCode").is_some()
+                                || event.params.get("responseErrorReason").is_some()) =>
+                    {
+                        let sid = event.session_id.clone().unwrap_or_default();
+                        let guard = poppy_guard.read().await.clone().filter(|g| g.guards(&sid));
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let request_id = event.params.get("requestId").cloned();
+                            let admitted = match guard.as_ref() {
+                                Some(guard) => {
+                                    let network_id = event
+                                        .params
+                                        .get("networkId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default();
+                                    let status = event
+                                        .params
+                                        .get("responseStatusCode")
+                                        .and_then(|v| v.as_i64());
+                                    guard.admits_response(&sid, network_id, status).await
+                                }
+                                None => true,
+                            };
+                            // The main frame's landing document runs without the
+                            // join's script guard, but only once its own response
+                            // was admitted; a refused one disarms the watch.
+                            if let Some(guard) = guard.as_ref() {
+                                if admitted {
+                                    guard
+                                        .maybe_unguard_landing(&client, &sid, &event.params)
+                                        .await;
+                                } else {
+                                    guard.disarm_landing_if_candidate(&sid, &event.params);
+                                }
+                            }
+                            let (method, params) = if admitted {
+                                ("Fetch.continueRequest", json!({ "requestId": request_id }))
+                            } else {
+                                (
+                                    "Fetch.failRequest",
+                                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                )
+                            };
+                            let _ = client.send_command(method, Some(params), Some(&sid)).await;
+                        });
                     }
                     Some(event) if event.method == "Fetch.requestPaused" => {
                         let request_id = event
@@ -1506,6 +1708,41 @@ impl DaemonState {
                             session_id: sid,
                             request_headers,
                         };
+
+                        let guard = poppy_guard.read().await.clone();
+                        if let Some(guard) = guard {
+                            if guard.is_blocked_other_session(&paused.session_id) {
+                                guard.block(
+                                    "The join page tried to start a background prerender during join"
+                                        .to_string(),
+                                );
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            if guard.guards(&paused.session_id) && !guard.admits(&paused.url).await
+                            {
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                        }
 
                         let df = domain_filter.read().await;
                         let rt = routes.read().await;
@@ -3685,26 +3922,20 @@ async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), St
     Ok(())
 }
 
-pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+/// Clears everything the daemon remembers about the browser it just let go, so a
+/// replacement browser starts from a clean slate: its own auto-attach, WebMCP
+/// state, stream client, and input state.
+pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     if let Some(task) = state.dialog_handler_task.take() {
         task.abort();
         let _ = task.await;
     }
     state.set_follow_opened_tabs(false);
     state.tab_notices.clear();
-    if let Some(ff) = state.firefox.take() {
-        state.firefox_poller = None;
-        state.pending_dialog = None;
-        ff.close().await;
-    }
-    let browser = state.browser.take();
     // Receivers and handlers belong to this connection, including when
     // initialization fails before the first command can use it.
     state.event_rx = None;
     if let Some(task) = state.fetch_handler_task.take() {
-        task.abort();
-    }
-    if let Some(task) = state.dialog_handler_task.take() {
         task.abort();
     }
     state.launch_identity = None;
@@ -3719,6 +3950,25 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     state.pending_dialog = None;
     state.reset_input_state();
     state.update_stream_client().await;
+}
+
+/// Stops every egress proxy a join left running and forgets its credentials.
+pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
+    for mut proxy in state.poppy_proxies.drain(..) {
+        proxy.stop();
+    }
+    state.poppy_proxy_auth.write().await.clear();
+}
+
+pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
+    if let Some(ff) = state.firefox.take() {
+        state.firefox_poller = None;
+        state.pending_dialog = None;
+        ff.close().await;
+    }
+    let browser = state.browser.take();
+    reset_browser_scoped_state(state).await;
 
     let close_error = if let Some(mut mgr) = browser {
         mgr.close().await.err()
@@ -3743,6 +3993,108 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
 
 /// Close every browser backend owned by the daemon.
 ///
+pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
+    let _ = close_current_browser(state).await;
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+}
+
+/// Kills the launched browser process tree and returns only after it is
+/// confirmed dead and reaped, then clears the daemon's browser state. A failed
+/// `poppy join` uses this, because a browser that is still alive keeps its
+/// unguarded page running.
+pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
+    let killed = match state.browser.as_mut() {
+        Some(mgr) => mgr.kill_and_reap().await,
+        None => Ok(()),
+    };
+    if let Err(kill_error) = killed {
+        // Keep the un-reaped process owned so a later command can retry, and
+        // keep the Fetch handler + CDP connection alive under `TearingDown` so
+        // any surviving page/popup stays intercepted until death is confirmed.
+        let process = state
+            .browser
+            .as_mut()
+            .and_then(|mgr| mgr.take_browser_process());
+        state.quarantined_poppy_process = process;
+        state.poppy_quarantine_error = Some(kill_error.clone());
+        state.browser = None;
+        state.attached_target = None;
+        state.ref_map.invalidate_all_documents();
+        return Err(kill_error);
+    }
+    // The process is gone, so nothing below can race a live page.
+    if let Err(error) = close_current_browser(state).await {
+        eprintln!("Failed to release the browser after a failed poppy join: {error}");
+    }
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+    Ok(())
+}
+
+fn quarantine_error(reason: &str) -> String {
+    format!("Poppy failed-join browser shutdown is still unconfirmed: {reason}")
+}
+
+/// Refuses to touch the browser while a failed join's browser process could not
+/// be confirmed dead. It retries the kill, and only a confirmed kill releases
+/// the guard and lifts the quarantine.
+pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<(), String> {
+    let tearing_down = state
+        .poppy_guard
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|guard| guard.is_tearing_down());
+    if state.quarantined_poppy_process.is_none() && !tearing_down {
+        return Ok(());
+    }
+    let Some(process) = state.quarantined_poppy_process.take() else {
+        return Err(quarantine_error(
+            state
+                .poppy_quarantine_error
+                .as_deref()
+                .unwrap_or("no browser process handle was kept"),
+        ));
+    };
+    let attempt =
+        super::browser::kill_shared_process(process, |process| process.kill_and_wait()).await;
+    match attempt {
+        (None, Ok(())) => {
+            if let Some(task) = state.fetch_handler_task.take() {
+                task.abort();
+            }
+            state.poppy_quarantine_error = None;
+            let mut slot = state.poppy_guard.write().await;
+            if let Some(guard) = slot.as_ref() {
+                guard.release();
+            }
+            *slot = None;
+            drop(slot);
+            // The replacement browser must install its own auto-attach and start
+            // with clean browser-scoped state.
+            reset_browser_scoped_state(state).await;
+            state.restore_identity_unresolved = false;
+            Ok(())
+        }
+        (leftover, result) => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "the browser process could not be confirmed dead".to_string());
+            state.quarantined_poppy_process = leftover;
+            state.poppy_quarantine_error = Some(error.clone());
+            Err(quarantine_error(&error))
+        }
+    }
+}
+
 /// Lifecycle shutdown paths use this instead of `close_current_browser`
 /// because Safari and iOS sessions live outside `state.browser`.
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
@@ -3990,6 +4342,9 @@ fn policy_actions_for_command(
     {
         actions.push("navigate".to_string());
     }
+    if action == "poppy_join" {
+        actions.push("navigate".to_string());
+    }
     if FIND_SUBACTION_COMMANDS.contains(&action) {
         let subaction = cmd
             .get("subaction")
@@ -4157,6 +4512,14 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 ];
 
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    // A failed join whose browser could not be confirmed dead quarantines the
+    // session: no command reaches the browser until the kill succeeds.
+    if let Err(error) = resolve_poppy_quarantine(state).await {
+        let id = cmd.get("id").and_then(Value::as_str).unwrap_or("1");
+        let mut resp = error_response(id, &error);
+        resp["code"] = json!("browser_quarantine");
+        return resp;
+    }
     execute_command_flow(cmd, state).await
 }
 
@@ -4712,8 +5075,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         mgr.thaw_active_tab(unpinned).await;
     }
 
+    // `poppy join` answers every engine from its own handler, so a Firefox
+    // session gets the documented `browser_not_owned` envelope instead of a
+    // generic BiDi "not supported" error.
     let firefox_routed = state.engine == "firefox"
-        && !matches!(action, "launch" | "confirm")
+        && !matches!(action, "launch" | "confirm" | "poppy_join")
         && (!skip_launch || bidi::actions::handles(action));
 
     // WebDriver backend: reject unsupported CDP-only actions
@@ -4810,6 +5176,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             }
         }
         "navigate" => Box::pin(handle_navigate(cmd, state)).await,
+        "poppy_join" => super::poppy::handle_join(cmd, state).await,
         "read" => handle_read(cmd, state).await,
         "url" => handle_url(state).await,
         "cdp_url" => handle_cdp_url(state).await,
@@ -5052,6 +5419,9 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             resp
         }
         (Ok(data), None) => success_response(&id, data),
+        (Err(e), None) if e.starts_with(super::poppy::ERROR_PREFIX) => {
+            poppy_error_response(&id, &e)
+        }
         (Err(e), None) => error_response(&id, &super::browser::to_ai_friendly_error(&e)),
     };
     attach_tab_gone_data(&mut resp, state);
@@ -5599,32 +5969,147 @@ async fn bounded_auto_attached_setup(
 
 /// What the background handler did with a session that auto-attach reported.
 #[derive(Debug, PartialEq, Eq)]
-enum AutoAttachedSetup {
+pub(super) enum AutoAttachedSetup {
     /// Controls (if any) are installed and the target was resumed.
     Resumed,
+    /// The target is the join tab, whose own attached session the join
+    /// prepares, controls and resumes, so nothing is installed here.
+    Skipped,
     /// The session detached during setup; its target is gone.
     Detached,
     /// Setup failed; the target stays paused so it cannot run uncontrolled.
     Failed,
+    /// The join is being torn down, so the target stays paused and is never
+    /// resumed.
+    Held,
 }
 
 /// Installs network controls on a session that browser-level auto-attach
 /// reported, then resumes it. This runs in the background handler that also
 /// answers `Fetch.requestPaused` for the page, so a dead child session must
 /// not stall it.
-async fn setup_auto_attached_session(
+pub(super) async fn setup_auto_attached_session(
     client: &CdpClient,
     sid: &str,
     target_info: Option<&TargetInfo>,
     waiting_for_debugger: bool,
     domain_filter: Option<&DomainFilter>,
     has_proxy_creds: bool,
+    poppy_guard: Option<&super::poppy::JoinGuard>,
 ) -> AutoAttachedSetup {
+    // The join tab is attached explicitly, and that session already carries
+    // every control. A second auto-attach session for the same target must not
+    // install them again: a duplicate Fetch interception on one request stops
+    // Chrome from raising the proxy auth challenge.
+    if poppy_guard.is_some_and(|guard| is_join_tab(guard, target_info)) {
+        // The join controls and navigates this tab through its own canonical
+        // session, so this one installs nothing. The tab has to be resumed here
+        // because Chrome applies the `waitForDebuggerOnStart` pause to the
+        // session that observed the attach, and it is still `about:blank`, so it
+        // cannot request anything before the join navigates it under the guard.
+        if waiting_for_debugger {
+            let _ = client
+                .send_command_no_params("Runtime.runIfWaitingForDebugger", Some(sid))
+                .await;
+        }
+        return AutoAttachedSetup::Skipped;
+    }
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
-    let controls_active = domain_filter.is_some() || has_proxy_creds;
+    // A join runs behind its own loopback proxy, so every session the guard
+    // covers has to answer proxy auth challenges too.
+    let has_proxy_creds = has_proxy_creds || poppy_guard.is_some();
+    let controls_active = domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some();
+    // Take the join gate before reading the phase and hold it through the
+    // resume, so teardown either sees this setup finish or this setup sees the
+    // teardown. A target that loses that race is never resumed.
+    let mut gate = match poppy_guard {
+        Some(guard) => Some(guard.controls_gate().await),
+        None => None,
+    };
+    let join_controls = match poppy_guard {
+        Some(guard) => match guard.phase() {
+            super::poppy::GuardPhase::Active => true,
+            super::poppy::GuardPhase::TearingDown => return AutoAttachedSetup::Held,
+            // The join ended while this target was attaching: it is an ordinary
+            // one now, so only the normal controls apply.
+            super::poppy::GuardPhase::Released => {
+                gate = None;
+                false
+            }
+        },
+        None => false,
+    };
+    // A worker the unguarded landing page starts is part of the page the join
+    // just finished: it stays paused, without failing the join, and resumes once
+    // the join ends. Any other worker is still unguardable and fails the join.
+    if join_controls
+        && waiting_for_debugger
+        && poppy_guard.is_some_and(|guard| guard.landing_unguarded())
+        && target_info.is_some_and(|target| {
+            target.target_type == "worker" || target.target_type == "shared_worker"
+        })
+    {
+        if let (Some(guard), Some(target)) = (poppy_guard, target_info) {
+            guard.defer_worker(sid, (*target).clone());
+        }
+        return AutoAttachedSetup::Held;
+    }
+    // A dedicated or shared worker (or an attachment with no target metadata)
+    // cannot be held to the join's request rules the way a page or service
+    // worker can, so while a join is running it stays paused and blocks the
+    // join so Chrome is killed rather than resuming it later. Ignore already-
+    // running browser extension workers (`waiting_for_debugger == false` and
+    // `chrome-extension://`).
+    if join_controls
+        && (target_info.is_none()
+            || target_info.is_some_and(|target| {
+                target_is_worker_like(target)
+                    && !target_supports_worker_fetch_controls(target)
+                    && (waiting_for_debugger || !target.url.starts_with("chrome-extension://"))
+            }))
+    {
+        if let Some(guard) = poppy_guard {
+            guard.block(
+                "The join page tried to start an unguarded background target during join"
+                    .to_string(),
+            );
+        }
+        return AutoAttachedSetup::Held;
+    }
+    let is_join_other_target =
+        join_controls && target_info.is_some_and(|target| target.target_type == "other");
     let controls_result = match target_info {
+        Some(target) if is_join_other_target => {
+            // `<link rel="prerender">` (NoStatePrefetch) attaches as `type:
+            // "other"` and does not answer `Network.enable` while paused, but
+            // browser-process `Fetch.enable` succeeds immediately and lets the
+            // Fetch loop fail any request it attempts before any socket opens.
+            bounded_auto_attached_setup("session", sid, async {
+                if let Some(guard) = poppy_guard {
+                    guard.mark_blocked_other_session(sid, &target.target_id);
+                }
+                client
+                    .send_command(
+                        "Fetch.enable",
+                        Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                        Some(sid),
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
+                if join_controls && target_supports_worker_fetch_controls(target) {
+                    // The worker controls enable Fetch without the Network
+                    // domain, and without it the response-stage address check
+                    // sees no address space and admits a rebound response. It
+                    // has to be on before the first Fetch.enable.
+                    client
+                        .send_command_no_params("Network.enable", Some(sid))
+                        .await?;
+                }
                 prepare_network_control_target_session(client, sid, target).await?;
                 if target_is_worker_like(target) {
                     install_worker_network_controls_for_session(
@@ -5634,7 +6119,7 @@ async fn setup_auto_attached_session(
                         has_proxy_creds,
                         target,
                     )
-                    .await
+                    .await?;
                 } else {
                     install_network_controls_for_session(
                         client,
@@ -5643,15 +6128,32 @@ async fn setup_auto_attached_session(
                         has_proxy_creds,
                         waiting_for_debugger,
                     )
-                    .await
+                    .await?;
                 }
+                if let Some(guard) = poppy_guard.filter(|_| join_controls) {
+                    guard
+                        .install_session_guard(client, sid, target_is_worker_like(target))
+                        .await?;
+                    if !target_is_worker_like(target)
+                        || target_supports_worker_fetch_controls(target)
+                    {
+                        client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(super::poppy::fetch_enable_params(has_proxy_creds)),
+                                Some(sid),
+                            )
+                            .await?;
+                    }
+                }
+                Ok(())
             })
             .await
         }
         _ => Ok(()),
     };
 
-    match controls_result {
+    let outcome = match controls_result {
         Ok(()) => {
             let _ = client
                 .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(sid))
@@ -5663,13 +6165,22 @@ async fn setup_auto_attached_session(
             AutoAttachedSetup::Detached
         }
         Err(error) => {
+            if is_join_other_target {
+                if let Some(guard) = poppy_guard {
+                    guard.block(
+                        "Failed to guard a background prerender target during join".to_string(),
+                    );
+                }
+            }
             eprintln!(
                 "Failed to apply browser network controls to auto-attached target: {}",
                 error
             );
             AutoAttachedSetup::Failed
         }
-    }
+    };
+    drop(gate);
+    outcome
 }
 
 /// An auto-attached session that detached during setup took its target with
@@ -5708,6 +6219,24 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
         )
         .await;
     Ok(())
+}
+
+/// Whether an auto-attached session belongs to the join tab itself. The join
+/// tab is recognized by the browser context recorded before the tab existed,
+/// and claimed once so two attaches cannot both act as its canonical session.
+fn is_join_tab(guard: &super::poppy::JoinGuard, target_info: Option<&TargetInfo>) -> bool {
+    let Some(target) = target_info else {
+        return false;
+    };
+    if guard.is_main_target(&target.target_id) {
+        return true;
+    }
+    target.target_type == "page"
+        && target
+            .browser_context_id
+            .as_deref()
+            .is_some_and(|context| guard.main_context_id().as_deref() == Some(context))
+        && guard.claim_main_target(&target.target_id)
 }
 
 fn target_is_worker_like(target: &TargetInfo) -> bool {
@@ -5778,6 +6307,16 @@ async fn install_worker_network_controls_for_session(
     Ok(())
 }
 
+pub(super) async fn ensure_browser_auto_attach(state: &mut DaemonState) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    if state.network_auto_attach_installed || mgr.is_direct_page_connection() {
+        return Ok(());
+    }
+    mgr.enable_browser_auto_attach_pub().await?;
+    state.network_auto_attach_installed = true;
+    Ok(())
+}
+
 async fn install_active_network_controls(
     state: &mut DaemonState,
     handle_auth_requests: bool,
@@ -5838,7 +6377,7 @@ async fn install_active_network_controls(
 /// The wedged tab was replaced by a blank one: drop the old tab's refs and
 /// frame scope, and give the new tab the session setup and network controls
 /// (headers, routes, domain filter) that `tab new` installs.
-async fn adopt_replacement_tab(
+pub(super) async fn adopt_replacement_tab(
     state: &mut DaemonState,
     old_session_id: &str,
 ) -> Result<(), String> {
@@ -6044,7 +6583,10 @@ async fn session_setup_pending(state: &DaemonState) -> bool {
 /// first navigation, so init scripts, UA, and headers cover the initial
 /// document. Emulation failures are ignored: a call the engine rejects
 /// should not abort creating the tab.
-async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Result<(), String> {
+pub(super) async fn apply_session_setup(
+    state: &mut DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
     apply_session_setup_reporting(state, session_id)
         .await
         .map(|_| ())
@@ -8750,7 +9292,7 @@ async fn launch_local_driver(
     }))
 }
 
-async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(super) async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let url = cmd
         .get("url")
         .and_then(|v| v.as_str())
@@ -9168,12 +9710,16 @@ pub(crate) async fn handle_close(state: &mut DaemonState) -> Result<Value, Strin
 /// forgotten only when `forget_settings` is set and the close succeeded: the
 /// daemon restarts the CLI asks for (upgrade, changed options) keep them.
 async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result<Value, String> {
+    // A failed join that could not confirm its browser died keeps this session
+    // quarantined, so close must not clear the guard while the process may live.
+    resolve_poppy_quarantine(state).await?;
     let save_result = auto_save_restore_state(state).await;
     let unfreeze_error = match state.browser.as_mut() {
         Some(mgr) => mgr.thaw_frozen_tabs().await.err(),
         None => None,
     };
     close_all_browser_backends(state).await?;
+    *state.poppy_guard.write().await = None;
     state.attached_target = None;
 
     {
@@ -17843,10 +18389,14 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let has_domain_filter = state.domain_filter.read().await.is_some();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    if (has_domain_filter || has_origin_headers || has_proxy_creds)
+    let has_poppy_guard = state.poppy_guard.read().await.is_some();
+    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
         patterns.push(json!({ "urlPattern": "*" }));
+    }
+    if has_poppy_guard {
+        patterns.push(json!({ "urlPattern": "*", "requestStage": "Response" }));
     }
     patterns
 }
@@ -17854,12 +18404,35 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
 /// Build the full Fetch.enable params object, including `handleAuthRequests`
 /// when proxy credentials are configured.
 async fn build_fetch_enable_params(state: &DaemonState, patterns: Vec<Value>) -> Value {
-    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+    let has_proxy_creds =
+        state.proxy_credentials.read().await.is_some() || state.poppy_guard.read().await.is_some();
     if has_proxy_creds {
         json!({ "patterns": patterns, "handleAuthRequests": true })
     } else {
         json!({ "patterns": patterns })
     }
+}
+
+/// Enables or disables Fetch interception on `session_id` to match the
+/// current routes, domain filter, origin headers, proxy credentials and
+/// `poppy join` guard.
+pub(super) async fn sync_fetch_interception(
+    state: &DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let patterns = build_fetch_patterns(state).await;
+    if patterns.is_empty() {
+        mgr.client
+            .send_command("Fetch.disable", None, Some(session_id))
+            .await?;
+    } else {
+        let params = build_fetch_enable_params(state, patterns).await;
+        mgr.client
+            .send_command("Fetch.enable", Some(params), Some(session_id))
+            .await?;
+    }
+    Ok(())
 }
 
 fn parse_route_response(cmd: &Value) -> Option<RouteResponse> {
@@ -20207,6 +20780,16 @@ fn inject_lifecycle(
             }
         }),
     );
+}
+
+/// Splits `poppy:<code>: <message>` into the error envelope with its code.
+fn poppy_error_response(id: &str, error: &str) -> Value {
+    let rest = error.trim_start_matches(super::poppy::ERROR_PREFIX);
+    let (code, message) = rest.split_once(": ").unwrap_or(("join_failed", rest));
+    let mut resp = error_response(id, message);
+    resp["code"] = json!(code);
+    resp["data"] = json!({ "experimental": true, "joined": false });
+    resp
 }
 
 fn attach_failed_lifecycle(resp: &mut Value, launched: bool, relaunched_browser: bool) {
@@ -22975,6 +23558,54 @@ mod tests {
         assert!(state.browser.is_none());
     }
 
+    #[test]
+    fn auto_connect_is_refused_for_a_poppy_join() {
+        let mut state = DaemonState::new();
+        assert!(state.refuse_auto_connect().is_ok());
+        state.settings.set(Key::AutoConnect, json!(true));
+        assert!(state.refuse_auto_connect().is_err());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        assert!(state.refuse_auto_connect().is_err());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::CdpPort(9222));
+        assert!(state.refuse_auto_connect().is_ok());
+    }
+
+    #[test]
+    fn external_browsers_are_refused_for_a_poppy_join() {
+        let state = DaemonState::new();
+        assert!(state.require_owned_browser().is_ok());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::CdpPort(9222));
+        assert!(state.require_owned_browser().is_err());
+
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Cdp, json!("http://127.0.0.1:9222"));
+        assert!(state.require_owned_browser().is_err());
+
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Provider, json!("browser-use"));
+        assert!(state.require_owned_browser().is_err());
+    }
+
+    #[test]
+    fn a_poppy_error_carries_its_code() {
+        let resp = poppy_error_response(
+            "1",
+            "poppy:invalid_request: The authorizer reported an error",
+        );
+        assert_eq!(resp["code"], "invalid_request");
+        assert_eq!(resp["error"], "The authorizer reported an error");
+        assert_eq!(
+            resp["data"],
+            json!({ "experimental": true, "joined": false })
+        );
+    }
+
     #[tokio::test]
     async fn errors_clear_empties_page_error_log() {
         let mut state = DaemonState::new();
@@ -24951,6 +25582,685 @@ mod tests {
         (url, methods, server)
     }
 
+    /// Fake CDP endpoint that records every command and answers none until the
+    /// returned flag is set, so a test can keep an auto-attach setup in flight.
+    async fn spawn_held_cdp_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_by_server = seen.clone();
+        let open_by_server = open.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                seen_by_server.lock().unwrap().push(format!(
+                    "{}@{}",
+                    command["method"].as_str().unwrap_or_default(),
+                    command["sessionId"].as_str().unwrap_or_default()
+                ));
+                while !open_by_server.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let reply = json!({ "id": command["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen, open)
+    }
+
+    #[tokio::test]
+    async fn a_setup_that_sees_teardown_holds_the_target_and_never_resumes() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+
+        let target = setup_test_target("T-LATE", "page");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-LATE",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.is_empty(),
+            "a held target is left paused with nothing sent to it: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        // Signal 0 only checks for the process; once it is killed and reaped the
+        // call fails.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// The next command retries the quarantine. When the retained process dies,
+    /// the quarantine and the guard go, and the command runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quarantined_failed_join_clears_once_the_process_dies() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        // Browser-scoped state left over from the quarantined browser must not
+        // survive into the replacement.
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        let resp = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            state.poppy_guard.read().await.is_none(),
+            "a confirmed kill lifts the quarantine"
+        );
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
+        assert_eq!(resp["success"], json!(true), "{resp}");
+    }
+
+    /// A confirmed quarantine recovery must clear every browser-scoped field, so
+    /// the replacement browser installs fresh auto-attach and starts clean.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarantine_recovery_resets_browser_scoped_state() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        assert!(resolve_poppy_quarantine(&mut state).await.is_ok());
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert!(state.poppy_guard.read().await.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
+    }
+
+    /// The domain filter enables Fetch on the worker session too, so the Network
+    /// domain has to be on before that first Fetch.enable.
+    #[tokio::test]
+    async fn a_service_worker_with_a_domain_filter_enables_network_first() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let filter = crate::native::network::DomainFilter::new("example.com");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            Some(&filter),
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before the filtered Fetch.enable: {seen:?}"
+        );
+    }
+
+    /// Raw launch switches can undo the checks a join depends on, so they are
+    /// refused like the flags that set them.
+    #[test]
+    fn raw_launch_switches_that_bypass_the_join_are_refused() {
+        let mut state = DaemonState::new();
+        for args in [
+            vec!["--ignore-certificate-errors"],
+            vec!["--ignore-certificate-errors-spki-list=abc"],
+            vec!["--allow-insecure-localhost"],
+            vec!["--disable-web-security"],
+            vec!["--proxy-server=http://127.0.0.1:9"],
+            vec!["--proxy-pac-url=http://example.com/pac"],
+            vec!["--proxy-auto-detect"],
+            vec!["--host-resolver-rules=MAP a 127.0.0.1"],
+            vec!["--no-first-run", "--ignore-certificate-errors"],
+            vec!["-ignore-certificate-errors"],
+            vec!["-proxy-server=http://127.0.0.1:9"],
+            vec!["-host-resolver-rules=MAP a 127.0.0.1"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            let refused = state.raw_launch_bypass();
+            assert!(refused.is_some(), "{args:?} is refused");
+        }
+        for args in [
+            vec!["--no-first-run"],
+            vec!["--window-size=1280,720"],
+            vec!["--disable-gpu"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            assert!(state.raw_launch_bypass().is_none(), "{args:?} is allowed");
+        }
+    }
+
+    /// The response-stage address check needs the Network domain, which the
+    /// worker controls never enable, so a joined service worker gets it first.
+    #[tokio::test]
+    async fn a_service_worker_during_a_join_enables_network_before_fetch() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before Fetch.enable: {seen:?}"
+        );
+    }
+
+    /// Without a retained handle the kill can never be confirmed, so close keeps
+    /// the guard and refuses instead of clearing it.
+    #[tokio::test]
+    async fn a_quarantine_without_a_handle_keeps_the_guard_through_close() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        state.poppy_quarantine_error = Some("the process handle was lost".to_string());
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "snapshot", "interactive": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["code"], json!("browser_quarantine"), "{resp}");
+
+        let error = handle_close(&mut state).await.unwrap_err();
+        assert!(error.contains("still unconfirmed"), "{error}");
+        assert!(error.contains("the process handle was lost"), "{error}");
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::TearingDown);
+        assert!(
+            state.poppy_guard.read().await.is_some(),
+            "close must not clear the guard while death is unconfirmed"
+        );
+    }
+
+    /// A dedicated or shared worker that attaches during a join cannot be held to
+    /// the join's request rules, so it stays paused. A service worker can, so it
+    /// still resumes.
+    #[tokio::test]
+    async fn a_worker_during_a_join_stays_paused_and_never_runs() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            let target = setup_test_target("T-WORKER", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-WORKER",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_some(),
+                "{target_type}: held unguardable target must block the join"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert!(
+                seen.is_empty(),
+                "{target_type}: an uncontrolled target is never prepared or resumed: {seen:?}"
+            );
+        }
+
+        // An attachment without target metadata is also held and blocks the join.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-UNKNOWN",
+            None,
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // `other` targets (NoStatePrefetch from `<link rel="prerender">`) get
+        // Network.enable + Fetch.enable before resume so forbidden URLs fail
+        // closed through the Fetch guard.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| m.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other target should resume after Fetch.enable");
+        let methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        let fetch_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Fetch.enable"))
+            .expect("Fetch.enable must run on other target");
+        let resume_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Runtime.runIfWaitingForDebugger"))
+            .expect("resume must follow Fetch.enable");
+        assert!(fetch_pos < resume_pos, "{methods:?}");
+        assert!(guard.is_blocked_other_session("S-OTHER"));
+
+        // If Fetch.enable fails on an `other` target (even when it attached
+        // already running), the join fails closed instead of only logging.
+        let (url, _seen) = spawn_recording_cdp_server(&["Fetch.enable"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER-FAIL", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER-FAIL",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Failed);
+        assert!(
+            guard.blocked().is_some(),
+            "failed Fetch.enable on an other target must block the join"
+        );
+
+        // A service worker answers Fetch, so the join can keep it running.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(what, _)| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a service worker is resumed");
+    }
+
+    /// The landing page runs without the script guard, so a worker it starts is
+    /// only held paused and resumes after the join, never failing it.
+    #[tokio::test]
+    async fn a_landing_worker_is_deferred_instead_of_failing_the_join() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+            let target = setup_test_target("T-W", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-W",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_none(),
+                "{target_type}: a landing worker must not fail the join"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{target_type}: a deferred worker is left paused: {:?}",
+                seen.lock().unwrap()
+            );
+            let deferred = guard.take_deferred_workers();
+            assert_eq!(deferred.len(), 1, "{target_type}");
+            assert_eq!(deferred[0].0, "S-W");
+            assert_eq!(deferred[0].1.target_type, target_type);
+            assert_eq!(guard.deferred_worker_count(), 0);
+        }
+    }
+
+    /// Deferral only applies to the unguarded landing page; a worker started
+    /// before the landing, or one that attached already running, still fails.
+    #[tokio::test]
+    async fn a_worker_still_fails_the_join_before_the_landing_or_when_already_running() {
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+    }
+
+    fn landing_response_params() -> Value {
+        json!({
+            "frameId": "F1",
+            "resourceType": "Document",
+            "request": { "url": "https://example.com/done" },
+            "responseStatusCode": 200,
+        })
+    }
+
+    /// The landing document is unguarded exactly once, with the script removed
+    /// before its response is continued and the WebSocket block lifted after.
+    #[tokio::test]
+    async fn maybe_unguard_landing_withdraws_the_script_then_the_ws_block_once() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        seen.lock().unwrap().clear();
+
+        let params = landing_response_params();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        // Mirrors the production response-stage caller: a synchronous
+        // Fetch.continueRequest on the same session acts as a FIFO barrier so
+        // the mock has processed both queued writes in order before we assert.
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-1" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            guard.landing_state(),
+            super::super::poppy::LandingState::Unguarded
+        );
+        let sent = seen.lock().unwrap().clone();
+        let methods: Vec<String> = sent.iter().map(|(method, _)| method.clone()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Page.removeScriptToEvaluateOnNewDocument@s1".to_string(),
+                "Network.setBlockedURLs@s1".to_string(),
+                "Fetch.continueRequest@s1".to_string(),
+            ]
+        );
+        assert_eq!(sent[1].1, json!({ "urls": [] }));
+
+        seen.lock().unwrap().clear();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-2" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        let second: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert_eq!(
+            second,
+            vec!["Fetch.continueRequest@s1".to_string()],
+            "a second landing response sends no guard-removal commands"
+        );
+    }
+
+    /// A join that is already tearing down never withdraws the guard.
+    #[tokio::test]
+    async fn unguard_landing_sends_nothing_while_tearing_down() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        guard.begin_teardown().await;
+        seen.lock().unwrap().clear();
+
+        guard
+            .maybe_unguard_landing(&client, "s1", &landing_response_params())
+            .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "teardown must keep the guard in place"
+        );
+        assert!(
+            matches!(
+                guard.landing_state(),
+                super::super::poppy::LandingState::Armed { .. }
+            ),
+            "teardown must keep the landing armed"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_teardown_waits_for_an_in_flight_setup() {
+        let (url, seen, open) = spawn_held_cdp_server().await;
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+
+        let setup_guard = guard.clone();
+        let setup_client = client.clone();
+        let setup = tokio::spawn(async move {
+            let target = setup_test_target("T-LIVE", "page");
+            setup_auto_attached_session(
+                &setup_client,
+                "S-LIVE",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&setup_guard),
+            )
+            .await
+        });
+        // The setup holds the join gate while the endpoint stalls its replies.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let teardown_guard = guard.clone();
+        let teardown = tokio::spawn(async move { teardown_guard.begin_teardown().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !teardown.is_finished(),
+            "teardown must wait for the in-flight setup to finish"
+        );
+
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(setup.await.unwrap(), AutoAttachedSetup::Resumed);
+        teardown.await.unwrap();
+
+        assert_eq!(
+            guard.phase(),
+            super::super::poppy::GuardPhase::TearingDown,
+            "teardown wins once the setup is done"
+        );
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|what| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the setup resumed its target before teardown began");
+    }
+
     /// Fake CDP endpoint for the session setup tests. `Target.attachToTarget`
     /// attaches `attach_sid`. Commands to `S-GONE` are answered with that
     /// session's detach, commands to `S-SILENT` are never answered,
@@ -25047,6 +26357,7 @@ mod tests {
                     "Target.createBrowserContext" => json!({ "browserContextId": "C-W" }),
                     "Target.createTarget" => json!({ "targetId": "T-W" }),
                     "Target.attachToTarget" => json!({ "sessionId": "S-W" }),
+                    "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script-1" }),
                     _ => json!({}),
                 };
                 let reply = if reject.contains(&method) {
@@ -26215,7 +27526,15 @@ mod tests {
                 let target = setup_test_target(target_id, target_type);
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    setup_auto_attached_session(&client, sid, Some(&target), true, None, true),
+                    setup_auto_attached_session(
+                        &client,
+                        sid,
+                        Some(&target),
+                        true,
+                        None,
+                        true,
+                        None,
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{target_type} {sid}: setup must not stall"));
@@ -26303,6 +27622,7 @@ mod tests {
                     false,
                     Some(&filter),
                     false,
+                    None,
                 ),
             )
             .await
@@ -37525,6 +38845,38 @@ mod firefox_routing_tests {
         assert_eq!(
             server.firefox_live_context().await.as_deref(),
             Some("ctx-popup")
+        );
+    }
+
+    /// A Firefox session answers `poppy join` with the documented code instead of
+    /// a generic BiDi error.
+    #[tokio::test]
+    async fn poppy_join_on_a_firefox_session_returns_browser_not_owned() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.engine = "firefox".to_string();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "poppy_join",
+                "url": "https://example.com/",
+                "authorizer": "true",
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], json!(false), "{resp}");
+        assert_eq!(resp["code"], json!("browser_not_owned"), "{resp}");
+        assert_eq!(resp["data"]["experimental"], json!(true), "{resp}");
+        assert_eq!(resp["data"]["joined"], json!(false), "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Chrome browser launched by this session"),
+            "{resp}"
         );
     }
 

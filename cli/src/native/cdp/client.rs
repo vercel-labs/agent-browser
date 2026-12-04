@@ -266,11 +266,32 @@ type PrivateSessions = Arc<std::sync::Mutex<HashMap<String, mpsc::Sender<CdpEven
 /// cannot keep up should lose frames, not stall the reader.
 const PRIVATE_SESSION_BUFFER: usize = 16;
 
-/// Lossless taps for events that must each get a reply (paused requests,
-/// auth challenges, targets waiting for the debugger). Unlike the bounded
-/// broadcast, a tap never drops an event when its reader falls behind.
-type MethodTaps =
-    Arc<std::sync::Mutex<Vec<(&'static [&'static str], mpsc::UnboundedSender<CdpEvent>)>>>;
+enum MethodTapSender {
+    Unbounded(mpsc::UnboundedSender<CdpEvent>),
+    Bounded(mpsc::Sender<CdpEvent>),
+}
+
+impl MethodTapSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Unbounded(tx) => tx.is_closed(),
+            Self::Bounded(tx) => tx.is_closed(),
+        }
+    }
+
+    fn deliver(&self, event: CdpEvent) -> bool {
+        match self {
+            Self::Unbounded(tx) => tx.send(event).is_ok(),
+            Self::Bounded(tx) => !matches!(
+                tx.try_send(event),
+                Err(mpsc::error::TrySendError::Closed(_))
+            ),
+        }
+    }
+}
+
+/// Lossless or bounded taps for events matching a fixed set of CDP methods.
+type MethodTaps = Arc<std::sync::Mutex<Vec<(&'static [&'static str], MethodTapSender)>>>;
 
 /// Interval between WebSocket ping frames sent to keep the connection alive
 /// through intermediate proxies (reverse proxies, load balancers, service meshes).
@@ -989,7 +1010,7 @@ impl CdpClient {
                         taps.retain(|(methods, tx)| {
                             !tx.is_closed()
                                 && (!methods.contains(&event.method.as_str())
-                                    || tx.send(event.clone()).is_ok())
+                                    || tx.deliver(event.clone()))
                         });
                         drop(taps);
                         let _ = event_tx_clone.send(event);
@@ -1365,7 +1386,21 @@ impl CdpClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
         taps.retain(|(_, existing)| !existing.is_closed());
-        taps.push((methods, tx));
+        taps.push((methods, MethodTapSender::Unbounded(tx)));
+        rx
+    }
+
+    /// Deliver events whose method is in `methods` into a bounded queue.
+    /// Once full, newer matching events are dropped instead of growing memory.
+    pub fn subscribe_methods_bounded(
+        &self,
+        methods: &'static [&'static str],
+        capacity: usize,
+    ) -> mpsc::Receiver<CdpEvent> {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let mut taps = self.method_taps.lock().unwrap_or_else(|e| e.into_inner());
+        taps.retain(|(_, existing)| !existing.is_closed());
+        taps.push((methods, MethodTapSender::Bounded(tx)));
         rx
     }
 
