@@ -734,7 +734,10 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     // profiles that we must not mutate. Enforce confinement independently of
     // domain filtering and append it after user and plugin arguments.
     args.retain(|arg| webrtc_policy_value(arg).is_none());
-    let policy_index = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let policy_index = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
     args.insert(
         policy_index,
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
