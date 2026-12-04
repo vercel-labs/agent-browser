@@ -33973,6 +33973,22 @@ async fn e2e_poppy_join_blocks_websocket_with_allowed_domains() {
 async fn e2e_poppy_join_restores_constructors_on_landing_page() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
 
+    // Persistent profiles skip preference seeding. Preloading is disabled, but
+    // WebRTC is explicitly unrestricted and no allowed-domains list is set.
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(profile.path().join("Default")).unwrap();
+    std::fs::write(
+        profile.path().join("Default/Preferences"),
+        json!({
+            "net": { "network_prediction_options": 2 },
+            "webrtc": { "ip_handling_policy": "default" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+
     let ws_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_url = format!("ws://{ws_addr}/after");
@@ -33991,7 +34007,11 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "profile": profile.path().to_str().unwrap(),
+            "args": ["--force-webrtc-ip-handling-policy=default"],
+        }),
         &mut state,
     )
     .await;
@@ -34019,7 +34039,12 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
                 ws.onopen = () => {{ ws.close(); resolve(true); }};
                 ws.onerror = () => reject(new Error('ws error'));
             }});
-            const pc = new RTCPeerConnection();
+            const pc = new RTCPeerConnection({{
+                iceServers: [{{ urls: 'stun:127.0.0.1:{udp_port}' }}],
+            }});
+            pc.createDataChannel('probe');
+            await pc.setLocalDescription(await pc.createOffer());
+            await new Promise(resolve => setTimeout(resolve, 1500));
             pc.close();
             const workerOk = await new Promise((resolve, reject) => {{
                 const blob = new Blob(['postMessage("ok")'], {{ type: 'application/javascript' }});
@@ -34036,11 +34061,18 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
     )
     .await;
 
+    let mut packet = [0u8; 2048];
+    let udp_probe = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        udp.recv_from(&mut packet),
+    )
+    .await;
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     site.abort();
     ws_server.abort();
 
     assert_success(&eval_resp);
+    assert!(udp_probe.is_err(), "native WebRTC sent non-proxied UDP");
     assert_eq!(
         get_data(&eval_resp)["result"]["wsOpen"],
         true,

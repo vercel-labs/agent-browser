@@ -518,7 +518,7 @@ agent-browser webmcp cancel <invocation-id>
 
 ## Personal Agent Protocol join
 
-Experimental. `poppy join <url> --authorizer <command>` joins the session's browser to the site's Personal Agent Protocol Session. The authorizer reads `{"code","authorize_url","origin","poppy_version"}` as one JSON line on stdin and prints `{"signed_in": true|false}`, or `{"error": "<code>"}` with a nonzero exit. Load `agent-browser skills get poppy` for the full contract and error codes.
+Experimental. `poppy join <url> --authorizer <command>` joins the session's browser to the site's Personal Agent Protocol Session. The authorizer reads `{"code","authorize_url","origin","poppy_version"}` as one JSON line on stdin and prints `{"signed_in": true|false}`, or `{"error": "<code>"}` with a nonzero exit. Load `agent-browser skills get poppy` for the full contract and error codes. Chrome always disables non-proxied WebRTC UDP, including persistent profiles without `--allowed-domains`. Join admission requires verified launch-time confinement; if it cannot be verified, close the browser and launch a new session with agent-browser.
 
 ```bash
 agent-browser poppy join https://example.com --authorizer "node authorize.mjs" --json
