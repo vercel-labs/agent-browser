@@ -6973,7 +6973,7 @@ async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
 
     if let Some(ref text) = state.restore_check_text {
         wait_for_text(
-            &mgr.client,
+            mgr,
             &session_id,
             None,
             &state.iframe_sessions,
@@ -6985,7 +6985,7 @@ async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
 
     if let Some(ref expression) = state.restore_check_fn {
         wait_for_function(
-            &mgr.client,
+            mgr,
             &session_id,
             None,
             &state.iframe_sessions,
@@ -10285,7 +10285,7 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
         wait_for_text(
-            &mgr.client,
+            mgr,
             &session_id,
             state.active_frame_id.as_deref(),
             &state.iframe_sessions,
@@ -10303,7 +10303,7 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .unwrap_or("visible");
         let check = selector_state_expression(selector, state_str);
         wait_for_condition(
-            &mgr.client,
+            mgr,
             &session_id,
             state.active_frame_id.as_deref(),
             &state.iframe_sessions,
@@ -10321,7 +10321,7 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
         wait_for_function(
-            &mgr.client,
+            mgr,
             &session_id,
             state.active_frame_id.as_deref(),
             &state.iframe_sessions,
@@ -10863,7 +10863,7 @@ async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> R
 }
 
 async fn wait_for_text(
-    client: &super::cdp::client::CdpClient,
+    mgr: &BrowserManager,
     session_id: &str,
     active_frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
@@ -10875,7 +10875,7 @@ async fn wait_for_text(
         serde_json::to_string(text).unwrap_or_default()
     );
     wait_for_condition(
-        client,
+        mgr,
         session_id,
         active_frame_id,
         iframe_sessions,
@@ -10886,7 +10886,7 @@ async fn wait_for_text(
 }
 
 async fn wait_for_function(
-    client: &super::cdp::client::CdpClient,
+    mgr: &BrowserManager,
     session_id: &str,
     active_frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
@@ -10895,7 +10895,7 @@ async fn wait_for_function(
 ) -> Result<(), String> {
     let check_fn = format!("!!({})", fn_str);
     wait_for_condition(
-        client,
+        mgr,
         session_id,
         active_frame_id,
         iframe_sessions,
@@ -10906,7 +10906,7 @@ async fn wait_for_function(
 }
 
 async fn wait_for_condition(
-    client: &super::cdp::client::CdpClient,
+    mgr: &BrowserManager,
     top_session: &str,
     active_frame_id: Option<&str>,
     iframe_sessions: &HashMap<String, String>,
@@ -10914,22 +10914,26 @@ async fn wait_for_condition(
     timeout_ms: u64,
 ) -> Result<(), String> {
     let Some(frame_id) = active_frame_id else {
-        return poll_until_true(client, top_session, expression, timeout_ms).await;
+        return poll_until_true(&mgr.client, top_session, expression, timeout_ms).await;
     };
-    let host_session =
-        super::element::find_frame_host_session(client, top_session, frame_id, iframe_sessions)
-            .await?;
+    let host_session = super::element::find_frame_host_session(
+        &mgr.client,
+        top_session,
+        frame_id,
+        iframe_sessions,
+    )
+    .await?;
     if iframe_sessions.get(frame_id).map(String::as_str) == Some(host_session.as_str()) {
-        poll_until_true(client, &host_session, expression, timeout_ms).await
+        poll_until_true(&mgr.client, &host_session, expression, timeout_ms).await
     } else {
-        poll_until_true_in_frame(client, &host_session, frame_id, expression, timeout_ms).await
+        poll_until_true_in_frame(mgr, &host_session, frame_id, expression, timeout_ms).await
     }
 }
 
-/// Poll inside a same-process iframe's isolated world, recreating the world
-/// after navigation replaces its execution context.
+/// Poll inside a same-process iframe's default world, resolving the new
+/// execution context after navigation replaces it.
 async fn poll_until_true_in_frame(
-    client: &super::cdp::client::CdpClient,
+    mgr: &BrowserManager,
     host_session: &str,
     frame_id: &str,
     expression: &str,
@@ -10940,26 +10944,23 @@ async fn poll_until_true_in_frame(
     loop {
         let context_id = match ctx_id {
             Some(id) => id,
-            None => {
-                match super::element::create_frame_isolated_world(client, host_session, frame_id)
-                    .await
-                {
-                    Ok(id) => {
-                        ctx_id = Some(id);
-                        id
-                    }
-                    Err(err) if is_transient_frame_nav_error(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(format!("Wait timed out after {}ms", timeout_ms));
-                        }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
+            None => match mgr.frame_execution_context(host_session, frame_id).await {
+                Ok(id) => {
+                    ctx_id = Some(id);
+                    id
                 }
-            }
+                Err(err) if is_transient_frame_nav_error(&err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!("Wait timed out after {}ms", timeout_ms));
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            },
         };
-        let result = client
+        let result = mgr
+            .client
             .send_command(
                 "Runtime.evaluate",
                 Some(json!({
@@ -14507,7 +14508,7 @@ async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Valu
     let timeout_ms = state.timeout_ms(cmd);
 
     wait_for_function(
-        &mgr.client,
+        mgr,
         &session_id,
         state.active_frame_id.as_deref(),
         &state.iframe_sessions,
@@ -15535,8 +15536,8 @@ async fn release_locator_object(state: &DaemonState, session: &str, object_id: &
 
 /// Evaluates a `(root) => ...` body against the active frame's document and
 /// returns its `Runtime.evaluate` result object with the session that ran it.
-/// Same-origin child frames run the body against the frame owner's
-/// contentDocument in an isolated world; an OOPIF has its own session where
+/// Same-origin child frames use their default world for page expressions and
+/// an isolated world for locators. An OOPIF has its own session where
 /// `document` is already the frame document. A script exception is an error
 /// rather than an empty result, so a broken locator never reads as "not found".
 async fn eval_in_active_frame(
@@ -15546,7 +15547,7 @@ async fn eval_in_active_frame(
     iframe_sessions: &HashMap<String, String>,
     body: &str,
     return_by_value: bool,
-    await_promise: bool,
+    page_expression: bool,
 ) -> Result<(Value, String), String> {
     let expression = format!("({body})(document)");
     let (value, session) = match frame_id {
@@ -15561,12 +15562,15 @@ async fn eval_in_active_frame(
             let mut params = serde_json::json!({
                 "expression": expression,
                 "returnByValue": return_by_value,
-                "awaitPromise": await_promise,
+                "awaitPromise": page_expression,
             });
             if iframe_sessions.get(fid).map(String::as_str) != Some(host_session.as_str()) {
-                let context_id =
+                let context_id = if page_expression {
+                    mgr.frame_execution_context(&host_session, fid).await?
+                } else {
                     super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
-                        .await?;
+                        .await?
+                };
                 params["contextId"] = serde_json::json!(context_id);
             }
             let res = mgr
@@ -15583,7 +15587,7 @@ async fn eval_in_active_frame(
                     Some(serde_json::json!({
                         "expression": expression,
                         "returnByValue": return_by_value,
-                        "awaitPromise": await_promise,
+                        "awaitPromise": page_expression,
                     })),
                     Some(top_session),
                 )
@@ -37617,6 +37621,91 @@ mod firefox_routing_tests {
         let body = semantic_locator_body("testid", "a\"b</script>", false);
         assert!(body.contains(r#""a\"b</script>""#), "{body}");
         assert!(!body.contains("=== a\"b"));
+    }
+
+    #[tokio::test]
+    async fn same_process_frame_function_wait_uses_default_context() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(request.clone());
+                let result = match request["method"].as_str().unwrap_or("") {
+                    "Page.getFrameTree" => json!({
+                        "frameTree": {
+                            "frame": { "id": "top" },
+                            "childFrames": [{ "frame": { "id": "child", "parentId": "top" } }]
+                        }
+                    }),
+                    "Page.createIsolatedWorld" => json!({ "executionContextId": 71 }),
+                    "Runtime.enable" => {
+                        let event = json!({
+                            "method": "Runtime.executionContextCreated",
+                            "params": {
+                                "context": {
+                                    "id": 42,
+                                    "auxData": { "frameId": "child", "isDefault": true }
+                                }
+                            },
+                            "sessionId": "session"
+                        });
+                        ws.send(Message::Text(event.to_string())).await.unwrap();
+                        json!({})
+                    }
+                    "Runtime.evaluate" => json!({
+                        "result": {
+                            "type": "boolean",
+                            "value": request["params"]["contextId"] == json!(42)
+                        }
+                    }),
+                    _ => json!({}),
+                };
+                let response = json!({ "id": request["id"], "result": result });
+                ws.send(Message::Text(response.to_string())).await.unwrap();
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mgr = BrowserManager::for_test(client, url);
+
+        wait_for_condition(
+            &mgr,
+            "session",
+            Some("child"),
+            &HashMap::new(),
+            "window.appReady",
+            0,
+        )
+        .await
+        .unwrap();
+
+        let (result, _) = eval_in_active_frame(
+            &mgr,
+            Some("child"),
+            "session",
+            &HashMap::new(),
+            "() => window.appReady",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["value"], json!(true));
+
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().any(|call| {
+            call["method"] == "Runtime.evaluate" && call["params"]["contextId"] == json!(42)
+        }));
+        assert!(!calls
+            .iter()
+            .any(|call| call["method"] == "Page.createIsolatedWorld"));
     }
 
     #[test]
