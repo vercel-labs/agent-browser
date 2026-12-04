@@ -4393,7 +4393,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let effective_settings = launch_plan
         .as_ref()
         .map_or(&state.settings, |plan| &plan.next);
-    if needs_launch && state.attached_target.is_none() {
+    if (needs_launch || action == "launch") && state.attached_target.is_none() {
         if let Err(error) =
             require_cdp_reattach(&state.session_id, &effective_settings.connection())
         {
@@ -5172,8 +5172,13 @@ fn require_cdp_reattach(session: &str, connection: &Connection) -> Result<(), St
 /// would let a daemon restart drop the binding and, for a pinned session,
 /// the strict isolation boundary with it).
 fn maybe_persist_tab_binding(state: &mut DaemonState) -> Option<String> {
-    let mgr = state.browser.as_ref()?;
-    let (target_id, url) = mgr.binding_snapshot()?;
+    let (target_id, url) = match state.browser.as_ref() {
+        Some(mgr) => mgr.binding_snapshot()?,
+        None => {
+            let (target_id, url) = state.firefox.as_ref()?.contexts.active_tab_binding()?;
+            (target_id.to_string(), url.to_string())
+        }
+    };
     let binding = tab_binding::TabBinding {
         target_id,
         url: tab_binding::sanitize_url(&url),
@@ -30681,6 +30686,24 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[tokio::test]
+    async fn test_attachment_restart_rejects_url_less_launch() {
+        let (_env, mut state) = isolated_state();
+        write_attached_binding(&state.session_id);
+        state.settings.set(
+            Key::ExecutablePath,
+            json!("/nonexistent/agent-browser-chrome"),
+        );
+
+        let response = execute_command(&json!({ "id": "1", "action": "launch" }), &mut state).await;
+
+        assert_eq!(response["success"], false, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(error.contains("daemon restarted"), "{error}");
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(state.browser.is_none());
+    }
+
+    #[tokio::test]
     async fn test_explicit_cdp_reattaches_without_persisting_connection_details() {
         let (_env, mut state) = isolated_state();
         write_attached_binding(&state.session_id);
@@ -30706,6 +30729,22 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(!raw.contains(&target), "{raw}");
         assert!(!raw.contains("secret-header"), "{raw}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_attachment_restart_persists_firefox_marker() {
+        let (_env, mut state) = isolated_state();
+        let (firefox, _, _) = bidi::session::tests::fake_session().await;
+        state.firefox = Some(firefox);
+        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+
+        assert_eq!(maybe_persist_tab_binding(&mut state), None);
+
+        let binding = super::super::tab_binding::load(&state.session_id)
+            .unwrap()
+            .expect("the Firefox attachment should be persisted");
+        assert!(binding.attached);
+        assert_eq!(binding.target_id, "ctx-active");
     }
 
     #[tokio::test]
