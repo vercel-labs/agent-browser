@@ -32,7 +32,7 @@ use super::cdp::types::{
     JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
     TargetInfoChangedEvent,
 };
-use super::click_point::{drag_point_in_page, ClickPoint};
+use super::click_point::{drag_point_in_page, drag_source_point, validate_drag_source, ClickPoint};
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
@@ -16319,7 +16319,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         PressCheck::DragTarget,
     )
     .await?;
-    let (sx, sy, source_session_id) = super::element::resolve_element_center(
+    let source_center = super::element::resolve_element_center_with_node(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -16334,7 +16334,15 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     // Chrome carries the native drag through the page session, including
     // when the source and target are both inside the same OOPIF.
-    let source_local = ClickPoint { x: sx, y: sy };
+    let source_session_id = source_center.session_id;
+    let source_local = drag_source_point(
+        &mgr.client,
+        &source_session_id,
+        source_center.point,
+        source_center.backend_node_id,
+        source,
+    )
+    .await?;
     let source_page = drag_point_in_page(
         &mgr.client,
         &session_id,
@@ -16369,6 +16377,14 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.iframe_sessions,
         source_local,
         Some(source_page),
+        source,
+    )
+    .await?;
+    validate_drag_source(
+        &mgr.client,
+        &source_session_id,
+        source_local,
+        source_center.backend_node_id,
         source,
     )
     .await?;
@@ -16412,7 +16428,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         };
         let initial_move = target_geometry
             .as_ref()
-            .and_then(|point| drag_start_waypoint(sx, sy, point));
+            .and_then(|point| drag_start_waypoint(source_local.x, source_local.y, point));
         if let Some((x, y)) = initial_move {
             let waypoint = drag_point_in_page(
                 &mgr.client,

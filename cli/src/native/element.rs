@@ -603,7 +603,7 @@ async fn resolve_center_in_same_process_frame(
     frame_id: &str,
     selector: &str,
     check: PressCheck,
-) -> Result<(f64, f64), String> {
+) -> Result<(ClickPoint, i64), String> {
     let object_id =
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
@@ -632,7 +632,7 @@ async fn resolve_center_in_same_process_frame(
         )
         .await?
         .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
-        Ok((placed.point.x, placed.point.y))
+        Ok((placed.point, backend_node_id))
     }
     .await;
 
@@ -827,7 +827,7 @@ async fn resolve_ref_center(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
     check: PressCheck,
-) -> Result<(f64, f64, String), String> {
+) -> Result<ElementCenter, String> {
     let effective_session_id = match entry.frame_id.as_deref() {
         Some(fid) => find_frame_host_session(client, session_id, fid, iframe_sessions).await?,
         None => session_id.to_string(),
@@ -851,11 +851,11 @@ async fn resolve_ref_center(
             )
             .await?
             {
-                return Ok((
-                    placed.point.x,
-                    placed.point.y,
-                    effective_session_id.to_string(),
-                ));
+                return Ok(ElementCenter {
+                    point: placed.point,
+                    backend_node_id,
+                    session_id: effective_session_id.to_string(),
+                });
             }
         }
         // backend_node_id is stale; re-query the accessibility tree below
@@ -890,11 +890,11 @@ async fn resolve_ref_center(
     )
     .await?
     .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    Ok((
-        placed.point.x,
-        placed.point.y,
-        effective_session_id.to_string(),
-    ))
+    Ok(ElementCenter {
+        point: placed.point,
+        backend_node_id: fresh_id,
+        session_id: effective_session_id.to_string(),
+    })
 }
 
 pub async fn resolve_element_center(
@@ -905,6 +905,32 @@ pub async fn resolve_element_center(
     iframe_sessions: &HashMap<String, String>,
     check: PressCheck,
 ) -> Result<(f64, f64, String), String> {
+    let center = resolve_element_center_with_node(
+        client,
+        session_id,
+        ref_map,
+        selector_or_ref,
+        iframe_sessions,
+        check,
+    )
+    .await?;
+    Ok((center.point.x, center.point.y, center.session_id))
+}
+
+pub(super) struct ElementCenter {
+    pub point: ClickPoint,
+    pub backend_node_id: i64,
+    pub session_id: String,
+}
+
+pub(super) async fn resolve_element_center_with_node(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    selector_or_ref: &str,
+    iframe_sessions: &HashMap<String, String>,
+    check: PressCheck,
+) -> Result<ElementCenter, String> {
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map.resolve_entry(session_id, &ref_id)?;
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
@@ -925,27 +951,32 @@ pub async fn resolve_element_center(
     }
 
     // CSS selector: honor an active `frame <sel>` selection.
-    if let Some(frame_id) = active_frame() {
+    let (point, backend_node_id, session_id) = if let Some(frame_id) = active_frame() {
         let host_session =
             find_frame_host_session(client, session_id, &frame_id, iframe_sessions).await?;
-        // Cross-process iframe: its dedicated session's main frame IS the
-        // iframe, so plain document-rooted resolution works there.
-        if iframe_sessions.get(&frame_id).map(String::as_str) == Some(host_session.as_str()) {
-            let (x, y) = resolve_by_selector(client, &host_session, selector_or_ref, check).await?;
-            return Ok((x, y, host_session));
-        }
-        let (x, y) = resolve_center_in_same_process_frame(
-            client,
-            &host_session,
-            &frame_id,
-            selector_or_ref,
-            check,
-        )
-        .await?;
-        return Ok((x, y, host_session));
-    }
-    let (x, y) = resolve_by_selector(client, session_id, selector_or_ref, check).await?;
-    Ok((x, y, session_id.to_string()))
+        // An OOPIF's session root is the selected frame itself.
+        let (point, node) = if iframe_sessions.get(&frame_id) == Some(&host_session) {
+            resolve_by_selector(client, &host_session, selector_or_ref, check).await?
+        } else {
+            resolve_center_in_same_process_frame(
+                client,
+                &host_session,
+                &frame_id,
+                selector_or_ref,
+                check,
+            )
+            .await?
+        };
+        (point, node, host_session)
+    } else {
+        let (point, node) = resolve_by_selector(client, session_id, selector_or_ref, check).await?;
+        (point, node, session_id.to_string())
+    };
+    Ok(ElementCenter {
+        point,
+        backend_node_id,
+        session_id,
+    })
 }
 
 /// Origin of a CDP session's viewport in the recorded page's CSS coordinates.
@@ -2181,7 +2212,7 @@ async fn resolve_by_selector(
     session_id: &str,
     selector: &str,
     check: PressCheck,
-) -> Result<(f64, f64), String> {
+) -> Result<(ClickPoint, i64), String> {
     // Resolve the selector once. Measurement scrolls the page, so re-running it
     // afterwards could name a different node; this handle is measured and, for a
     // hidden control, is the only node its label press may reach.
@@ -2230,7 +2261,7 @@ async fn resolve_by_selector(
             )
             .await?
             .ok_or_else(|| format!("Element not found: {}", selector))?;
-            return Ok((placed.point.x, placed.point.y));
+            return Ok((placed.point, backend_node_id));
         }
         let measured = client
             .send_command(
@@ -2255,7 +2286,7 @@ async fn resolve_by_selector(
         let y = val.get("y").and_then(|v| v.as_f64());
 
         match (x, y) {
-            (Some(x), Some(y)) => Ok((x, y)),
+            (Some(x), Some(y)) => Ok((ClickPoint { x, y }, backend_node_id)),
             _ => Err(format!("Element not found: {}", selector)),
         }
     }
