@@ -13104,6 +13104,61 @@ async fn e2e_screenshot_annotate_oopif_with_visible_scrollbars_and_scale() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_selector_click_lands_on_target_under_visual_viewport_offset() {
+    // initial-scale=2 leaves a nonzero visualViewport offset that the layout
+    // coordinates from getBoundingClientRect do not include.
+    let html =
+        "<!doctype html><meta name='viewport' content='width=device-width, initial-scale=2'>\
+        <style>body{margin:0;width:1400px;height:1400px}\
+        #decoy{position:absolute;left:0;top:0;width:1400px;height:1400px}\
+        #target{position:absolute;left:600px;top:600px;width:60px;height:60px}</style>\
+        <div id='decoy'></div><button id='target'>Go</button>\
+        <script>window.hits=[];addEventListener('click',e=>hits.push(e.target.id),true)</script>";
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "device", "name": "iPhone 14" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "scrollintoview", "selector": "#target" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "5", "visualViewport.offsetTop > 0", json!(true)).await;
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "click", "selector": "#target" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "7", "hits.join()", json!("target")).await;
+    assert_success(&execute_command(&json!({ "id": "8", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_screenshot_annotate_mobile_scaled_viewport_iframe() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

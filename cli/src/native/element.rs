@@ -1968,7 +1968,12 @@ fn measure_click_point_js() -> String {
             const blockerAt = {BLOCKER_AT_JS};
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
+            // Hit tests use layout-viewport coordinates; CDP input takes visual-viewport
+            // ones, which are shifted by the pinch-zoom/scroll offset of the top window.
+            const vv = point.view && point.view.visualViewport;
+            const x = point.x - (vv ? vv.offsetLeft : 0);
+            const y = point.y - (vv ? vv.offsetTop : 0);
+            return {{ x, y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
         }}"#
     )
 }
