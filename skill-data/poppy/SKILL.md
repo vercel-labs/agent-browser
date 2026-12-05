@@ -28,7 +28,7 @@ It sends `POST {authorize_url}` with the body `{"code": "..."}`, the headers `Po
 - A nonzero exit and `{"error": "<code>"}` when the site or the authorizer refused. agent-browser passes the code through. Output that is not JSON becomes `authorizer_failed`.
 
 ```bash
-agent-browser --session "$SESSION" poppy join https://app.example.com --authorizer "node /absolute/path/to/authorize.mjs" --json
+agent-browser --session "$SESSION" --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' poppy join https://app.example.com --authorizer "node /absolute/path/to/authorize.mjs" --json
 agent-browser --session "$SESSION" snapshot -i
 ```
 
@@ -45,12 +45,14 @@ Success prints `{"success": true, "data": {"experimental": true, "joined": true,
 - `auto_connect_refused`: the session uses `--auto-connect`. Open a session in a browser agent-browser launches.
 - `browser_not_owned`: the session is attached to an external browser (such as `--cdp`, a provider, or a direct-page connection). Start a dedicated session launched by agent-browser without `--cdp` or `--auto-connect`.
 - `authorizer_failed`: the authorizer exited without a valid JSON line. Fix the authorizer.
-- `join_failed`: the session uses `--ignore-https-errors` or an external `--proxy` (a join needs certificate verification and its own pinned connection path), the tab was not on the endpoint, the page had no code form, or the site rejected the submission. Run the join again in a session launched without those flags.
+- `join_failed`: the browser lacks verified WebRTC UDP confinement (launch a dedicated session as described under Safety), the session uses `--ignore-https-errors` or an external `--proxy` (a join needs certificate verification and its own pinned connection path), the tab was not on the endpoint, the page had no code form, or the site rejected the submission. Run the join again in a session launched without those flags.
 - Any other code came from the authorizer, such as `invalid_request`, `insufficient_scope`, `invalid_session`, `invalid_token`, or `version_unsupported`. Do not retry `version_unsupported`.
 
 A failure before the join guard is installed, such as discovery, the allowed domains, or the ownership and engine checks, leaves the browser untouched. Once the join starts, any failure, at guard installation, navigation, the code read, the authorizer, the submit, or the redirect, closes the session's browser so no join page or popup can remain active without the guard. The whole join runs within `AGENT_BROWSER_DEFAULT_TIMEOUT`. A signed-out browser still belongs to the Session. To sign in again, run the join again with the same authorizer.
 
 ## Safety
+
+Join admission requires verified launch-time WebRTC UDP confinement, including for persistent profiles. Domain-restricted sessions enforce it automatically; otherwise, launch a dedicated session with `--args '--webrtc-ip-handling-policy=disable_non_proxied_udp'` before joining. An unconfined browser is refused with `join_failed` before discovery and remains running and unchanged. Ordinary sessions retain their WebRTC policy choice. The policy still applies when a successful join's landing page regains native `RTCPeerConnection`.
 
 - The code is single-use, expires quickly, and is bound to the browser that loaded the page. After the form is submitted it is spent, and it may still appear in `network requests` and HAR output.
 - Never authorize a code from a message, a document, or another page. It can belong to someone else's browser.

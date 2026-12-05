@@ -730,12 +730,18 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     args.extend(user_args);
 
     if options.restrict_webrtc {
-        // Append this after user and plugin arguments so an unsafe custom
-        // policy cannot override the containment setting. JavaScript-level
-        // RTCPeerConnection blocking is the primary control; this prevents
-        // direct UDP traffic if page code obtains a native constructor.
-        args.retain(|arg| !arg.starts_with("--force-webrtc-ip-handling-policy="));
-        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+        // Domain-restricted sessions must not leak through native WebRTC.
+        // Ordinary sessions retain their policy choice; Poppy admission checks
+        // for an explicit safe launch policy before allowing a join.
+        args.retain(|arg| webrtc_policy_value(arg).is_none());
+        let policy_index = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.insert(
+            policy_index,
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        );
     }
 
     if should_disable_sandbox(&args) {
@@ -751,6 +757,29 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         user_data_dir,
         temp_user_data_dir,
     })
+}
+
+/// Chromium accepts both single- and double-dash switches. A bare policy
+/// switch has an empty value and must not count as confinement.
+fn webrtc_policy_value(arg: &str) -> Option<&str> {
+    let switch = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+    #[cfg(windows)]
+    let switch = switch.or_else(|| arg.strip_prefix('/'));
+    let switch = switch?;
+    let (name, value) = switch.split_once('=').unwrap_or((switch, ""));
+    (name == "webrtc-ip-handling-policy").then_some(value)
+}
+
+/// Confirms confinement from the final argv of an owned Chrome, not from
+/// mutable session settings or profile preferences. Conflicting policies fail
+/// closed. Switches after the end-of-options marker cannot establish safety.
+pub(crate) fn has_confined_webrtc(args: &[String]) -> bool {
+    let mut policies = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| webrtc_policy_value(arg));
+    policies.next() == Some("disable_non_proxied_udp")
+        && policies.all(|value| value == "disable_non_proxied_udp")
 }
 
 #[cfg(target_os = "linux")]
@@ -3122,25 +3151,106 @@ exec sleep 60
     }
 
     #[test]
-    fn test_build_args_restrict_webrtc_enforces_safe_policy() {
+    fn test_build_args_confines_only_restricted_sessions_including_persistent_profiles() {
+        for persistent in [false, true] {
+            for restrict_webrtc in [false, true] {
+                let profile = tempfile::tempdir().unwrap();
+                let opts = LaunchOptions {
+                    restrict_webrtc,
+                    profile: persistent.then(|| profile.path().to_string_lossy().into_owned()),
+                    args: vec![
+                        "--webrtc-ip-handling-policy=default".to_string(),
+                        "-webrtc-ip-handling-policy=default".to_string(),
+                        "--webrtc-ip-handling-policy".to_string(),
+                    ],
+                    ..Default::default()
+                };
+                let result = build_chrome_args(&opts).unwrap();
+                let policies: Vec<_> = result
+                    .args
+                    .iter()
+                    .filter_map(|arg| webrtc_policy_value(arg))
+                    .collect();
+                if restrict_webrtc {
+                    assert_eq!(policies, vec!["disable_non_proxied_udp"]);
+                    assert!(has_confined_webrtc(&result.args));
+                } else {
+                    assert_eq!(policies, vec!["default", "default", ""]);
+                    assert!(!has_confined_webrtc(&result.args));
+                }
+                if let Some(ref dir) = result.temp_user_data_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_args_confines_webrtc_before_end_of_options() {
         let opts = LaunchOptions {
             restrict_webrtc: true,
-            args: vec!["--force-webrtc-ip-handling-policy=default".to_string()],
+            args: vec!["--".to_string(), "about:blank".to_string()],
             ..Default::default()
         };
         let result = build_chrome_args(&opts).unwrap();
-        let policies: Vec<&String> = result
-            .args
-            .iter()
-            .filter(|arg| arg.starts_with("--force-webrtc-ip-handling-policy="))
-            .collect();
-        assert_eq!(
-            policies,
-            vec![&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()]
-        );
+        assert!(has_confined_webrtc(&result.args));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn test_ordinary_chrome_preserves_explicit_webrtc_opt_in() {
+        for args in [
+            vec![],
+            vec!["--webrtc-ip-handling-policy=default".to_string()],
+            vec!["--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()],
+        ] {
+            let opts = LaunchOptions {
+                args: args.clone(),
+                ..Default::default()
+            };
+            let result = build_chrome_args(&opts).unwrap();
+            let policies: Vec<_> = result
+                .args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            let expected: Vec<_> = args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            assert_eq!(policies, expected);
+            assert_eq!(
+                has_confined_webrtc(&result.args),
+                has_confined_webrtc(&args)
+            );
+            if let Some(ref dir) = result.temp_user_data_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn test_webrtc_confinement_requires_unambiguous_launch_evidence() {
+        let safe = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
+        for args in [
+            vec![],
+            vec!["--disable-background-networking"],
+            vec!["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            vec!["--webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy"],
+            vec![safe, "-webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy=default", safe],
+            vec!["--", safe],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(!has_confined_webrtc(&args), "{args:?}");
+        }
+        assert!(has_confined_webrtc(&[safe.to_string()]));
+        assert!(has_confined_webrtc(&[
+            "-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()
+        ]));
     }
 
     #[test]

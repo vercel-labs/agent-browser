@@ -518,10 +518,10 @@ agent-browser webmcp cancel <invocation-id>
 
 ## Personal Agent Protocol join
 
-Experimental. `poppy join <url> --authorizer <command>` joins the session's browser to the site's Personal Agent Protocol Session. The authorizer reads `{"code","authorize_url","origin","poppy_version"}` as one JSON line on stdin and prints `{"signed_in": true|false}`, or `{"error": "<code>"}` with a nonzero exit. Load `agent-browser skills get poppy` for the full contract and error codes.
+Experimental. `poppy join <url> --authorizer <command>` joins the session's browser to the site's Personal Agent Protocol Session. The authorizer reads `{"code","authorize_url","origin","poppy_version"}` as one JSON line on stdin and prints `{"signed_in": true|false}`, or `{"error": "<code>"}` with a nonzero exit. Load `agent-browser skills get poppy` for the full contract and error codes. Join admission requires verified launch-time WebRTC UDP confinement. Domain-restricted sessions enforce it automatically; otherwise, launch a dedicated session with `--args '--webrtc-ip-handling-policy=disable_non_proxied_udp'`. An unconfined browser is refused before discovery and remains unchanged. Ordinary sessions retain their WebRTC policy choice.
 
 ```bash
-agent-browser poppy join https://example.com --authorizer "node authorize.mjs" --json
+agent-browser --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' poppy join https://example.com --authorizer "node authorize.mjs" --json
 # {"success":true,"data":{"experimental":true,"joined":true,"signed_in":true,"url":"https://example.com/"}}
 ```
 

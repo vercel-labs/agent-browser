@@ -5185,8 +5185,12 @@ Personal Agent Protocol (experimental):
                              non-public address. Errors show only the scheme and host of a
                              refused URL, never the code. Requires a Chrome browser
                              launched by this session (no --cdp or --auto-connect), and
-                             refuses --ignore-https-errors and an external --proxy. Once
-                             the join guard is installed, any failure closes the browser
+                             refuses --ignore-https-errors and an external --proxy.
+                             Without --allowed-domains, start a dedicated join session
+                             with --args '--webrtc-ip-handling-policy=disable_non_proxied_udp'.
+                             Joins refuse browsers without launch-time UDP confinement
+                             before discovery, leaving ordinary sessions unchanged.
+                             Once the join guard is installed, any failure closes the browser
 
 Saved flows (experimental, open the session with --capture flow):
   flow steps [--json]        Steps recorded so far: number, command, URL, requests, ok or failed

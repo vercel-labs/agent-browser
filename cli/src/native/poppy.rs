@@ -642,7 +642,9 @@ impl JoinGuard {
 
     /// Withdraws the join's script guard and WebSocket block for the landing
     /// document before its response is continued. Requests are still held to
-    /// the address rules until the join ends.
+    /// the address rules until the join ends. Join admission has already
+    /// verified process-wide WebRTC UDP confinement, which remains in effect
+    /// when the landing page regains native constructors.
     pub(super) async fn maybe_unguard_landing(
         &self,
         client: &super::cdp::client::CdpClient,
@@ -1470,6 +1472,9 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
             ),
         ));
     }
+    // Reject an existing ordinary session before discovery or proxy/context
+    // setup. A failed admission must not kill or reconfigure that browser.
+    require_webrtc_confinement(state).map_err(|e| fail("join_failed", e))?;
     // One deadline covers discovery, navigation, the authorizer and the submit.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let discovery = discover(cmd, state, deadline).await?;
@@ -1817,6 +1822,24 @@ struct PreparedJoin {
     target_id: String,
 }
 
+/// Poppy cannot safely release its JavaScript transport guard unless Chrome
+/// was launched with a confined policy. Do not change an ordinary session's
+/// transport policy or infer safety from mutable profile preferences.
+fn require_webrtc_confinement(state: &DaemonState) -> Result<(), String> {
+    let args = state
+        .browser
+        .as_ref()
+        .map_or(&[][..], |mgr| mgr.launched_chrome_args());
+    if super::cdp::chrome::has_confined_webrtc(args) {
+        return Ok(());
+    }
+    Err(concat!(
+        "poppy join requires verified WebRTC UDP confinement; start a dedicated session ",
+        "with --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' before joining"
+    )
+    .to_string())
+}
+
 /// Creates the isolated context whose connections use `proxy`, then the join
 /// tab inside it, and returns the tab's session once it is ready. Every step is
 /// bounded by the join deadline, so a browser that stops answering cannot hold
@@ -1827,6 +1850,10 @@ async fn prepare_join_tab(
     guard: &JoinGuard,
     deadline: Instant,
 ) -> Result<PreparedJoin, (Option<String>, String)> {
+    // The landing document regains native RTCPeerConnection when its script
+    // guard is withdrawn. Require process-wide UDP confinement before creating
+    // any join target, including for persistent profiles with preloading off.
+    require_webrtc_confinement(state).map_err(|message| (None, message))?;
     let context_id = match timeout_at(deadline, create_join_context(state, proxy)).await {
         Ok(Ok(context_id)) => context_id,
         Ok(Err(message)) => return Err((None, message)),
@@ -2694,6 +2721,76 @@ mod tests {
             "the guard stays while the process is not confirmed dead"
         );
         assert!(err.contains("the process would not die"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn join_refuses_unverified_webrtc_before_creating_a_context() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let _ = sent.send(text);
+            }
+        });
+        let client = super::super::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(
+            super::super::browser::BrowserManager::for_test_with_process(
+                client,
+                url,
+                super::super::browser::BrowserProcess::Chrome(
+                    super::super::cdp::chrome::ChromeProcess::for_test(child),
+                ),
+            ),
+        );
+        let deadline = in_ms(5_000);
+        let guard = JoinGuard::pending(false, deadline);
+        let mut proxy = super::super::poppy_proxy::PoppyProxy::start(
+            false,
+            state.domain_filter.clone(),
+            guard.clone(),
+            deadline,
+        )
+        .await
+        .unwrap();
+        let refused = handle_join(
+            &json!({
+                "authorizer": "true",
+                "url": "http://127.0.0.1:1/",
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.contains("verified WebRTC UDP confinement"),
+            "{refused}"
+        );
+        assert!(state.browser.is_some());
+        let result = prepare_join_tab(&mut state, &proxy, &guard, deadline).await;
+        let (context, error) = match result {
+            Err(error) => error,
+            Ok(_) => panic!("unverified WebRTC must not be admitted"),
+        };
+        assert!(context.is_none());
+        assert!(error.contains("verified WebRTC UDP confinement"), "{error}");
+        assert!(received.try_recv().is_err(), "no CDP setup may be sent");
+        proxy.stop();
+        drop(state);
+        server.abort();
     }
 
     #[tokio::test]
