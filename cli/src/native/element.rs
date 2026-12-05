@@ -855,6 +855,7 @@ async fn resolve_ref_center(
                     point: placed.point,
                     backend_node_id,
                     session_id: effective_session_id.to_string(),
+                    frame_id: entry.frame_id.clone(),
                 });
             }
         }
@@ -894,36 +895,18 @@ async fn resolve_ref_center(
         point: placed.point,
         backend_node_id: fresh_id,
         session_id: effective_session_id.to_string(),
+        frame_id: entry.frame_id.clone(),
     })
-}
-
-pub async fn resolve_element_center(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-    check: PressCheck,
-) -> Result<(f64, f64, String), String> {
-    let center = resolve_element_center_with_node(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-        check,
-    )
-    .await?;
-    Ok((center.point.x, center.point.y, center.session_id))
 }
 
 pub(super) struct ElementCenter {
     pub point: ClickPoint,
     pub backend_node_id: i64,
     pub session_id: String,
+    frame_id: Option<String>,
 }
 
-pub(super) async fn resolve_element_center_with_node(
+pub(super) async fn resolve_element_center(
     client: &CdpClient,
     session_id: &str,
     ref_map: &RefMap,
@@ -951,17 +934,18 @@ pub(super) async fn resolve_element_center_with_node(
     }
 
     // CSS selector: honor an active `frame <sel>` selection.
-    let (point, backend_node_id, session_id) = if let Some(frame_id) = active_frame() {
+    let frame_id = active_frame();
+    let (point, backend_node_id, session_id) = if let Some(frame_id) = frame_id.as_deref() {
         let host_session =
-            find_frame_host_session(client, session_id, &frame_id, iframe_sessions).await?;
+            find_frame_host_session(client, session_id, frame_id, iframe_sessions).await?;
         // An OOPIF's session root is the selected frame itself.
-        let (point, node) = if iframe_sessions.get(&frame_id) == Some(&host_session) {
+        let (point, node) = if iframe_sessions.get(frame_id) == Some(&host_session) {
             resolve_by_selector(client, &host_session, selector_or_ref, check).await?
         } else {
             resolve_center_in_same_process_frame(
                 client,
                 &host_session,
-                &frame_id,
+                frame_id,
                 selector_or_ref,
                 check,
             )
@@ -976,6 +960,7 @@ pub(super) async fn resolve_element_center_with_node(
         point,
         backend_node_id,
         session_id,
+        frame_id,
     })
 }
 
@@ -1531,97 +1516,67 @@ pub async fn resolve_element_object_id(
     Ok((object_id, session_id.to_string()))
 }
 
-/// Choose a point that CDP can hit-test before moving the held pointer there.
-pub(super) async fn select_drop_position(
-    client: &CdpClient,
-    page_session: &str,
-    ref_map: &RefMap,
-    target: &str,
-    iframe_sessions: &HashMap<String, String>,
-    release: (f64, f64, &str),
-) -> Result<(f64, f64), String> {
-    let (x, y, dispatch_session) = release;
-    if x.fract() == 0.0 && y.fract() == 0.0 {
-        return Ok((x, y));
-    }
-
-    let mut rejection = None;
-    for point in whole_pixel_candidates(ClickPoint { x, y }) {
-        match validate_drop_release(
-            client,
-            page_session,
-            ref_map,
-            target,
-            iframe_sessions,
-            (point.x, point.y, dispatch_session),
-        )
-        .await
-        {
-            Ok(()) => return Ok((point.x, point.y)),
-            Err(reason) => {
-                rejection.get_or_insert(reason);
+impl ElementCenter {
+    pub(super) async fn drop_position(
+        &self,
+        client: &CdpClient,
+        target: &str,
+    ) -> Result<ClickPoint, String> {
+        if self.point.x.fract() == 0.0 && self.point.y.fract() == 0.0 {
+            return Ok(self.point);
+        }
+        let mut rejection = None;
+        for point in whole_pixel_candidates(self.point) {
+            match self.validate_drop_release(client, target, point).await {
+                Ok(()) => return Ok(point),
+                Err(reason) => {
+                    rejection.get_or_insert(reason);
+                }
             }
         }
+        Err(format!(
+            "Cannot find a reachable whole-pixel drop point for '{}': {}",
+            target,
+            rejection.as_deref().unwrap_or("no candidate point")
+        ))
     }
 
-    Err(format!(
-        "Cannot find a reachable whole-pixel drop point for '{}': {}",
-        target,
-        rejection.as_deref().unwrap_or("no candidate point")
-    ))
-}
-
-/// Confirm the drop still reaches the intended element after the held move.
-pub(super) async fn validate_drop_release(
-    client: &CdpClient,
-    page_session: &str,
-    ref_map: &RefMap,
-    target: &str,
-    iframe_sessions: &HashMap<String, String>,
-    release: (f64, f64, &str),
-) -> Result<(), String> {
-    let (x, y, dispatch_session) = release;
-    let (object_id, target_session) =
-        resolve_element_object_id(client, page_session, ref_map, target, iframe_sessions).await?;
-    let result = async {
-        if target_session != dispatch_session {
-            return Err(format!(
-                "The drop point for '{}' changed during the drag",
-                target
-            ));
-        }
-        let frame_id = target_frame_id(ref_map, target).filter(|frame| {
-            iframe_sessions.get(frame).map(String::as_str) != Some(dispatch_session)
-        });
+    pub(super) async fn validate_drop_release(
+        &self,
+        client: &CdpClient,
+        target: &str,
+        point: ClickPoint,
+    ) -> Result<(), String> {
         let point = drop_point_in_document(
             client,
-            dispatch_session,
-            frame_id.as_deref(),
-            &object_id,
+            &self.session_id,
+            self.frame_id.as_deref(),
+            self.backend_node_id,
             target,
-            ClickPoint { x, y },
+            point,
         )
         .await?;
-        node_click_point(
+        let missing = || format!("Element not found: {target}");
+        let object_id = resolve_node_object_id(client, &self.session_id, self.backend_node_id)
+            .await
+            .ok_or_else(missing)?;
+        let result = node_click_point(
             client,
-            &target_session,
+            &self.session_id,
             &object_id,
             target,
             PressCheck::ReleaseDrop(point),
         )
-        .await?
-        .map(|_| ())
-        .ok_or_else(|| format!("Element not found: {}", target))
-    }
-    .await;
-    let _ = client
-        .send_command(
-            "Runtime.releaseObject",
-            Some(serde_json::json!({ "objectId": object_id })),
-            Some(&target_session),
-        )
         .await;
-    result
+        let _ = client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(serde_json::json!({ "objectId": object_id })),
+                Some(&self.session_id),
+            )
+            .await;
+        result?.map(|_| ()).ok_or_else(missing)
+    }
 }
 
 #[derive(serde::Deserialize)]

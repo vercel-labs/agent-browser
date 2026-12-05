@@ -4,53 +4,13 @@
   <meta charset="utf-8">
   <title>Drop Overlay Probe</title>
   <style>
-    body {
-      margin: 16px;
-      font: 14px/1.4 sans-serif;
-    }
-
-    #card {
-      width: 120px;
-      height: 60px;
-      background: #0070f3;
-      color: white;
-      user-select: none;
-    }
-
-    #wrap {
-      position: relative;
-      width: 300px;
-      height: 200px;
-      margin-top: 24px;
-    }
-
-    #column {
-      width: 300px;
-      height: 200px;
-      background: #eee;
-    }
-
-    #drop-overlay {
-      display: none;
-      position: absolute;
-      inset: 0;
-      background: rgba(15, 157, 88, 0.4);
-    }
-
-    #drop-overlay.on {
-      display: block;
-    }
-
-    #vanishing {
-      width: 300px;
-      height: 80px;
-      margin-top: 16px;
-      background: #ddd;
-    }
-
-    #vanishing.gone {
-      display: none;
-    }
+    body { margin: 16px; }
+    #card { width: 120px; height: 60px; background: lightblue; user-select: none; }
+    #wrap { position: relative; width: 300px; height: 200px; margin-top: 24px; }
+    #column { width: 100%; height: 100%; background: #eee; }
+    #drop-overlay { position: absolute; inset: 0; background: lightgreen; }
+    #drop-overlay:not(.on), #vanishing.gone { display: none; }
+    #vanishing { width: 300px; height: 80px; margin-top: 16px; }
   </style>
 </head>
 <body>

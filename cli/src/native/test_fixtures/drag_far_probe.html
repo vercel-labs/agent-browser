@@ -4,12 +4,7 @@
   <meta charset="utf-8">
   <title>Drag Far Probe</title>
   <style>
-    body {
-      margin: 16px;
-      font: 14px/1.4 sans-serif;
-      background: #fafafa;
-    }
-
+    body { margin: 16px; }
     .box {
       display: inline-flex;
       align-items: center;
@@ -17,46 +12,14 @@
       width: 110px;
       height: 60px;
       margin-right: 12px;
-      border-radius: 6px;
-      color: white;
-      font-weight: 600;
+      background: lightblue;
     }
-
-    #src { background: #0070f3; }
-    #near { background: #7c4dff; }
-    #far { background: #0f9d58; }
-    #mid-a { display: flex; margin-top: 1500px; background: #d97706; }
-    #mid-b { display: flex; margin-top: 2000px; margin-bottom: 1500px; background: #db2777; }
-
-    #gap {
-      height: 3000px;
-      margin: 16px 0;
-      border: 1px dashed #aaa;
-      color: #777;
-      text-align: center;
-    }
-
-    #offscreen {
-      position: fixed;
-      left: -500px;
-      top: 20px;
-      background: #555;
-    }
-
+    #mid-a { display: flex; margin-top: 1500px; }
+    #mid-b { display: flex; margin-top: 2000px; margin-bottom: 1500px; }
+    #gap { height: 3000px; margin: 16px 0; }
+    #offscreen { position: fixed; left: -500px; top: 20px; }
     #hidden { display: none; }
-
-    #out {
-      position: fixed;
-      top: 12px;
-      right: 12px;
-      min-width: 240px;
-      padding: 8px 12px;
-      border-radius: 6px;
-      background: #111;
-      color: #ddd;
-      font-family: ui-monospace, monospace;
-      pointer-events: none;
-    }
+    #out { position: fixed; top: 12px; right: 12px; pointer-events: none; }
   </style>
 </head>
 <body>
@@ -70,7 +33,7 @@
   <div class="box" id="hidden">hidden</div>
   <pre id="out">mouse events</pre>
   <script>
-    window.__dragFarProbe = { events: [], thresholdDrops: [] };
+    const probe = window.__dragFarProbe = { events: [], thresholdDrops: [] };
     const out = document.getElementById("out");
     let activeDrag = null;
 
@@ -92,7 +55,7 @@
       const target = event.target.id || event.target.tagName;
       if (activeDrag && activeDrag.firstDeltaX !== null &&
           (target !== "near" || activeDrag.firstDeltaX > 0)) {
-        window.__dragFarProbe.thresholdDrops.push(`${activeDrag.from}->${target}`);
+        probe.thresholdDrops.push(`${activeDrag.from}->${target}`);
       }
       activeDrag = null;
     }, true);
@@ -100,10 +63,8 @@
     for (const type of ["mousedown", "mouseup"]) {
       document.addEventListener(type, (event) => {
         const target = event.target.id || event.target.tagName;
-        window.__dragFarProbe.events.push(`${type} on ${target}`);
-        const line = document.createElement("div");
-        line.textContent = `${type} on ${target}`;
-        out.appendChild(line);
+        probe.events.push(`${type} on ${target}`);
+        out.textContent = probe.events.join("\n");
       }, true);
     }
   </script>
