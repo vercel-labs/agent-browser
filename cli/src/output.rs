@@ -5417,7 +5417,7 @@ Options:
                              Invalid values warn and leave the existing output limit unchanged.
   --allowed-domains <list>   Restrict network domains and non-HTTP document navigation; must list at least one; rejects CDP, auto-connect, profiles, restore/state replay, direct-page providers, unsafe startup args, iOS/Safari/Ladybird (or AGENT_BROWSER_ALLOWED_DOMAINS)
   --capture <list>           Record the session as it runs; only flow is supported (or AGENT_BROWSER_CAPTURE)
-                             On a running session without capture, passing it relaunches with capture on
+                             On a running local session without capture, passing it relaunches with capture on; attached CDP sessions enable it in place
                              Firefox does not support --capture flow
   --action-policy <path>     Action policy JSON file (or AGENT_BROWSER_ACTION_POLICY)
   --confirm-actions <list>   Categories requiring confirmation (or AGENT_BROWSER_CONFIRM_ACTIONS)
