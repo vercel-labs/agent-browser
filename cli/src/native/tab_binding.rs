@@ -15,6 +15,10 @@
 //! lost or corrupt binding silently drops that safety boundary, writes are
 //! atomic (temp file + rename), owner-only, and fsynced, and both `save` and
 //! `load` report failures instead of swallowing them.
+//! The `attached` field records only that the session used an explicit CDP
+//! target. It never stores the endpoint or headers. After a daemon restart,
+//! that marker prevents an implicit local launch until the user supplies
+//! `--cdp` again or explicitly closes the session.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -36,6 +40,9 @@ pub struct TabBinding {
     /// Whether strict pin-tab semantics are enabled for this session.
     #[serde(default)]
     pub pinned: bool,
+    /// Whether the daemon attached to an external browser through CDP.
+    #[serde(default)]
+    pub attached: bool,
 }
 
 /// Path of the binding file for a session: `{socket_dir}/{session}.target`.
@@ -173,13 +180,14 @@ pub fn pinned_owner(target_id: &str, own_session: &str) -> Option<String> {
     owners.into_iter().next()
 }
 
-/// Release the pin on a session's binding while keeping its target and URL,
-/// so other sessions may take the tab once the owner has explicitly closed.
-/// Returns the updated binding when a pin was released.
-pub fn release_pin(session: &str) -> Result<Option<TabBinding>, String> {
+/// Release persisted session ownership while keeping its target and URL.
+pub fn release(session: &str, clear_attachment: bool) -> Result<Option<TabBinding>, String> {
     match load(session)? {
-        Some(mut binding) if binding.pinned => {
+        Some(mut binding) if binding.pinned || clear_attachment && binding.attached => {
             binding.pinned = false;
+            if clear_attachment {
+                binding.attached = false;
+            }
             save(session, &binding)?;
             Ok(Some(binding))
         }
@@ -216,6 +224,7 @@ mod tests {
                 target_id: "4A0B7C4E1F2D3A4B5C6D7E8F90A1B2C3".to_string(),
                 url: "https://example.com/checkout".to_string(),
                 pinned: true,
+                attached: true,
             };
             save("agent-1", &binding).unwrap();
             assert_eq!(load("agent-1"), Ok(Some(binding)));
@@ -231,6 +240,7 @@ mod tests {
                 target_id: "AAAA".to_string(),
                 url: "data:text/html,persisted-secret".to_string(),
                 pinned: true,
+                attached: false,
             };
 
             save("opaque", &binding).unwrap();
@@ -238,6 +248,7 @@ mod tests {
             let saved = load("opaque").unwrap().unwrap();
             assert_eq!(saved.target_id, binding.target_id);
             assert!(saved.pinned);
+            assert!(!saved.attached);
             assert_eq!(saved.url, "");
             assert!(!fs::read_to_string(binding_path("opaque"))
                 .unwrap()
@@ -249,6 +260,18 @@ mod tests {
     fn test_load_missing_returns_none() {
         with_socket_dir(|| {
             assert_eq!(load("no-such-session"), Ok(None));
+        });
+    }
+
+    #[test]
+    fn test_legacy_binding_defaults_to_not_attached() {
+        with_socket_dir(|| {
+            fs::write(
+                binding_path("legacy"),
+                r#"{"targetId":"AAAA","url":"about:blank","pinned":false}"#,
+            )
+            .unwrap();
+            assert!(!load("legacy").unwrap().unwrap().attached);
         });
     }
 
@@ -296,6 +319,7 @@ mod tests {
             target_id: "AAAA".to_string(),
             url: String::new(),
             pinned: true,
+            attached: false,
         };
         assert!(save("blocked", &binding).is_err());
     }
@@ -309,6 +333,7 @@ mod tests {
                 target_id: "AAAA".to_string(),
                 url: String::new(),
                 pinned: false,
+                attached: false,
             };
             save("perms", &binding).unwrap();
             let mode = fs::metadata(binding_path("perms"))
@@ -326,6 +351,7 @@ mod tests {
                 target_id: "AAAA".to_string(),
                 url: String::new(),
                 pinned: false,
+                attached: false,
             };
             save("tmpcheck", &binding).unwrap();
             let dir = binding_path("tmpcheck").parent().unwrap().to_path_buf();
@@ -345,11 +371,13 @@ mod tests {
                 target_id: "AAAA".to_string(),
                 url: String::new(),
                 pinned: false,
+                attached: false,
             };
             let b = TabBinding {
                 target_id: "BBBB".to_string(),
                 url: String::new(),
                 pinned: true,
+                attached: false,
             };
             save("session-a", &a).unwrap();
             save("session-b", &b).unwrap();
@@ -395,6 +423,7 @@ mod tests {
                 target_id: target.to_string(),
                 url: String::new(),
                 pinned,
+                attached: false,
             },
         )
         .unwrap();
@@ -446,26 +475,34 @@ mod tests {
     }
 
     #[test]
-    fn test_release_pin_unlocks_even_with_live_pid() {
+    fn test_release_clears_session_ownership() {
         with_socket_dir(|| {
             write_pin("a", "TARGET1", true, Some(std::process::id()));
+            let mut binding = load("a").unwrap().unwrap();
+            binding.attached = true;
+            save("a", &binding).unwrap();
             assert_eq!(pinned_owner("TARGET1", "b"), Some("a".to_string()));
-            let released = release_pin("a").unwrap().unwrap();
-            assert!(!released.pinned);
-            assert_eq!(released.target_id, "TARGET1");
+            let restarted = release("a", false).unwrap().unwrap();
+            assert!(!restarted.pinned);
+            assert!(restarted.attached);
             assert_eq!(pinned_owner("TARGET1", "b"), None);
-            assert_eq!(load("a").unwrap().unwrap().pinned, false);
-            assert_eq!(release_pin("a"), Ok(None));
-            assert_eq!(release_pin("missing"), Ok(None));
+
+            let released = release("a", true).unwrap().unwrap();
+            assert!(!released.pinned);
+            assert!(!released.attached);
+            assert_eq!(released.target_id, "TARGET1");
+            assert_eq!(load("a").unwrap().unwrap(), released);
+            assert_eq!(release("a", true), Ok(None));
+            assert_eq!(release("missing", true), Ok(None));
         });
     }
 
     #[test]
-    fn test_release_pin_corrupt_file_errors_and_is_untouched() {
+    fn test_release_corrupt_file_errors_and_is_untouched() {
         with_socket_dir(|| {
             let path = binding_path("bad");
             fs::write(&path, "{not json").unwrap();
-            assert!(release_pin("bad").is_err());
+            assert!(release("bad", true).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), "{not json");
         });
     }

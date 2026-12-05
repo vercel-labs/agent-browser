@@ -801,6 +801,7 @@ async fn test_daemon_state_new_reads_sticky_pinned_binding() {
             target_id: "ABCDEF0123456789".to_string(),
             url: "https://example.com".to_string(),
             pinned: true,
+            attached: false,
         },
     )
     .unwrap();
@@ -841,6 +842,7 @@ async fn test_pin_tab_false_disables_persisted_pin_across_restart() {
             target_id: "ABCDEF0123456789".to_string(),
             url: "https://example.com".to_string(),
             pinned: true,
+            attached: false,
         },
     )
     .unwrap();
@@ -901,6 +903,7 @@ fn pin_binding(pinned: bool) -> super::tab_binding::TabBinding {
         target_id: "ABCDEF0123456789".to_string(),
         url: "https://example.com".to_string(),
         pinned,
+        attached: false,
     }
 }
 

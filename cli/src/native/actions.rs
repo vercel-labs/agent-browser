@@ -4759,6 +4759,15 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let effective_settings = launch_plan
         .as_ref()
         .map_or(&state.settings, |plan| &plan.next);
+    if (needs_launch || action == "launch") && state.attached_target.is_none() {
+        if let Err(error) =
+            require_cdp_reattach(&state.session_id, &effective_settings.connection())
+        {
+            let mut response = error_response(&id, &error);
+            attach_settings_outcome(&mut response, &settings_outcome);
+            return response;
+        }
+    }
     let mut policy_actions = policy_actions_for_command(
         cmd,
         action,
@@ -5380,7 +5389,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // Persist the session-to-tab binding (write-on-change) so a fresh daemon
     // re-attaches to this session's tab instead of adopting the browser's
     // most recently active one.
-    let persist_error = if !skip_launch {
+    let persist_error = if !skip_launch || action == "launch" {
         maybe_persist_tab_binding(state)
     } else {
         None
@@ -5512,6 +5521,19 @@ fn auto_launch_error_context(connection: &Connection, engine: Option<&str>) -> &
 // Session-to-tab binding
 // ---------------------------------------------------------------------------
 
+fn require_cdp_reattach(session: &str, connection: &Connection) -> Result<(), String> {
+    if matches!(connection, Connection::Cdp(_)) {
+        return Ok(());
+    }
+    if tab_binding::load(session)?.is_some_and(|binding| binding.attached) {
+        return Err(
+            "Session was attached through CDP before its daemon restarted. Reattach with --cdp <endpoint> or run close to reset the session."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Persist the session's tab binding when it changed. Called after every
 /// browser-touching command; skipped while the bound tab is gone so the
 /// stale binding (needed to re-derive the tab_gone state after a daemon
@@ -5523,12 +5545,23 @@ fn auto_launch_error_context(connection: &Connection, engine: Option<&str>) -> &
 /// would let a daemon restart drop the binding and, for a pinned session,
 /// the strict isolation boundary with it).
 fn maybe_persist_tab_binding(state: &mut DaemonState) -> Option<String> {
-    let mgr = state.browser.as_ref()?;
-    let (target_id, url) = mgr.binding_snapshot()?;
+    let (target_id, url) = match state.browser.as_ref() {
+        Some(mgr) => mgr.binding_snapshot()?,
+        None => {
+            let (target_id, url) = state.firefox.as_ref()?.contexts.active_tab_binding()?;
+            (target_id.to_string(), url.to_string())
+        }
+    };
     let binding = tab_binding::TabBinding {
         target_id,
         url: tab_binding::sanitize_url(&url),
         pinned: state.pin_tab,
+        attached: matches!(
+            state.attached_target.as_ref(),
+            Some(
+                AttachedTarget::CdpUrl(_) | AttachedTarget::CdpPort(_) | AttachedTarget::Firefox(_)
+            )
+        ),
     };
     if state.last_persisted_binding.as_ref() == Some(&binding) {
         return None;
@@ -9674,9 +9707,9 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
     }
 
     state.ref_map.invalidate_all_documents();
-    // An explicit close releases this session's pin before replying, so other
-    // sessions need not wait for the daemon process to exit.
-    let pin_release_error = match tab_binding::release_pin(&state.session_id) {
+    // Every close releases the pin. An explicit close also clears the
+    // attachment marker; an internal restart must keep it.
+    let pin_release_error = match tab_binding::release(&state.session_id, forget_settings) {
         Ok(Some(binding)) => {
             state.last_persisted_binding = Some(binding);
             None
@@ -23812,6 +23845,7 @@ mod tests {
                 target_id: "ABCDEF0123456789".to_string(),
                 url: "https://example.com".to_string(),
                 pinned: true,
+                attached: false,
             },
         )
         .unwrap();
@@ -27409,6 +27443,7 @@ mod tests {
                 target_id: "T-PINNED".to_string(),
                 url: "https://pinned.test/".to_string(),
                 pinned: true,
+                attached: false,
             },
         )
         .unwrap();
@@ -27474,6 +27509,7 @@ mod tests {
                 target_id: "T-PINNED".to_string(),
                 url: "https://pinned.test/".to_string(),
                 pinned: true,
+                attached: false,
             },
         )
         .unwrap();
@@ -27541,6 +27577,7 @@ mod tests {
                 target_id: "T-PINNED".to_string(),
                 url: "https://peer.test/".to_string(),
                 pinned: true,
+                attached: false,
             },
         )
         .unwrap();
@@ -27629,6 +27666,7 @@ mod tests {
                 target_id: "T-PINNED".to_string(),
                 url: "https://example.com/".to_string(),
                 pinned: true,
+                attached: false,
             },
         )
         .unwrap();
@@ -27735,6 +27773,7 @@ mod tests {
                 target_id: "T-PINNED".to_string(),
                 url: "https://peer.test/".to_string(),
                 pinned: true,
+                attached: false,
             },
         )
         .unwrap();
@@ -32322,6 +32361,128 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(error.contains("not supported with --cdp"), "got: {}", error);
         assert!(state.domain_filter.read().await.is_none());
         assert_eq!(state.attached_target, Some(AttachedTarget::CdpPort(9222)));
+    }
+
+    fn write_attached_binding(session: &str) {
+        std::fs::write(
+            super::super::tab_binding::binding_path(session),
+            json!({
+                "targetId": "page-1",
+                "url": "about:blank",
+                "pinned": false,
+                "attached": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_restarted_attachment_requires_explicit_cdp() {
+        let (_env, mut state) = isolated_state();
+        write_attached_binding(&state.session_id);
+        state.settings.set(
+            Key::ExecutablePath,
+            json!("/nonexistent/agent-browser-chrome"),
+        );
+
+        let response = execute_command(&json!({ "id": "1", "action": "url" }), &mut state).await;
+
+        assert_eq!(response["success"], false, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(error.contains("daemon restarted"), "{error}");
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(state.browser.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_attachment_restart_rejects_url_less_launch() {
+        let (_env, mut state) = isolated_state();
+        write_attached_binding(&state.session_id);
+        state.settings.set(
+            Key::ExecutablePath,
+            json!("/nonexistent/agent-browser-chrome"),
+        );
+
+        let response = execute_command(&json!({ "id": "1", "action": "launch" }), &mut state).await;
+
+        assert_eq!(response["success"], false, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(error.contains("daemon restarted"), "{error}");
+        assert!(error.contains("--cdp"), "{error}");
+        assert!(state.browser.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_explicit_cdp_reattaches_without_persisting_connection_details() {
+        let (_env, mut state) = isolated_state();
+        write_attached_binding(&state.session_id);
+        let (target, server) = bare_cdp_server().await;
+
+        let response = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "cdpUrl": target.clone(),
+                "cdpHeaders": { "Authorization": "secret-header" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(response["success"], true, "{response}");
+        let raw =
+            std::fs::read_to_string(super::super::tab_binding::binding_path(&state.session_id))
+                .unwrap();
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved["attached"], true, "{raw}");
+        assert!(!raw.contains(&target), "{raw}");
+        assert!(!raw.contains("secret-header"), "{raw}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_attachment_restart_persists_firefox_marker() {
+        let (_env, mut state) = isolated_state();
+        let (firefox, _, _) = bidi::session::tests::fake_session().await;
+        state.firefox = Some(firefox);
+        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+
+        assert_eq!(maybe_persist_tab_binding(&mut state), None);
+
+        let binding = super::super::tab_binding::load(&state.session_id)
+            .unwrap()
+            .expect("the Firefox attachment should be persisted");
+        assert!(binding.attached);
+        assert_eq!(binding.target_id, "ctx-active");
+    }
+
+    #[tokio::test]
+    async fn test_close_clears_persisted_attachment() {
+        let (_env, mut state) = isolated_state();
+        write_attached_binding(&state.session_id);
+
+        let response = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
+
+        assert_eq!(response["success"], true, "{response}");
+        let raw =
+            std::fs::read_to_string(super::super::tab_binding::binding_path(&state.session_id))
+                .unwrap();
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved["attached"], false, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn test_internal_close_preserves_persisted_attachment() {
+        let (_env, mut state) = isolated_state();
+        write_attached_binding(&state.session_id);
+
+        close_session(&mut state, false).await.unwrap();
+
+        let binding = super::super::tab_binding::load(&state.session_id)
+            .unwrap()
+            .unwrap();
+        assert!(binding.attached);
     }
 
     #[tokio::test]
@@ -37908,6 +38069,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 target_id: "ABCDEF0123456789".to_string(),
                 url: "https://example.com".to_string(),
                 pinned: false,
+                attached: false,
             },
         )
         .unwrap();

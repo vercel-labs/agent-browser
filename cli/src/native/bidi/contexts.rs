@@ -411,6 +411,12 @@ impl Contexts {
         self.tab_of(&self.active).unwrap_or(&self.active)
     }
 
+    /// Active tab context id and last URL for persistent session binding.
+    pub(crate) fn active_tab_binding(&self) -> Option<(&str, &str)> {
+        let context = self.active_tab();
+        self.tab(context).map(|tab| (context, tab.url.as_str()))
+    }
+
     /// Numeric `t<N>` id of the active tab, or `None` when no tab is active.
     pub fn active_tab_id(&self) -> Option<u32> {
         self.tab(self.active_tab()).map(|tab| tab.id)
