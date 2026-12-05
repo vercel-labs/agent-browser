@@ -23432,13 +23432,13 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     .await;
     assert_success(&resp);
 
-    let page = concat!(
-        "data:text/html,<html><body>",
-        "<input id='name' aria-label='Name' />",
-        "<a href='data:text/html,click-popup' target='_blank'>Open tab</a>",
-        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 400)</script>",
-        "</body></html>"
-    );
+    let (page, server) = start_raw_http_server(html_response(concat!(
+        "<!doctype html><input id='name' aria-label='Name'>",
+        "<a href='/click-popup' target='_blank'>Open tab</a>",
+        "<script>document.querySelector('#name').addEventListener('input', ",
+        "() => window.open('/background-popup'), {once: true})</script>"
+    )))
+    .await;
     let resp = execute_command(
         &json!({ "id": "2", "action": "navigate", "url": page }),
         &mut state,
@@ -23454,7 +23454,7 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     assert!(snapshot.contains("ref=e2"));
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world", "delay": 100 }),
+        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world" }),
         &mut state,
     )
     .await;
@@ -23468,6 +23468,13 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     let resp = execute_command(&json!({ "id": "5", "action": "url" }), &mut state).await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["url"], initial_url);
+    state
+        .browser
+        .as_ref()
+        .unwrap()
+        .bring_to_front()
+        .await
+        .unwrap();
 
     let resp = execute_command(
         &json!({ "id": "6", "action": "click", "selector": "e2" }),
@@ -23477,7 +23484,7 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     assert_success(&resp);
     let resp = execute_command(&json!({ "id": "7", "action": "url" }), &mut state).await;
     assert_success(&resp);
-    assert_ne!(get_data(&resp)["url"], initial_url);
+    assert_eq!(get_data(&resp)["url"], format!("{page}/click-popup"));
 
     let resp = execute_command(
         &json!({ "id": "8", "action": "click", "selector": "e1" }),
@@ -23485,9 +23492,11 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     )
     .await;
     assert_eq!(resp["success"], false);
+    assert_eq!(resp["error"], "Unknown ref: e1");
 
     let resp = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
     assert_success(&resp);
+    server.abort();
 }
 
 // SCRATCH (finding #3): explicit agent commands must still end up active
@@ -35760,6 +35769,7 @@ fn scroll_test_environment() -> (EnvGuard<'static>, tempfile::TempDir) {
         "AGENT_BROWSER_PROVIDER",
         "AGENT_BROWSER_ENGINE",
         "AGENT_BROWSER_PIN_TAB",
+        "AGENT_BROWSER_TEST_CDP_TIMEOUT_MS",
     ]);
     let dir = tempfile::tempdir().unwrap();
     guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
@@ -36915,7 +36925,8 @@ async fn e2e_click_navigating_mid_scroll_gives_no_warning() {
 #[tokio::test]
 #[ignore]
 async fn e2e_endless_scroll_loop_warns_after_cap_without_wedge() {
-    let (_env, _dir) = scroll_test_environment();
+    let (env, _dir) = scroll_test_environment();
+    env.remove("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS");
     let mut state = DaemonState::new();
     assert_success(
         &execute_command(
