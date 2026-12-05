@@ -207,6 +207,11 @@ impl<'a> CdpControl<'a> {
         })
     }
 
+    /// CDP session that owns the currently bound element.
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session
+    }
+
     async fn call_function(
         &self,
         js: &str,
@@ -539,7 +544,17 @@ impl PendingKeyReleases {
         while let Some(params) = self.releases.first().cloned() {
             let raced = tokio::time::timeout(
                 KEY_RECOVERY_DEADLINE,
-                dispatch_key_or_dialog(client, &mut events, &self.session_id, &params, auto_dialog),
+                dispatch_key_or_dialog(
+                    client,
+                    &mut events,
+                    &self.session_id,
+                    &[
+                        Some(self.session_id.as_str()),
+                        self.dialog_session.as_deref(),
+                    ],
+                    &params,
+                    auto_dialog,
+                ),
             )
             .await;
             match raced {
@@ -584,7 +599,7 @@ impl PendingKeyReleases {
 
     /// Whether this debt belongs to the page session the dialog was dismissed in.
     pub fn owner_matches(&self, session_id: &str) -> bool {
-        self.session_id == session_id
+        self.session_id == session_id || self.dialog_session.as_deref() == Some(session_id)
     }
 }
 
@@ -675,6 +690,33 @@ pub async fn press_key_with_chord_and_held(
     target_id: Option<String>,
     options: PressOptions,
 ) -> Result<PressOutcome, String> {
+    press_key_with_dialog_sessions(
+        client,
+        session_id,
+        &[Some(session_id)],
+        key,
+        chord_modifiers,
+        held_modifiers,
+        target_id,
+        options,
+    )
+    .await
+}
+
+/// Dispatches `key` to `session_id` while treating dialogs on any session in
+/// `accept_dialog_sessions` (for example both an OOPIF session and its owning
+/// page session) as blocking this press.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn press_key_with_dialog_sessions(
+    client: &CdpClient,
+    session_id: &str,
+    accept_dialog_sessions: &[Option<&str>],
+    key: &str,
+    chord_modifiers: i32,
+    held_modifiers: i32,
+    target_id: Option<String>,
+    options: PressOptions,
+) -> Result<PressOutcome, String> {
     let steps = press_steps(key, chord_modifiers, held_modifiers, options);
     // One subscription for the whole press so no phase can miss a dialog.
     let mut events = client.subscribe();
@@ -688,6 +730,7 @@ pub async fn press_key_with_chord_and_held(
             client,
             &mut events,
             session_id,
+            accept_dialog_sessions,
             &step.params,
             options.auto_dialog,
         )
@@ -844,6 +887,19 @@ pub(crate) fn owned_dialog_needs_agent(
         )
 }
 
+/// Whether a dialog event belongs to the input just dispatched to any
+/// session in `accept_sessions` and needs the agent.
+fn owned_dialog_needs_agent_in(
+    event: &CdpEvent,
+    accept_sessions: &[Option<&str>],
+    auto_dialog: bool,
+) -> bool {
+    accept_sessions
+        .iter()
+        .flatten()
+        .any(|sid| owned_dialog_needs_agent(event, sid, auto_dialog))
+}
+
 /// What happened to one key event on its way to the page.
 enum KeyDispatch {
     /// The browser acknowledged the event.
@@ -860,7 +916,7 @@ enum KeyDispatch {
 /// until the agent resolves it.
 fn queued_owned_dialog(
     events: &mut broadcast::Receiver<CdpEvent>,
-    session_id: &str,
+    accept_sessions: &[Option<&str>],
     auto_dialog: bool,
 ) -> Option<DialogHit> {
     use tokio::sync::broadcast::error::TryRecvError;
@@ -869,7 +925,7 @@ fn queued_owned_dialog(
         match events.try_recv() {
             Ok(event)
                 if event.method == "Page.javascriptDialogOpening"
-                    && owned_dialog_needs_agent(&event, session_id, auto_dialog) =>
+                    && owned_dialog_needs_agent_in(&event, accept_sessions, auto_dialog) =>
             {
                 return Some(DialogHit {
                     session: event.session_id,
@@ -891,12 +947,13 @@ async fn dispatch_key_or_dialog(
     client: &CdpClient,
     events: &mut broadcast::Receiver<CdpEvent>,
     session_id: &str,
+    accept_dialog_sessions: &[Option<&str>],
     params: &DispatchKeyEventParams,
     auto_dialog: bool,
 ) -> KeyDispatch {
     use tokio::sync::broadcast::error::RecvError;
 
-    if let Some(dialog) = queued_owned_dialog(events, session_id, auto_dialog) {
+    if let Some(dialog) = queued_owned_dialog(events, accept_dialog_sessions, auto_dialog) {
         return KeyDispatch::Skipped(dialog);
     }
 
@@ -917,7 +974,7 @@ async fn dispatch_key_or_dialog(
                         // `session_matches` is the daemon's direct-page rule: a
                         // session-less event only belongs to a direct-page
                         // session, never to a background tab.
-                        if owned_dialog_needs_agent(&e, session_id, auto_dialog) {
+                        if owned_dialog_needs_agent_in(&e, accept_dialog_sessions, auto_dialog) {
                             return KeyDispatch::Interrupted(DialogHit { session: e.session_id });
                         }
                     }
@@ -2469,20 +2526,20 @@ mod tests {
         // Another tab's dialog is not ours, and an auto-handled alert does not
         // block the page for the agent.
         tx.send(dialog(Some("S-OTHER"), "confirm")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, &[Some("S-PAGE")], true).is_none());
         tx.send(dialog(Some("S-PAGE"), "alert")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, &[Some("S-PAGE")], true).is_none());
 
         // Our own confirm is found before any event goes out on the wire.
         tx.send(dialog(Some("S-PAGE"), "confirm")).unwrap();
-        let hit = queued_owned_dialog(&mut events, "S-PAGE", true).expect("own dialog");
+        let hit = queued_owned_dialog(&mut events, &[Some("S-PAGE")], true).expect("own dialog");
         assert_eq!(hit.session.as_deref(), Some("S-PAGE"));
 
         // A direct-page session owns session-less events.
         tx.send(dialog(None, "confirm")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "", true).is_some());
+        assert!(queued_owned_dialog(&mut events, &[Some("")], true).is_some());
         // With nothing queued the send proceeds.
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, &[Some("S-PAGE")], true).is_none());
     }
 
     #[test]
