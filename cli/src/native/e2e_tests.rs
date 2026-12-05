@@ -1302,8 +1302,22 @@ async fn e2e_lightpanda_auto_launch_can_open_page() {
 
 #[tokio::test]
 async fn test_obscura_launch_uses_request_proxy_bypass() {
-    let env = EnvGuard::new(&["AGENT_BROWSER_PROXY_BYPASS"]);
+    let env = EnvGuard::new(&[
+        "AGENT_BROWSER_PROXY_BYPASS",
+        "AGENT_BROWSER_SOCKET_DIR",
+        "XDG_RUNTIME_DIR",
+        "AGENT_BROWSER_NAMESPACE",
+    ]);
     env.set("AGENT_BROWSER_PROXY_BYPASS", "stale-daemon-value");
+    // The launch asks the attach record whether the session drives another
+    // browser: a scratch socket directory keeps it out of the user's sessions.
+    let socket_dir = tempfile::tempdir().unwrap();
+    env.set(
+        "AGENT_BROWSER_SOCKET_DIR",
+        socket_dir.path().to_str().unwrap(),
+    );
+    env.remove("XDG_RUNTIME_DIR");
+    env.remove("AGENT_BROWSER_NAMESPACE");
     for (options, expected) in [
         (json!({"proxyBypass": "localhost"}), "--proxy-bypass"),
         (json!({"proxyBypass": null}), "Failed to launch Obscura"),
