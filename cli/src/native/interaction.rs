@@ -8,7 +8,7 @@ use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{
     document_gone, hidden_control_label_point, place_object_click_point, resolve_element_center,
-    resolve_element_object_id, session_viewport_offset, target_frame_id, RefMap,
+    resolve_element_object_id, session_viewport_offset, target_frame_id, PressCheck, RefMap,
 };
 use super::forms::{CallError, FormControl};
 use super::pointer::{ClickSpec, Modifiers, MouseButton};
@@ -81,7 +81,7 @@ pub async fn click(
         selector_or_ref,
         spec,
         iframe_sessions,
-        true,
+        PressCheck::Click,
     )
     .await
 }
@@ -94,33 +94,33 @@ async fn click_element(
     selector_or_ref: &str,
     spec: ClickSpec,
     iframe_sessions: &HashMap<String, String>,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<ClickResult, String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let center = resolve_element_center(
         client,
         session_id,
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        require_actionable,
+        check,
     )
     .await?;
     // A click-triggered dialog can fire on the frame's own session (OOPIF) or
     // on the top-level page session; both count as "ours". A dialog on any
     // other session belongs to a background tab and must not abort this click.
     let offset =
-        session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+        session_viewport_offset(client, session_id, &center.session_id, iframe_sessions).await?;
     let mut result = dispatch_click(
         client,
-        &effective_session_id,
-        &[effective_session_id.as_str(), session_id],
-        x,
-        y,
+        &center.session_id,
+        &[center.session_id.as_str(), session_id],
+        center.point.x,
+        center.point.y,
         spec,
     )
     .await?;
     // Compute before dispatch: a click may navigate or open a blocking dialog.
-    result.position = (x + offset.0, y + offset.1);
+    result.position = (center.point.x + offset.0, center.point.y + offset.1);
     (result.x, result.y) = result.position;
     Ok(result)
 }
@@ -132,24 +132,24 @@ pub async fn hover(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<(f64, f64), String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let center = resolve_element_center(
         client,
         session_id,
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        PressCheck::Unobscured,
     )
     .await?;
     let offset =
-        session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+        session_viewport_offset(client, session_id, &center.session_id, iframe_sessions).await?;
     client
         .send_command_typed::<_, Value>(
             "Input.dispatchMouseEvent",
             &DispatchMouseEventParams {
                 event_type: "mouseMoved".to_string(),
-                x,
-                y,
+                x: center.point.x,
+                y: center.point.y,
                 button: None,
                 buttons: None,
                 click_count: None,
@@ -157,10 +157,10 @@ pub async fn hover(
                 delta_y: None,
                 modifiers: None,
             },
-            Some(&effective_session_id),
+            Some(&center.session_id),
         )
         .await?;
-    Ok((x + offset.0, y + offset.1))
+    Ok((center.point.x + offset.0, center.point.y + offset.1))
 }
 
 pub(crate) const FOCUS_JS: &str = "function() { this.focus(); }";
@@ -1462,13 +1462,13 @@ pub async fn tap_touch(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let center = resolve_element_center(
         client,
         session_id,
         ref_map,
         selector_or_ref,
         iframe_sessions,
-        false,
+        PressCheck::Unobscured,
     )
     .await?;
 
@@ -1477,9 +1477,9 @@ pub async fn tap_touch(
             "Input.dispatchTouchEvent",
             Some(serde_json::json!({
                 "type": "touchStart",
-                "touchPoints": [{ "x": x, "y": y }],
+                "touchPoints": [{ "x": center.point.x, "y": center.point.y }],
             })),
-            Some(&effective_session_id),
+            Some(&center.session_id),
         )
         .await?;
 
@@ -1490,7 +1490,7 @@ pub async fn tap_touch(
                 "type": "touchEnd",
                 "touchPoints": [],
             })),
-            Some(&effective_session_id),
+            Some(&center.session_id),
         )
         .await?;
 

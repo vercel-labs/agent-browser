@@ -2941,7 +2941,10 @@ agent-browser drag - Drag and drop
 
 Usage: agent-browser drag <source> <target> [--human]
 
-Drags an element from source to target location.
+Drags an element to a target, including targets outside the current viewport.
+
+Drag fails, instead of reporting success, when the source or target is
+hidden or cannot be scrolled into the viewport.
 On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that require trusted drag events are unsupported; other pointer dragging uses native pointer input.
 
 Global Options:

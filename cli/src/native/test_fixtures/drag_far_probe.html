@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Drag Far Probe</title>
+  <style>
+    body { margin: 16px; }
+    .box {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 110px;
+      height: 60px;
+      margin-right: 12px;
+      background: lightblue;
+    }
+    #mid-a { display: flex; margin-top: 1500px; }
+    #mid-b { display: flex; margin-top: 2000px; margin-bottom: 1500px; }
+    #gap { height: 3000px; margin: 16px 0; }
+    #offscreen { position: fixed; left: -500px; top: 20px; }
+    #hidden { display: none; }
+    #out { position: fixed; top: 12px; right: 12px; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div class="box" id="src">source</div>
+  <div class="box" id="near">near target</div>
+  <div id="gap">3000px of page between source and far target</div>
+  <div class="box" id="far">far target</div>
+  <div class="box" id="mid-a">mid source</div>
+  <div class="box" id="mid-b">mid target</div>
+  <div class="box" id="offscreen">off-screen</div>
+  <div class="box" id="hidden">hidden</div>
+  <pre id="out">mouse events</pre>
+  <script>
+    const probe = window.__dragFarProbe = { events: [], thresholdDrops: [] };
+    const out = document.getElementById("out");
+    let activeDrag = null;
+
+    document.addEventListener("mousedown", (event) => {
+      const target = event.target.id || event.target.tagName;
+      activeDrag = { from: target, x: event.clientX, y: event.clientY, firstDeltaX: null };
+    }, true);
+
+    document.addEventListener("mousemove", (event) => {
+      if (activeDrag && activeDrag.firstDeltaX === null && event.buttons === 1) {
+        const dx = event.clientX - activeDrag.x;
+        if (Math.hypot(dx, event.clientY - activeDrag.y) >= 5) {
+          activeDrag.firstDeltaX = dx;
+        }
+      }
+    }, true);
+
+    document.addEventListener("mouseup", (event) => {
+      const target = event.target.id || event.target.tagName;
+      if (activeDrag && activeDrag.firstDeltaX !== null &&
+          (target !== "near" || activeDrag.firstDeltaX > 0)) {
+        probe.thresholdDrops.push(`${activeDrag.from}->${target}`);
+      }
+      activeDrag = null;
+    }, true);
+
+    for (const type of ["mousedown", "mouseup"]) {
+      document.addEventListener(type, (event) => {
+        const target = event.target.id || event.target.tagName;
+        probe.events.push(`${type} on ${target}`);
+        out.textContent = probe.events.join("\n");
+      }, true);
+    }
+  </script>
+</body>
+</html>
