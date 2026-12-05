@@ -2483,7 +2483,7 @@ impl DaemonState {
 
                     let mut page_url = target_info.url.clone();
                     if let Some(ref filter) = filter {
-                        if should_blank_existing_url(&page_url, filter) {
+                        if network::should_blank_existing_url(&page_url, filter) {
                             let _ = mgr
                                 .client
                                 .send_command(
@@ -2677,7 +2677,7 @@ impl DaemonState {
 
                     let mut page_url = te.target_info.url.clone();
                     if let Some(ref filter) = filter {
-                        if should_blank_existing_url(&page_url, filter) {
+                        if network::should_blank_existing_url(&page_url, filter) {
                             let _ = mgr
                                 .client
                                 .send_command(
@@ -5711,20 +5711,6 @@ fn network_control_session_ids(mgr: &BrowserManager) -> Result<Vec<String>, Stri
         return Ok(Vec::new());
     }
     network_control_session_ids_from_pages(&controlled, None)
-}
-
-fn should_blank_existing_url(url: &str, filter: &DomainFilter) -> bool {
-    if url.is_empty() || url == "about:blank" {
-        return false;
-    }
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| {
-            parsed
-                .host_str()
-                .map(|hostname| !filter.is_allowed(hostname))
-        })
-        .unwrap_or(false)
 }
 
 fn network_controls_required(filter: Option<&DomainFilter>, handle_auth_requests: bool) -> bool {
