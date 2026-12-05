@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const cwd = fileURLToPath(new URL("../", import.meta.url));
 const preview = process.argv.includes("--preview");
@@ -16,25 +17,14 @@ await access(new URL("../.next/BUILD_ID", import.meta.url)).catch(() => {
     "Missing production docs build. Run pnpm run build in docs first; this runner never starts next dev.",
   );
 });
-const socket = createServer();
-await new Promise((resolve, reject) => {
-  socket.once("error", reject);
-  socket.listen(0, "127.0.0.1", resolve);
-});
-const port = socket.address().port;
-await new Promise((resolve, reject) =>
-  socket.close((error) => (error ? reject(error) : resolve())),
-);
 const env = {
   ...process.env,
   NODE_ENV: "production",
-  PORT: String(port),
   VERCEL_ENV: preview ? "preview" : "production",
   DOCS_EXPECT_NOINDEX: preview ? "1" : "0",
-  DOCS_TEST_URL: `http://127.0.0.1:${port}`,
 };
-function launch(args) {
-  const child = spawn(process.execPath, args, { cwd, stdio: "inherit", env });
+function launch(args, stdio = "inherit") {
+  const child = spawn(process.execPath, args, { cwd, stdio, env });
   const owned = { child, done: false, exited: undefined };
   owned.exited = new Promise((resolve) => {
     child.once("error", (error) => {
@@ -49,14 +39,27 @@ function launch(args) {
   });
   return owned;
 }
-const server = launch([
-  fileURLToPath(import.meta.resolve("next/dist/bin/next")),
-  "start",
-  "--hostname",
-  "127.0.0.1",
-  "--port",
-  String(port),
-]);
+const server = launch(
+  [
+    fileURLToPath(import.meta.resolve("next/dist/bin/next")),
+    "start",
+    "--hostname",
+    "127.0.0.1",
+    "--port",
+    "0",
+  ],
+  ["ignore", "pipe", "inherit"],
+);
+server.child.stdout.pipe(process.stdout, { end: false });
+const lines = createInterface({ input: server.child.stdout });
+const serverUrl = new Promise((resolve) => {
+  lines.on("line", (line) => {
+    const match = stripVTControlCharacters(line).match(
+      /\bLocal:\s+(http:\/\/127\.0\.0\.1:[1-9]\d*)\s*$/,
+    );
+    if (match) resolve(match[1]);
+  });
+});
 let tests;
 let shutdown;
 let stopping = false;
@@ -86,6 +89,22 @@ for (const [signal, code] of [
 }
 try {
   const deadline = Date.now() + 60000;
+  const startup = setTimeout(() => lines.close(), deadline - Date.now());
+  try {
+    const url = await Promise.race([
+      serverUrl,
+      server.exited.then((code) => {
+        throw new Error(`Production docs server exited with ${code}`);
+      }),
+      new Promise((resolve) => lines.once("close", () => resolve(undefined))),
+    ]);
+    if (url === undefined)
+      throw new Error("Production docs server did not report a loopback URL");
+    env.DOCS_TEST_URL = url;
+  } finally {
+    clearTimeout(startup);
+    lines.close();
+  }
   let ready = false;
   while (Date.now() < deadline && !stopping) {
     if (server.done)
