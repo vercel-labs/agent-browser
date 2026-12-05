@@ -8,9 +8,13 @@ use super::daemon::session;
 use super::navigation::{self, Load, Wait};
 use super::network;
 use super::session::FirefoxSession;
+use super::target::resolve_target;
 use crate::native::actions::{
-    eval_data, route_url_matches, selector_state_expression, DaemonState,
+    eval_data, ref_state_function, route_url_matches, selector_probe_expression, DaemonState,
+    INVALID_SELECTOR_KEY,
 };
+use crate::native::bidi::client::SANDBOX;
+use crate::native::element::parse_ref;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -175,6 +179,99 @@ async fn poll_url(ff: &FirefoxSession, pattern: &str, timeout_ms: u64) -> Result
     .await
 }
 
+/// Whether a failed ref resolution means the element left the page, which is the
+/// state `detached` and `hidden` wait for. An unknown ref, a shadow-root ref, or
+/// a transport error still fails the wait instead of passing as detached.
+fn bidi_ref_gone(error: &str) -> bool {
+    error.starts_with("Stale ref for")
+        || error.contains("Could not locate element")
+        || error.contains("Element not found")
+        || error.contains("no such node")
+}
+
+/// Polls a CSS or XPath selector state. The lookup runs apart from the state
+/// predicate, so only a selector the browser rejects as invalid syntax fails at
+/// once. A predicate that throws while the document settles is a miss, matching
+/// Chrome.
+async fn wait_selector_state(
+    state: &mut DaemonState,
+    selector: &str,
+    state_str: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let expression = selector_probe_expression(selector, state_str);
+    let timeout_error = format!("Wait timed out after {timeout_ms}ms");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let value = session(state)?.eval_lenient(&expression).await?;
+        if let Some(error) = value.get(INVALID_SELECTOR_KEY).and_then(Value::as_str) {
+            return Err(format!("Invalid selector '{selector}': {error}"));
+        }
+        if value.get("matched").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_error);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Polls the state of a snapshot ref. The ref map, not the page, resolves
+/// `@e1`, `ref=e1` and `e1`, so the wait sees the same element the other element
+/// commands do.
+async fn wait_ref_state(
+    state: &mut DaemonState,
+    selector: &str,
+    state_str: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let ref_id = parse_ref(selector).ok_or_else(|| format!("Unknown ref: {selector}"))?;
+    // An unknown ref fails at once instead of burning the timeout on a typo.
+    state
+        .ref_map
+        .get(&ref_id)
+        .ok_or_else(|| format!("Unknown ref: {ref_id}"))?;
+    let timeout_error = format!("Wait timed out after {timeout_ms}ms");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let function = ref_state_function(state_str);
+    loop {
+        match resolve_target(state, selector).await {
+            Ok(target) => {
+                let checked = session(state)?
+                    .bidi
+                    .call_function_on_in_sandbox(
+                        &target.context,
+                        SANDBOX,
+                        &function,
+                        target.node_ref(),
+                    )
+                    .await;
+                match checked {
+                    Ok(Value::Bool(true)) => return Ok(()),
+                    Ok(_) => {}
+                    Err(error) if bidi_ref_gone(&error) => {
+                        if matches!(state_str, "detached" | "hidden") {
+                            return Ok(());
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if bidi_ref_gone(&error) => {
+                if matches!(state_str, "detached" | "hidden") {
+                    return Ok(());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_error);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// Waits for ms, selector, text, load state, function or URL. Must return the same
 /// `{waited: ...}` shapes as Chrome's `handle_wait`, honouring `state.timeout_ms(cmd)`.
 pub async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -195,12 +292,13 @@ pub async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("visible");
-        poll_until_true(
-            ff,
-            &selector_state_expression(selector, state_str),
-            timeout_ms,
-        )
-        .await?;
+        // Snapshot refs resolve through the ref map, the same way Chrome's wait
+        // does, so `@e1` and `ref=e1` work on Firefox too.
+        if parse_ref(selector).is_some() {
+            wait_ref_state(state, selector, state_str, timeout_ms).await?;
+        } else {
+            wait_selector_state(state, selector, state_str, timeout_ms).await?;
+        }
         return Ok(json!({ "waited": "selector", "selector": selector }));
     }
 
@@ -283,7 +381,8 @@ pub async fn waitforfunction(cmd: &Value, state: &mut DaemonState) -> Result<Val
 mod tests {
     use super::*;
     use crate::native::bidi::session::tests::{
-        fake_session, fake_session_with, fake_session_with_replies, FakeReply,
+        fake_session, fake_session_with, fake_session_with_replies, fake_session_with_script,
+        FakeReply,
     };
 
     #[tokio::test]
@@ -551,6 +650,157 @@ mod tests {
         assert_eq!(
             content(&mut state).await.unwrap(),
             json!({ "html": "", "origin": "" })
+        );
+    }
+
+    /// A ref the page no longer holds is gone, so `detached` and `hidden`
+    /// resolve; a typo or a transport failure still fails the wait.
+    #[test]
+    fn test_wait_bidi_ref_gone_classifies_a_ref_that_left_the_page() {
+        assert!(bidi_ref_gone(
+            "Stale ref for role=button name=OK: no node was recorded. Run snapshot again and use a fresh ref."
+        ));
+        assert!(bidi_ref_gone(
+            "Could not locate element with role=button name=OK: the ref is stale. Run snapshot again and use a fresh ref."
+        ));
+        assert!(bidi_ref_gone(
+            "no such node: Node is not present in the document"
+        ));
+        assert!(!bidi_ref_gone("Unknown ref: e9"));
+        assert!(!bidi_ref_gone("connection closed"));
+    }
+
+    /// An invalid CSS or XPath selector fails the wait at once, the way Chrome's
+    /// wait does, instead of polling the same syntax error to the timeout.
+    #[tokio::test]
+    async fn test_wait_fails_fast_on_an_invalid_selector() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, calls) = fake_session_with(|cmd: &Value| {
+            if cmd["method"] == "script.evaluate" {
+                json!({"type": "success", "result": {"type": "object", "value": [
+                    [INVALID_SELECTOR_KEY, {"type": "string", "value": "'x[' is not a valid selector."}]
+                ]}})
+            } else {
+                json!({})
+            }
+        })
+        .await;
+        state.firefox = Some(ff);
+
+        let started = std::time::Instant::now();
+        let error = wait(
+            &json!({"selector": "x[", "state": "visible", "timeout": 5000}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "Invalid selector 'x[': 'x[' is not a valid selector."
+        );
+        assert!(
+            started.elapsed().as_millis() < 1000,
+            "an invalid selector must not poll to the timeout"
+        );
+        assert!(calls
+            .lock()
+            .unwrap()
+            .contains(&"script.evaluate".to_string()));
+    }
+
+    /// A state predicate that throws while the document settles is a miss, so
+    /// the wait keeps polling rather than reporting an invalid selector.
+    #[tokio::test]
+    async fn test_wait_keeps_polling_when_only_the_predicate_misses() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _) = fake_session_with(|cmd: &Value| {
+            if cmd["method"] == "script.evaluate" {
+                json!({"type": "success", "result": {"type": "object", "value": [
+                    ["matched", {"type": "boolean", "value": false}]
+                ]}})
+            } else {
+                json!({})
+            }
+        })
+        .await;
+        state.firefox = Some(ff);
+
+        let error = wait(
+            &json!({"selector": "#missing", "state": "visible", "timeout": 40}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error, "Wait timed out after 40ms");
+    }
+
+    /// `wait <selector>` resolves snapshot refs through the ref map, so `@e1`
+    /// and `ref=e1` wait on the element the ref names.
+    #[tokio::test]
+    async fn test_wait_resolves_snapshot_refs() {
+        let mut state = DaemonState::new();
+        let (mut ff, _tx, _calls) = fake_session_with_script(|params| {
+            if params["functionDeclaration"] == "() => document" {
+                json!({"type": "success", "result": {"type": "node", "sharedId": "doc"}})
+            } else {
+                json!({"type": "success", "result": {"type": "boolean", "value": true}})
+            }
+        })
+        .await;
+        ff.refs
+            .insert(("ctx-active".into(), "sid".into(), "doc".into()), 7);
+        state.firefox = Some(ff);
+        state
+            .ref_map
+            .add_with_frame("e1".into(), Some(7), "button", "OK", None, None);
+
+        assert_eq!(
+            wait(
+                &json!({"selector": "ref=e1", "state": "visible", "timeout": 2000}),
+                &mut state
+            )
+            .await
+            .unwrap(),
+            json!({ "waited": "selector", "selector": "ref=e1" })
+        );
+    }
+
+    /// An unknown ref is a typo, not a pending state: it fails before the page
+    /// is asked anything.
+    #[tokio::test]
+    async fn test_wait_ref_fails_fast_on_an_unknown_ref() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, calls) = fake_session().await;
+        state.firefox = Some(ff);
+
+        let error = wait(&json!({"selector": "@e9", "timeout": 5000}), &mut state)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error, "Unknown ref: e9");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// A ref whose element left the page satisfies `--state detached` at once.
+    #[tokio::test]
+    async fn test_wait_ref_detached_resolves_when_the_element_is_gone() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _calls) = fake_session().await;
+        state.firefox = Some(ff);
+        state
+            .ref_map
+            .add_with_frame("e1".into(), Some(7), "button", "OK", None, None);
+
+        assert_eq!(
+            wait(
+                &json!({"selector": "@e1", "state": "detached", "timeout": 5000}),
+                &mut state
+            )
+            .await
+            .unwrap(),
+            json!({ "waited": "selector", "selector": "@e1" })
         );
     }
 }
