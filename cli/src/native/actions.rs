@@ -10812,12 +10812,19 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 }
 
 async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+    let session_id = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        mgr.active_session_id()?.to_string()
+    };
     let timeout_ms = state.timeout_ms(cmd);
+    let frame_id = state.active_frame_id.clone();
 
     if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
+        // `wait --text` reads the document the `frame <sel>` selection points
+        // at, the same one `snapshot` and `eval` see.
+        let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+        let expression = guarded_match_expression(&text_present_expression(text));
+        poll_scope_until_matched(state, &mut scope, &expression, timeout_ms).await?;
         return Ok(json!({ "waited": "text", "text": text }));
     }
 
@@ -10826,52 +10833,35 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("visible");
-        // Honor an active `frame <sel>` selection, like element resolution does.
-        match state.active_frame_id.as_deref() {
-            Some(frame_id) => {
-                let host_session = super::element::find_frame_host_session(
-                    &mgr.client,
-                    &session_id,
-                    frame_id,
-                    &state.iframe_sessions,
-                )
-                .await?;
-                if state.iframe_sessions.get(frame_id).map(String::as_str)
-                    == Some(host_session.as_str())
-                {
-                    wait_for_selector(&mgr.client, &host_session, selector, state_str, timeout_ms)
-                        .await?
-                } else {
-                    wait_for_selector_in_frame(
-                        &mgr.client,
-                        &host_session,
-                        frame_id,
-                        selector,
-                        state_str,
-                        timeout_ms,
-                    )
-                    .await?
-                }
-            }
-            None => {
-                wait_for_selector(&mgr.client, &session_id, selector, state_str, timeout_ms).await?
-            }
+        // Snapshot refs carry their own frame; everything else runs where the
+        // `frame <sel>` selection points, like element resolution does.
+        if super::element::parse_ref(selector).is_some() {
+            wait_for_ref_state(state, &session_id, selector, state_str, timeout_ms).await?;
+        } else {
+            let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+            poll_scope_selector(state, &mut scope, selector, state_str, timeout_ms).await?;
         }
         return Ok(json!({ "waited": "selector", "selector": selector }));
     }
 
     if let Some(url_pattern) = cmd.get("url").and_then(|v| v.as_str()) {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         wait_for_url(mgr, url_pattern, timeout_ms).await?;
         return Ok(json!({ "waited": "url", "url": url_pattern }));
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        wait_for_function(&mgr.client, &session_id, fn_str, timeout_ms).await?;
+        // `wait --fn` runs where `eval` runs, so a page global set inside the
+        // selected frame is visible to the condition.
+        let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+        let expression = guarded_match_expression(&format!("!!({fn_str})"));
+        poll_scope_until_matched(state, &mut scope, &expression, timeout_ms).await?;
         return Ok(json!({ "waited": "function" }));
     }
 
     if let Some(load_state) = cmd.get("loadState").and_then(|v| v.as_str()) {
         let wait_until = WaitUntil::from_str(load_state);
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         mgr.wait_for_lifecycle_external(wait_until, &session_id, timeout_ms)
             .await?;
         return Ok(json!({ "waited": "load", "state": load_state }));
@@ -11342,38 +11332,84 @@ async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
 // Wait helpers
 // ---------------------------------------------------------------------------
 
-/// The expression a browser polls for a selector in one of its `wait` states.
-/// CSS selectors are unchanged; a documented `text=` selector matches the same
-/// leaf elements as lookup and count.
-pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
-    let lookup = match super::element::text_selector_lookup_js("document", selector) {
-        Some(lookup) => lookup,
-        None => format!(
-            "document.querySelector({})",
-            serde_json::to_string(selector).unwrap_or_default()
-        ),
-    };
+/// The predicate over one element for a `wait --state` value. `el` is any
+/// expression that yields the element, such as a lookup or `this`.
+fn element_state_expression(el: &str, state: &str) -> String {
     match state {
-        "attached" => format!("!!({lookup})"),
-        "detached" => format!("!({lookup})"),
+        "attached" => format!("!!({el})"),
+        "detached" => format!("!({el})"),
         "hidden" => format!(
             r#"(() => {{
-                const el = {lookup};
+                const el = {el};
                 if (!el) return true;
-                const s = window.getComputedStyle(el);
+                const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
                 return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
             }})()"#
         ),
         _ => format!(
             r#"(() => {{
-                const el = {lookup};
+                const el = {el};
                 if (!el) return false;
                 const r = el.getBoundingClientRect();
-                const s = window.getComputedStyle(el);
+                const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
             }})()"#
         ),
     }
+}
+
+/// The expression that looks a `wait` selector up in the current document:
+/// CSS, `xpath=` or the documented `text=` form.
+fn wait_selector_lookup_expression(selector: &str) -> String {
+    super::element::build_find_element_js(selector)
+}
+
+/// The expression a browser polls for a selector in one of its `wait` states.
+/// CSS selectors are unchanged; a documented `text=` selector matches the same
+/// leaf elements as lookup and count, and `xpath=` uses XPath.
+#[cfg(test)]
+pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
+    element_state_expression(&wait_selector_lookup_expression(selector), state)
+}
+
+/// A poll expression that reports `{matched}` and turns a throw into a miss, so
+/// a document that is mid-navigation cannot fail a text or function wait.
+fn guarded_match_expression(predicate: &str) -> String {
+    format!(
+        "(() => {{ try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }} }})()"
+    )
+}
+
+/// The key a selector probe uses to report a lookup the browser rejected.
+pub(crate) const INVALID_SELECTOR_KEY: &str = "__invalidSelector";
+
+/// The JavaScript error names a CSS or XPath syntax error carries:
+/// `SyntaxError` in Chrome and for Firefox CSS, and `InvalidExpressionError`
+/// for Firefox XPath.
+const INVALID_SELECTOR_NAMES: &str =
+    "e.name === 'SyntaxError' || e.name === 'InvalidExpressionError'";
+
+/// A poll expression that looks the selector up apart from the state
+/// predicate, so only a CSS or XPath syntax error fails a wait at once. A
+/// predicate that throws is a miss for that poll, because the element can be
+/// temporarily unreadable while the document is loading or changing.
+pub(crate) fn selector_probe_expression(selector: &str, state: &str) -> String {
+    let lookup = wait_selector_lookup_expression(selector);
+    // The predicate binds the lookup to its own `el`, so the probe keeps the
+    // looked-up element in a differently named local.
+    let predicate = element_state_expression("waitElement", state);
+    format!(
+        "(() => {{\n                let waitElement;\n                try {{ waitElement = {lookup}; }} catch (e) {{\n                    if (e && ({names})) return {{ {key}: String((e && e.message) || e) }};\n                    return {{ matched: false }};\n                }}\n                try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }}\n            }})()",
+        names = INVALID_SELECTOR_NAMES,
+        key = INVALID_SELECTOR_KEY,
+    )
+}
+
+fn text_present_expression(text: &str) -> String {
+    format!(
+        "(document.body.innerText || '').includes({})",
+        serde_json::to_string(text).unwrap_or_default()
+    )
 }
 
 fn is_transient_frame_nav_error(err: &str) -> bool {
@@ -11383,15 +11419,436 @@ fn is_transient_frame_nav_error(err: &str) -> bool {
         || err.contains("Inspected target navigated or closed")
 }
 
-async fn wait_for_selector(
-    client: &super::cdp::client::CdpClient,
-    session_id: &str,
-    selector: &str,
-    state: &str,
+/// Whether a poll failed because the document or the session hosting it went
+/// away, which a wait may recover from by re-resolving the frame.
+fn is_transient_wait_error(err: &str) -> bool {
+    is_transient_frame_nav_error(err)
+        || is_session_detached_error(err)
+        // A frame that is still loading or has just navigated has no default
+        // context yet; the next poll resolves the context it has by then.
+        || err.contains("Could not resolve the selected frame's execution context")
+}
+
+/// Where a `wait` predicate runs. A frame selected with `frame <sel>` is a
+/// dedicated session when it is out-of-process, and otherwise the host session
+/// plus the frame's own default execution context, so page globals stay visible
+/// the way `eval` sees them.
+///
+/// The logical frame id is kept for the whole wait: a navigation can move a
+/// frame between the page's process and its own out-of-process target, so the
+/// session and execution context that host it are re-resolved instead of
+/// polling the session the wait started with.
+enum WaitScope {
+    Page {
+        session_id: String,
+    },
+    Frame {
+        /// The page session the frame tree is resolved from.
+        top_session_id: String,
+        /// The frame the `frame <sel>` selection points at.
+        frame_id: String,
+        /// The session that currently hosts the frame.
+        host_session_id: String,
+        /// Whether the host is the frame's own out-of-process target, where the
+        /// frame is that session's top document and needs no context id.
+        dedicated: bool,
+        /// The frame's default execution context while the host is in-process.
+        context_id: Option<i64>,
+    },
+}
+
+/// One poll: a result, or a frame or document that went away before answering.
+enum Poll {
+    Value(Value),
+    Gone,
+}
+
+impl WaitScope {
+    async fn resolve(
+        state: &DaemonState,
+        session_id: &str,
+        frame_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let Some(frame_id) = frame_id else {
+            return Ok(Self::Page {
+                session_id: session_id.to_string(),
+            });
+        };
+        let host = Self::frame_host(state, session_id, frame_id)
+            .await?
+            .ok_or_else(|| "Could not locate the selected frame".to_string())?;
+        Ok(Self::from_host(state, session_id, frame_id, host))
+    }
+
+    /// The session hosting `frame_id`, resolved fresh from the page's frame
+    /// tree, or `None` when the frame is not attached to the page.
+    async fn frame_host(
+        state: &DaemonState,
+        top_session_id: &str,
+        frame_id: &str,
+    ) -> Result<Option<super::a11y::FrameHost>, String> {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        super::a11y::frame_host_info(
+            &mgr.client,
+            top_session_id,
+            &state.iframe_sessions,
+            frame_id,
+        )
+        .await
+    }
+
+    /// A frame scope over the host that was just resolved. An in-process host
+    /// reuses the execution context already found for the frame, if any.
+    fn from_host(
+        state: &DaemonState,
+        top_session_id: &str,
+        frame_id: &str,
+        host: super::a11y::FrameHost,
+    ) -> Self {
+        let context_id = if host.is_dedicated_session {
+            None
+        } else {
+            state
+                .frame_contexts
+                .get(&(host.session_id.clone(), frame_id.to_string()))
+                .copied()
+        };
+        Self::Frame {
+            top_session_id: top_session_id.to_string(),
+            frame_id: frame_id.to_string(),
+            host_session_id: host.session_id,
+            dedicated: host.is_dedicated_session,
+            context_id,
+        }
+    }
+
+    /// Re-resolves the session and context now hosting the selected frame after
+    /// the ones it was polling went away, as when a cross-process navigation
+    /// moves the frame to or from its own target. Returns false when the frame
+    /// is gone from the page, so the caller can keep polling to its deadline.
+    async fn rebind(&mut self, state: &mut DaemonState) -> bool {
+        let Self::Frame {
+            top_session_id,
+            frame_id,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let (top_session_id, frame_id) = (top_session_id.clone(), frame_id.clone());
+        // Attachment changes for the frame arrive as events, so the tree a
+        // re-resolve reads is only current once they are applied.
+        let _ = state.drain_cdp_events_background().await;
+        let host = match Self::frame_host(state, &top_session_id, &frame_id).await {
+            Ok(Some(host)) => host,
+            _ => return false,
+        };
+        *self = Self::from_host(state, &top_session_id, &frame_id, host);
+        true
+    }
+
+    /// Evaluate `expression` once in the scope.
+    async fn evaluate(
+        &mut self,
+        state: &mut DaemonState,
+        expression: &str,
+    ) -> Result<Poll, String> {
+        match self {
+            Self::Page { session_id } => {
+                let evaluated = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.evaluate_remote_object_in(expression, session_id).await
+                };
+                match evaluated {
+                    Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                    Err(err) => Err(err),
+                }
+            }
+            Self::Frame {
+                host_session_id,
+                frame_id,
+                dedicated,
+                context_id,
+                ..
+            } => {
+                // The frame is the session's top document, so it runs there
+                // with no context id. A dedicated target that detached means
+                // the frame moved; the poll rebinds to wherever it is now.
+                if *dedicated {
+                    let evaluated = {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        mgr.evaluate_remote_object_in(expression, host_session_id)
+                            .await
+                    };
+                    return match evaluated {
+                        Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                        Err(err) => Err(err),
+                    };
+                }
+                if let Some(context) = *context_id {
+                    let evaluated = {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        mgr.eval_remote_object_in_context(host_session_id, expression, context)
+                            .await
+                    };
+                    match evaluated {
+                        Ok(object) => return Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Err(err) if err.contains("Cannot find context") => *context_id = None,
+                        Err(err) if is_transient_wait_error(&err) => *context_id = None,
+                        Err(err) => return Err(err),
+                    }
+                }
+                // No live context for the frame: resolve its default one.
+                // Runtime.enable replays the console buffer, so drop that burst
+                // instead of reporting the page's logs twice.
+                let _ = state.drain_cdp_events_background().await;
+                let resolved = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.frame_execution_context(host_session_id, frame_id).await
+                };
+                let fresh = match resolved {
+                    Ok(id) => id,
+                    Err(err) if is_transient_wait_error(&err) => return Ok(Poll::Gone),
+                    Err(err) => return Err(err),
+                };
+                let _ = state
+                    .drain_discarding_replayed_runtime_events(host_session_id)
+                    .await;
+                *context_id = Some(fresh);
+                let evaluated = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.eval_remote_object_in_context(host_session_id, expression, fresh)
+                        .await
+                };
+                match evaluated {
+                    Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Err(err) if err.contains("Cannot find context") => {
+                        *context_id = None;
+                        Ok(Poll::Gone)
+                    }
+                    Err(err) if is_transient_wait_error(&err) => {
+                        *context_id = None;
+                        Ok(Poll::Gone)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    /// The value of `expression`, polling past a frame that navigated while the
+    /// wait was settling on it.
+    async fn value(
+        &mut self,
+        state: &mut DaemonState,
+        expression: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let deadline =
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms.max(1_000));
+        loop {
+            if let Poll::Value(value) = poll_scope_once(state, self, expression).await? {
+                return Ok(value);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "The selected frame navigated before the expression could be evaluated"
+                        .to_string(),
+                );
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+fn matched(value: &Value) -> bool {
+    value
+        .get("matched")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// One poll that re-resolves the selected frame when the session or document
+/// hosting it went away, so a wait survives a frame that moved between
+/// processes mid-wait.
+async fn poll_scope_once(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    expression: &str,
+) -> Result<Poll, String> {
+    match scope.evaluate(state, expression).await? {
+        Poll::Gone => {
+            if scope.rebind(state).await {
+                scope.evaluate(state, expression).await
+            } else {
+                Ok(Poll::Gone)
+            }
+        }
+        polled => Ok(polled),
+    }
+}
+
+/// Polls a guarded match expression until it reports `{matched: true}`.
+async fn poll_scope_until_matched(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    expression: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let check_fn = selector_state_expression(selector, state);
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    loop {
+        if let Poll::Value(value) = poll_scope_once(state, scope, expression).await? {
+            if matched(&value) {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Polls a selector state. Only a lookup the browser rejects as invalid CSS or
+/// XPath ends the wait at once; a predicate that throws during a poll is a
+/// miss, so a document that is still settling keeps the wait running.
+async fn poll_scope_selector(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    selector: &str,
+    state_str: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let expression = selector_probe_expression(selector, state_str);
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    loop {
+        if let Poll::Value(value) = poll_scope_once(state, scope, &expression).await? {
+            if let Some(error) = value.get(INVALID_SELECTOR_KEY).and_then(Value::as_str) {
+                return Err(format!("Invalid selector '{}': {}", selector, error));
+            }
+            if matched(&value) {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether a failed ref resolution means the element is gone, which is the
+/// state `detached` and `hidden` wait for.
+pub(crate) fn ref_is_gone(error: &str) -> bool {
+    super::element::document_gone(error)
+        || is_session_detached_error(error)
+        || error.contains("Element not found")
+        || error.contains("is stale")
+        || error.contains("No objectId for ref")
+        || error.contains("not found in active tab")
+        || error.contains("Could not locate element")
+        || error.contains("cannot be recovered")
+}
+
+/// The function a ref state poll runs with `this` bound to the resolved
+/// element.
+pub(crate) fn ref_state_function(state: &str) -> String {
+    match state {
+        "attached" => "function() { return true; }".to_string(),
+        "detached" => "function() { return false; }".to_string(),
+        _ => format!(
+            "function() {{ return {}; }}",
+            element_state_expression("this", state)
+        ),
+    }
+}
+
+/// Waits for the state of a snapshot ref. The ref map, not the page, resolves
+/// `@e1`, `ref=e1` and `e1`, so the wait sees the same element the other
+/// element commands do.
+async fn wait_for_ref_state(
+    state: &mut DaemonState,
+    session_id: &str,
+    selector: &str,
+    state_str: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let ref_id =
+        super::element::parse_ref(selector).ok_or_else(|| format!("Unknown ref: {}", selector))?;
+    // An unknown ref fails at once instead of burning the timeout on a typo.
+    state.ref_map.resolve_entry(session_id, &ref_id)?;
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let function = ref_state_function(state_str);
+    loop {
+        let polled = {
+            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+            let resolved = super::element::resolve_element_object_id(
+                &mgr.client,
+                session_id,
+                &state.ref_map,
+                selector,
+                &state.iframe_sessions,
+            )
+            .await;
+            match resolved {
+                Ok((object_id, object_session)) => {
+                    let evaluated: Result<super::cdp::types::EvaluateResult, String> = mgr
+                        .client
+                        .send_command_typed(
+                            "Runtime.callFunctionOn",
+                            &super::cdp::types::CallFunctionOnParams {
+                                function_declaration: function.clone(),
+                                object_id: Some(object_id.clone()),
+                                arguments: None,
+                                return_by_value: Some(true),
+                                await_promise: Some(false),
+                            },
+                            Some(&object_session),
+                        )
+                        .await;
+                    let _ = mgr
+                        .client
+                        .send_command(
+                            "Runtime.releaseObject",
+                            Some(json!({ "objectId": object_id })),
+                            Some(&object_session),
+                        )
+                        .await;
+                    evaluated.map(|evaluated| {
+                        evaluated.exception_details.is_none()
+                            && evaluated
+                                .result
+                                .value
+                                .as_ref()
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                    })
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match polled {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            // A detached session means the frame that held the element went
+            // away, so the ref is gone like any other removed element.
+            Err(error) if ref_is_gone(&error) => {
+                if matches!(state_str, "detached" | "hidden") {
+                    return Ok(());
+                }
+                let _ = state.drain_cdp_events_background().await;
+            }
+            Err(error) => return Err(error),
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> Result<(), String> {
@@ -11417,11 +11874,13 @@ async fn wait_for_text(
     text: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let check_fn = format!(
-        "(document.body.innerText || '').includes({})",
-        serde_json::to_string(text).unwrap_or_default()
-    );
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    poll_until_true(
+        client,
+        session_id,
+        &text_present_expression(text),
+        timeout_ms,
+    )
+    .await
 }
 
 async fn wait_for_function(
@@ -11432,76 +11891,6 @@ async fn wait_for_function(
 ) -> Result<(), String> {
     let check_fn = format!("!!({})", fn_str);
     poll_until_true(client, session_id, &check_fn, timeout_ms).await
-}
-
-/// wait_for_selector inside a same-process iframe selected via `frame <sel>`:
-/// polls through the owner element's contentDocument, which stays correct
-/// even if the frame navigates (the getter re-resolves every poll).
-async fn wait_for_selector_in_frame(
-    client: &super::cdp::client::CdpClient,
-    host_session: &str,
-    frame_id: &str,
-    selector: &str,
-    state: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let check = selector_state_expression(selector, state);
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    let mut ctx_id: Option<i64> = None;
-    loop {
-        let context_id = match ctx_id {
-            Some(id) => id,
-            None => {
-                match super::element::create_frame_isolated_world(client, host_session, frame_id)
-                    .await
-                {
-                    Ok(id) => {
-                        ctx_id = Some(id);
-                        id
-                    }
-                    Err(err) if is_transient_frame_nav_error(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(format!("Wait timed out after {}ms", timeout_ms));
-                        }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        };
-        let result = client
-            .send_command(
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": check,
-                    "contextId": context_id,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                })),
-                Some(host_session),
-            )
-            .await;
-        let satisfied = match result {
-            Ok(val) => val
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            Err(err) if is_transient_frame_nav_error(&err) => {
-                ctx_id = None;
-                false
-            }
-            Err(err) => return Err(err),
-        };
-        if satisfied {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
 }
 
 async fn poll_until_true(
@@ -15008,31 +15397,29 @@ async fn handle_waitforloadstate(cmd: &Value, state: &DaemonState) -> Result<Val
     Ok(json!({ "state": load_state }))
 }
 
-async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+async fn handle_waitforfunction(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let session_id = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        mgr.active_session_id()?.to_string()
+    };
     let expression = cmd
         .get("expression")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'expression' parameter")?;
     let timeout_ms = state.timeout_ms(cmd);
+    let frame_id = state.active_frame_id.clone();
 
-    wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
-
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: format!("({})", expression),
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
-            Some(&session_id),
-        )
+    // `wait --fn` runs where `eval` runs, so it follows the `frame <sel>`
+    // selection instead of the top document.
+    let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+    let expression_owned = expression.to_string();
+    let guarded = guarded_match_expression(&expression_owned);
+    poll_scope_until_matched(state, &mut scope, &guarded, timeout_ms).await?;
+    let result = scope
+        .value(state, &format!("({})", expression_owned), timeout_ms)
         .await?;
 
-    Ok(json!({ "result": result.result.value.unwrap_or(Value::Null) }))
+    Ok(json!({ "result": result }))
 }
 
 // ---------------------------------------------------------------------------
@@ -34249,6 +34636,341 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "**/dashboard",
             "http://localhost:3000/settings"
         ));
+    }
+
+    // wait <selector> resolves CSS, `text=` and `xpath=` lookups, not just raw
+    // querySelector input (#2405).
+    #[test]
+    fn test_wait_selector_expression_handles_xpath_and_text() {
+        use super::selector_state_expression;
+
+        let xpath = selector_state_expression("xpath=//a[@href]", "attached");
+        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("//a[@href]"), "{xpath}");
+        assert!(!xpath.contains("querySelector"), "{xpath}");
+
+        let text = selector_state_expression("text=Sign in", "visible");
+        assert!(text.contains("const needle = \"Sign in\""), "{text}");
+        assert!(!text.contains("querySelector(\"text="), "{text}");
+
+        let css = selector_state_expression("#ready", "attached");
+        assert!(css.contains("querySelector(\"#ready\")"), "{css}");
+    }
+
+    // Only a lookup the browser rejects as invalid syntax ends a wait at once.
+    // The state predicate is caught on its own and counted as a miss, so an
+    // element that is briefly unreadable keeps the wait polling (#2405).
+    #[test]
+    fn test_wait_selector_probe_fails_fast_only_on_an_invalid_lookup() {
+        use super::{selector_probe_expression, INVALID_SELECTOR_KEY};
+
+        let probe = selector_probe_expression("@invalid[", "visible");
+        assert!(probe.contains("let waitElement;"), "{probe}");
+        assert!(
+            probe.contains("document.querySelector(\"@invalid[\")"),
+            "{probe}"
+        );
+        // The predicate binds its own `el` from the probe's local, so the
+        // looked-up element is never shadowed by a self-referencing binding.
+        assert!(probe.contains("const el = waitElement;"), "{probe}");
+        // Chrome and Firefox report a bad CSS or XPath lookup under these names.
+        assert!(probe.contains("e.name === 'SyntaxError'"), "{probe}");
+        assert!(
+            probe.contains("e.name === 'InvalidExpressionError'"),
+            "{probe}"
+        );
+        assert_eq!(probe.matches(INVALID_SELECTOR_KEY).count(), 1, "{probe}");
+
+        // The lookup is caught before the predicate runs, and the predicate's
+        // own catch reports a miss instead of an invalid selector.
+        let (lookup, predicate) = probe
+            .split_once(INVALID_SELECTOR_KEY)
+            .map(|(before, after)| (before.to_string(), after.to_string()))
+            .expect("a lookup catch");
+        assert!(lookup.contains("let waitElement;"), "{probe}");
+        assert!(!lookup.contains("getBoundingClientRect"), "{probe}");
+        assert!(predicate.contains("{ matched: false }"), "{probe}");
+
+        // XPath lookups get the same split, so a predicate throw cannot pass as
+        // a bad expression.
+        let xpath = selector_probe_expression("xpath=//a[", "hidden");
+        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("InvalidExpressionError"), "{xpath}");
+        assert!(xpath.contains("{ matched: false }"), "{xpath}");
+    }
+
+    // A poll that lost its frame or session is retried; anything else fails.
+    #[test]
+    fn test_wait_transient_errors_cover_a_frame_between_contexts() {
+        use super::is_transient_wait_error;
+
+        assert!(is_transient_wait_error(
+            "Could not resolve the selected frame's execution context"
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Execution context was destroyed."
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Session with given id not found"
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): No frame for given id found"
+        ));
+        assert!(!is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Cannot read properties of null"
+        ));
+    }
+
+    #[test]
+    fn test_wait_guarded_match_expression_treats_throws_as_misses() {
+        use super::guarded_match_expression;
+
+        let expression = guarded_match_expression("!!(window.appReady)");
+        assert!(
+            expression.contains("!!(!!(window.appReady))"),
+            "{expression}"
+        );
+        assert!(expression.contains("matched: false"), "{expression}");
+    }
+
+    #[test]
+    fn test_wait_element_state_expression_covers_each_state() {
+        use super::element_state_expression;
+
+        assert_eq!(element_state_expression("el", "attached"), "!!(el)");
+        assert_eq!(element_state_expression("el", "detached"), "!(el)");
+
+        let hidden = element_state_expression("el", "hidden");
+        assert!(hidden.contains("if (!el) return true;"), "{hidden}");
+        assert!(hidden.contains("parseFloat(s.opacity) === 0"), "{hidden}");
+
+        let visible = element_state_expression("el", "visible");
+        assert!(visible.contains("if (!el) return false;"), "{visible}");
+        assert!(visible.contains("getBoundingClientRect"), "{visible}");
+    }
+
+    // Ref state polls run against the resolved element, so the state applies to
+    // the ref rather than to a selector string parsed as CSS (#2405).
+    #[test]
+    fn test_wait_ref_state_function_binds_the_resolved_element() {
+        use super::ref_state_function;
+
+        assert_eq!(
+            ref_state_function("attached"),
+            "function() { return true; }"
+        );
+        assert_eq!(
+            ref_state_function("detached"),
+            "function() { return false; }"
+        );
+        for state in ["visible", "hidden"] {
+            let function = ref_state_function(state);
+            assert!(function.starts_with("function() { return "), "{function}");
+            assert!(function.contains("const el = this;"), "{function}");
+        }
+    }
+
+    #[test]
+    fn test_wait_ref_gone_errors_match_a_removed_element() {
+        use super::ref_is_gone;
+
+        assert!(ref_is_gone("Element not found: @e1"));
+        assert!(ref_is_gone(
+            "Ref @e1 is from a document that is no longer loaded (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref."
+        ));
+        assert!(ref_is_gone("Frame f1 not found in active tab"));
+        assert!(ref_is_gone(
+            "Could not locate element with role=button name=Outer"
+        ));
+        assert!(ref_is_gone(
+            "Stale ref for role=button name=Outer cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."
+        ));
+        // An unknown ref is a typo, not a detached element: it must fail fast.
+        assert!(!ref_is_gone("Unknown ref: e9"));
+        // A session that detached took the frame, and with it the element.
+        assert!(ref_is_gone(
+            "CDP error (Runtime.callFunctionOn): Target closed: CDP session S-FRAME detached"
+        ));
+        assert!(ref_is_gone(
+            "CDP error (Runtime.evaluate): Session with given id not found"
+        ));
+    }
+
+    /// A frame that moves between the page's process and its own out-of-process
+    /// target mid-wait keeps its logical frame id, so the wait re-resolves the
+    /// session and context hosting it instead of failing on the old session
+    /// (#2842).
+    #[tokio::test]
+    async fn test_wait_scope_rebinds_a_frame_that_moves_between_processes() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/test",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let session = command["sessionId"].as_str().unwrap_or_default();
+                let frame_tree = match session {
+                    "top" => json!({
+                        "frame": { "id": "top", "url": "https://top.test/" },
+                        "childFrames": [{
+                            "frame": { "id": "f1", "parentId": "top", "url": "https://frame.test/" }
+                        }]
+                    }),
+                    "oopif-sid" => json!({
+                        "frame": { "id": "f1", "url": "https://frame.test/live" }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": { "frameTree": frame_tree } });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+
+        let mut scope = super::WaitScope::resolve(&state, "top", Some("f1"))
+            .await
+            .expect("the selected frame resolves");
+        let frame_scope = |scope: &super::WaitScope| match scope {
+            super::WaitScope::Frame {
+                top_session_id,
+                frame_id,
+                host_session_id,
+                dedicated,
+                context_id,
+            } => (
+                top_session_id.clone(),
+                frame_id.clone(),
+                host_session_id.clone(),
+                *dedicated,
+                *context_id,
+            ),
+            super::WaitScope::Page { .. } => panic!("a frame selection must be a frame scope"),
+        };
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "oopif-sid".to_string(),
+                true,
+                None
+            )
+        );
+
+        // A navigation moves the frame into the page's process: the same wait
+        // re-resolves to the page session and the frame's own context.
+        state.iframe_sessions.clear();
+        state
+            .frame_contexts
+            .insert(("top".to_string(), "f1".to_string()), 42);
+        assert!(
+            scope.rebind(&mut state).await,
+            "the frame is still attached"
+        );
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "top".to_string(),
+                false,
+                Some(42)
+            )
+        );
+
+        // And back to its own out-of-process target, where the frame is the
+        // session's top document and carries no context id.
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        assert!(scope.rebind(&mut state).await);
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "oopif-sid".to_string(),
+                true,
+                None
+            )
+        );
+
+        server.abort();
+    }
+
+    /// A frame that left the page cannot be re-bound, so the wait keeps polling
+    /// to its deadline instead of erroring on the frame it started with.
+    #[tokio::test]
+    async fn test_wait_scope_rebind_reports_a_frame_that_left_the_page() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/test",
+            listener.local_addr().unwrap()
+        );
+        // The page frame tree lists the frame while it is attached, then stops.
+        let trees = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            vec![
+                json!({
+                    "frame": { "id": "top", "url": "https://top.test/" },
+                    "childFrames": [{
+                        "frame": { "id": "f1", "parentId": "top", "url": "https://frame.test/" }
+                    }]
+                }),
+                json!({ "frame": { "id": "top", "url": "https://top.test/" } }),
+            ],
+        )));
+        let served = trees.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let session = command["sessionId"].as_str().unwrap_or_default();
+                let frame_tree = if session == "oopif-sid" {
+                    json!({ "frame": { "id": "f1", "url": "https://frame.test/" } })
+                } else {
+                    let mut trees = served.lock().unwrap();
+                    if trees.len() > 1 {
+                        trees.pop_front().unwrap()
+                    } else {
+                        trees.front().cloned().unwrap_or_default()
+                    }
+                };
+                let reply = json!({ "id": command["id"], "result": { "frameTree": frame_tree } });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        let mut scope = super::WaitScope::resolve(&state, "top", Some("f1"))
+            .await
+            .expect("the oopif resolves from the page frame tree");
+
+        state.iframe_sessions.clear();
+        assert!(!scope.rebind(&mut state).await);
+
+        server.abort();
     }
 
     #[tokio::test]
