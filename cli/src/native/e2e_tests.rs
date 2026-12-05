@@ -8521,6 +8521,96 @@ async fn e2e_drag_action_sends_buttons_during_move() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
+    let html = r#"<!doctype html>
+        <style>
+            .card, #dest { position: absolute; left: 80px; top: 60px; width: 120px; height: 80px; }
+            .narrow #source { left: 300px; width: 1px; overflow: hidden; }
+            #dest { top: 2200px; }
+            #handle { display: block; width: 100%; height: 100%; }
+        </style>
+        <body class="MODE">
+        <div class="card" id="other" draggable="true">Other card</div>
+        <div class="card" id="source" draggable="true" role="button" aria-label="Source card">
+            <span id="handle">Handle</span>
+        </div>
+        <div id="dest">Destination</div>
+        <script>
+            window.trace = [];
+            const card = document.querySelector('#source');
+            card.addEventListener('mouseenter', () => {
+                trace.push('enter');
+                if (!['move', 'reassign'].includes('MODE')) return;
+                card.style.left = '280px';
+                if ('MODE' === 'reassign') {
+                    card.removeAttribute('id');
+                    document.querySelector('#other').id = 'source';
+                }
+            }, {once: true});
+            document.addEventListener('mousedown', e => trace.push('press ' + e.target.id));
+            document.addEventListener('dragstart', e => {
+                e.dataTransfer.setData('text/plain', e.target === card ? 'original' : 'other');
+            });
+            document.addEventListener('dragover', e => e.preventDefault());
+            document.addEventListener('drop', e => {
+                e.preventDefault();
+                trace.push('drop ' + e.target.id + ' ' + e.dataTransfer.getData('text/plain'));
+            });
+        </script>"#;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id":"launch","action":"launch","headless":true}),
+            &mut state,
+        )
+        .await,
+    );
+    for mode in ["stable", "narrow", "move", "reassign"] {
+        assert_success(
+            &execute_command(
+                &json!({"id":"reset","action":"mousemove","x":0,"y":0}),
+                &mut state,
+            )
+            .await,
+        );
+        let url = format!(
+            "data:text/html;base64,{}",
+            STANDARD.encode(html.replace("MODE", mode))
+        );
+        assert_success(
+            &execute_command(
+                &json!({"id":"navigate","action":"navigate","url":url}),
+                &mut state,
+            )
+            .await,
+        );
+        let source = if mode == "move" {
+            let snapshot =
+                execute_command(&json!({"id":"snapshot","action":"snapshot"}), &mut state).await;
+            assert_success(&snapshot);
+            snapshot_ref(&snapshot, "\"Source card\"")
+        } else {
+            "#source".into()
+        };
+        let drag = execute_command(
+            &json!({"id":"drag","action":"drag","source":source,"target":"#dest"}),
+            &mut state,
+        )
+        .await;
+        let should_drop = matches!(mode, "stable" | "narrow");
+        let expected = if should_drop {
+            json!(["enter", "press handle", "drop dest original"])
+        } else {
+            json!(["enter"])
+        };
+        assert_evaluate(&mut state, "trace", "window.trace", expected).await;
+        assert_eq!(drag["success"], should_drop, "{mode}: {drag}");
+    }
+    assert_success(&execute_command(&json!({"id":"close","action":"close"}), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_delivers_html5_payload_to_far_target() {
     let mut state = DaemonState::new();
     let resp = execute_command(
