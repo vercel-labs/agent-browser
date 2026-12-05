@@ -3826,7 +3826,7 @@
           },
           "interactive": {
             "default": true,
-            "description": "Only include interactive elements.",
+            "description": "Only include interactive elements. On CDP, when the tree exposes a single modal dialog, a snapshot without a selector shows the interactive elements inside that dialog.",
             "type": "boolean"
           },
           "selector": {

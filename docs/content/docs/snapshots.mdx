@@ -11,6 +11,8 @@ Filter output to reduce size:
 
 Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
+On CDP, when the accessibility tree exposes a single modal dialog, interactive snapshots without a selector show the interactive elements inside that dialog.
+
 ```bash
 agent-browser snapshot                    # Full accessibility tree
 agent-browser snapshot -i                 # Interactive elements only (recommended)
