@@ -119,6 +119,7 @@ pub struct TargetInfo {
     pub url: String,
     pub attached: Option<bool>,
     pub browser_context_id: Option<String>,
+    pub opener_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -482,7 +483,7 @@ pub struct DispatchMouseEventParams {
     pub modifiers: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchKeyEventParams {
     #[serde(rename = "type")]
@@ -505,6 +506,10 @@ pub struct DispatchKeyEventParams {
     pub modifiers: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<i32>,
+    /// Editing commands Chrome runs for the event, such as `selectAll`. Only
+    /// keyDown accepts them, and only the daemon fills them in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -586,18 +591,6 @@ pub struct BrowserVersionInfo {
     pub web_socket_debugger_url: Option<String>,
     #[serde(rename = "Browser")]
     pub browser: Option<String>,
-}
-
-/// Auto-generated CDP types from protocol JSON files in `cdp-protocol/`.
-///
-/// To populate: download `browser_protocol.json` and `js_protocol.json` from
-/// <https://github.com/nicolo-ribaudo/nicolo-ribaudo.github.io/> (or any
-/// Chromium source) into `cli/cdp-protocol/` and rebuild.
-///
-/// Usage: `use super::cdp::types::generated::cdp_page::*;`
-#[allow(clippy::upper_case_acronyms)]
-pub mod generated {
-    include!(concat!(env!("OUT_DIR"), "/cdp_generated.rs"));
 }
 
 #[cfg(test)]

@@ -863,4 +863,58 @@ mod tests {
         };
         assert!(element_rect(&bidi, &target).await.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn campaign_bidi_is_enabled_runs_the_shared_predicate() {
+        use super::super::session::tests::FakeReply;
+        for (enabled, expected) in [(true, true), (false, false)] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let log = requests.clone();
+            let (ff, _tx, _) =
+                super::super::session::tests::fake_session_with_replies(move |request: &Value| {
+                    log.lock().unwrap().push(request.clone());
+                    match request["method"].as_str() {
+                        Some("script.callFunction") if request["params"]["this"].is_object() => {
+                            FakeReply::Result(json!({
+                                "type": "success",
+                                "result": { "type": "boolean", "value": enabled },
+                            }))
+                        }
+                        Some("script.callFunction") => FakeReply::Result(json!({
+                            "type": "success",
+                            "result": { "type": "node", "sharedId": "node-1" },
+                        })),
+                        Some("browsingContext.getTree") => FakeReply::Result(json!({
+                            "contexts": [{ "context": "ctx-active", "url": "https://page.test/" }],
+                        })),
+                        _ => FakeReply::Result(json!({})),
+                    }
+                })
+                .await;
+            let mut state = DaemonState::new();
+            state.firefox = Some(ff);
+
+            let response = isenabled(&json!({ "selector": "#m1" }), &mut state)
+                .await
+                .unwrap();
+
+            assert_eq!(response["enabled"], expected, "{response}");
+            assert_eq!(response["origin"], "https://page.test/", "{response}");
+            let requests = requests.lock().unwrap();
+            assert!(
+                requests.iter().any(|request| {
+                    request["method"] == "script.callFunction"
+                        && request["params"]["functionDeclaration"] == ELEMENT_ENABLED_JS
+                }),
+                "the shared predicate must run against the resolved node: {requests:?}"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request["method"] == "script.callFunction"
+                        && request["params"]["this"] == json!({ "sharedId": "node-1" })),
+                "the predicate must run with the element as `this`: {requests:?}"
+            );
+        }
+    }
 }

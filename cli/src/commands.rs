@@ -89,6 +89,7 @@ fn normalize_navigation_url(url: &str) -> String {
         || url_lower.starts_with("file:")
         || url_lower.starts_with("chrome-extension://")
         || url_lower.starts_with("chrome://")
+        || url_lower.starts_with("edge://")
     {
         url.to_string()
     } else {
@@ -184,6 +185,7 @@ pub fn is_top_level_command(value: &str) -> bool {
             | "chat"
             | "webmcp"
             | "flow"
+            | "poppy"
     )
 }
 
@@ -472,8 +474,8 @@ pub fn apply_attach_launch_options(cmd: &mut Value, flags: &Flags) {
     }
 }
 
-/// Stamps `timeout` on a wait-family command, `flow_save` or `flow_run` that
-/// has none, so the client read timeout follows it.
+/// Stamps `timeout` on a wait-family command, `flow_save`, `flow_run` or
+/// `poppy_join` that has none, so the client read timeout follows it.
 pub fn inherit_wait_timeout(cmd: &mut Value, timeout: Option<u64>) {
     let Some(timeout) = timeout else {
         return;
@@ -482,7 +484,7 @@ pub fn inherit_wait_timeout(cmd: &mut Value, timeout: Option<u64>) {
         .get("action")
         .and_then(Value::as_str)
         .is_some_and(|action| {
-            action.starts_with("wait") || action == "flow_save" || action == "flow_run"
+            action.starts_with("wait") || matches!(action, "flow_save" | "flow_run" | "poppy_join")
         });
     if is_wait && cmd.get("timeout").is_none() {
         cmd["timeout"] = json!(timeout);
@@ -546,6 +548,18 @@ fn escape_control_chars(value: &str) -> String {
         }
     }
     out
+}
+
+/// Drops the value from a header flag token, so a diagnostic never echoes a
+/// payload that can carry session tokens. The argument itself stays usable.
+fn display_flag_token(arg: &str) -> &str {
+    let is_header_flag = |name: &str| {
+        name.eq_ignore_ascii_case("--headers") || name.eq_ignore_ascii_case("--cdp-headers")
+    };
+    match arg.split_once('=') {
+        Some((name, _)) if is_header_flag(name) => name,
+        _ => arg,
+    }
 }
 
 /// Classifies command arguments as known flags or positional data, treating `--` as the end of options.
@@ -626,7 +640,11 @@ impl<'a> ArgScanner<'a> {
                         return Ok(Some(ScannedArg::Data(arg)));
                     }
                     return Err(ParseError::InvalidValue {
-                        message: format!("unknown flag '{}' for {}", arg, self.command),
+                        message: format!(
+                            "unknown flag '{}' for {}",
+                            display_flag_token(arg),
+                            self.command
+                        ),
                         usage: self.usage,
                     });
                 }
@@ -729,10 +747,10 @@ fn parse_clear_command(
 /// Reports whether a single screenshot positional is a file path rather than a selector.
 fn screenshot_path_hint(value: &str, windows: bool) -> bool {
     let relative = value.starts_with("./") || value.starts_with("../");
-    let image = value.ends_with(".png")
-        || value.ends_with(".jpg")
-        || value.ends_with(".jpeg")
-        || value.ends_with(".webp");
+    let lower = value.to_ascii_lowercase();
+    let image = [".png", ".jpg", ".jpeg", ".webp"]
+        .iter()
+        .any(|extension| lower.ends_with(extension));
     relative || value.contains('/') || image || (windows && windows_path_hint(value))
 }
 
@@ -768,6 +786,13 @@ fn parse_command_inner(
 
     reject_batch_global_flag(batch_item, &args[0])?;
     let cmd = args[0].as_str();
+    if batch_item && cmd == "poppy" {
+        // A join runs discovery, the authorizer and a sign-in, so it is not a batch step.
+        return Err(ParseError::InvalidValue {
+            message: "poppy join cannot run inside batch".to_string(),
+            usage: "agent-browser poppy join <url> --authorizer <command>",
+        });
+    }
     let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
     let rest = drop_end_of_options(cmd, rest);
     let id = gen_id();
@@ -789,6 +814,19 @@ fn parse_command_inner(
                 _ => ("open", "open [url]"),
             };
             let url = scan_single(&rest, command, usage, batch_item)?;
+            // Validate --headers before the URL-less `open` launch path: a
+            // malformed payload must never start a browser.
+            let headers = match flags.headers {
+                Some(ref headers_json) => {
+                    Some(crate::validation::parse_headers_json(headers_json).map_err(
+                        |message| ParseError::InvalidValue {
+                            message,
+                            usage: "open <url> --headers '{\"Key\": \"Value\"}'",
+                        },
+                    )?)
+                }
+                None => None,
+            };
             // `open` without a URL launches the browser but stays on
             // about:blank. Lets agents set up routes, cookies, or init
             // scripts before the first real navigation (see `batch`).
@@ -816,14 +854,7 @@ fn parse_command_inner(
             if provider.is_some() {
                 nav_cmd["waitUntil"] = json!("none");
             }
-            if let Some(ref headers_json) = flags.headers {
-                let headers =
-                    serde_json::from_str::<serde_json::Value>(headers_json).map_err(|_| {
-                        ParseError::InvalidValue {
-                            message: format!("Invalid JSON for --headers: {}", headers_json),
-                            usage: "open <url> --headers '{\"Key\": \"Value\"}'",
-                        }
-                    })?;
+            if let Some(headers) = headers {
                 nav_cmd["headers"] = headers;
             }
             // Include iOS device info if specified (needed for auto-launch with existing daemon)
@@ -839,6 +870,7 @@ fn parse_command_inner(
         "reload" => parse_bare_command(&rest, &id, "reload", &[], "reload", batch_item),
         "read" => parse_read(&rest, &id, flags),
         "webmcp" => parse_webmcp(&rest, &id),
+        "poppy" => parse_poppy(&rest, &id),
         "flow" => parse_flow(&rest, &id, batch_item),
 
         // === Core Actions ===
@@ -1420,19 +1452,30 @@ fn parse_command_inner(
                 }
                 _ => (None, None),
             };
+            let requested_format = flags.screenshot_format.as_deref();
+            // Validate the path suffix and the requested format before dispatch,
+            // so a `.webp` path never starts a browser. The daemon resolves the
+            // pair again and reports a suffix conflict in `Response.warning`.
+            let resolved_format =
+                crate::native::screenshot::resolve_screenshot_format(path, requested_format)
+                    .map_err(|message| ParseError::InvalidValue {
+                        message,
+                        usage: USAGE,
+                    })?;
             let mut cmd = json!({
                 "id": id, "action": "screenshot",
                 "path": path, "selector": selector,
                 "fullPage": full_page, "annotate": flags.annotate
             });
-            if let Some(ref fmt) = flags.screenshot_format {
-                cmd["format"] = json!(fmt);
-            }
+            // Forward the requested format, not the resolved one: the daemon
+            // then warns about the conflict in the response, which text,
+            // --json, batch, and MCP callers all surface.
+            cmd["format"] = json!(requested_format.unwrap_or(&resolved_format.format));
             if let Some(q) = flags.screenshot_quality {
                 cmd["quality"] = json!(q);
-                if flags.screenshot_format.as_deref() != Some("jpeg") {
+                if resolved_format.format != "jpeg" {
                     eprintln!(
-                        "{} --screenshot-quality is ignored for PNG; use --screenshot-format jpeg",
+                        "{} --screenshot-quality is ignored for PNG; use --screenshot-format jpeg or a .jpg path",
                         color::warning_indicator()
                     );
                 }
@@ -3164,6 +3207,51 @@ fn set_invoke_params(
     Ok(())
 }
 
+const POPPY_JOIN_USAGE: &str = "poppy join <url> --authorizer <command>";
+
+fn parse_poppy(rest: &[&str], id: &str) -> Result<Value, ParseError> {
+    let subcommand = rest.first().ok_or_else(|| ParseError::MissingArguments {
+        context: "poppy".to_string(),
+        usage: POPPY_JOIN_USAGE,
+    })?;
+    if *subcommand != "join" {
+        return Err(ParseError::UnknownSubcommand {
+            subcommand: subcommand.to_string(),
+            valid_options: &["join"],
+        });
+    }
+    let mut url = None;
+    let mut authorizer = None;
+    let mut args = rest[1..].iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--authorizer" => authorizer = args.next(),
+            other if other.starts_with("--") => {
+                return Err(ParseError::InvalidValue {
+                    message: format!("Unknown poppy join option: {}", other),
+                    usage: POPPY_JOIN_USAGE,
+                });
+            }
+            other if url.is_none() => url = Some(other),
+            other => {
+                return Err(ParseError::InvalidValue {
+                    message: format!("Unexpected argument for poppy join: {}", other),
+                    usage: POPPY_JOIN_USAGE,
+                });
+            }
+        }
+    }
+    match (url, authorizer) {
+        (Some(url), Some(authorizer)) => {
+            Ok(json!({ "id": id, "action": "poppy_join", "url": url, "authorizer": authorizer }))
+        }
+        _ => Err(ParseError::MissingArguments {
+            context: "poppy join".to_string(),
+            usage: POPPY_JOIN_USAGE,
+        }),
+    }
+}
+
 fn parse_webmcp(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     let subcommand = rest.first().ok_or_else(|| ParseError::MissingArguments {
         context: "webmcp".to_string(),
@@ -3421,18 +3509,12 @@ fn parse_read(rest: &[&str], id: &str, flags: &Flags) -> Result<Value, ParseErro
         cmd["url"] = json!(url);
     }
     if let Some(ref headers_json) = flags.headers {
-        let headers = serde_json::from_str::<serde_json::Value>(headers_json).map_err(|_| {
+        let headers = crate::validation::parse_headers_json(headers_json).map_err(|message| {
             ParseError::InvalidValue {
-                message: format!("Invalid JSON for --headers: {}", headers_json),
+                message,
                 usage: READ_USAGE,
             }
         })?;
-        if !headers.is_object() {
-            return Err(ParseError::InvalidValue {
-                message: format!("Invalid JSON object for --headers: {}", headers_json),
-                usage: READ_USAGE,
-            });
-        }
         cmd["headers"] = headers;
     }
     if let Some(ref allowed_domains) = flags.allowed_domains {
@@ -4546,11 +4628,13 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 context: "set headers".to_string(),
                 usage: "set headers <json>",
             })?;
-            // Parse the JSON string into an object
-            let headers: serde_json::Value =
-                serde_json::from_str(headers_json).map_err(|_| ParseError::MissingArguments {
-                    context: "set headers".to_string(),
-                    usage: "set headers <json> (must be valid JSON object)",
+            // Parse the JSON string into an object of string values
+            let headers =
+                crate::validation::parse_headers_json(headers_json).map_err(|message| {
+                    ParseError::InvalidValue {
+                        message,
+                        usage: "set headers <json> (must be a JSON object of strings)",
+                    }
                 })?;
             Ok(json!({ "id": id, "action": "headers", "headers": headers }))
         }
@@ -5035,6 +5119,7 @@ mod tests {
             allow_file_access: false,
             hide_scrollbars: true,
             webgpu: false,
+            smooth_scrolling: false,
             no_webmcp: false,
             no_xvfb: false,
             no_xvfb_set: false,
@@ -5067,6 +5152,7 @@ mod tests {
             cli_download_path: false,
             cli_headed: false,
             cli_webgpu: false,
+            cli_smooth_scrolling: false,
             cli_no_webmcp: false,
             cli_auto_connect: false,
             cli_cdp: false,
@@ -6004,7 +6090,25 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         let msg = err.format();
-        assert!(msg.contains("Invalid JSON for --headers"));
+        assert!(msg.contains("Invalid --headers value"));
+        assert!(msg.contains("JSON object"));
+        assert!(!msg.contains("not valid json"));
+    }
+
+    #[test]
+    fn url_less_open_rejects_invalid_headers_before_launch() {
+        let mut flags = default_flags();
+        flags.headers = Some(r#"{"Authorization": 1}"#.to_string());
+        let err = parse_command(&args("open"), &flags).unwrap_err();
+        let msg = err.format();
+        assert!(msg.contains("Invalid --headers value"), "{msg}");
+        assert!(!msg.contains("Authorization"), "{msg}");
+
+        let mut flags = default_flags();
+        flags.headers = Some(r#"{"Authorization": "Bearer token"}"#.to_string());
+        let cmd = parse_command(&args("open"), &flags).unwrap();
+        assert_eq!(cmd["action"], "launch");
+        assert!(cmd.get("headers").is_none());
     }
 
     #[test]
@@ -6023,6 +6127,25 @@ mod tests {
         let cmd = parse_command(&args("open chrome://extensions"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "navigate");
         assert_eq!(cmd["url"], "chrome://extensions");
+    }
+
+    #[test]
+    fn open_aliases_preserve_edge_internal_urls() {
+        for (input, expected) in [
+            ("open edge://settings", "edge://settings"),
+            ("open EDGE://Settings/privacy", "EDGE://Settings/privacy"),
+            ("goto edge://flags", "edge://flags"),
+        ] {
+            let cmd = parse_command(&args(input), &default_flags()).unwrap();
+            assert_eq!(cmd["url"], expected, "{input}");
+        }
+        for (input, expected) in [
+            ("open example.com", "https://example.com"),
+            ("open localhost:3000", "https://localhost:3000"),
+        ] {
+            let cmd = parse_command(&args(input), &default_flags()).unwrap();
+            assert_eq!(cmd["url"], expected, "{input}");
+        }
     }
 
     // === Set Headers Tests ===
@@ -6697,6 +6820,55 @@ mod tests {
         assert_eq!(cmd["selector"], "a:hover");
         let cmd = parse_command(&args(r"screenshot .foo\:bar"), &default_flags()).unwrap();
         assert_eq!(cmd["selector"], r".foo\:bar");
+    }
+
+    #[test]
+    fn screenshot_path_suffixes_are_case_insensitive() {
+        for value in ["shot.JPG", "shot.JPEG", "shot.PNG", "shot.WebP"] {
+            assert!(screenshot_positional_is_path(value), "{value}");
+        }
+        for value in ["#main", ".card", "@e1", "a:hover"] {
+            assert!(!screenshot_positional_is_path(value), "{value}");
+        }
+
+        let cmd = parse_command(&args("screenshot shot.JPG"), &default_flags()).unwrap();
+        assert_eq!(cmd["path"], "shot.JPG");
+        assert!(cmd["selector"].is_null());
+        assert_eq!(cmd["format"], "jpeg");
+
+        let cmd = parse_command(&args("screenshot shot.PNG"), &default_flags()).unwrap();
+        assert_eq!(cmd["path"], "shot.PNG");
+        assert_eq!(cmd["format"], "png");
+
+        let err = parse_command(&args("screenshot shot.WEBP"), &default_flags()).unwrap_err();
+        assert!(err.format().contains("WebP"), "{}", err.format());
+    }
+
+    #[test]
+    fn screenshot_format_conflict_is_forwarded_for_the_daemon_to_warn() {
+        let flags = Flags {
+            screenshot_format: Some("jpeg".to_string()),
+            ..default_flags()
+        };
+        let cmd = parse_command(&args("screenshot out.png"), &flags).unwrap();
+        assert_eq!(cmd["path"], "out.png");
+        assert_eq!(cmd["format"], "jpeg");
+
+        let options = crate::native::screenshot::screenshot_options(&cmd).unwrap();
+        assert_eq!(options.format, "png");
+        let warning = options.format_warning.unwrap();
+        assert!(warning.contains("conflicts"), "{warning}");
+
+        let flags = Flags {
+            screenshot_format: Some("jpeg".to_string()),
+            ..default_flags()
+        };
+        let cmd = parse_command(&args("screenshot out.jpeg"), &flags).unwrap();
+        assert_eq!(cmd["format"], "jpeg");
+        assert!(crate::native::screenshot::screenshot_options(&cmd)
+            .unwrap()
+            .format_warning
+            .is_none());
     }
 
     #[test]
@@ -8109,6 +8281,21 @@ mod tests {
     }
 
     #[test]
+    fn test_poppy_join_inherits_default_timeout() {
+        let flags = flags_with_default_timeout(40000);
+        let cmd = parse_command(
+            &args("poppy join https://example.com --authorizer ./auth.sh"),
+            &flags,
+        )
+        .unwrap();
+        assert_eq!(cmd["timeout"], 40000);
+        assert_eq!(
+            crate::connection::read_timeout_for(&cmd),
+            std::time::Duration::from_millis(50_000)
+        );
+    }
+
+    #[test]
     fn test_flow_run_inherits_default_timeout() {
         let flags = flags_with_default_timeout(40000);
         let cmd = parse_command(&args("flow run stoves"), &flags).unwrap();
@@ -8476,6 +8663,31 @@ mod tests {
             message.contains("Invalid JSON for WebMCP params"),
             "gave: {message}"
         );
+    }
+
+    #[test]
+    fn test_poppy_join_parses_url_and_authorizer() {
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let cmd = parse_command(
+            &args("poppy join https://example.com --authorizer ./auth.sh"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "poppy_join");
+        assert_eq!(cmd["url"], "https://example.com");
+        assert_eq!(cmd["authorizer"], "./auth.sh");
+        for bad in [
+            "poppy join https://example.com",
+            "poppy join --authorizer x",
+            "poppy join https://example.com --authorizer",
+            "poppy join https://example.com --nope x",
+            "poppy leave",
+        ] {
+            assert!(
+                parse_command(&args(bad), &default_flags()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -9176,6 +9388,16 @@ mod tests {
         let cmd = parse_command(&args("batch"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "batch");
         assert_eq!(cmd["bail"], false);
+    }
+
+    #[test]
+    fn test_batch_rejects_poppy_join() {
+        let err = parse_batch_command(
+            &args("poppy join https://example.com --authorizer auth"),
+            &default_flags(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ParseError::InvalidValue { .. }));
     }
 
     #[test]

@@ -12,7 +12,6 @@ use crate::native::actions::DaemonState;
 use crate::native::cookies::Cookie;
 use crate::native::state::{self, OriginStorage, StorageState};
 use crate::native::storage::storage_js_name;
-use crate::validation::{is_valid_session_name, session_name_error};
 
 /// Reads one origin's storage through a sandbox and returns `null` unless the page is still on
 /// `expectedOrigin`, checked in the same call so a navigation cannot race the read.
@@ -597,12 +596,10 @@ pub async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         Some(path) => path.to_string(),
         None => {
             let name = session_name.as_deref().unwrap_or("default");
-            if !is_valid_session_name(name) {
-                return Err(session_name_error(name));
-            }
+            let base_name = state::state_base_name(name, &session_id)?;
             let dir = state::get_sessions_dir();
             let _ = state::create_private_dir(&dir);
-            dir.join(format!("{name}-{session_id}.json"))
+            dir.join(format!("{base_name}.json"))
                 .to_string_lossy()
                 .to_string()
         }

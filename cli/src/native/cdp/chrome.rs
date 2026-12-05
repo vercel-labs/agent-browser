@@ -20,6 +20,9 @@ pub struct ChromeProcess {
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
     pgid: Option<i32>,
+    /// Final argv passed to Chrome (including launch mutators), checked by
+    /// `poppy join` so raw TLS/proxy switches cannot bypass its refusals.
+    launch_args: Vec<String>,
     /// Private Xvfb server auto-started for headed mode on displayless Linux
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
@@ -60,7 +63,144 @@ impl PreparedNssHome {
     }
 }
 
+/// How long the browser's process group has to empty after SIGKILL, and how
+/// often it is checked while it does.
+#[cfg(unix)]
+const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
+const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
+
+/// Turns a signal result for the browser's process group into an error, ignoring
+/// only a group that is already gone.
+#[cfg(unix)]
+fn group_signal_error(rc: i32) -> Option<String> {
+    if rc == 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    (error.raw_os_error() != Some(libc::ESRCH))
+        .then(|| format!("could not signal the browser process group: {error}"))
+}
+
+/// Waits for every member of the browser's process group to disappear. Only
+/// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
+/// macOS reports while it reaps the killed members, is retried until the bound.
+/// A group that never empties is a kill that cannot be confirmed.
+#[cfg(unix)]
+fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
+    loop {
+        // SAFETY: signal 0 only checks for the group.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        let last_error = (rc != 0).then(std::io::Error::last_os_error);
+        match last_error {
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "the browser process group {pgid} still has live members after {GROUP_EXIT_TIMEOUT:?}"
+                    ));
+                }
+            }
+            Some(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+            Some(error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "could not confirm the browser process group {pgid} exited: {error}"
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(GROUP_EXIT_POLL);
+    }
+}
+
 impl ChromeProcess {
+    /// Builds a handle around a child the test started itself, so tests can check
+    /// that a failed join kills and reaps a real process.
+    #[cfg(all(test, unix))]
+    pub fn for_test(child: Child) -> Self {
+        Self::for_test_in_group(child, None)
+    }
+
+    pub fn launch_args(&self) -> &[String] {
+        &self.launch_args
+    }
+
+    #[cfg(all(test, not(unix)))]
+    pub fn for_test(child: Child) -> Self {
+        Self {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            launch_args: Vec::new(),
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        }
+    }
+
+    /// Test handle that also owns a process group, so a test can check the whole
+    /// tree dies.
+    #[cfg(all(test, unix))]
+    pub fn for_test_in_group(child: Child, pgid: Option<i32>) -> Self {
+        Self {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            pgid,
+            launch_args: Vec::new(),
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        }
+    }
+
+    /// Kills the Chrome process tree and waits for it to exit, so it is reaped
+    /// before this returns. Returns an error when any part of the tree cannot be
+    /// confirmed gone, and leaves `self` usable so the caller can keep the handle
+    /// and try again.
+    pub fn kill_and_wait(&mut self) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+
+        // A child that already exited is reaped below. Its process group can
+        // still hold helper processes, so the group checks run either way.
+        // `try_wait` errors are not read as "exited".
+        match self.child.try_wait() {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => errors.push(format!("could not check the browser process: {error}")),
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: the group id comes from our own spawned child.
+            let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            errors.extend(group_signal_error(rc));
+        }
+
+        // Killing an already-exited child reports InvalidInput; that is not a
+        // failure to terminate the tree.
+        if let Err(error) = self.child.kill() {
+            if error.kind() != std::io::ErrorKind::InvalidInput {
+                errors.push(format!("could not kill the browser process: {error}"));
+            }
+        }
+
+        if let Err(error) = self.child.wait() {
+            errors.push(format!("could not reap the browser process: {error}"));
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            errors.extend(wait_for_process_group_exit(pgid).err());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         // On Unix, kill the entire process group to ensure Chrome helper
@@ -352,6 +492,9 @@ pub struct LaunchOptions {
     /// Hide native scrollbars in headless Chromium screenshots by launching
     /// Chrome with `--hide-scrollbars`.
     pub hide_scrollbars: bool,
+    /// Keep native smooth scrolling enabled instead of launching with
+    /// `--disable-smooth-scrolling` (or `general.smoothScroll = false` on Firefox).
+    pub smooth_scrolling: bool,
     /// Initial viewport dimensions used for `--window-size` so the content
     /// area matches the desired viewport from the start.
     pub viewport_size: Option<(u32, u32)>,
@@ -414,6 +557,7 @@ impl Default for LaunchOptions {
             color_scheme: None,
             download_path: None,
             hide_scrollbars: true,
+            smooth_scrolling: false,
             viewport_size: None,
             use_real_keychain: false,
             webgpu: false,
@@ -481,6 +625,10 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         format!("--enable-features={}", enable_features.join(",")),
         "--metrics-recording-only".to_string(),
     ];
+
+    if !options.smooth_scrolling {
+        args.push("--disable-smooth-scrolling".to_string());
+    }
 
     if options.webgpu {
         // WebGPU is not exposed in headless or GPU-blocklisted environments
@@ -855,11 +1003,15 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
             })?;
             let resolved = resolve_chrome_profile(&user_data_dir, profile)?;
             let temp_path = copy_chrome_profile(&user_data_dir, &resolved)?;
+            // `temp_path` is a launcher-owned copy, so seeding its copied
+            // Preferences never touches the user's real Chrome profile.
+            let profile_arg = format!("--profile-directory={}", resolved);
+            prepare_profile_preferences(&temp_path, std::slice::from_ref(&profile_arg));
 
             let mut opts = options.clone();
             opts.profile = Some(temp_path.display().to_string());
             opts.use_real_keychain = true;
-            opts.args.push(format!("--profile-directory={}", resolved));
+            opts.args.push(profile_arg);
             profile_temp_dir = Some(temp_path);
             resolved_options = Some(opts);
         }
@@ -934,6 +1086,15 @@ fn try_launch_chrome_with_seed(
         }
     }
 
+    // Disable Chrome's speculative preloading (`NETWORK_PREDICTION_NEVER`) on
+    // launcher-owned temporary profiles so speculation-rules prefetch/prerender
+    // cannot bypass `Fetch.enable` network guards during Poppy joins. Named
+    // Chrome profiles copied to a temp dir are seeded when copied; persistent
+    // user `--profile` directories are never mutated.
+    if temp_user_data_dir.is_some() && !args_override_user_data_dir(&options.args) {
+        prepare_profile_preferences(&user_data_dir, &args);
+    }
+
     // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
     // Puppeteer does similar cleanup before spawning.
     let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
@@ -988,7 +1149,9 @@ fn try_launch_chrome_with_seed(
         // setpgid is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -1059,6 +1222,7 @@ fn try_launch_chrome_with_seed(
         temp_nss_home,
         #[cfg(unix)]
         pgid,
+        launch_args: args,
         #[cfg(target_os = "linux")]
         xvfb,
     })
@@ -1736,6 +1900,114 @@ fn prepare_profile_local_state(user_data_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Extracts the active profile subdirectory from `--profile-directory=...` as a
+/// single normalized path component (no trailing slashes or traversal);
+/// defaults to `"Default"`.
+fn profile_directory_name(args: &[String]) -> &std::ffi::OsStr {
+    let mut selected: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--profile-directory=") {
+            selected = Some(val);
+        } else if arg == "--profile-directory" {
+            if let Some(val) = iter.next() {
+                selected = Some(val.as_str());
+            }
+        }
+    }
+    selected
+        .and_then(|name| {
+            let mut comps = Path::new(name).components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(segment)), None) => Some(segment),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| std::ffi::OsStr::new("Default"))
+}
+
+fn args_override_user_data_dir(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="))
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Seeds `net.network_prediction_options = 2` (`NETWORK_PREDICTION_NEVER`) in
+/// a launcher-owned temporary Chrome profile's `Preferences` file while
+/// preserving any existing keys. Refuses to follow symlinks on the root,
+/// profile directory, or `Preferences` file. Poppy joins independently verify
+/// `disabledByPreference: true` via CDP `Preload.enable` before navigating.
+fn prepare_profile_preferences(user_data_dir: &Path, args: &[String]) {
+    if path_is_symlink(user_data_dir) {
+        return;
+    }
+    let profile_dir = user_data_dir.join(profile_directory_name(args));
+    if path_is_symlink(&profile_dir) {
+        return;
+    }
+    if std::fs::create_dir_all(&profile_dir).is_err() {
+        return;
+    }
+    if path_is_symlink(&profile_dir) {
+        return;
+    }
+    let preferences_path = profile_dir.join("Preferences");
+    if path_is_symlink(&preferences_path) {
+        return;
+    }
+    let mut preferences = match std::fs::read(&preferences_path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+            _ => return,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return,
+    };
+    let Some(root) = preferences.as_object_mut() else {
+        return;
+    };
+    let net = root
+        .entry("net".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !net.is_object() {
+        *net = serde_json::json!({});
+    }
+    if let Some(net_map) = net.as_object_mut() {
+        net_map.insert(
+            "network_prediction_options".to_string(),
+            serde_json::json!(2),
+        );
+    }
+    // Disable non-proxied WebRTC UDP at the profile level so pages running in a
+    // pinned proxy context cannot leak direct UDP traffic even after a join
+    // restores `RTCPeerConnection`.
+    let webrtc = root
+        .entry("webrtc".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !webrtc.is_object() {
+        *webrtc = serde_json::json!({});
+    }
+    if let Some(webrtc_map) = webrtc.as_object_mut() {
+        webrtc_map.insert(
+            "ip_handling_policy".to_string(),
+            serde_json::json!("disable_non_proxied_udp"),
+        );
+    }
+    let Ok(bytes) = serde_json::to_vec(&preferences) else {
+        return;
+    };
+    let candidate = profile_dir.join(format!(".Preferences-{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&candidate, bytes).is_ok() {
+        let _ = std::fs::rename(&candidate, &preferences_path);
+    }
+    let _ = std::fs::remove_file(&candidate);
+}
+
 /// Directories to exclude when copying a Chrome profile. These are large
 /// non-auth directories that are not needed for reusing login state.
 const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
@@ -2138,6 +2410,62 @@ mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
 
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_kills_the_whole_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & sleep 60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
+
+        process.kill_and_wait().expect("the process tree must die");
+
+        // Signal 0 fails with ESRCH once no member of the group is left.
+        let rc = unsafe { libc::kill(-pid, 0) };
+        assert_eq!(rc, -1, "the process group is still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_reports_a_process_group_that_never_empties() {
+        use std::os::unix::process::CommandExt;
+
+        // The leader exits but is never reaped, so it stays in the group as a
+        // zombie and the group can never be confirmed empty.
+        let leader = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = leader.id() as i32;
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60")
+            .spawn()
+            .unwrap();
+        let mut process = ChromeProcess::for_test_in_group(child, Some(group));
+
+        let error = process
+            .kill_and_wait()
+            .expect_err("a group with a live member is not dead");
+        // The message differs by platform: macOS cannot read the zombie group and
+        // Linux sees it as still alive. Both are a failed confirmation.
+        assert!(error.contains("browser process group"), "{error}");
+        process.kill();
+        drop(leader);
+    }
+
     #[test]
     fn test_dev_shm_capacity_threshold() {
         assert!(dev_shm_is_too_small(64 * 1024 * 1024));
@@ -2377,11 +2705,8 @@ exec sleep 60
 
     #[test]
     fn test_build_linux_playwright_binary_path_finds_arm64() {
-        let base = std::env::temp_dir().join(format!(
-            "agent-browser-playwright-linux-bin-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
 
         let arm64 = base.join("chromium-1234");
         let arm64_bin = arm64.join("chrome-linux-arm64/chrome");
@@ -2401,8 +2726,6 @@ exec sleep 60
             build_linux_playwright_binary_path(&fallback),
             fallback.join("chrome-linux64/chrome")
         );
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3076,6 +3399,56 @@ exec sleep 60
     }
 
     #[test]
+    fn test_build_args_smooth_scrolling_opt_in_omits_flag() {
+        let opts = LaunchOptions {
+            smooth_scrolling: true,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_smooth_scrolling_headless_by_default() {
+        let opts = LaunchOptions {
+            headless: true,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(result.args.iter().any(|a| a == "--headless=new"));
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_smooth_scrolling_headed_by_default() {
+        let opts = LaunchOptions {
+            headless: false,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result.args.iter().any(|a| a.contains("--headless")));
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn test_chrome_process_drop_cleans_temp_dir() {
         let dir = std::env::temp_dir().join(format!(
             "agent-browser-chrome-drop-test-{}",
@@ -3096,6 +3469,7 @@ exec sleep 60
                 temp_nss_home: None,
                 #[cfg(unix)]
                 pgid: None,
+                launch_args: Vec::new(),
                 #[cfg(target_os = "linux")]
                 xvfb: None,
             };
@@ -3743,6 +4117,61 @@ exec sleep 60
 
             assert!(!stale.exists(), "stale profile should be swept");
             assert!(live.exists(), "live profile must survive the sweep");
+        }
+
+        #[test]
+        fn prepare_profile_preferences_sets_network_prediction_never_and_preserves_keys() {
+            let root = tempfile::tempdir().unwrap();
+            prepare_profile_preferences(root.path(), &[]);
+            let fresh: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("Default/Preferences")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(fresh["net"]["network_prediction_options"], 2);
+            assert_eq!(
+                fresh["webrtc"]["ip_handling_policy"],
+                "disable_non_proxied_udp"
+            );
+
+            let custom_dir = root.path().join("Profile 1");
+            std::fs::create_dir_all(&custom_dir).unwrap();
+            std::fs::write(
+                custom_dir.join("Preferences"),
+                r#"{"browser":{"existing":true},"net":{"other":1}}"#,
+            )
+            .unwrap();
+            prepare_profile_preferences(
+                root.path(),
+                &["--profile-directory=Profile 1".to_string()],
+            );
+            let merged: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(custom_dir.join("Preferences")).unwrap())
+                    .unwrap();
+            assert_eq!(merged["browser"]["existing"], true);
+            assert_eq!(merged["net"]["other"], 1);
+            assert_eq!(merged["net"]["network_prediction_options"], 2);
+
+            // Path-traversal arguments fall back to Default instead of escaping.
+            let traversal = tempfile::tempdir().unwrap();
+            prepare_profile_preferences(
+                traversal.path(),
+                &["--profile-directory=../escape".to_string()],
+            );
+            assert!(traversal.path().join("Default/Preferences").is_file());
+
+            // Symlinked profile directories (even with a trailing slash in
+            // `--profile-directory`) are never followed.
+            #[cfg(unix)]
+            {
+                let sym_root = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                std::os::unix::fs::symlink(outside.path(), sym_root.path().join("Linked")).unwrap();
+                prepare_profile_preferences(
+                    sym_root.path(),
+                    &["--profile-directory=Linked/".to_string()],
+                );
+                assert!(!outside.path().join("Preferences").exists());
+            }
         }
     }
 }

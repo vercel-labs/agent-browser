@@ -842,6 +842,8 @@ fn tool_profile_summaries() -> Vec<Value> {
     .collect()
 }
 
+// There is intentionally no MCP tool for `poppy join`: it runs a local shell
+// command (the authorizer), and an MCP client must not be able to choose one.
 fn tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
@@ -858,8 +860,9 @@ fn tools() -> Vec<Value> {
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
-                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." }
-                ,"webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." }
+                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
+                "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
+                "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
             }),
             &[],
         ),
@@ -965,7 +968,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SNAPSHOT,
             "Snapshot page",
-            "Return an accessibility-tree snapshot with reusable element refs. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid, while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
             json!({
                 "interactive": { "type": "boolean", "default": true, "description": "Only include interactive elements." },
                 "compact": { "type": "boolean", "default": false, "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text." },
@@ -1124,8 +1127,8 @@ fn tools() -> Vec<Value> {
 
 fn parity_tools() -> Vec<Value> {
     vec![
-        tool(TOOL_BACK, "Back", "Navigate back.", json!({}), &[]),
-        tool(TOOL_FORWARD, "Forward", "Navigate forward.", json!({}), &[]),
+        tool(TOOL_BACK, "Back", "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
+        tool(TOOL_FORWARD, "Forward", "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
         tool(TOOL_RELOAD, "Reload", "Reload the page.", json!({}), &[]),
         tool(
             TOOL_DBLCLICK,
@@ -1675,7 +1678,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_AUTH_LOGIN,
             "Auth login",
-            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
             json!({
                 "name": { "type": "string" },
                 "noNavigate": {
@@ -1731,7 +1734,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_STATE_CLEAR,
             "State clear",
-            "Clear saved state.",
+            "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
             json!({ "name": { "type": "string" }, "all": { "type": "boolean" } }),
             &[],
         ),
@@ -2232,7 +2235,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed).";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches are disabled on Windows because DevTools cannot isolate local accounts; use Chrome or launch Firefox on macOS or Linux.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2809,6 +2812,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--no-webmcp",
     "--debug",
     "--hide-scrollbars",
+    "--smooth-scrolling",
     "--annotate",
     "--pin-tab",
     "--no-pin-tab",
@@ -3186,6 +3190,10 @@ fn open_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
     if let Some(webmcp) = optional_bool(arguments, "webmcp")? {
         options.push("--no-webmcp".to_string());
         options.push((!webmcp).to_string());
+    }
+    if let Some(smooth_scrolling) = optional_bool(arguments, "smoothScrolling")? {
+        options.push("--smooth-scrolling".to_string());
+        options.push(smooth_scrolling.to_string());
     }
     options.push("open".to_string());
     let positionals: Vec<String> = optional_string(arguments, "url")?
@@ -5169,6 +5177,14 @@ fn response_text(value: &Value) -> Option<String> {
             {
                 return Some(crate::output::format_a11y_text(data));
             }
+            // `network request <id>` carries a full request record. Format it
+            // the same way the CLI does, before the generic key list below
+            // turns the text content into only the bare `url`.
+            if data.get("requestId").is_some() && data.get("method").is_some() {
+                if let Some(text) = crate::output::format_request_detail_text(data) {
+                    return Some(text);
+                }
+            }
             if data.get("verified").is_some() && data.get("steps").is_some() {
                 return crate::output::format_flow_text(Some("flow_run"), data);
             }
@@ -5585,6 +5601,7 @@ mod tests {
         assert!(props.get("headed").is_some());
         assert!(props.get("webgpu").is_some());
         assert!(props.get("webmcp").is_some());
+        assert!(props.get("smoothScrolling").is_some());
     }
 
     #[test]
@@ -5617,6 +5634,20 @@ mod tests {
         assert_eq!(
             open_args(&json!({ "webmcp": true })).unwrap().0,
             vec!["--no-webmcp", "false", "open"]
+        );
+    }
+
+    #[test]
+    fn open_args_forwards_smooth_scrolling() {
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": true, "url": "https://example.com" }))
+                .unwrap()
+                .0,
+            vec!["--smooth-scrolling", "true", "open", "https://example.com"]
+        );
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": false })).unwrap().0,
+            vec!["--smooth-scrolling", "false", "open"]
         );
     }
 
@@ -6099,6 +6130,35 @@ mod tests {
         assert!(text.contains("[critical] image-alt"));
         assert!(text.contains("  - #hero"));
         assert_ne!(text, "https://example.com");
+    }
+
+    #[test]
+    fn response_text_formats_network_request_details() {
+        let text = response_text(&json!({
+            "success": true,
+            "data": {
+                "method": "GET",
+                "url": "https://example.com/api",
+                "requestId": "42",
+                "resourceType": "Fetch",
+                "status": 200,
+                "mimeType": "application/json",
+                "headers": {
+                    "Authorization": "Bearer secret-token",
+                    "Accept": "application/json"
+                },
+                "responseBody": "{\"ok\":true}"
+            }
+        }))
+        .unwrap();
+
+        assert!(text.starts_with("GET https://example.com/api"), "{text}");
+        assert!(text.contains("request id: 42"), "{text}");
+        assert!(text.contains("status: 200"), "{text}");
+        assert!(text.contains("Accept: application/json"), "{text}");
+        assert!(text.contains("Authorization: [redacted]"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+        assert_ne!(text, "https://example.com/api");
     }
 
     #[test]
@@ -6811,6 +6871,27 @@ mod tests {
     }
 
     #[test]
+    fn firefox_extra_args_use_the_canonical_cli_parser() {
+        let arguments = json!({"extraArgs": ["--engine", "firefox"]});
+        let args = cli_tool_args(
+            &arguments,
+            vec!["open".to_string(), "https://example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.engine.as_deref(), Some("firefox"));
+        let clean = crate::flags::clean_args(&args);
+        let command = crate::commands::parse_command(&clean, &flags).unwrap();
+        assert_eq!(command["action"], "navigate");
+        use crate::session_settings::{Key, Patch};
+        assert_eq!(
+            Patch::from_flags(&flags).value(Key::Engine),
+            Some(&json!("firefox"))
+        );
+    }
+
+    #[test]
     fn obscura_extra_args_use_the_canonical_cli_parser() {
         let guard = crate::test_utils::EnvGuard::new(&[
             "AGENT_BROWSER_EXECUTABLE_PATH",
@@ -7462,6 +7543,24 @@ mod tests {
     fn required_string_reads_present_field() {
         let value = required_string(&json!({ "selector": "@e1" }), "selector").unwrap();
         assert_eq!(value, "@e1");
+    }
+
+    #[test]
+    fn state_clear_arguments_match_cli_parser() {
+        let parse = |arguments: Value| {
+            let (args, literal_start) = state_clear_args(&arguments).unwrap();
+            let cli = cli_tool_args_at(&arguments, args, literal_start, None).unwrap();
+            let flags = crate::flags::parse_flags(&cli);
+            crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap()
+        };
+        assert_eq!(parse(json!({"name": "auth"}))["sessionName"], "auth");
+        assert_eq!(parse(json!({"all": true}))["all"], true);
+        let bare = parse(json!({}));
+        assert!(bare.get("sessionName").is_none() && bare.get("all").is_none());
+        let err = crate::native::state::dispatch_state_command(&bare)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("needs a session name or --all"));
     }
 
     #[test]
