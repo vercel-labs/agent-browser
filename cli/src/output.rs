@@ -1949,6 +1949,13 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
         }
         // Closed (browser or tab)
         if data.get("closed").is_some() {
+            // A `close` with no session to close: nothing was running.
+            if action == Some("close")
+                && data.get("closed").and_then(|v| v.as_bool()) == Some(false)
+            {
+                println!("No session running");
+                return;
+            }
             let label = match action {
                 Some("tab_close") => {
                     if let Some(closed_id) = data.get("tabId").and_then(|v| v.as_str()) {

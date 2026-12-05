@@ -2038,7 +2038,13 @@ fn prepare_profile_preferences(user_data_dir: &Path, args: &[String]) {
 }
 
 /// Directories to exclude when copying a Chrome profile. These are large
-/// non-auth directories that are not needed for reusing login state.
+/// non-auth directories that are not needed for reusing login state, plus the
+/// extension and session directories that would otherwise restore unrelated
+/// tabs and background workers and make the copy exceed the CLI timeout
+/// (#2637). Sign-in state lives in files (`Cookies`, `Login Data`, `Web Data`)
+/// and in the `Local Storage`, `Session Storage` and `IndexedDB` directories,
+/// which stay: sites that keep their session token in IndexedDB (Firebase Auth,
+/// several SPAs) drop out of the profile otherwise.
 const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -2049,7 +2055,50 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "GCM Store",
     "optimization_guide",
     "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
     "component_crx_cache",
+    "Extensions",
+    "Extension State",
+    "Extension Rules",
+    "Extension Scripts",
+    "Local Extension Settings",
+    "Sync Extension Settings",
+    "Managed Extension Settings",
+    "Sessions",
+    "shared_proto_db",
+    "Site Characteristics Database",
+    "Segmentation Platform",
+    "Sync Data",
+    "Media Cache",
+    "Application Cache",
+    "Platform Notifications",
+];
+
+/// Files to exclude when copying a Chrome profile: browsing history and the
+/// session files that make Chrome restore every tab the human had open
+/// (#2637). Files that hold sign-in state (`Cookies`, `Network/Cookies`,
+/// `Login Data`, `Web Data`, `Local State`, `Preferences`) are always copied.
+const PROFILE_COPY_EXCLUDE_FILES: &[&str] = &[
+    "History",
+    "History-journal",
+    "History Provider Cache",
+    "Favicons",
+    "Favicons-journal",
+    "Top Sites",
+    "Top Sites-journal",
+    "Visited Links",
+    "Shortcuts",
+    "Shortcuts-journal",
+    "Media History",
+    "Media History-journal",
+    "Network Action Predictor",
+    "Current Session",
+    "Current Tabs",
+    "Last Session",
+    "Last Tabs",
 ];
 
 /// Copies a Chrome profile subdirectory and `Local State` to a temp directory
@@ -2117,8 +2166,10 @@ pub fn copy_chrome_profile(
     Ok(temp_dir)
 }
 
-/// Recursively copies a directory, skipping entries in [`PROFILE_COPY_EXCLUDE_DIRS`].
-/// Individual file copy failures are logged to stderr but do not fail the operation.
+/// Recursively copies a directory, skipping entries in
+/// [`PROFILE_COPY_EXCLUDE_DIRS`] and [`PROFILE_COPY_EXCLUDE_FILES`] and any
+/// symlink. Individual file copy failures are logged to stderr but do not fail
+/// the operation.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
@@ -2158,11 +2209,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             }
         };
 
+        // A profile directory is user-writable, so a link inside it can point
+        // anywhere: `fs::copy` would follow it and pull the target's contents
+        // into the copy, and a link loop would recurse forever. Skip links.
+        if file_type.is_symlink() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Warning: skipping symlink {} in the profile copy",
+                src_path.display()
+            );
+            continue;
+        }
+
         if file_type.is_dir() {
             if PROFILE_COPY_EXCLUDE_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
             copy_dir_recursive(&src_path, &dst_path)?;
+        } else if PROFILE_COPY_EXCLUDE_FILES.contains(&name_str.as_ref()) {
+            continue;
         } else if let Err(e) = std::fs::copy(&src_path, &dst_path) {
             let _ = writeln!(
                 std::io::stderr(),
@@ -3889,6 +3954,98 @@ exec sleep 60
         assert!(temp.join("Default/Cookies").is_file());
     }
 
+    /// A profile copy keeps what reusing a login needs and leaves the heavy,
+    /// non-auth directories and the session files behind (#2637).
+    ///
+    /// Sign-in state is not only in `Cookies`: sites that keep their session in
+    /// `Local Storage` or `IndexedDB` (Firebase Auth and several SPAs) stay
+    /// signed in only if those directories come along.
+    #[test]
+    fn test_copy_chrome_profile_keeps_auth_and_skips_heavy_entries() {
+        let src = TempDir::new("copy-auth-only");
+        create_fake_local_state(&src, &[("Default", "Person 1")]);
+        let profile = src.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        for file in ["Cookies", "Preferences", "Login Data", "Web Data"] {
+            std::fs::write(profile.join(file), "auth").unwrap();
+        }
+        std::fs::create_dir_all(profile.join("Network")).unwrap();
+        std::fs::write(profile.join("Network/Cookies"), "auth").unwrap();
+        std::fs::create_dir_all(profile.join("Local Storage/leveldb")).unwrap();
+        std::fs::write(profile.join("Local Storage/leveldb/000003.log"), "auth").unwrap();
+        // IndexedDB holds auth state for some sites, so it must survive.
+        std::fs::create_dir_all(profile.join("IndexedDB/https_example.com_0.indexeddb.leveldb"))
+            .unwrap();
+        std::fs::write(
+            profile.join("IndexedDB/https_example.com_0.indexeddb.leveldb/000005.ldb"),
+            "auth",
+        )
+        .unwrap();
+        let heavy_dirs = [
+            "Extensions",
+            "Extension State",
+            "Sessions",
+            "Cache",
+            "Code Cache",
+            "Service Worker",
+        ];
+        for dir in heavy_dirs {
+            std::fs::create_dir_all(profile.join(dir)).unwrap();
+            std::fs::write(profile.join(dir).join("bulk"), "heavy").unwrap();
+        }
+        for file in ["History", "Favicons", "Current Session", "Last Tabs"] {
+            std::fs::write(profile.join(file), "heavy").unwrap();
+        }
+
+        let temp = TempDir(copy_chrome_profile(&src, "Default").unwrap());
+        let copied = temp.join("Default");
+
+        for file in [
+            "Cookies",
+            "Preferences",
+            "Login Data",
+            "Web Data",
+            "Network/Cookies",
+            "Local Storage/leveldb/000003.log",
+            "IndexedDB/https_example.com_0.indexeddb.leveldb/000005.ldb",
+        ] {
+            assert!(copied.join(file).is_file(), "{file} must be copied");
+        }
+        for dir in heavy_dirs {
+            assert!(!copied.join(dir).exists(), "{dir} must not be copied");
+        }
+        for file in ["History", "Favicons", "Current Session", "Last Tabs"] {
+            assert!(!copied.join(file).exists(), "{file} must not be copied");
+        }
+    }
+
+    /// A symlink inside a profile can point anywhere, so the copy skips it
+    /// instead of following it out of the profile or into a loop.
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_dir_recursive_skips_symlinks() {
+        let src = TempDir::new("copy-symlink-src");
+        let dst = TempDir::new("copy-symlink-dst");
+        let outside = TempDir::new("copy-symlink-outside");
+        std::fs::create_dir_all(&*outside).unwrap();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        std::fs::create_dir_all(src.join("keep")).unwrap();
+        std::fs::write(src.join("keep/data"), "keep-data").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), src.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(&*outside, src.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&*src, src.join("loop")).unwrap();
+
+        copy_dir_recursive(&src, &dst).unwrap();
+
+        assert!(dst.join("keep/data").is_file());
+        for link in ["linked-file", "linked-dir", "loop"] {
+            assert!(
+                std::fs::symlink_metadata(dst.join(link)).is_err(),
+                "{link} must not be copied"
+            );
+        }
+    }
+
     #[test]
     fn test_copy_dir_recursive_excludes() {
         let src = TempDir::new("copy-excludes-src");
@@ -3899,11 +4056,21 @@ exec sleep 60
             std::fs::create_dir_all(src.join(excluded)).unwrap();
             std::fs::write(src.join(excluded).join("file"), "excluded").unwrap();
         }
+        for excluded in PROFILE_COPY_EXCLUDE_FILES {
+            std::fs::write(src.join(excluded), "excluded").unwrap();
+        }
 
         copy_dir_recursive(&src, &dst).unwrap();
 
         assert!(dst.join("keep/data").is_file());
         for excluded in PROFILE_COPY_EXCLUDE_DIRS {
+            assert!(
+                !dst.join(excluded).exists(),
+                "{} should be excluded",
+                excluded
+            );
+        }
+        for excluded in PROFILE_COPY_EXCLUDE_FILES {
             assert!(
                 !dst.join(excluded).exists(),
                 "{} should be excluded",

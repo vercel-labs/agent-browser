@@ -18,6 +18,7 @@ use crate::session_settings::{
 };
 
 use super::a11y;
+use super::attach_record;
 use super::auth;
 use super::bidi;
 use super::bidi::attach::target_label;
@@ -4932,16 +4933,29 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     // Past every gate: the restore unit takes effect for any command, whether
-    // or not it launches.
-    let restore_applied = match Box::pin(apply_restore_unit(state, &restore_patch)).await {
-        Ok(applied) => applied,
-        Err(e) => {
-            close_prepared(prepared.take()).await;
-            let mut resp = error_response(&id, &e);
-            attach_settings_outcome(&mut resp, &settings_outcome);
-            return resp;
+    // or not it launches. Only a command that launches (or attaches) can
+    // replace the browser a session attached to, so only it answers to the
+    // attach record; a `close` ends the session and launches nothing (#2857).
+    // A launch that also names where it connects answers with that target,
+    // which the restore unit alone does not carry.
+    let attach_gate = if !launches {
+        AttachGate::Skipped
+    } else {
+        match launch_patch.as_ref() {
+            Some(patch) => AttachGate::Requested(patch),
+            None => AttachGate::Enforce,
         }
     };
+    let restore_applied =
+        match Box::pin(apply_restore_unit(state, &restore_patch, attach_gate)).await {
+            Ok(applied) => applied,
+            Err(e) => {
+                close_prepared(prepared.take()).await;
+                let mut resp = error_response(&id, &e);
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        };
     settings_outcome
         .changes
         .extend(restore_applied.changes.iter().cloned());
@@ -4969,6 +4983,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     patch,
                     SettingsPass::Launch,
                     resolved_engine,
+                    AttachGate::Enforce,
                 ))
                 .await
                 {
@@ -5018,7 +5033,14 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     &e,
                 ))
                 .await;
-                let mut resp = error_response(&id, &format!("{}: {}", context, e));
+                // An attached session's error carries the code the caller
+                // matches on, so it is reported as is.
+                let message = if e.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
+                    e
+                } else {
+                    format!("{}: {}", context, e)
+                };
+                let mut resp = error_response(&id, &message);
                 attach_settings_outcome(&mut resp, &settings_outcome);
                 return resp;
             }
@@ -5110,6 +5132,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     patch,
                     SettingsPass::Launch,
                     resolved_engine,
+                    AttachGate::Enforce,
                 ))
                 .await
                 .map(|outcome| settings_outcome.absorb(outcome)),
@@ -6737,8 +6760,33 @@ async fn auto_launch_with(
     .await;
     if result.is_ok() && !resumed {
         state.attached_target = attached_target_for(&state.settings.connection(), &state.engine);
+        record_attachment(state);
     }
     result
+}
+
+/// Persists how the session is connected to the browser it drives, so a command
+/// that follows a daemon restart cannot fall back to a local browser (#2780).
+/// A local browser clears the record: that is the state the record exists to
+/// tell apart.
+fn record_attachment(state: &mut DaemonState) {
+    let connection = state.settings.connection();
+    if let Err(e) = attach_record::record_connection(&state.session_id, &connection) {
+        state.push_action_warning(&format!(
+            "Failed to record how the session attached to its browser: {}. After a daemon \
+             restart the session may start a local browser instead.",
+            e
+        ));
+    }
+}
+
+/// Ends the attachment a switch back to a local browser stops driving. The
+/// record it cleared is returned so a launch the switch does not survive can
+/// put it back.
+fn clear_attach_for_local_switch(state: &DaemonState) -> Option<Option<attach_record::AttachVia>> {
+    let previous = attach_record::load(&state.session_id).ok().flatten();
+    attach_record::clear(&state.session_id);
+    Some(previous)
 }
 
 /// The external browser a session's connection setting attaches to, if any.
@@ -6858,13 +6906,23 @@ async fn launch_browser_from_settings(
     if state.settings.engine().as_deref() == Some("firefox") {
         validate_firefox_launch(state, &options, &plugins, &state.settings.connection()).await?;
     }
+    let engine = state.settings.engine();
+    let connection = state.settings.connection();
+    // A session attached to a browser it does not launch keeps that intent
+    // across a daemon restart: without the flag that attached it, this launch
+    // would silently drive a fresh local browser (#2780). The check comes
+    // before the browser the session attached to is closed, so a refused
+    // launch leaves it running.
+    attach_record::ensure_launch_keeps_attachment(
+        &state.session_id,
+        &connection,
+        attach_record::LocalLaunch::Fallback,
+    )?;
     if has_active_browser_session(state) {
         close_before_implicit_relaunch(state).await?;
     }
     state.plugin_init_scripts.clear();
 
-    let engine = state.settings.engine();
-    let connection = state.settings.connection();
     let cdp = match &connection {
         Connection::Cdp(cdp) => Some(cdp.clone()),
         _ => None,
@@ -7104,6 +7162,7 @@ async fn launch_browser_from_settings(
                 Ok(mgr) => {
                     state.reset_input_state();
                     state.browser = Some(mgr);
+                    pin_new_backend(state);
                     state.launch_identity = Some(state.settings.launch_identity());
                     state.subscribe_to_browser_events();
                     state.start_fetch_handler();
@@ -7176,6 +7235,9 @@ async fn launch_browser_from_settings(
     state.touch_sessions.clear();
     state.reset_input_state();
     state.browser = Some(mgr);
+    // A browser this daemon launched starts with the session's pin, or the
+    // session would adopt a neighbouring tab once its own closes (#2620).
+    pin_new_backend(state);
     state.launch_identity = Some(state.settings.launch_identity());
     state.effective_ca_cert = effective_ca_cert;
     state.subscribe_to_browser_events();
@@ -8432,6 +8494,9 @@ struct SettingsOutcome {
     relaunched_browser: bool,
     /// What to put back if the launch that follows fails.
     pending: Option<PendingSettings>,
+    /// The attach record a switch back to a local browser cleared, kept so a
+    /// launch the switch does not survive can put it back (#2857).
+    cleared_attach: Option<Option<attach_record::AttachVia>>,
 }
 
 /// The launch settings in force before a patch, kept until the launch that
@@ -8461,6 +8526,7 @@ impl SettingsOutcome {
         self.forced = launch.forced;
         self.relaunched_browser = launch.relaunched_browser;
         self.pending = launch.pending;
+        self.cleared_attach = self.cleared_attach.take().or(launch.cleared_attach);
         self.awaiting_engine = launch.awaiting_engine;
     }
 
@@ -8498,6 +8564,38 @@ fn is_containment_rejection(error: &str) -> bool {
     error.contains("--allowed-domains is not supported")
 }
 
+/// Puts back the attach record a switch back to a local browser cleared, once
+/// the launch that switch started has failed. A switch the launch does not
+/// survive did not happen, so the session keeps the attachment it had.
+fn restore_cleared_attachment(
+    state: &DaemonState,
+    outcome: &mut SettingsOutcome,
+) -> Option<String> {
+    let failure = |e: String| format!("the attach record could not be restored: {}", e);
+    match outcome.cleared_attach.take() {
+        Some(Some(via)) => attach_record::save(&state.session_id, &via)
+            .err()
+            .map(failure),
+        Some(None) => {
+            // The record was already gone. Keep the attachment the settings
+            // roll back to, when they still name one.
+            let connection = outcome
+                .pending
+                .as_ref()
+                .map(|pending| pending.before.connection());
+            match connection {
+                Some(connection) if !matches!(connection, Connection::Local) => {
+                    attach_record::record_connection(&state.session_id, &connection)
+                        .err()
+                        .map(failure)
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    }
+}
+
 /// Puts back the launch settings a failed launch tried to use, so later
 /// commands launch with what worked before. Live settings stay applied.
 ///
@@ -8512,7 +8610,10 @@ async fn rollback_launch_settings(
     outcome: &mut SettingsOutcome,
     error: &str,
 ) -> Option<String> {
-    let pending = outcome.pending.take()?;
+    let record_error = restore_cleared_attachment(state, outcome);
+    let Some(pending) = outcome.pending.take() else {
+        return record_error;
+    };
     let rejected = is_containment_rejection(error);
     let restored: Vec<Key> = pending
         .keys
@@ -8534,13 +8635,17 @@ async fn rollback_launch_settings(
     *state.proxy_credentials.write().await = pending.proxy_credentials;
     outcome.mark_rolled_back(&restored);
     if rejected {
-        return state
+        let stored = state
             .store
             .save(&state.settings.security())
             .err()
             .map(|e| format!("the stored security settings could not be restored: {}", e));
+        return match (stored, record_error) {
+            (Some(stored), Some(record)) => Some(format!("{} ({})", stored, record)),
+            (stored, record) => stored.or(record),
+        };
     }
-    None
+    record_error
 }
 
 /// Settles the settings a plan carried into an attach before the engine was known. An attached
@@ -8574,13 +8679,19 @@ struct RestoreUnitApplied {
 
 /// Applies the restore key, save policy and checks together. A new key saves
 /// and closes the running browser first, under the key and policy it ran with.
+/// `gate` says whether the attach record may refuse the transition: a command
+/// that launches no browser (a `close`) still applies the whole unit, because
+/// it ends the session rather than falling back into a local browser (#2857),
+/// and a command that names its own target is judged by that connection (#2857).
 async fn apply_restore_unit(
     state: &mut DaemonState,
     unit: &Patch,
+    gate: AttachGate<'_>,
 ) -> Result<RestoreUnitApplied, String> {
     let before = state.settings.clone();
     let attached = state.attached_target.clone();
-    let outcome = apply_settings_patch(state, unit, SettingsPass::Launch).await?;
+    let outcome =
+        apply_settings_patch_with_engine(state, unit, SettingsPass::Launch, None, gate).await?;
     Ok(RestoreUnitApplied {
         before,
         attached,
@@ -8694,6 +8805,23 @@ fn persist_pin_tab(session_id: &str, pin: bool) -> Result<bool, String> {
     }
 }
 
+/// Whether a patch may replace the browser a session attached to with a local
+/// one. The attach record exists to stop a fallback launch, so a command that
+/// launches no browser has nothing for it to refuse: its restore unit still
+/// takes effect as a whole, closing the browser that carried the old key.
+#[derive(Clone, Copy)]
+enum AttachGate<'a> {
+    /// A fallback into a local browser is refused with `attach_required`.
+    Enforce,
+    /// The command launches no browser, so no fallback replaces anything.
+    Skipped,
+    /// The command names where it connects, so the record judges that
+    /// connection instead of the one the running settings carry: the restore
+    /// unit this gate guards never names a target itself, and a reconnect that
+    /// also changes the restore key is not a fallback (#2857).
+    Requested(&'a Patch),
+}
+
 /// Which part of a settings patch a call applies.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPass {
@@ -8713,7 +8841,7 @@ async fn apply_settings_patch(
     patch: &Patch,
     pass: SettingsPass,
 ) -> Result<SettingsOutcome, String> {
-    apply_settings_patch_with_engine(state, patch, pass, None).await
+    apply_settings_patch_with_engine(state, patch, pass, None, AttachGate::Enforce).await
 }
 
 async fn apply_settings_patch_with_engine(
@@ -8721,6 +8849,7 @@ async fn apply_settings_patch_with_engine(
     patch: &Patch,
     pass: SettingsPass,
     engine: Option<crate::session_settings::Engine>,
+    gate: AttachGate<'_>,
 ) -> Result<SettingsOutcome, String> {
     let launches = pass == SettingsPass::Launch;
     check_allowed_domains_setting(patch)?;
@@ -8736,7 +8865,23 @@ async fn apply_settings_patch_with_engine(
         None => state.settings.plan(&patch),
     };
     if full.is_empty() && full.ignored.is_empty() {
-        return Ok(SettingsOutcome::default());
+        // After a daemon restart the stored settings are already local, so an
+        // explicit switch back to a local browser (`--no-auto-connect`,
+        // `--cdp ""`, `-p ""`) changes nothing. It is still the caller ending
+        // the attachment the record remembers, and the launch that follows
+        // must not be refused as a fallback (#2857).
+        let clears_local = launches
+            && patch.clears_connection_targets()
+            && matches!(full.next.connection(), Connection::Local);
+        let cleared_attach = if clears_local {
+            clear_attach_for_local_switch(state)
+        } else {
+            None
+        };
+        return Ok(SettingsOutcome {
+            cleared_attach,
+            ..SettingsOutcome::default()
+        });
     }
     let changes_destination = full.changes.iter().any(|change| {
         matches!(
@@ -8770,6 +8915,47 @@ async fn apply_settings_patch_with_engine(
     };
     let ignored: Vec<Value> = plan.ignored.iter().map(|c| c.to_ignored_json()).collect();
     let changed = |key: Key| plan.changes.iter().any(|change| change.key == key);
+
+    // A launch that would replace an attachment the session does not name is
+    // refused, and the refusal must come before this transition closes the
+    // browser the session attached to (#2780): validating after the close
+    // would end the attachment and then fail. A command that resets the
+    // connection on purpose is a switch back to a local browser, so it ends
+    // the attachment instead of being refused. A command that launches no
+    // browser at all (`close`, `read`) cannot fall back into one, so it asks
+    // the record nothing and its restore unit applies (#2857).
+    let had_browser = has_active_browser_session(state);
+    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
+        || state
+            .browser
+            .as_mut()
+            .is_some_and(|mgr| !mgr.has_process_exited())
+        || state.webdriver_backend.is_some();
+    let will_launch = launches && (plan.relaunch || !browser_is_live);
+    let connection = plan.next.connection();
+    let switch_to_local =
+        launches && patch.clears_connection_targets() && matches!(connection, Connection::Local);
+    if will_launch && !matches!(gate, AttachGate::Skipped) {
+        // The patch this gate guards is the restore unit, which names no
+        // target, so its plan alone would judge a reconnect by the connection
+        // the session ran with (#2857). A command that asked for a target is
+        // judged by the connection it asked for.
+        let (connection, asked_for_local) = match gate {
+            AttachGate::Requested(requested_patch) => {
+                let connection = state.settings.plan(requested_patch).next.connection();
+                let asked_for_local = requested_patch.clears_connection_targets()
+                    && matches!(connection, Connection::Local);
+                (connection, asked_for_local)
+            }
+            _ => (connection, switch_to_local),
+        };
+        let local = if asked_for_local {
+            attach_record::LocalLaunch::Requested
+        } else {
+            attach_record::LocalLaunch::Fallback
+        };
+        attach_record::ensure_launch_keeps_attachment(&state.session_id, &connection, local)?;
+    }
 
     if plan.next.pin_tab()
         && !changes_destination
@@ -8814,7 +9000,6 @@ async fn apply_settings_patch_with_engine(
         }
     }
 
-    let had_browser = has_active_browser_session(state);
     let relaunched_browser = plan.relaunch && had_browser;
     let mut changes: Vec<Value> = plan
         .changes
@@ -8835,14 +9020,6 @@ async fn apply_settings_patch_with_engine(
         .any(changed);
     let touched: Vec<Key> = plan.changes.iter().map(|change| change.key).collect();
     let was = |key: Key| touched.contains(&key);
-
-    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
-        || state
-            .browser
-            .as_mut()
-            .is_some_and(|mgr| !mgr.has_process_exited())
-        || state.webdriver_backend.is_some();
-    let will_launch = launches && (plan.relaunch || !browser_is_live);
 
     let pending = if will_launch {
         let mut keys: Vec<Key> = plan
@@ -8959,6 +9136,13 @@ async fn apply_settings_patch_with_engine(
             state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
         }
     }
+    let mut cleared_attach = None;
+    if switch_to_local {
+        // The caller asked for a local browser, so the session stops driving
+        // the browser it attached to. The transition below closes it; a launch
+        // that then fails puts the record back.
+        cleared_attach = clear_attach_for_local_switch(state);
+    }
     state.settings = next;
 
     if relaunch && had_browser {
@@ -8990,6 +9174,7 @@ async fn apply_settings_patch_with_engine(
         forced: launches && patch.forces_relaunch(),
         relaunched_browser,
         pending,
+        cleared_attach,
     })
 }
 
@@ -9684,6 +9869,12 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         Ok(None) => None,
         Err(e) => Some(e),
     };
+    // A closed session starts fresh: its next launch may start a local browser
+    // even if this one attached to another one (#2780). A restart keeps the
+    // record, because the session stays attached to the same browser.
+    if forget_settings {
+        attach_record::clear(&state.session_id);
+    }
     let settings_clear_error = if forget_settings {
         state.store.clear().err()
     } else {
@@ -21143,6 +21334,8 @@ fn error_response(id: &str, error: &str) -> Value {
     // using --json can match on it instead of parsing the message.
     if error.starts_with(super::browser::TAB_GONE_PREFIX) {
         resp["code"] = json!("tab_gone");
+    } else if error.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
+        resp["code"] = json!("attach_required");
     } else if error.starts_with(super::browser::PAGE_WEDGED_PREFIX) {
         resp["code"] = json!("page_wedged");
     } else if let Some(code) = forms::form_error_code(error) {
@@ -21168,6 +21361,21 @@ fn set_session_pin(state: &mut DaemonState, pin: bool) {
     }
     if pin {
         state.set_follow_opened_tabs(false);
+    }
+}
+
+/// Applies the session's `--pin-tab` to a browser this daemon has just
+/// created. An attach already did this while restoring its binding, so a
+/// backend that is pinned is left alone: re-pinning a `tab_gone` attach would
+/// bind the neighbouring tab it refused to adopt (#2620).
+fn pin_new_backend(state: &mut DaemonState) {
+    if !state.pin_tab {
+        return;
+    }
+    if let Some(ref mut mgr) = state.browser {
+        if !mgr.pin_tab() {
+            mgr.set_pin_tab(true);
+        }
     }
 }
 
@@ -22557,6 +22765,18 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn e2e_cdp_connect_keeps_the_browser_download_dir() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
         let dir = tempfile::tempdir().unwrap();
         let download_dir = dir.path().join("downloads");
         std::fs::create_dir_all(&download_dir).unwrap();
@@ -23788,6 +24008,394 @@ mod tests {
         assert_eq!(changed_pixel_ratio(&previous, 2, 1, &[0; 8]), 1.0);
     }
 
+    /// A browser this daemon launched starts with the session's pin: once the
+    /// bound tab is closed from outside, every command fails with `tab_gone`
+    /// instead of reading or closing a neighbouring tab (#2620).
+    #[tokio::test]
+    async fn a_launched_browser_inherits_the_pin_and_fails_alone_when_its_tab_goes() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        // What a launch leaves behind: the session's setting is on, the
+        // browser it just started was not told yet.
+        state.pin_tab = true;
+        assert!(!state.browser.as_ref().unwrap().pin_tab());
+
+        super::pin_new_backend(&mut state);
+
+        assert!(state.browser.as_ref().unwrap().pin_tab());
+        // The bound tab is closed outside the session.
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .remove_page_by_target_id("T1");
+
+        let url = execute_command(&json!({ "id": "u", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], false, "{url}");
+        assert_eq!(url["code"], json!("tab_gone"), "{url}");
+        assert!(
+            url["error"].as_str().unwrap_or_default().contains("T1"),
+            "{url}"
+        );
+
+        let close = execute_command(&json!({ "id": "c", "action": "tab_close" }), &mut state).await;
+        assert_eq!(close["success"], false, "{close}");
+        assert_eq!(close["code"], json!("tab_gone"), "{close}");
+        assert_eq!(
+            state.browser.as_ref().unwrap().page_count(),
+            1,
+            "the neighbour must survive a ref-less close"
+        );
+    }
+
+    /// Pinning a backend an attach already pinned must not bind the neighbour
+    /// it refused to adopt, or the attach's `tab_gone` state would be lost.
+    #[tokio::test]
+    async fn pinning_a_new_backend_keeps_an_attach_tab_gone_state() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        state.pin_tab = true;
+        {
+            let browser = state.browser.as_mut().unwrap();
+            browser.set_pin_tab(true);
+            assert!(!browser.restore_target_binding("GONE", "https://gone.test/"));
+            assert!(browser.bound_target_is_gone());
+        }
+
+        super::pin_new_backend(&mut state);
+
+        assert!(state.browser.as_ref().unwrap().bound_target_is_gone());
+    }
+
+    /// A successful attach is recorded so a later command cannot fall back to
+    /// a local browser, and a local connection clears the record (#2780).
+    #[tokio::test]
+    async fn a_cdp_attach_is_recorded_across_daemon_restarts() {
+        let session = "attach-recorded";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("ws://127.0.0.1:9/devtools/browser/x"));
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(session),
+            Ok(Some(super::attach_record::AttachVia::Cdp))
+        );
+
+        state.settings = Running::defaults();
+        super::record_attachment(&mut state);
+        assert_eq!(super::attach_record::load(session), Ok(None));
+    }
+
+    /// A session recorded as attached fails its command after a restart
+    /// instead of launching a local browser, and says how to attach again
+    /// (#2780).
+    #[tokio::test]
+    async fn an_attached_session_does_not_launch_a_local_browser_after_a_restart() {
+        let session = "attached-restart";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+
+        super::attach_record::save(session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let mut state = DaemonState::new();
+
+        let response = execute_command(&json!({ "id": "u", "action": "url" }), &mut state).await;
+
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(response["code"], json!("attach_required"), "{response}");
+        let error = response["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("attach_required:"), "{error}");
+        assert!(error.contains("--cdp <endpoint>"), "{error}");
+        assert!(state.browser.is_none(), "no local browser may be launched");
+    }
+
+    /// After a daemon restart only the security settings survive, so the session
+    /// is local while the attach record still says it drives another browser.
+    /// An explicit switch back (`--no-auto-connect`, `--cdp ""`) is then a patch
+    /// that changes nothing; it must reach the local launch instead of being
+    /// refused, and a plain command must still be refused (#2857).
+    #[tokio::test]
+    async fn an_explicit_local_switch_after_a_restart_bypasses_attach_required() {
+        for (key, value) in [("auto-connect", Value::Null), ("cdp", json!(""))] {
+            let session = "attached-local-switch";
+            let guard = EnvGuard::new(&[
+                "AGENT_BROWSER_SOCKET_DIR",
+                "XDG_RUNTIME_DIR",
+                "AGENT_BROWSER_NAMESPACE",
+                "AGENT_BROWSER_SESSION",
+                "AGENT_BROWSER_CDP",
+                "AGENT_BROWSER_AUTO_CONNECT",
+                "AGENT_BROWSER_PROVIDER",
+                "AGENT_BROWSER_ENGINE",
+                "AGENT_BROWSER_EXECUTABLE_PATH",
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+            guard.remove("XDG_RUNTIME_DIR");
+            guard.remove("AGENT_BROWSER_NAMESPACE");
+            guard.set("AGENT_BROWSER_SESSION", session);
+            guard.remove("AGENT_BROWSER_CDP");
+            guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+            guard.remove("AGENT_BROWSER_PROVIDER");
+            guard.remove("AGENT_BROWSER_ENGINE");
+            guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+
+            super::attach_record::save(session, &super::attach_record::AttachVia::AutoConnect)
+                .unwrap();
+            let mut state = DaemonState::new();
+            assert_eq!(state.settings.connection(), Connection::Local);
+
+            let plain = json!({ "id": "1", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(refused["code"], json!("attach_required"), "{refused}");
+            assert_eq!(
+                super::attach_record::load(session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "a plain command leaves the record in place"
+            );
+
+            let mut switch = json!({
+                "id": "2",
+                "action": "navigate",
+                "url": "about:blank",
+                "settings": {},
+            });
+            switch["settings"][key] = value;
+            let response = execute_command(&switch, &mut state).await;
+            let error = response["error"].as_str().unwrap_or_default();
+            assert_ne!(
+                response["code"],
+                json!("attach_required"),
+                "{key}: an explicit switch is allowed: {response}"
+            );
+            assert!(
+                error.contains("nonexistent") || error.contains("Auto-launch failed"),
+                "{key}: the switch reaches the local launch: {response}"
+            );
+            // The launch failed, so the switch did not happen: the record stays
+            // and a plain command is still refused.
+            assert_eq!(
+                super::attach_record::load(session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "{key}: a failed local launch keeps the attachment"
+            );
+            let plain = json!({ "id": "3", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(
+                refused["code"],
+                json!("attach_required"),
+                "{key}: {refused}"
+            );
+        }
+    }
+
+    /// A local switch whose launch the containment check rejects did not
+    /// happen: the attach record must survive, so the next plain command is
+    /// still refused instead of silently launching a local browser (#2857).
+    #[tokio::test]
+    async fn a_containment_rejected_local_switch_keeps_the_attach_record() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+        guard.remove("AGENT_BROWSER_ENGINE");
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+        guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+
+        for (key, value) in [("auto-connect", Value::Null), ("cdp", json!(""))] {
+            let session = format!("attached-contained-{key}");
+            guard.set("AGENT_BROWSER_SESSION", &session);
+            super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+                .unwrap();
+            let mut state = DaemonState::new();
+            assert_eq!(state.settings.connection(), Connection::Local);
+
+            // The switch is accepted by the restore transition, then the launch
+            // is rejected because a restore key cannot run under an allowlist.
+            let mut switch = json!({
+                "id": "1",
+                "action": "navigate",
+                "url": "about:blank",
+                "settings": {
+                    "restore-key": "contained-other",
+                    "allowed-domains": ["example.com"],
+                },
+            });
+            switch["settings"][key] = value;
+            let rejected = execute_command(&switch, &mut state).await;
+            let error = rejected["error"].as_str().unwrap_or_default();
+            assert_eq!(rejected["success"], false, "{key}: {rejected}");
+            assert!(
+                error.contains("--allowed-domains is not supported with --restore"),
+                "{key}: {rejected}"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "{key}: the rejected switch leaves the attachment in place: {rejected}"
+            );
+
+            let plain = json!({ "id": "2", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(
+                refused["code"],
+                json!("attach_required"),
+                "{key}: {refused}"
+            );
+        }
+    }
+
+    /// `--no-auto-connect` is the documented way back from an attached session
+    /// to a local browser. The settings transition that applies it closes the
+    /// attached browser, so the launch it starts must not then be refused as a
+    /// fallback after a restart.
+    #[tokio::test]
+    async fn switching_back_to_local_with_no_auto_connect_is_allowed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect))
+        );
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .expect("an explicit reset back to a local browser is allowed");
+
+        assert_eq!(state.settings.connection(), Connection::Local);
+        assert!(
+            state.browser.is_none(),
+            "the switch closes the browser the session attached to"
+        );
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the switch ends the attachment"
+        );
+    }
+
+    /// The switch clears the attach record before its launch, so a launch that
+    /// fails must put the record back with the settings it rolls back to.
+    #[tokio::test]
+    async fn a_failed_switch_back_to_local_restores_the_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        super::record_attachment(&mut state);
+        let session = state.session_id.clone();
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        let mut outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert_eq!(super::attach_record::load(&session), Ok(None));
+
+        super::rollback_launch_settings(&mut state, &mut outcome, "launch failed").await;
+
+        assert_eq!(state.settings.connection(), Connection::AutoConnect);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+            "the rolled back session is still attached"
+        );
+    }
+
+    /// A command that names no target after a daemon restart is refused before
+    /// the backend the session attached to is closed, so a refused launch
+    /// never leaves it with no browser at all.
+    #[tokio::test]
+    async fn a_fallback_launch_is_refused_before_the_attached_backend_is_closed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.attached_target = None;
+        super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+            .unwrap();
+
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+
+        assert!(
+            error.starts_with(super::attach_record::ATTACH_REQUIRED_PREFIX),
+            "{error}"
+        );
+        assert!(
+            state.browser.is_some(),
+            "a refused launch must leave the live browser running"
+        );
+    }
+
     #[tokio::test]
     async fn pin_tab_false_disables_a_pin_read_from_disk_on_attach() {
         use super::super::tab_binding::{load, save, TabBinding};
@@ -24574,11 +25182,21 @@ mod tests {
             "AGENT_BROWSER_WEBGPU",
             "AGENT_BROWSER_NO_XVFB",
             "AGENT_BROWSER_NO_WEBMCP",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
         ];
         let guard = EnvGuard::new(vars);
         for name in vars {
             guard.remove(name);
         }
+        // The launch records how it attached in the socket directory: a scratch
+        // one keeps the provider record out of the user's sessions.
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
         for changed_config in [false, true] {
             let mut cmd =
                 json!({ "action": "launch", "provider": "safari", "port": 0, "headless": true });
@@ -28303,7 +28921,9 @@ mod tests {
     ) -> (RestoreUnitApplied, SettingsOutcome) {
         let patch = Patch::from_wire(Some(&settings)).unwrap();
         let (_, unit) = patch.split_restore_unit();
-        let applied = apply_restore_unit(state, &unit).await.unwrap();
+        let applied = apply_restore_unit(state, &unit, AttachGate::Enforce)
+            .await
+            .unwrap();
         (applied, SettingsOutcome::default())
     }
 
@@ -28445,6 +29065,175 @@ mod tests {
                 .all(|line| !line.contains("relaunched browser")),
             "{notices:?}"
         );
+    }
+
+    /// A `close` that carries a new restore key still ends the session when an
+    /// attach record is saved for it: the command launches no browser, so the
+    /// record cannot refuse its restore unit, and the close clears it (#2857).
+    #[tokio::test]
+    async fn test_close_with_a_new_restore_key_clears_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+        let resp = execute_command(
+            &json!({
+                "id": "close-attached-new-key",
+                "action": "close",
+                "settings": { "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the close ends the session and clears the record"
+        );
+    }
+
+    /// Fake CDP endpoint that finishes an attach and then answers every
+    /// command. It serves connections in a loop, so a reachability probe before
+    /// the attach does not consume the endpoint.
+    async fn spawn_attachable_cdp_server() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap_or_default() {
+                            "Target.getTargets" => json!({ "targetInfos": [] }),
+                            "Target.createTarget" => json!({ "targetId": "T-ATTACHED" }),
+                            "Target.attachToTarget" => json!({ "sessionId": "S-ATTACHED" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": command["id"], "result": result });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// A reconnect that also carries a new restore key names its own target, so
+    /// the attach record must judge that connection and not the local one the
+    /// session ran with: the restore unit alone never names a target, and
+    /// reading its plan as a fallback refused the reconnect (#2857).
+    #[tokio::test]
+    async fn test_reconnect_with_a_new_restore_key_keeps_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let url = spawn_attachable_cdp_server().await;
+
+        let resp = execute_command(
+            &json!({
+                "id": "reconnect-new-key",
+                "action": "launch",
+                "settings": { "cdp": url.clone(), "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(state.settings.connection(), Connection::Cdp(url), "{resp}");
+        assert!(state.browser.is_some(), "the reconnect attached: {resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::Cdp)),
+            "a reconnect under a new key stays attached"
+        );
+
+        let _ = handle_close(&mut state).await;
+    }
+
+    /// The reconnect above is only allowed because it names a target: the same
+    /// new restore key without one still falls back into a local browser, which
+    /// the record refuses before anything closes (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_without_a_target_is_still_refused_when_attached() {
+        for action in ["launch", "navigate"] {
+            let (_env, mut state) = isolated_state();
+            state.settings.set(Key::RestoreKey, json!("old-key"));
+            state.session_name = Some("old-key".to_string());
+            let session = state.session_id.clone();
+            super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+            let resp = execute_command(
+                &json!({
+                    "id": "relaunch-new-key",
+                    "action": action,
+                    "url": "https://example.com",
+                    "settings": { "restore-key": "new-key" }
+                }),
+                &mut state,
+            )
+            .await;
+
+            assert_eq!(resp["success"], false, "{action}: {resp}");
+            assert_eq!(resp["code"], json!("attach_required"), "{action}: {resp}");
+            assert!(
+                state.browser.is_none(),
+                "{action}: no local browser may launch"
+            );
+            assert_eq!(
+                state.session_name.as_deref(),
+                Some("old-key"),
+                "{action}: the refused command leaves the restore key alone"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::Cdp)),
+                "{action}: the record still stands"
+            );
+        }
+    }
+
+    /// An explicit reset back to a local browser ends the attachment, so a new
+    /// restore key alongside it is not refused as a fallback (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_with_an_explicit_local_reset_is_allowed() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let patch = Patch::from_wire(Some(&json!({
+            "restore-key": "new-key",
+            "auto-connect": false
+        })))
+        .unwrap();
+        let (reset, unit) = patch.split_restore_unit();
+
+        let applied = apply_restore_unit(&mut state, &unit, AttachGate::Requested(&reset)).await;
+
+        assert!(
+            applied.is_ok(),
+            "an explicit switch back to a local browser is not a fallback: {:?}",
+            applied.err()
+        );
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
     }
 
     /// `read` of the active tab after a new restore key fails once the old
@@ -30063,9 +30852,24 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             }
         });
 
-        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        let guard = EnvGuard::new(&[
+            "KERNEL_ENDPOINT",
+            "KERNEL_API_KEY",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
         guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{api_port}"));
         guard.set("KERNEL_API_KEY", "test-key");
+        // The provider launch records how it attached: a scratch socket
+        // directory keeps the record out of the user's sessions.
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
 
         let mut state = DaemonState::new();
         let launch_resp = execute_command(
@@ -30188,11 +30992,21 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             "AGENT_BROWSER_PROVIDER",
             "AGENT_BROWSER_PROXY_USERNAME",
             "AGENT_BROWSER_PROXY_PASSWORD",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
         ]);
         guard.remove("BROWSER_USE_API_KEY");
         guard.remove("AGENT_BROWSER_PROVIDER");
         guard.set("AGENT_BROWSER_PROXY_USERNAME", "new-user");
         guard.set("AGENT_BROWSER_PROXY_PASSWORD", "new-password");
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
         for explicit in [true, false] {
             let mut state = DaemonState::new();
             state.settings.set(Key::Provider, json!("browser-use"));
@@ -32326,6 +33140,17 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[tokio::test]
     async fn test_close_clears_attached_target() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.set("AGENT_BROWSER_SESSION", "close-clears-attached-target");
         let mut state = DaemonState::new();
         state.attached_target = Some(AttachedTarget::CdpPort(9222));
         handle_close(&mut state).await.unwrap();
