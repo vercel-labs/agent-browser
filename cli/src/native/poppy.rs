@@ -2420,6 +2420,7 @@ mod tests {
             }
         }
         super::super::cdp::types::CdpEvent {
+            sequence: 0,
             method: "Network.responseReceived".to_string(),
             params: json!({ "requestId": "n1", "type": "Document", "response": response }),
             session_id: Some("s1".to_string()),
@@ -2488,6 +2489,7 @@ mod tests {
         guard.set_proxy_port(43210);
         let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
         tx.try_send(super::super::cdp::types::CdpEvent {
+            sequence: 0,
             method: "Network.requestWillBeSent".to_string(),
             params: json!({
                 "redirectResponse": {
@@ -2535,6 +2537,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
         for i in 0..GUARD_EVENT_CAPACITY {
             tx.try_send(super::super::cdp::types::CdpEvent {
+                sequence: 0,
                 method: "Runtime.bindingCalled".to_string(),
                 params: json!({
                     "name": POPPY_NET_BINDING,
@@ -2559,6 +2562,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(GUARD_EVENT_CAPACITY);
         for _ in 0..=MAX_BINDING_EVENTS {
             tx.try_send(super::super::cdp::types::CdpEvent {
+                sequence: 0,
                 method: "Runtime.bindingCalled".to_string(),
                 params: json!({
                     "name": POPPY_NET_BINDING,
@@ -2581,6 +2585,7 @@ mod tests {
         let guard = JoinGuard::new("s1", false, in_ms(5_000));
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         tx.try_send(super::super::cdp::types::CdpEvent {
+            sequence: 0,
             method: "Runtime.bindingCalled".to_string(),
             params: json!({
                 "name": POPPY_NET_BINDING,
