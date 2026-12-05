@@ -30,6 +30,7 @@ use super::cdp::types::{
     JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
     TargetInfoChangedEvent,
 };
+use super::click_point::{drag_point_in_page, ClickPoint};
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
@@ -14497,28 +14498,44 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let options = PointerMoveOptions::from_cmd(cmd, state);
     let human = options.human();
 
-    // Approach the source before pressing so hover and pointer path handlers fire.
-    let source_offset = super::element::session_viewport_offset(
+    // Chrome carries the native drag through the page session, including
+    // when the source and target are both inside the same OOPIF.
+    let source_local = ClickPoint { x: sx, y: sy };
+    let source_page = drag_point_in_page(
         &mgr.client,
         &session_id,
         &source_session_id,
         &state.iframe_sessions,
+        source_local,
+        None,
+        source,
     )
     .await?;
+    // Approach the source before pressing so hover and pointer path handlers fire.
     move_mouse_interpolated(
         &mgr.client,
-        &source_session_id,
+        &session_id,
         &mut state.mouse_state,
-        sx,
-        sy,
+        source_page.x,
+        source_page.y,
         &PointerMoveOptions {
             duration_ms: 0,
             steps: (!human).then_some(1),
             ..options.clone()
         },
         0,
-        source_offset,
+        (0.0, 0.0),
         &state.recording_state.shared_cursor,
+    )
+    .await?;
+    drag_point_in_page(
+        &mgr.client,
+        &session_id,
+        &source_session_id,
+        &state.iframe_sessions,
+        source_local,
+        Some(source_page),
+        source,
     )
     .await?;
     // Blink uses the press count to decide whether to synthesize a click,
@@ -14526,16 +14543,16 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     mgr.client
         .send_command(
             "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 0 })),
-            Some(&source_session_id),
+            Some(json!({ "type": "mousePressed", "x": source_page.x, "y": source_page.y, "button": "left", "buttons": 1, "clickCount": 0 })),
+            Some(&session_id),
         )
         .await?;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(sx + source_offset.0, sy + source_offset.1, 1);
+        cursor.record(source_page.x, source_page.y, 1);
     }
 
-    state.mouse_state.x = sx + source_offset.0;
-    state.mouse_state.y = sy + source_offset.1;
+    state.mouse_state.x = source_page.x;
+    state.mouse_state.y = source_page.y;
     state.mouse_state.buttons = 1;
 
     // Keep the initial movement on the planned line even in human mode.
@@ -14563,15 +14580,25 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .as_ref()
             .and_then(|point| drag_start_waypoint(sx, sy, point));
         if let Some((x, y)) = initial_move {
+            let waypoint = drag_point_in_page(
+                &mgr.client,
+                &session_id,
+                &source_session_id,
+                &state.iframe_sessions,
+                ClickPoint { x, y },
+                None,
+                source,
+            )
+            .await?;
             move_mouse_interpolated(
                 &mgr.client,
-                &source_session_id,
+                &session_id,
                 &mut state.mouse_state,
-                x,
-                y,
+                waypoint.x,
+                waypoint.y,
                 &start_options,
                 1,
-                source_offset,
+                (0.0, 0.0),
                 &state.recording_state.shared_cursor,
             )
             .await?;
@@ -14595,21 +14622,25 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             (center_x, center_y, &target_session_id),
         )
         .await?;
-        let target_offset = super::element::session_viewport_offset(
+        let target_local = ClickPoint { x: tx, y: ty };
+        let target_page = drag_point_in_page(
             &mgr.client,
             &session_id,
             &target_session_id,
             &state.iframe_sessions,
+            target_local,
+            None,
+            target,
         )
         .await?;
 
         // Scrolling both ends to the center of the viewport can leave zero
         // pointer travel for drag listeners with a movement threshold.
-        let start_x = state.mouse_state.x - target_offset.0;
-        let start_y = state.mouse_state.y - target_offset.1;
+        let start_x = state.mouse_state.x;
+        let start_y = state.mouse_state.y;
         if initial_move.is_none()
             && target_geometry.is_none_or(|point| !point.in_view)
-            && (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL
+            && (target_page.x - start_x).hypot(target_page.y - start_y) < MIN_DRAG_TRAVEL
         {
             let waypoint_x = if start_x >= MIN_DRAG_TRAVEL {
                 start_x - MIN_DRAG_TRAVEL
@@ -14618,13 +14649,13 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             };
             move_mouse_interpolated(
                 &mgr.client,
-                &target_session_id,
+                &session_id,
                 &mut state.mouse_state,
                 waypoint_x,
-                ty,
+                target_page.y,
                 &start_options,
                 1,
-                target_offset,
+                (0.0, 0.0),
                 &state.recording_state.shared_cursor,
             )
             .await?;
@@ -14632,10 +14663,10 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
         move_mouse_interpolated(
             &mgr.client,
-            &target_session_id,
+            &session_id,
             &mut state.mouse_state,
-            tx,
-            ty,
+            target_page.x,
+            target_page.y,
             &PointerMoveOptions {
                 duration_ms: if human { 250 } else { 100 },
                 steps: (!human).then_some(10),
@@ -14643,7 +14674,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
                 ..options
             },
             1,
-            target_offset,
+            (0.0, 0.0),
             &state.recording_state.shared_cursor,
         )
         .await?;
@@ -14652,17 +14683,17 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         // only enters the drop target.
         move_mouse_interpolated(
             &mgr.client,
-            &target_session_id,
+            &session_id,
             &mut state.mouse_state,
-            tx,
-            ty,
+            target_page.x,
+            target_page.y,
             &PointerMoveOptions {
                 duration_ms: 0,
                 steps: Some(1),
                 ..start_options
             },
             1,
-            target_offset,
+            (0.0, 0.0),
             &state.recording_state.shared_cursor,
         )
         .await?;
@@ -14677,11 +14708,21 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         )
         .await?;
 
+        drag_point_in_page(
+            &mgr.client,
+            &session_id,
+            &target_session_id,
+            &state.iframe_sessions,
+            target_local,
+            Some(target_page),
+            target,
+        )
+        .await?;
         mgr.client
             .send_command(
                 "Input.dispatchMouseEvent",
-                Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 0 })),
-                Some(&target_session_id),
+                Some(json!({ "type": "mouseReleased", "x": target_page.x, "y": target_page.y, "button": "left", "buttons": 0, "clickCount": 0 })),
+                Some(&session_id),
             )
             .await?;
         Ok(())
@@ -14691,14 +14732,14 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     if held_result.is_err() {
         let _ = mgr
             .client
-            .send_command_no_params("Input.cancelDragging", Some(&source_session_id))
+            .send_command_no_params("Input.cancelDragging", Some(&session_id))
             .await;
         let _ = mgr
             .client
             .send_command(
                 "Input.dispatchMouseEvent",
                 Some(json!({ "type": "mouseReleased", "x": -1.0, "y": -1.0, "button": "left", "buttons": 0, "clickCount": 0 })),
-                Some(&source_session_id),
+                Some(&session_id),
             )
             .await;
     }

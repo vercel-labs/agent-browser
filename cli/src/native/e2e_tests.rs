@@ -9049,6 +9049,171 @@ async fn e2e_drag_rechecks_the_drop_point_after_moving() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_delivers_html5_payload_across_process_frames() {
+    let child_html = r#"<!doctype html>
+        <style>
+            body { margin: 0; user-select: none; }
+            button { position: absolute; top: 130px; width: 80px; height: 60px; }
+            #source { left: 40px; }
+            #dest { left: 400px; }
+        </style>
+        <button id="source" draggable="true">Child source</button>
+        <button id="dest">Child destination</button>
+        <script>
+            document.querySelector('#source').addEventListener('dragstart', event => {
+                event.dataTransfer.setData('text/plain', 'from-child');
+            });
+            document.querySelector('#dest').addEventListener('dragenter', () => {
+                parent.postMessage({ type: 'enter' }, '*');
+            });
+            document.addEventListener('dragover', event => event.preventDefault());
+            document.addEventListener('drop', event => {
+                event.preventDefault();
+                parent.postMessage({
+                    type: 'drop',
+                    drop: [event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')],
+                }, '*');
+            });
+            parent.postMessage({ type: 'ready' }, '*');
+        </script>"#;
+    let (child_origin, child_server) = start_raw_http_server(html_response(child_html)).await;
+    let child_origin = child_origin.replace("127.0.0.1", "localhost");
+    let parent_html = format!(
+        r#"<!doctype html>
+        <style>
+            body {{ margin: 0; user-select: none; }}
+            button {{ position: absolute; top: 55px; width: 100px; height: 60px; }}
+            #root-source {{ left: 40px; }}
+            #root-dest {{ left: 500px; }}
+            #frame {{ position: absolute; left: 120px; top: 160px; width: 640px; height: 390px; }}
+            #cover {{ position: absolute; inset: 150px 0 0; background: white; z-index: 1; }}
+        </style>
+        <button id="root-source" draggable="true">Page source</button>
+        <button id="root-dest">Page destination</button>
+        <iframe id="frame" src="{child_origin}/"></iframe>
+        <div id="cover" hidden></div>
+        <script>
+            const mode = new URLSearchParams(location.search).get('mode');
+            const frame = document.querySelector('#frame');
+            if (mode === 'scaled') frame.style.transform = 'scale(.72) rotate(5deg)';
+            const trace = window.dragProbe = {{ ready: false, drops: [] }};
+            addEventListener('message', event => {{
+                if (event.source !== frame.contentWindow) return;
+                if (event.data.type === 'ready') trace.ready = true;
+                if (event.data.type === 'drop') trace.drops.push(event.data.drop);
+                if (event.data.type === 'enter' && mode === 'covered')
+                    document.querySelector('#cover').hidden = false;
+            }});
+            document.querySelector('#root-source').addEventListener('dragstart', event => {{
+                event.dataTransfer.setData('text/plain', 'from-page');
+            }});
+            document.addEventListener('dragover', event => event.preventDefault());
+            document.addEventListener('drop', event => {{
+                event.preventDefault();
+                trace.drops.push([event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')]);
+            }});
+        </script>"#,
+    );
+    let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    for (mode, expected_drops) in [
+        ("inside", json!([["dest", true, "from-child"]])),
+        ("scaled", json!([["dest", true, "from-child"]])),
+        ("to-frame", json!([["dest", true, "from-page"]])),
+        ("from-frame", json!([["root-dest", true, "from-child"]])),
+        ("covered", json!([])),
+    ] {
+        assert_success(
+            &execute_command(
+                &json!({ "id": "open", "action": "navigate", "url": format!("{parent_origin}/?mode={mode}") }),
+                &mut state,
+            )
+            .await,
+        );
+        assert_evaluate(&mut state, "frame-ready", "dragProbe.ready", json!(true)).await;
+        assert!(
+            !state.iframe_sessions.is_empty(),
+            "the child must have a separate CDP session"
+        );
+        assert_success(
+            &execute_command(
+                &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
+                &mut state,
+            )
+            .await,
+        );
+
+        let (source, target) = match mode {
+            "to-frame" | "from-frame" | "covered" => {
+                let snapshot = execute_command(
+                    &json!({ "id": "snapshot", "action": "snapshot" }),
+                    &mut state,
+                )
+                .await;
+                assert_success(&snapshot);
+                assert_success(
+                    &execute_command(&json!({ "id": "main", "action": "mainframe" }), &mut state)
+                        .await,
+                );
+                if mode == "from-frame" {
+                    (
+                        snapshot_ref(&snapshot, "\"Child source\""),
+                        "#root-dest".into(),
+                    )
+                } else {
+                    (
+                        "#root-source".into(),
+                        snapshot_ref(&snapshot, "\"Child destination\""),
+                    )
+                }
+            }
+            _ => ("#source".to_string(), "#dest".to_string()),
+        };
+
+        let response = execute_command(
+            &json!({ "id": "drag", "action": "drag", "source": source, "target": target }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], mode != "covered", "{mode}: {response}");
+        assert_eq!(state.mouse_state.buttons, 0, "{mode}");
+        assert_success(
+            &execute_command(&json!({ "id": "main", "action": "mainframe" }), &mut state).await,
+        );
+        let observed = execute_command(
+            &json!({
+                "id": "drop-data",
+                "action": "evaluate",
+                "script": "new Promise(resolve => setTimeout(() => resolve({ covered: !document.querySelector('#cover').hidden, drops: dragProbe.drops }), 100))"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&observed);
+        assert_eq!(
+            get_data(&observed)["result"],
+            json!({ "covered": mode == "covered", "drops": expected_drops }),
+            "{mode}"
+        );
+    }
+
+    assert_success(
+        &execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await,
+    );
+    parent_server.abort();
+    child_server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
     let child_html = r#"<!doctype html>
         <body id="frame-drop" style="height:100vh;margin:0">

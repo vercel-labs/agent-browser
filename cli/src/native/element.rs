@@ -5,8 +5,8 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::click_point::{
-    content_quad_center, drop_point_in_document, place_in_dispatch_viewport,
-    whole_pixel_candidates, ClickPoint, DropPoint,
+    content_quad_center, drop_point_in_document, frame_owner_in_ancestor_session,
+    place_in_dispatch_viewport, whole_pixel_candidates, ClickPoint, DropPoint,
 };
 
 #[derive(Debug, Clone)]
@@ -764,51 +764,32 @@ pub async fn session_viewport_offset(
             .find(|(_, session)| **session == current)
             .map(|(frame, _)| frame)
             .ok_or("Cannot locate recording cursor frame")?;
-        let mut owner = None;
-        for candidate in
-            std::iter::once(page_session).chain(iframe_sessions.values().map(String::as_str))
-        {
-            if candidate == current {
-                continue;
-            }
-            let Ok(node) = client
-                .send_command(
-                    "DOM.getFrameOwner",
-                    Some(serde_json::json!({"frameId": frame})),
-                    Some(candidate),
-                )
+        let (owner, backend_id) =
+            frame_owner_in_ancestor_session(client, page_session, &current, frame, iframe_sessions)
                 .await
-            else {
-                continue;
-            };
-            let Some(backend_id) = node["backendNodeId"].as_i64() else {
-                continue;
-            };
-            let model = client
-                .send_command(
-                    "DOM.getBoxModel",
-                    Some(serde_json::json!({"backendNodeId": backend_id})),
-                    Some(candidate),
-                )
-                .await?;
-            let quad = model
-                .pointer("/model/content")
-                .and_then(Value::as_array)
-                .ok_or("Cannot locate recording cursor frame bounds")?;
-            let x = quad
-                .first()
-                .and_then(Value::as_f64)
-                .ok_or("Missing frame content x")?;
-            let y = quad
-                .get(1)
-                .and_then(Value::as_f64)
-                .ok_or("Missing frame content y")?;
-            offset.0 += x;
-            offset.1 += y;
-            owner = Some(candidate.to_string());
-            break;
-        }
-        current = owner.ok_or("Cannot locate recording cursor frame owner")?;
+                .ok_or("Cannot locate recording cursor frame owner")?;
+        let model = client
+            .send_command(
+                "DOM.getBoxModel",
+                Some(serde_json::json!({"backendNodeId": backend_id})),
+                Some(owner),
+            )
+            .await?;
+        let quad = model
+            .pointer("/model/content")
+            .and_then(Value::as_array)
+            .ok_or("Cannot locate recording cursor frame bounds")?;
+        let x = quad
+            .first()
+            .and_then(Value::as_f64)
+            .ok_or("Missing frame content x")?;
+        let y = quad
+            .get(1)
+            .and_then(Value::as_f64)
+            .ok_or("Missing frame content y")?;
+        offset.0 += x;
+        offset.1 += y;
+        current = owner.to_string();
     }
     Err("Cyclic recording cursor frame ownership".to_string())
 }
