@@ -10,6 +10,7 @@ Proxy configuration for geo-testing, rate limiting avoidance, and corporate envi
 - [Authenticated Proxy](#authenticated-proxy)
 - [SOCKS Proxy](#socks-proxy)
 - [Proxy Bypass](#proxy-bypass)
+- [Remote CDP Attach](#remote-cdp-attach)
 - [Common Use Cases](#common-use-cases)
 - [Verifying Proxy Connection](#verifying-proxy-connection)
 - [Troubleshooting](#troubleshooting)
@@ -78,6 +79,18 @@ export NO_PROXY="localhost,127.0.0.1,.internal.company.com"
 agent-browser open https://internal.company.com  # Direct connection
 agent-browser open https://external.com          # Via proxy
 ```
+
+## Remote CDP Attach
+
+Attaching to a remote browser over `--cdp`, or to the CDP endpoint a provider returns, honors the same proxy environment. `HTTPS_PROXY` covers `wss` endpoints, `HTTP_PROXY` covers `ws` endpoints, and `ALL_PROXY` covers both. The connection goes through an HTTP CONNECT tunnel, so the proxy resolves the endpoint hostname, and certificate and hostname verification still apply to the endpoint.
+
+```bash
+# Reach a remote CDP endpoint only the proxy can resolve
+export HTTPS_PROXY="http://proxy.example.com:8080"
+agent-browser --cdp wss://cdp.example.com/devtools/browser/abc123 open https://example.com
+```
+
+`NO_PROXY` and `no_proxy` bypass the proxy for matching hosts. Loopback endpoints (`127.0.0.1`, `::1`, `localhost`) always connect direct, so a browser launched on the same machine is never routed through a proxy. Only `http://` proxies are tunneled; SOCKS proxies are not used for CDP attachment.
 
 ## Common Use Cases
 
