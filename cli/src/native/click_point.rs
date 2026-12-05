@@ -557,7 +557,7 @@ pub(super) async fn drop_point_in_document(
     client: &CdpClient,
     session: &str,
     frame_id: Option<&str>,
-    target_object: &str,
+    target_node_id: i64,
     target: &str,
     point: ClickPoint,
 ) -> Result<DropPoint, String> {
@@ -586,19 +586,7 @@ pub(super) async fn drop_point_in_document(
         } else {
             None
         };
-        let owns_receiver = if let Some(owner) = frame_owner {
-            let node = client
-                .send_command(
-                    "DOM.describeNode",
-                    Some(serde_json::json!({ "objectId": target_object, "depth": 0 })),
-                    Some(session),
-                )
-                .await?;
-            node.pointer("/node/backendNodeId").and_then(Value::as_i64) == Some(owner)
-        } else {
-            false
-        };
-        if !owns_receiver {
+        if frame_owner != Some(target_node_id) {
             return Err(intercepted_error(target, &node_description(receiver_node)));
         }
     }

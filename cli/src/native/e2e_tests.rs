@@ -8170,6 +8170,47 @@ async fn e2e_mouse_drag_reaches_pointer_capture_target() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_keeps_the_chosen_drop_node_when_its_selector_changes() {
+    let html = r#"<!doctype html>
+        <style>
+            #src, #dest { position:absolute; top:50px; width:100px; height:80px }
+            #src { left:30px } #dest { left:230px }
+        </style>
+        <div id="src" draggable="true">Card</div><div id="dest" class="available">Drop here</div>
+        <script>
+            window.events = [];
+            const dest = document.querySelector('#dest');
+            src.ondragstart = e => e.dataTransfer.setData('text/plain', 'card');
+            document.ondragover = e => e.preventDefault();
+            document.ondrop = e => {
+                e.preventDefault();
+                events.push('drop ' + e.target.id + ' ' + e.dataTransfer.getData('text/plain'));
+            };
+            dest.addEventListener('dragenter', () => {
+                events.push('enter');
+                if (location.hash === '#replace') dest.replaceWith(dest.cloneNode(true));
+                else dest.className = 'over';
+            }, {once:true});
+        </script>"#;
+    let mut state = launch_headless().await;
+    for mode in ["rename", "replace"] {
+        let url = format!("data:text/html;base64,{}#{mode}", STANDARD.encode(html));
+        navigate_to(&mut state, "about:blank").await;
+        navigate_to(&mut state, &url).await;
+        let result = drag(&mut state, "#src", ".available").await;
+        assert_eq!(result["success"], mode == "rename", "{mode}: {result}");
+        let expected = if mode == "rename" {
+            json!(["enter", "drop dest card"])
+        } else {
+            json!(["enter"])
+        };
+        assert_evaluate(&mut state, "events", "window.events", expected).await;
+    }
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_action_sends_buttons_during_move() {
     let mut state = DaemonState::new();
 
@@ -8235,6 +8276,40 @@ async fn e2e_drag_action_sends_buttons_during_move() {
     assert_success(&resp);
 }
 
+async fn launch_headless() -> DaemonState {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    state
+}
+
+async fn navigate_to(state: &mut DaemonState, url: &str) {
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": url }),
+            state,
+        )
+        .await,
+    );
+}
+
+async fn close_browser(state: &mut DaemonState) {
+    assert_success(&execute_command(&json!({ "id": "close", "action": "close" }), state).await);
+}
+
+async fn drag(state: &mut DaemonState, source: &str, target: &str) -> Value {
+    execute_command(
+        &json!({ "id": "drag", "action": "drag", "source": source, "target": target }),
+        state,
+    )
+    .await
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
@@ -8273,14 +8348,7 @@ async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
                 trace.push('drop ' + e.target.id + ' ' + e.dataTransfer.getData('text/plain'));
             });
         </script>"#;
-    let mut state = DaemonState::new();
-    assert_success(
-        &execute_command(
-            &json!({"id":"launch","action":"launch","headless":true}),
-            &mut state,
-        )
-        .await,
-    );
+    let mut state = launch_headless().await;
     for mode in ["stable", "narrow", "move", "reassign"] {
         assert_success(
             &execute_command(
@@ -8293,13 +8361,7 @@ async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
             "data:text/html;base64,{}",
             STANDARD.encode(html.replace("MODE", mode))
         );
-        assert_success(
-            &execute_command(
-                &json!({"id":"navigate","action":"navigate","url":url}),
-                &mut state,
-            )
-            .await,
-        );
+        navigate_to(&mut state, &url).await;
         let source = if mode == "move" {
             let snapshot =
                 execute_command(&json!({"id":"snapshot","action":"snapshot"}), &mut state).await;
@@ -8308,11 +8370,7 @@ async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
         } else {
             "#source".into()
         };
-        let drag = execute_command(
-            &json!({"id":"drag","action":"drag","source":source,"target":"#dest"}),
-            &mut state,
-        )
-        .await;
+        let response = drag(&mut state, &source, "#dest").await;
         let should_drop = matches!(mode, "stable" | "narrow");
         let expected = if should_drop {
             json!(["enter", "press handle", "drop dest original"])
@@ -8320,33 +8378,22 @@ async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
             json!(["enter"])
         };
         assert_evaluate(&mut state, "trace", "window.trace", expected).await;
-        assert_eq!(drag["success"], should_drop, "{mode}: {drag}");
+        assert_eq!(response["success"], should_drop, "{mode}: {response}");
     }
-    assert_success(&execute_command(&json!({"id":"close","action":"close"}), &mut state).await);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_delivers_html5_payload_to_far_target() {
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     let html = native_test_fixture_html("html5_drag_probe").replace(
         "<div id=\"dest\">",
         "<div style=\"height: 3500px\"></div><div id=\"dest\">",
     );
     let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
-    let resp = execute_command(
-        &json!({ "id": "2", "action": "navigate", "url": url }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    navigate_to(&mut state, &url).await;
 
     assert_evaluate(
         &mut state,
@@ -8356,12 +8403,7 @@ async fn e2e_drag_delivers_html5_payload_to_far_target() {
     )
     .await;
 
-    let resp = execute_command(
-        &json!({ "id": "3", "action": "drag", "source": "#source", "target": "#dest" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    assert_success(&drag(&mut state, "#source", "#dest").await);
 
     assert_evaluate(
         &mut state,
@@ -8386,11 +8428,7 @@ async fn e2e_drag_delivers_html5_payload_to_far_target() {
         json!(true),
     )
     .await;
-    let resp = execute_command(
-        &json!({ "id": "cancel", "action": "drag", "source": "#source", "target": "#dest" }),
-        &mut state,
-    )
-    .await;
+    let resp = drag(&mut state, "#source", "#dest").await;
     assert_eq!(resp["success"], false, "target hidden on dragstart: {resp}");
     assert_evaluate(
         &mut state,
@@ -8400,20 +8438,13 @@ async fn e2e_drag_delivers_html5_payload_to_far_target() {
     )
     .await;
 
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_delivers_html5_payload_when_direct_travel_is_too_short() {
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "launch", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     for (name, layout, setup, gesture) in [
         (
@@ -8476,12 +8507,7 @@ async fn e2e_drag_delivers_html5_payload_when_direct_travel_is_too_short() {
         let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
         for input_mode in ["instant", "human"] {
             let id = format!("{name}-{input_mode}");
-            let resp = execute_command(
-                &json!({ "id": id, "action": "navigate", "url": url }),
-                &mut state,
-            )
-            .await;
-            assert_success(&resp);
+            navigate_to(&mut state, &url).await;
             assert_evaluate(&mut state, &id, setup, json!(true)).await;
 
             let resp = execute_command(
@@ -8503,8 +8529,7 @@ async fn e2e_drag_delivers_html5_payload_when_direct_travel_is_too_short() {
         }
     }
 
-    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
@@ -8536,21 +8561,10 @@ async fn e2e_drag_delivers_html5_payload_for_short_travel_in_cross_origin_frame(
     );
     let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
 
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "launch", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     for input_mode in ["instant", "human"] {
-        let resp = execute_command(
-            &json!({ "id": "navigate", "action": "navigate", "url": format!("{parent_origin}/") }),
-            &mut state,
-        )
-        .await;
-        assert_success(&resp);
+        navigate_to(&mut state, &format!("{parent_origin}/")).await;
         let resp = execute_command(
             &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
             &mut state,
@@ -8595,8 +8609,7 @@ async fn e2e_drag_delivers_html5_payload_for_short_travel_in_cross_origin_frame(
         .await;
     }
 
-    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
     parent_server.abort();
     child_server.abort();
 }
@@ -8604,13 +8617,7 @@ async fn e2e_drag_delivers_html5_payload_for_short_travel_in_cross_origin_frame(
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     let html = native_test_fixture_html("html5_drag_probe").replace(
         "</head>",
@@ -8622,12 +8629,7 @@ async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
         </style></head>"#,
     );
     let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
-    let resp = execute_command(
-        &json!({ "id": "2", "action": "navigate", "url": url }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    navigate_to(&mut state, &url).await;
 
     assert_evaluate(
         &mut state,
@@ -8637,12 +8639,7 @@ async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
     )
     .await;
 
-    let resp = execute_command(
-        &json!({ "id": "3", "action": "drag", "source": "#source", "target": "#dest" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    assert_success(&drag(&mut state, "#source", "#dest").await);
     assert_evaluate(
         &mut state,
         "payload",
@@ -8651,60 +8648,24 @@ async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
     )
     .await;
 
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_presses_source_and_rejects_unreachable_ends() {
-    let mut state = DaemonState::new();
+    let mut state = launch_headless().await;
 
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    navigate_to(&mut state, &native_test_fixture_url("drag_far_probe")).await;
 
-    let resp = execute_command(
-        &json!({
-            "id": "2",
-            "action": "navigate",
-            "url": native_test_fixture_url("drag_far_probe")
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({ "id": "3", "action": "drag", "source": "#src", "target": "#near" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({ "id": "4", "action": "drag", "source": "#src", "target": "#far" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({ "id": "5", "action": "drag", "source": "#far", "target": "#src" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({ "id": "5b", "action": "drag", "source": "#mid-a", "target": "#mid-b" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    for (source, target) in [
+        ("#src", "#near"),
+        ("#src", "#far"),
+        ("#far", "#src"),
+        ("#mid-a", "#mid-b"),
+    ] {
+        assert_success(&drag(&mut state, source, target).await);
+    }
 
     for (source, target, expected) in [
         ("#src", "#missing", "Element not found"),
@@ -8724,11 +8685,7 @@ async fn e2e_drag_presses_source_and_rejects_unreachable_ends() {
             "Element '#hidden' is not visible, so the drag would not reach it",
         ),
     ] {
-        let resp = execute_command(
-            &json!({ "id": "6", "action": "drag", "source": source, "target": target }),
-            &mut state,
-        )
-        .await;
+        let resp = drag(&mut state, source, target).await;
         assert_eq!(resp["success"], false, "drag {source} {target}");
         let error = resp["error"].as_str().unwrap_or_default();
         assert!(error.contains(expected), "drag {source} {target}: {error}");
@@ -8759,20 +8716,13 @@ async fn e2e_drag_presses_source_and_rejects_unreachable_ends() {
     )
     .await;
 
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_finds_target_created_when_source_scrolls_into_view() {
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     let html = r#"<!doctype html>
         <style>
@@ -8796,12 +8746,7 @@ async fn e2e_drag_finds_target_created_when_source_scrolls_into_view() {
             }, { once: true });
         </script>"#;
     let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
-    let resp = execute_command(
-        &json!({ "id": "2", "action": "navigate", "url": url }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    navigate_to(&mut state, &url).await;
 
     assert_evaluate(
         &mut state,
@@ -8811,12 +8756,7 @@ async fn e2e_drag_finds_target_created_when_source_scrolls_into_view() {
     )
     .await;
 
-    let resp = execute_command(
-        &json!({ "id": "4", "action": "drag", "source": "#src", "target": "#far" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    assert_success(&drag(&mut state, "#src", "#far").await);
 
     assert_evaluate(
         &mut state,
@@ -8826,39 +8766,17 @@ async fn e2e_drag_finds_target_created_when_source_scrolls_into_view() {
     )
     .await;
 
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
-    let mut state = DaemonState::new();
+    let mut state = launch_headless().await;
 
-    let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    navigate_to(&mut state, &native_test_fixture_url("drop_overlay_probe")).await;
 
-    let resp = execute_command(
-        &json!({
-            "id": "2",
-            "action": "navigate",
-            "url": native_test_fixture_url("drop_overlay_probe")
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
-
-    let resp = execute_command(
-        &json!({ "id": "3", "action": "drag", "source": "#card", "target": "#column" }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    assert_success(&drag(&mut state, "#card", "#column").await);
 
     assert_evaluate(
         &mut state,
@@ -8883,15 +8801,7 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
         json!(true),
     )
     .await;
-    let resp = execute_command(
-        &json!({
-            "id": "drag-with-passive-column", "action": "drag",
-            "source": "#card", "target": "#column",
-        }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    assert_success(&drag(&mut state, "#card", "#column").await);
     assert_evaluate(
         &mut state,
         "overlay-receives-release-and-style-is-restored",
@@ -8911,11 +8821,7 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
     )
     .await;
 
-    let resp = execute_command(
-        &json!({ "id": "5", "action": "drag", "source": "#card", "target": "#vanishing" }),
-        &mut state,
-    )
-    .await;
+    let resp = drag(&mut state, "#card", "#vanishing").await;
     assert_eq!(
         resp["success"], false,
         "drag onto a target hidden on press: {resp}"
@@ -8935,8 +8841,7 @@ async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
     )
     .await;
 
-    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
@@ -8981,20 +8886,9 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
             }, true);
         </script>"#;
     let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "launch", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
     for classes in ["", "rounded", "rounded passive"] {
-        let resp = execute_command(
-            &json!({ "id": "navigate", "action": "navigate", "url": url }),
-            &mut state,
-        )
-        .await;
-        assert_success(&resp);
+        navigate_to(&mut state, &url).await;
         assert_evaluate(
             &mut state,
             "target-initially-reachable",
@@ -9011,11 +8905,7 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
         )
         .await;
 
-        let resp = execute_command(
-            &json!({ "id": "drag", "action": "drag", "source": "#source", "target": "#dest" }),
-            &mut state,
-        )
-        .await;
+        let resp = drag(&mut state, "#source", "#dest").await;
         assert_eq!(
             resp["success"], false,
             "target clipped on press with classes {classes:?}: {resp}"
@@ -9030,8 +8920,7 @@ async fn e2e_drag_cancels_when_press_clips_the_target() {
         .await;
     }
 
-    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
 }
 
 #[tokio::test]
@@ -9100,25 +8989,14 @@ async fn e2e_drag_rechecks_the_drop_point_after_moving() {
     );
     let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
 
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "launch", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     for (origin, framed) in [(&child_origin, false), (&parent_origin, true)] {
         for input_mode in ["instant", "human"] {
             for clip in [false, true] {
                 let query = if clip { "&clip" } else { "" };
                 let url = format!("{origin}/?mode={input_mode}{query}");
-                let resp = execute_command(
-                    &json!({ "id": "navigate", "action": "navigate", "url": url }),
-                    &mut state,
-                )
-                .await;
-                assert_success(&resp);
+                navigate_to(&mut state, &url).await;
                 if framed {
                     let resp = execute_command(
                         &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
@@ -9175,8 +9053,7 @@ async fn e2e_drag_rechecks_the_drop_point_after_moving() {
         }
     }
 
-    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
     parent_server.abort();
     child_server.abort();
 }
@@ -9249,14 +9126,7 @@ async fn e2e_drag_delivers_html5_payload_across_process_frames() {
         </script>"#,
     );
     let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
-    let mut state = DaemonState::new();
-    assert_success(
-        &execute_command(
-            &json!({ "id": "launch", "action": "launch", "headless": true }),
-            &mut state,
-        )
-        .await,
-    );
+    let mut state = launch_headless().await;
 
     for (mode, expected_drops) in [
         ("inside", json!([["dest", true, "from-child"]])),
@@ -9265,13 +9135,7 @@ async fn e2e_drag_delivers_html5_payload_across_process_frames() {
         ("from-frame", json!([["root-dest", true, "from-child"]])),
         ("covered", json!([])),
     ] {
-        assert_success(
-            &execute_command(
-                &json!({ "id": "open", "action": "navigate", "url": format!("{parent_origin}/?mode={mode}") }),
-                &mut state,
-            )
-            .await,
-        );
+        navigate_to(&mut state, &format!("{parent_origin}/?mode={mode}")).await;
         assert_evaluate(&mut state, "frame-ready", "dragProbe.ready", json!(true)).await;
         assert!(
             !state.iframe_sessions.is_empty(),
@@ -9312,11 +9176,7 @@ async fn e2e_drag_delivers_html5_payload_across_process_frames() {
             _ => ("#source".to_string(), "#dest".to_string()),
         };
 
-        let response = execute_command(
-            &json!({ "id": "drag", "action": "drag", "source": source, "target": target }),
-            &mut state,
-        )
-        .await;
+        let response = drag(&mut state, &source, &target).await;
         assert_eq!(response["success"], mode != "covered", "{mode}: {response}");
         assert_eq!(state.mouse_state.buttons, 0, "{mode}");
         assert_success(
@@ -9339,9 +9199,7 @@ async fn e2e_drag_delivers_html5_payload_across_process_frames() {
         );
     }
 
-    assert_success(
-        &execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await,
-    );
+    close_browser(&mut state).await;
     parent_server.abort();
     child_server.abort();
 }
@@ -9431,13 +9289,7 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
     );
     let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
 
-    let mut state = DaemonState::new();
-    let resp = execute_command(
-        &json!({ "id": "launch", "action": "launch", "headless": true }),
-        &mut state,
-    )
-    .await;
-    assert_success(&resp);
+    let mut state = launch_headless().await;
 
     for (mode, target, expected_hit, receiver) in [
         ("overlay", "#dest", "overlay", Some("overlay")),
@@ -9454,12 +9306,7 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
         ("target-frame", "#frame", "frame", Some("frame-drop")),
         ("target-oopif", "#frame", "frame", Some("frame-drop")),
     ] {
-        let resp = execute_command(
-            &json!({ "id": "navigate", "action": "navigate", "url": format!("{parent_origin}/?mode={mode}") }),
-            &mut state,
-        )
-        .await;
-        assert_success(&resp);
+        navigate_to(&mut state, &format!("{parent_origin}/?mode={mode}")).await;
         assert_evaluate(
             &mut state,
             "drop-frame-ready",
@@ -9520,8 +9367,7 @@ async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
         }
     }
 
-    let resp = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
-    assert_success(&resp);
+    close_browser(&mut state).await;
     parent_server.abort();
     child_server.abort();
 }
