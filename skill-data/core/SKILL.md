@@ -60,7 +60,7 @@ agent-browser skills get core --ref references/authentication.md --ref templates
 | --- | --- |
 | `references/commands.md` | Any command or flag not shown here, global options, environment variables, `agent-browser.json` keys, the MCP server and its tool profiles, eve integration, network mocking and HAR, accessibility audits, React and Web Vitals, the dashboard, WebMCP commands, `doctor` |
 | `references/snapshot-refs.md` | How refs are assigned, kept, and invalidated |
-| `references/authentication.md` | Auth vault, `--no-navigate`, credential provider plugins, importing a logged-in browser |
+| `references/authentication.md` | Auth vault, `--no-navigate`, credential provider plugins, importing a logged-in browser, automated TOTP, session verification, consent interstitials |
 | `references/session-management.md` | Persistence, `--restore` policies, idle shutdown, tab pinning, parallel sessions |
 | `references/trust-boundaries.md` | Untrusted content, WebMCP metadata, secrets, `--allowed-domains`, project config trust |
 | `references/video-recording.md` | `record start` options, cursor overlay, contact sheets, frame rate |
@@ -185,6 +185,8 @@ agent-browser auth login my-app
 ```
 
 Load `references/authentication.md` for `--no-navigate`, credential provider plugins, and importing a logged-in browser.
+
+For the steps after the password field, load `references/authentication.md`: [Automated TOTP](references/authentication.md#automated-totp), [Verify the Session](references/authentication.md#verify-the-session), and [Consent Interstitials](references/authentication.md#consent-interstitials).
 
 To get past a login wall, deployment protection, or a feature flag, pass the credential or override on this browser's requests with a header or cookie. Do not change shared project state, such as a flag's served variant or protection settings, without explicit approval.
 

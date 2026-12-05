@@ -15,6 +15,9 @@ Login flows, session persistence, OAuth, 2FA, and authenticated browsing.
 - [Restoring Authentication](#restoring-authentication)
 - [OAuth / SSO Flows](#oauth--sso-flows)
 - [Two-Factor Authentication](#two-factor-authentication)
+- [Automated TOTP](#automated-totp)
+- [Verify the Session](#verify-the-session)
+- [Consent Interstitials](#consent-interstitials)
 - [HTTP Basic Auth](#http-basic-auth)
 - [Cookie-Based Auth](#cookie-based-auth)
 - [Token Refresh Handling](#token-refresh-handling)
@@ -307,7 +310,7 @@ agent-browser state save ./oauth-state.json
 
 ## Two-Factor Authentication
 
-Handle 2FA with manual intervention:
+When you cannot generate the code yourself, handle 2FA with manual intervention:
 
 ```bash
 # Login with credentials
@@ -324,6 +327,68 @@ agent-browser wait --url "**/dashboard" --timeout 120000
 # Save state after 2FA
 agent-browser state save ./2fa-state.json
 ```
+
+If the site accepts a TOTP code and you hold the shared secret, use [Automated TOTP](#automated-totp) instead of waiting for a human.
+
+## Automated TOTP
+
+Handle 2FA manually only when you cannot produce the code yourself. When the site accepts a TOTP code and you hold the shared secret, generate a fresh code and fill it in the same run.
+
+```bash
+# Credentials, consent, and the password step first (see Basic Login Flow)
+agent-browser wait --fn "!!document.querySelector('input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i]')"
+agent-browser snapshot -i
+# @e6 [input type=text] placeholder="6-digit code"
+
+# Generate the code immediately before filling it
+CODE="$(oathtool --totp -b "$APP_TOTP_SECRET")"
+agent-browser fill @e6 "$CODE"
+agent-browser click @e7
+```
+
+Any RFC 6238 generator works, so use the TOTP tool the project already has instead of adding one. Generate the code immediately before the fill: a code computed near the end of its 30 second window can expire before the submit click lands. If the site rejects the code, wait for the next window, retry once, and stop. Do not loop on a code that the server keeps refusing.
+
+Some sites split the code into one input per digit. Fill each input with a single character from the same code, then submit. Others ask for the code on a separate verify page after the password step; reuse the same fill sequence there.
+
+Keep the TOTP secret out of the credential vault next to the password. Read it from the environment or from a secret manager at the moment of use, and never echo it into output. Backup codes and push approvals cannot be generated, so use the manual flow for those.
+
+## Verify the Session
+
+A URL change is not proof of a session. Before saving state or starting the real task, check that the page has an authenticated signal: a session cookie, a token in localStorage, and a visible account or logout control.
+
+```bash
+agent-browser wait --url "**/dashboard"
+agent-browser cookies          # the session cookie the site sets
+agent-browser storage local    # the token the app stores, when it uses one
+agent-browser get count '[aria-label*="sign out" i], [href*="signout" i], [href*="logout" i]'
+# Save state only when the signals above are present
+agent-browser state save ./auth-state.json
+```
+
+Run the same checks after restoring state, because an expired cookie can still render a dashboard shell:
+
+```bash
+agent-browser --state ./auth-state.json open https://app.example.com/dashboard
+agent-browser get count 'form[action*="login" i], [data-testid="auth-error"]'
+agent-browser get url
+```
+
+When any signal is missing, treat the session as unauthenticated: do not save state, do not continue, and report what the page shows. Single page apps often change the route before the session exists, and some keep the login route after a successful login, so neither the URL nor the first rendered frame is enough on its own.
+
+## Consent Interstitials
+
+Cookie banners and consent modals cover the login form, and a click on a covered element fails with `covered by <div#consent-banner>`. Dismiss the dialog before filling anything.
+
+```bash
+agent-browser snapshot -i -s '[role=dialog], #onetrust-banner-sdk, #CybotCookiebotDialog, .cookie-banner'
+agent-browser find text "Accept all" click --exact
+agent-browser find role button click --name "Accept all cookies"
+agent-browser snapshot -i   # refs can change after the dialog closes
+```
+
+Click the control inside the consent container, not the first matching text on the page. A hidden duplicate, a button inside an iframe, or a control in a shadow root will not respond to a page level click. For iframe banners, switch with `agent-browser frame "#consent-frame"`, click, then return with `agent-browser frame main`.
+
+Choose the option that the user or the site policy requires. "Reject all" and a settings path are equally valid dismissals, so do not always accept.
 
 ## HTTP Basic Auth
 
