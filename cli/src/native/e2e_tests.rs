@@ -34010,7 +34010,7 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
         &json!({
             "id": "1", "action": "launch", "headless": true,
             "profile": profile.path().to_str().unwrap(),
-            "args": ["--force-webrtc-ip-handling-policy=default"],
+            "args": ["--webrtc-ip-handling-policy=default"],
         }),
         &mut state,
     )

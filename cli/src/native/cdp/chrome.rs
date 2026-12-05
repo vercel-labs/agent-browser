@@ -740,7 +740,7 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         .unwrap_or(args.len());
     args.insert(
         policy_index,
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
     );
 
     if should_disable_sandbox(&args) {
@@ -766,7 +766,7 @@ fn webrtc_policy_value(arg: &str) -> Option<&str> {
     let switch = switch.or_else(|| arg.strip_prefix('/'));
     let switch = switch?;
     let (name, value) = switch.split_once('=').unwrap_or((switch, ""));
-    (name == "force-webrtc-ip-handling-policy").then_some(value)
+    (name == "webrtc-ip-handling-policy").then_some(value)
 }
 
 /// Confirms confinement from the final argv of an owned Chrome, not from
@@ -3158,9 +3158,9 @@ exec sleep 60
                     restrict_webrtc,
                     profile: persistent.then(|| profile.path().to_string_lossy().into_owned()),
                     args: vec![
-                        "--force-webrtc-ip-handling-policy=default".to_string(),
-                        "-force-webrtc-ip-handling-policy=default".to_string(),
-                        "--force-webrtc-ip-handling-policy".to_string(),
+                        "--webrtc-ip-handling-policy=default".to_string(),
+                        "-webrtc-ip-handling-policy=default".to_string(),
+                        "--webrtc-ip-handling-policy".to_string(),
                     ],
                     ..Default::default()
                 };
@@ -3194,14 +3194,15 @@ exec sleep 60
 
     #[test]
     fn test_webrtc_confinement_requires_unambiguous_launch_evidence() {
-        let safe = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+        let safe = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
         for args in [
             vec![],
             vec!["--disable-background-networking"],
-            vec!["--force-webrtc-ip-handling-policy=default"],
-            vec!["-force-webrtc-ip-handling-policy"],
-            vec![safe, "-force-webrtc-ip-handling-policy=default"],
-            vec!["-force-webrtc-ip-handling-policy=default", safe],
+            vec!["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            vec!["--webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy"],
+            vec![safe, "-webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy=default", safe],
             vec!["--", safe],
         ] {
             let args: Vec<String> = args.into_iter().map(str::to_string).collect();
@@ -3209,7 +3210,7 @@ exec sleep 60
         }
         assert!(has_confined_webrtc(&[safe.to_string()]));
         assert!(has_confined_webrtc(&[
-            "-force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()
+            "-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()
         ]));
     }
 
