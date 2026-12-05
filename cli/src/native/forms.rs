@@ -748,25 +748,39 @@ async fn stage_range_step(
         const stepAttr = el.getAttribute('step');
         const isAny = typeof stepAttr === 'string' && stepAttr.trim().toLowerCase() === 'any';
 
+        // In Chromium, vertical writing modes reverse ArrowUp/ArrowDown when the
+        // inline axis runs top-to-bottom (LTR for vertical-lr/vertical-rl/sideways-rl,
+        // RTL for sideways-lr). Horizontal ranges always increase on ArrowUp.
+        const style = el.ownerDocument.defaultView && el.ownerDocument.defaultView.getComputedStyle
+            ? el.ownerDocument.defaultView.getComputedStyle(el)
+            : null;
+        const wm = style ? style.writingMode : 'horizontal-tb';
+        const rtl = style ? style.direction === 'rtl' : false;
+        const upDecreases =
+            ((wm === 'vertical-lr' || wm === 'vertical-rl' || wm === 'sideways-rl') && !rtl)
+            || (wm === 'sideways-lr' && rtl);
+        const stepUpKey = upDecreases ? 'ArrowDown' : 'ArrowUp';
+        const stepDownKey = upDecreases ? 'ArrowUp' : 'ArrowDown';
+
         if (isAny) {
             // Blink's RangeInputType::HandleKeydownEvent steps by (max - min) / 100
             // when step="any", where stepUp()/stepDown() throw InvalidStateError.
             const span = maximum - minimum;
             if (!(span > 0)) {
-                return { staged: expected, expected, key: 'ArrowUp' };
+                return { staged: expected, expected, key: stepUpKey };
             }
             const delta = span / 100;
             const clean = (n) => String(Number(n.toPrecision(15)));
             if (expectedNum - delta >= minimum) {
                 set.call(el, clean(expectedNum - delta));
                 if (el.value !== expected && Number(el.value) < expectedNum) {
-                    return { staged: el.value, expected, key: 'ArrowUp' };
+                    return { staged: el.value, expected, key: stepUpKey };
                 }
             }
             if (expectedNum + delta <= maximum) {
                 set.call(el, clean(expectedNum + delta));
                 if (el.value !== expected && Number(el.value) > expectedNum) {
-                    return { staged: el.value, expected, key: 'ArrowDown' };
+                    return { staged: el.value, expected, key: stepDownKey };
                 }
             }
             set.call(el, expected);
@@ -781,7 +795,7 @@ async fn stage_range_step(
                 el.stepDown();
                 if (el.value !== expected && Number(el.value) < expectedNum) {
                     staged = el.value;
-                    key = 'ArrowUp';
+                    key = stepUpKey;
                 }
             }
             if (staged === null && expectedNum < maximum) {
@@ -789,7 +803,7 @@ async fn stage_range_step(
                 el.stepUp();
                 if (el.value !== expected && Number(el.value) > expectedNum) {
                     staged = el.value;
-                    key = 'ArrowDown';
+                    key = stepDownKey;
                 }
             }
         } catch (e) {
@@ -807,7 +821,7 @@ async fn stage_range_step(
         // Degenerate range (min == max or only one valid step fits in [min, max]):
         // hold the target value and let the caller send a no-op arrow key press.
         set.call(el, expected);
-        return { staged: expected, expected, key: 'ArrowUp' };
+        return { staged: expected, expected, key: stepUpKey };
     }"#
     .replace("/*RETARGET*/", RETARGET_JS)
     .replace("/*BOUNDS*/", RANGE_BOUNDS_JS);
