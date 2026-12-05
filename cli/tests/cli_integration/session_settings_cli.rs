@@ -274,6 +274,60 @@ fn close_on_an_idle_session_starts_no_daemon() {
 }
 
 #[test]
+fn a_close_with_an_action_policy_does_not_take_the_no_daemon_shortcut() {
+    let session = Session::new();
+    let policy = session.tmp.path().join("deny-close.json");
+    fs::write(&policy, r#"{"deny":["close"]}"#).unwrap();
+    assert!(
+        !session.settings().exists(),
+        "nothing stored would enforce the policy"
+    );
+
+    let out = session.output(&["--action-policy", policy.to_str().unwrap(), "close"]);
+
+    let out_text = text(&out);
+    assert!(!out.status.success(), "{out_text}");
+    assert!(out_text.contains("denied by policy"), "{out_text}");
+    assert!(
+        !out_text.contains("\"closed\":false"),
+        "the close was answered without a daemon: {out_text}"
+    );
+}
+
+#[test]
+fn a_close_with_confirmation_rules_does_not_take_the_no_daemon_shortcut() {
+    let session = Session::new();
+    assert!(!session.settings().exists());
+
+    let out = session.output(&["--confirm-actions", "close", "close"]);
+
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(
+        response["data"]["confirmation_required"], true,
+        "a daemon must park the close for confirmation: {response}"
+    );
+    let id = response["data"]["confirmation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!id.is_empty(), "{response}");
+    assert!(
+        response["data"].get("closed").is_none(),
+        "the close was answered without a daemon: {response}"
+    );
+
+    // The parked close is the daemon's, so confirming it ends the session.
+    let confirmed = session.run(&["confirm", &id]);
+    assert_eq!(confirmed["success"], true, "{confirmed}");
+}
+
+#[test]
 fn a_cli_driven_restart_keeps_the_settings_and_the_filter() {
     let session = Session::new();
     session.touch(&["--allowed-domains", "example.com"]);

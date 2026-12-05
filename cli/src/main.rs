@@ -171,6 +171,25 @@ fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings:
     patch
 }
 
+/// Whether a `close` needs a daemon to answer it: an action policy or
+/// confirmation rules are configured for the command, and only the daemon
+/// evaluates them. A close answered without a daemon would clear the saved
+/// attach and pin state with none of those rules having run.
+fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    let patch = command_settings(flags, cmd);
+    [
+        session_settings::Key::ActionPolicy,
+        session_settings::Key::ConfirmActions,
+    ]
+    .into_iter()
+    .any(|key| {
+        patch
+            .value(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
 /// per invocation: every command that can launch a browser carries it until the
 /// daemon reports it applied (`relaunch_applied`).
@@ -2015,8 +2034,10 @@ fn main() {
     let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
     // A `close` with no daemon to answer it and no stored settings to enforce
     // is a no-op: answer it here instead of starting a daemon only to shut it
-    // down again (issue #2709).
-    if is_close {
+    // down again (issue #2709). An action policy or confirmation rule
+    // configured for this command keeps it on the daemon path: only the daemon
+    // evaluates those before the session's state is cleared.
+    if is_close && !close_needs_daemon(&flags, &cmd) {
         // The session is over: its persisted tab binding and attach record go
         // with it, as an answered close would drop them. That cleanup runs
         // under the same spawn lock as the decision, so a daemon starting at

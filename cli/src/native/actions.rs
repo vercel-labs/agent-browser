@@ -6882,17 +6882,23 @@ async fn launch_browser_from_settings(
     if state.settings.engine().as_deref() == Some("firefox") {
         validate_firefox_launch(state, &options, &plugins, &state.settings.connection()).await?;
     }
+    let engine = state.settings.engine();
+    let connection = state.settings.connection();
+    // A session attached to a browser it does not launch keeps that intent
+    // across a daemon restart: without the flag that attached it, this launch
+    // would silently drive a fresh local browser (#2780). The check comes
+    // before the browser the session attached to is closed, so a refused
+    // launch leaves it running.
+    attach_record::ensure_launch_keeps_attachment(
+        &state.session_id,
+        &connection,
+        attach_record::LocalLaunch::Fallback,
+    )?;
     if has_active_browser_session(state) {
         close_before_implicit_relaunch(state).await?;
     }
     state.plugin_init_scripts.clear();
 
-    let engine = state.settings.engine();
-    let connection = state.settings.connection();
-    // A session attached to a browser it does not launch keeps that intent
-    // across a daemon restart: without the flag that attached it, this launch
-    // would silently drive a fresh local browser (#2780).
-    attach_record::ensure_launch_keeps_attachment(&state.session_id, &connection)?;
     let cdp = match &connection {
         Connection::Cdp(cdp) => Some(cdp.clone()),
         _ => None,
@@ -8565,14 +8571,26 @@ async fn rollback_launch_settings(
     state.cdp_headers = pending.cdp_headers;
     *state.proxy_credentials.write().await = pending.proxy_credentials;
     outcome.mark_rolled_back(&restored);
+    // A switch back to a local browser clears the attach record before the
+    // settings transition closes the browser it attached to. A launch that
+    // then fails puts the record back with the settings it rolls back to.
+    let before = pending.before.connection();
+    let record_error = (!matches!(before, Connection::Local))
+        .then(|| attach_record::record_connection(&state.session_id, &before).err())
+        .flatten()
+        .map(|e| format!("the attach record could not be restored: {}", e));
     if rejected {
-        return state
+        let stored = state
             .store
             .save(&state.settings.security())
             .err()
             .map(|e| format!("the stored security settings could not be restored: {}", e));
+        return match (stored, record_error) {
+            (Some(stored), Some(record)) => Some(format!("{} ({})", stored, record)),
+            (stored, record) => stored.or(record),
+        };
     }
-    None
+    record_error
 }
 
 /// Settles the settings a plan carried into an attach before the engine was known. An attached
@@ -8803,6 +8821,32 @@ async fn apply_settings_patch_with_engine(
     let ignored: Vec<Value> = plan.ignored.iter().map(|c| c.to_ignored_json()).collect();
     let changed = |key: Key| plan.changes.iter().any(|change| change.key == key);
 
+    // A launch that would replace an attachment the session does not name is
+    // refused, and the refusal must come before this transition closes the
+    // browser the session attached to (#2780): validating after the close
+    // would end the attachment and then fail. A command that resets the
+    // connection on purpose is a switch back to a local browser, so it ends
+    // the attachment instead of being refused.
+    let had_browser = has_active_browser_session(state);
+    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
+        || state
+            .browser
+            .as_mut()
+            .is_some_and(|mgr| !mgr.has_process_exited())
+        || state.webdriver_backend.is_some();
+    let will_launch = launches && (plan.relaunch || !browser_is_live);
+    let connection = plan.next.connection();
+    let switch_to_local =
+        launches && patch.clears_connection_targets() && matches!(connection, Connection::Local);
+    if will_launch {
+        let local = if switch_to_local {
+            attach_record::LocalLaunch::Requested
+        } else {
+            attach_record::LocalLaunch::Fallback
+        };
+        attach_record::ensure_launch_keeps_attachment(&state.session_id, &connection, local)?;
+    }
+
     if plan.next.pin_tab()
         && !changes_destination
         && state
@@ -8846,7 +8890,6 @@ async fn apply_settings_patch_with_engine(
         }
     }
 
-    let had_browser = has_active_browser_session(state);
     let relaunched_browser = plan.relaunch && had_browser;
     let mut changes: Vec<Value> = plan
         .changes
@@ -8867,14 +8910,6 @@ async fn apply_settings_patch_with_engine(
         .any(changed);
     let touched: Vec<Key> = plan.changes.iter().map(|change| change.key).collect();
     let was = |key: Key| touched.contains(&key);
-
-    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
-        || state
-            .browser
-            .as_mut()
-            .is_some_and(|mgr| !mgr.has_process_exited())
-        || state.webdriver_backend.is_some();
-    let will_launch = launches && (plan.relaunch || !browser_is_live);
 
     let pending = if will_launch {
         let mut keys: Vec<Key> = plan
@@ -8990,6 +9025,13 @@ async fn apply_settings_patch_with_engine(
         if let Some(AttachedTarget::Firefox(target)) = state.attached_target.as_ref() {
             state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
         }
+    }
+    if switch_to_local {
+        // The caller asked for a local browser, so the session stops driving
+        // the browser it attached to. The transition below closes it; a launch
+        // that then fails puts the record back with the settings it rolls back
+        // to.
+        attach_record::clear(&state.session_id);
     }
     state.settings = next;
 
@@ -23593,6 +23635,104 @@ mod tests {
         assert!(error.starts_with("attach_required:"), "{error}");
         assert!(error.contains("--cdp <endpoint>"), "{error}");
         assert!(state.browser.is_none(), "no local browser may be launched");
+    }
+
+    /// `--no-auto-connect` is the documented way back from an attached session
+    /// to a local browser. The settings transition that applies it closes the
+    /// attached browser, so the launch it starts must not then be refused as a
+    /// fallback after a restart.
+    #[tokio::test]
+    async fn switching_back_to_local_with_no_auto_connect_is_allowed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect))
+        );
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .expect("an explicit reset back to a local browser is allowed");
+
+        assert_eq!(state.settings.connection(), Connection::Local);
+        assert!(
+            state.browser.is_none(),
+            "the switch closes the browser the session attached to"
+        );
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the switch ends the attachment"
+        );
+    }
+
+    /// The switch clears the attach record before its launch, so a launch that
+    /// fails must put the record back with the settings it rolls back to.
+    #[tokio::test]
+    async fn a_failed_switch_back_to_local_restores_the_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        super::record_attachment(&mut state);
+        let session = state.session_id.clone();
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        let mut outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert_eq!(super::attach_record::load(&session), Ok(None));
+
+        super::rollback_launch_settings(&mut state, &mut outcome, "launch failed").await;
+
+        assert_eq!(state.settings.connection(), Connection::AutoConnect);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+            "the rolled back session is still attached"
+        );
+    }
+
+    /// A command that names no target after a daemon restart is refused before
+    /// the backend the session attached to is closed, so a refused launch
+    /// never leaves it with no browser at all.
+    #[tokio::test]
+    async fn a_fallback_launch_is_refused_before_the_attached_backend_is_closed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.attached_target = None;
+        super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+            .unwrap();
+
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+
+        assert!(
+            error.starts_with(super::attach_record::ATTACH_REQUIRED_PREFIX),
+            "{error}"
+        );
+        assert!(
+            state.browser.is_some(),
+            "a refused launch must leave the live browser running"
+        );
     }
 
     #[tokio::test]

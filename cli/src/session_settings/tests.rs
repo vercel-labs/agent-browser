@@ -417,6 +417,39 @@ fn no_auto_connect_resets_the_connection_and_beats_env_and_config() {
     assert_eq!(Patch::from_flags(&f).get(Key::AutoConnect), None);
 }
 
+/// A command that names no target at all is not a switch back to a local
+/// browser; it is what follows a daemon restart. Only a reset names a target
+/// as cleared, and that tells the daemon the caller means to go local.
+#[test]
+fn a_connection_reset_is_told_apart_from_a_command_that_names_no_target() {
+    assert!(
+        !Patch::from_flags(&blank_flags()).clears_connection_targets(),
+        "a targetless command is not a reset"
+    );
+
+    let mut f = blank_flags();
+    f.no_auto_connect = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.cdp = Some(String::new());
+    f.cli_cdp = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.provider = Some(String::new());
+    f.cli_provider = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.cdp = Some("ws://a.example/cdp".to_string());
+    f.cli_cdp = true;
+    assert!(
+        !Patch::from_flags(&f).clears_connection_targets(),
+        "naming a browser is not a local switch"
+    );
+}
+
 #[test]
 fn restore_checks_clear_when_a_restore_key_is_set() {
     let mut f = blank_flags();

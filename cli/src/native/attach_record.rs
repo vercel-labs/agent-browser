@@ -8,9 +8,11 @@
 //!
 //! Only how the session attached is persisted, never the endpoint or the
 //! headers, which can carry credentials. A launch that would replace the
-//! attachment is refused with [`ATTACH_REQUIRED_PREFIX`], and `close` clears
-//! the record, which is how a session goes back to a local browser. Writes are
-//! atomic (temp file + rename) and owner-only, like the tab binding.
+//! attachment is refused with [`ATTACH_REQUIRED_PREFIX`], unless the caller
+//! resets the connection on purpose ([`LocalLaunch::Requested`]). `close`
+//! clears the record, and so does a switch back to a local browser, which is
+//! how a session stops driving the browser it attached to. Writes are atomic
+//! (temp file + rename) and owner-only, like the tab binding.
 
 use std::fs;
 use std::io::Write;
@@ -188,13 +190,33 @@ pub fn recorded_sessions() -> Vec<String> {
     sessions
 }
 
+/// Why a launch is for a local browser: the caller named no target at all, or
+/// it reset the session's connection on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalLaunch {
+    /// The caller named no browser: the shape of a command that follows a
+    /// daemon restart, which must not silently launch a local browser.
+    Fallback,
+    /// The caller reset the connection and means to switch back to a local
+    /// browser (`--no-auto-connect`, `--cdp ""`, `-p ""`).
+    Requested,
+}
+
 /// Whether a launch for `connection` would replace an attachment the session
-/// made earlier. `Ok(())` allows the launch.
+/// made earlier. `Ok(())` allows the launch. A requested switch back to a local
+/// browser is how a session stops being attached, so it is never refused;
+/// only a fallback into a local browser is.
 pub fn ensure_launch_keeps_attachment(
     session: &str,
     connection: &Connection,
+    local: LocalLaunch,
 ) -> Result<(), String> {
     if !matches!(connection, Connection::Local) {
+        return Ok(());
+    }
+    if local == LocalLaunch::Requested {
+        // A requested switch back to a local browser ends the attachment, so
+        // the record cannot stand in its way, readable or not.
         return Ok(());
     }
     match load(session)? {
@@ -292,7 +314,20 @@ mod tests {
             fs::write(&path, "{not json").unwrap();
             let err = load("broken").unwrap_err();
             assert!(err.contains("corrupt"), "{err}");
-            assert!(ensure_launch_keeps_attachment("broken", &Connection::Local).is_err());
+            assert!(ensure_launch_keeps_attachment(
+                "broken",
+                &Connection::Local,
+                LocalLaunch::Fallback
+            )
+            .is_err());
+            // A requested switch back to a local browser does not read the
+            // record, so a corrupt one cannot block it.
+            assert!(ensure_launch_keeps_attachment(
+                "broken",
+                &Connection::Local,
+                LocalLaunch::Requested
+            )
+            .is_ok());
         });
     }
 
@@ -354,22 +389,60 @@ mod tests {
     #[test]
     fn test_launch_is_allowed_only_without_an_attachment() {
         with_socket_dir(|| {
-            assert!(ensure_launch_keeps_attachment("s", &Connection::Local).is_ok());
+            assert!(
+                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Fallback)
+                    .is_ok()
+            );
             save("s", &AttachVia::Cdp).unwrap();
             // The flag that attached the session still lets it attach.
             assert!(ensure_launch_keeps_attachment(
                 "s",
-                &Connection::Cdp("ws://127.0.0.1:1/x".into())
+                &Connection::Cdp("ws://127.0.0.1:1/x".into()),
+                LocalLaunch::Fallback
             )
             .is_ok());
-            assert!(ensure_launch_keeps_attachment("s", &Connection::AutoConnect).is_ok());
-            let err = ensure_launch_keeps_attachment("s", &Connection::Local).unwrap_err();
+            assert!(ensure_launch_keeps_attachment(
+                "s",
+                &Connection::AutoConnect,
+                LocalLaunch::Fallback
+            )
+            .is_ok());
+            let err =
+                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Fallback)
+                    .unwrap_err();
             assert!(err.starts_with(ATTACH_REQUIRED_PREFIX), "{err}");
             assert!(err.contains("--cdp <endpoint>"), "{err}");
             assert!(err.contains("--session s close"), "{err}");
             // A close leaves the session free to launch a local browser.
             clear("s");
-            assert!(ensure_launch_keeps_attachment("s", &Connection::Local).is_ok());
+            assert!(
+                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Fallback)
+                    .is_ok()
+            );
+        });
+    }
+
+    /// A command that names no target after a daemon restart is refused, so it
+    /// cannot drive a fresh local browser instead of the one it attached to.
+    /// The documented way back to a local browser is an explicit reset, which
+    /// is a switch the caller asked for and keeps the record's protection out
+    /// of the way.
+    #[test]
+    fn a_requested_switch_to_local_is_not_refused_like_a_fallback() {
+        with_socket_dir(|| {
+            save("s", &AttachVia::AutoConnect).unwrap();
+            let err =
+                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Fallback)
+                    .unwrap_err();
+            assert!(err.starts_with(ATTACH_REQUIRED_PREFIX), "{err}");
+            assert!(
+                ensure_launch_keeps_attachment("s", &Connection::Local, LocalLaunch::Requested)
+                    .is_ok(),
+                "an explicit reset back to a local browser is allowed"
+            );
+            // The record still protects the session until the switch's launch
+            // succeeds and clears it, so a failed switch keeps it.
+            assert_eq!(load("s"), Ok(Some(AttachVia::AutoConnect)));
         });
     }
 
