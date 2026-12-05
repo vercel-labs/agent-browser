@@ -136,6 +136,10 @@
       {
         "from": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots",
         "to": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots\n--smooth-scrolling <bool> # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)"
+      },
+      {
+        "from": "screenshots, JavaScript eval, close, tab basics, and profile discovery",
+        "to": "screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery"
       }
     ],
     "/configuration": [

@@ -2817,8 +2817,12 @@ fn call_cli_tool_at(
             // Only the scoped name this call added may reach the child; an
             // extraArgs --session would otherwise replace the server's session.
             let forwarded = usize::from(session.is_some());
+            // Only flags before the end-of-options marker count. Anything after
+            // `--` is a literal operand, so `fill` or `type` with the text
+            // `--session` (or `--session=work`) must not look like an override.
             let given = cli_args
                 .iter()
+                .take_while(|arg| *arg != "--")
                 .filter(|arg| *arg == "--session" || arg.starts_with("--session="))
                 .count();
             if given > forwarded {
@@ -5301,8 +5305,9 @@ fn tool_text(
 
 /// Responses whose text carries page-authored content: the CLI's
 /// `--max-output` and `--content-boundaries` safeguards cover `snapshot`,
-/// `get text`, `get html`, `eval`, `console`, every `batch` item's `result`,
-/// and the browser-authored fields of `dialog status`.
+/// `get text`, `get html`, `eval`, `console`, `read`, `errors`, network request
+/// records with their headers and bodies, every `batch` item's `result`, and
+/// the browser-authored fields of `dialog status`.
 fn is_page_content_response(value: &Value) -> bool {
     match value {
         // `batch` stores each command's response under `result`.
@@ -5323,9 +5328,14 @@ fn is_page_content_response(value: &Value) -> bool {
 /// response.
 fn is_page_content(data: &serde_json::Map<String, Value>) -> bool {
     data.contains_key("hasDialog")
-        || ["snapshot", "text", "html", "result", "messages"]
-            .iter()
-            .any(|key| data.contains_key(*key))
+        || [
+            "snapshot", "text", "html", "result", "messages", "content", "errors",
+        ]
+        .iter()
+        .any(|key| data.contains_key(*key))
+        // `network request <id>` carries page-authored headers and bodies, which
+        // the CLI formats into one guarded block.
+        || (data.contains_key("method") && data.contains_key("requestId"))
 }
 
 /// The nonce the CLI reported in `_boundary`, or this server's own when the
@@ -5696,10 +5706,18 @@ mod tests {
             json!({ "html": "" }),
             json!({ "result": 1 }),
             json!({ "messages": [] }),
+            json!({ "content": "" }),
+            json!({ "errors": [] }),
             json!({ "hasDialog": true, "type": "alert", "message": "" }),
+            // `network request <id>` carries page-authored headers and bodies.
+            json!({ "requestId": "1", "method": "GET", "responseBody": "" }),
         ] {
             assert!(is_page_content_response(&json!({ "data": data })), "{data}");
         }
+        // The request list itself carries only the CLI's own metadata.
+        assert!(!is_page_content_response(&json!({
+            "data": { "requests": [{ "requestId": "1", "method": "GET", "url": "https://example.com" }] }
+        })));
         // `batch` stores each command's response under `result`.
         assert!(is_page_content_response(&json!([
             { "command": ["open", "about:blank"], "success": true, "result": { "url": "about:blank" } },
@@ -5712,6 +5730,35 @@ mod tests {
             &json!({ "data": { "url": "https://example.com" } })
         ));
         assert!(!is_page_content_response(&json!({ "success": false })));
+    }
+
+    /// `read` content, page errors, and network request bodies are page-authored
+    /// and the CLI wraps and truncates them, so tool text must do the same.
+    #[test]
+    fn tool_text_guards_read_content_page_errors_and_network_bodies() {
+        let cases = [
+            json!({ "content": "# Docs\n\n".to_string() + &"x".repeat(400),
+                    "finalUrl": "https://example.com/docs" }),
+            json!({ "errors": [{ "text": "y".repeat(400), "type": "error" }] }),
+            json!({ "requestId": "7", "method": "POST", "url": "https://example.com/api",
+                    "postData": "z".repeat(400), "responseBody": "w".repeat(400) }),
+        ];
+        for data in cases {
+            let result = tool_result_from_run_with_options(
+                page_content_run(data.clone()),
+                &page_content_options(Some(40)),
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("--- AGENT_BROWSER_PAGE_CONTENT nonce="),
+                "{data}: {text}"
+            );
+            assert!(text.contains("[truncated: showing 40 of"), "{data}: {text}");
+            assert!(
+                text.contains("--- END_AGENT_BROWSER_PAGE_CONTENT nonce="),
+                "{data}: {text}"
+            );
+        }
     }
 
     fn guarded_run(stdout: Value) -> CliRun {
@@ -9151,6 +9198,43 @@ mod flag_shaped_values {
             record_call(
                 TOOL_CLICK,
                 json!({ "selector": "#a", "extraArgs": ["--session", "shop"] }),
+            )
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("--session"), "{}", err.message);
+        assert!(runs.is_empty(), "{runs:?}");
+    }
+
+    /// A pinned server still allows literal `--session` text: `fill` and `type`
+    /// put the text after `--`, so only flags before the marker can override.
+    #[test]
+    fn pinned_session_allows_literal_session_text_after_the_operand_marker() {
+        for tool in [TOOL_FILL, TOOL_TYPE] {
+            for literal in ["--session", "--session=work"] {
+                let (result, runs) = with_server_settings(pinned(Some("server")), || {
+                    record_call(tool, json!({ "selector": "#a", "text": literal }))
+                });
+                result.unwrap_or_else(|err| panic!("{tool} {literal}: {}", err.message));
+                let argv = &runs[0];
+                let marker = argv
+                    .iter()
+                    .position(|token| token == "--")
+                    .unwrap_or_else(|| panic!("{tool} {literal}: no marker in {argv:?}"));
+                assert_eq!(argv[marker + 1], literal, "{argv:?}");
+                assert_eq!(
+                    crate::flags::parse_flags(argv).session,
+                    "server",
+                    "{tool} {literal}: {argv:?}"
+                );
+            }
+        }
+
+        // An `extraArgs` --session stays before the marker and is still refused.
+        let (result, runs) = with_server_settings(pinned(Some("server")), || {
+            record_call(
+                TOOL_FILL,
+                json!({ "selector": "#a", "text": "hi", "extraArgs": ["--session", "work"] }),
             )
         });
         let err = result.unwrap_err();
