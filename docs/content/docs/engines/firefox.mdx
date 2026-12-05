@@ -12,7 +12,17 @@ The Firefox engine requires Firefox 150 or newer. agent-browser does not downloa
 
 agent-browser finds Firefox on your `PATH` and in standard install locations. To use a specific binary, pass `--executable-path` or set `AGENT_BROWSER_EXECUTABLE_PATH`.
 
+Owned Firefox launches are disabled on Windows because its DevTools transport cannot isolate local accounts. Use Chrome on Windows, or launch Firefox on macOS or Linux.
+
 On macOS and Linux, install Firefox 150 or newer. The Snap package is not supported because it cannot use temporary profiles; use the Mozilla tarball and pass `--executable-path`.
+
+## Zen Browser
+
+Zen Browser, a Gecko fork, works with `--engine firefox` when it reports the same WebDriver BiDi surface. agent-browser finds it on `PATH` and in its standard install locations (`/Applications/Zen Browser.app` on macOS, `/usr/bin/zen-browser` on Linux, `C:\Program Files\Zen Browser` on Windows). Zen is only a fallback: an installed Firefox always wins, and an explicit `--executable-path` bypasses discovery entirely.
+
+```bash
+agent-browser --engine firefox open example.com
+```
 
 ## Usage
 
@@ -71,6 +81,16 @@ Media emulation on Firefox supports only `prefers-color-scheme` and print media.
 
 `find text` and `find label` search the main document only, like Chrome. The dashboard live view polls screenshots of the active tab and forwards mouse and keyboard input, so it works without screencast.
 
+## Smooth scrolling
+
+agent-browser launches Firefox with the `general.smoothScroll` preference set to `false`, so a page's animated scrolls, including CSS `scroll-behavior: smooth`, finish immediately. Add `--smooth-scrolling` on the command that launches the browser to keep Firefox's native smooth scrolling:
+
+```bash
+agent-browser --engine firefox --smooth-scrolling open https://example.com
+```
+
+Input commands that can start a scroll of their own, including `click`, `scroll`, `press`, and the mouse wheel, return after that scrolling settles, so the next command reads the position the page came to rest at. That holds for wheel input too, even though Firefox fires no `scrollend` event for it. The wait is capped at 3 seconds. If the page is still scrolling at the cap, the response carries a `warning` that begins `The page was still scrolling 3s after this command`, and the command keeps its normal result. Run `snapshot` again before acting on refs or positions from a response with that warning.
+
 ## Form commands
 
 `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks and warnings as Chrome. A command that cannot safely act refuses with the same `code` and changes nothing: `not_editable`, `read_only`, `disabled`, `not_checkable`, `malformed_value`, `option_not_found`, `ambiguous`, or `not_multiple`. If the page rewrites or truncates a value after entry, the command still succeeds and returns a warning.
@@ -120,9 +140,11 @@ Not every launch option applies to Firefox. These are rejected when combined wit
 
 ## Security
 
-When it launches Firefox, the daemon enables Firefox's DevTools server only for the profile it owns. On macOS and Linux the server listens on a private unix socket inside a directory with `0700` permissions. On Windows it listens on a random loopback port.
+When it launches Firefox on macOS and Linux, the daemon enables Firefox's DevTools server only for the profile it owns. The server listens on a private unix socket inside a directory with `0700` permissions.
 
-Firefox on Windows can't restrict that port to one account or authenticate DevTools clients. While a session runs, another account on the same machine can connect to the port and debug the whole browser, which includes reading and driving its open tabs. Use the Firefox engine on Windows only on machines where you trust every local account.
+Immediately after verifying the launch nonce on an owned Firefox process, the daemon sets `devtools.debugger.prompt-connection` to `true` and `devtools.debugger.remote-enabled` to `false` so later clients cannot attach without approval. The nonce authenticates the server to the daemon, not incoming debugger clients. Windows launches fail before Firefox starts because loopback TCP is accessible to other local accounts, including during the initial handshake before lockdown.
+
+Explicit attachment to an externally managed Firefox is unchanged. You must secure that browser's debugging endpoints; attaching does not add an OS-level isolation boundary.
 
 ## When to Use Firefox
 

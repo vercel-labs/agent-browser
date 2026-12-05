@@ -1224,21 +1224,31 @@ mod tests {
 
     #[test]
     fn download_bytes_connection_refused_includes_details() {
-        // Use a port that nothing is listening on
+        // Bind and release an ephemeral loopback port so nothing listens on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let probe = std::net::TcpStream::connect(addr).unwrap_err();
+        assert_eq!(probe.kind(), std::io::ErrorKind::ConnectionRefused);
+        let os_code = probe
+            .raw_os_error()
+            .expect("connection refused should carry an OS error code");
+        let os_marker = format!("(os error {os_code})");
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let result = rt.block_on(download_bytes("http://127.0.0.1:1/test.zip"));
+        let result = rt.block_on(download_bytes(&format!("http://{}/test.zip", addr)));
         assert!(result.is_err());
         let err = result.unwrap_err();
         // The new code should include the root cause (connection refused)
         // not just the vague "error sending request for url"
         assert!(
-            err.contains("Connection refused")
-                || err.contains("connection refused")
-                || err.contains("actively refused it"),
-            "expected 'connection refused' in error, got: {}",
+            err.contains(&os_marker),
+            "expected '{}' in error, got: {}",
+            os_marker,
             err
         );
     }
@@ -1264,11 +1274,8 @@ mod tests {
 
     #[test]
     fn linux_chrome_binary_in_dir_finds_arm64_and_x64_layouts() {
-        let base = std::env::temp_dir().join(format!(
-            "agent-browser-install-linux-bin-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
 
         let empty = base.join("empty");
         fs::create_dir_all(&empty).unwrap();
@@ -1291,7 +1298,5 @@ mod tests {
         fs::create_dir_all(&flat).unwrap();
         fs::write(&flat_bin, b"").unwrap();
         assert_eq!(linux_chrome_binary_in_dir(&flat), Some(flat_bin));
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

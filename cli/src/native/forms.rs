@@ -324,6 +324,19 @@ pub(crate) trait FormControl {
     /// Presses the bound element with the pointer and returns where, refusing
     /// an element another one covers.
     async fn click(&mut self) -> Result<(f64, f64), CallError>;
+    /// Presses a zero-area native checkbox or radio through its associated
+    /// label, returning where it pressed. `None` means the engine has no such
+    /// path or the control has no usable label; an error is a refusal, never a
+    /// reason to fall back to a DOM click.
+    async fn click_hidden_label(&mut self) -> Result<Option<(f64, f64)>, CallError> {
+        Ok(None)
+    }
+    /// Whether the last pointer press went through an associated label. Such a
+    /// press is a real activation, so a page that cancels it must not get a
+    /// second, DOM-level click.
+    fn pressed_through_label(&self) -> bool {
+        false
+    }
 }
 
 /// Runs a check that only reads the page. A script that throws cannot answer,
@@ -1033,7 +1046,7 @@ const SELECT_JS: &str = r#"async function(vals, by) {
                 const multi = role === 'listbox' && this.getAttribute('aria-multiselectable') === 'true';
                 for (const opt of wanted) {
                     if (multi && opt.getAttribute('aria-selected') === 'true') continue;
-                    opt.scrollIntoView({ block: 'nearest' });
+                    opt.scrollIntoView({ block: 'nearest', behavior: 'instant' });
                     realClick(opt);
                 }
                 return { matched: wanted.size };
@@ -1313,7 +1326,15 @@ async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutc
     if probe_now.clickable {
         outcome.position = Some(control.click().await?);
     } else if probe_now.native {
-        control.call(DOM_CLICK_JS, Vec::new()).await?;
+        // A zero-area native input takes no pointer press at its own box. Its
+        // associated label does, so try that before the DOM click; a refusal
+        // from the pointer path is final.
+        match control.click_hidden_label().await? {
+            Some(position) => outcome.position = Some(position),
+            None => {
+                control.call(DOM_CLICK_JS, Vec::new()).await?;
+            }
+        }
     } else {
         return Err(CallError::Failed(not_actionable_error(
             control.target(),
@@ -1327,7 +1348,10 @@ async fn toggle(control: &mut impl FormControl, want: bool) -> Result<ToggleOutc
     // that fails afterwards ends the verification without failing the action.
     let mut after = read_after(probe_target(control)).await?;
     if let AfterRead::Value(probe_now) = &after {
-        if probe_now.checked.unwrap_or(false) != want && probe_now.native {
+        if probe_now.checked.unwrap_or(false) != want
+            && probe_now.native
+            && !control.pressed_through_label()
+        {
             let retried = read_after(async {
                 control
                     .bind(&format!(
@@ -1700,5 +1724,139 @@ mod tests {
     fn test_unknown_probe_never_warns_about_length() {
         let probe = FormProbe::unknown();
         assert!(truncation_warning(&probe, "any length at all").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: hidden control label press
+    // -----------------------------------------------------------------------
+
+    fn probe_json(checked: bool, clickable: bool) -> Value {
+        json!({
+            "tag": "input",
+            "type": "checkbox",
+            "checkable": true,
+            "checked": checked,
+            "native": true,
+            "clickable": clickable,
+        })
+    }
+
+    struct FakeControl {
+        target: String,
+        probes: std::collections::VecDeque<Value>,
+        label_press: Option<(f64, f64)>,
+        clickable: bool,
+        through_label: bool,
+        dom_clicks: usize,
+        label_presses: usize,
+    }
+
+    impl FakeControl {
+        fn new(label_press: Option<(f64, f64)>) -> Self {
+            Self {
+                target: "#cb".to_string(),
+                probes: std::collections::VecDeque::new(),
+                label_press,
+                clickable: false,
+                through_label: false,
+                dom_clicks: 0,
+                label_presses: 0,
+            }
+        }
+    }
+
+    impl FormControl for FakeControl {
+        fn target(&self) -> &str {
+            &self.target
+        }
+
+        async fn call(&mut self, js: &str, _args: Vec<Value>) -> Result<Value, CallError> {
+            if js.contains("boxOf(el)") {
+                return Ok(self
+                    .probes
+                    .pop_front()
+                    .unwrap_or_else(|| probe_json(false, self.clickable)));
+            }
+            if js == DOM_CLICK_JS {
+                self.dom_clicks += 1;
+            }
+            Ok(Value::Null)
+        }
+
+        async fn bind(&mut self, _js: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn rebind(&mut self) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn insert_text(&mut self, _text: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn type_text(
+            &mut self,
+            _text: &str,
+            _delay_ms: Option<u64>,
+        ) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        async fn click(&mut self) -> Result<(f64, f64), CallError> {
+            Ok((1.0, 1.0))
+        }
+
+        async fn click_hidden_label(&mut self) -> Result<Option<(f64, f64)>, CallError> {
+            if self.label_press.is_some() {
+                self.label_presses += 1;
+                self.through_label = true;
+            }
+            Ok(self.label_press)
+        }
+
+        fn pressed_through_label(&self) -> bool {
+            self.through_label
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_label_pointer_press_is_not_retried_with_a_dom_click() {
+        // The page canceled the label click (state unchanged); the dispatched
+        // press must not be followed by a second, DOM-level click.
+        let mut control = FakeControl::new(Some((4.0, 5.0)));
+        control.probes.push_back(probe_json(false, false));
+        control.probes.push_back(probe_json(false, false));
+        let outcome = set_checked(&mut control, true).await.unwrap();
+        assert_eq!(control.label_presses, 1);
+        assert_eq!(control.dom_clicks, 0);
+        assert_eq!(outcome.position, Some((4.0, 5.0)));
+        assert!(outcome
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("effect_not_observed")));
+    }
+
+    #[tokio::test]
+    async fn campaign_native_control_without_a_label_keeps_the_dom_click() {
+        let mut control = FakeControl::new(None);
+        control.probes.push_back(probe_json(false, false));
+        control.probes.push_back(probe_json(true, false));
+        let outcome = set_checked(&mut control, true).await.unwrap();
+        assert_eq!(control.label_presses, 0);
+        assert_eq!(control.dom_clicks, 1);
+        assert!(outcome.warning.is_none());
+    }
+
+    #[tokio::test]
+    async fn campaign_plain_pointer_press_still_retries_with_a_dom_click() {
+        let mut control = FakeControl::new(None);
+        control.clickable = true;
+        control.probes.push_back(probe_json(false, true));
+        control.probes.push_back(probe_json(false, true));
+        control.probes.push_back(probe_json(true, true));
+        let outcome = set_checked(&mut control, true).await.unwrap();
+        assert_eq!(control.dom_clicks, 1);
+        assert!(outcome.warning.is_none());
     }
 }

@@ -87,7 +87,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+      "description": "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
       "inputSchema": {
         "properties": {
           "name": {
@@ -195,7 +195,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Navigate back.",
+      "description": "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.",
       "inputSchema": {
         "properties": {
           "session": {
@@ -530,7 +530,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
+      "description": "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
       "inputSchema": {
         "properties": {
           "pinTab": {
@@ -891,6 +891,7 @@
       },
       "name": "agent_browser_dialog_accept",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog accept"
@@ -912,6 +913,7 @@
       },
       "name": "agent_browser_dialog_dismiss",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog dismiss"
@@ -933,6 +935,7 @@
       },
       "name": "agent_browser_dialog_status",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog status"
@@ -1518,7 +1521,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Navigate forward.",
+      "description": "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.",
       "inputSchema": {
         "properties": {
           "session": {
@@ -2510,6 +2513,10 @@
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
+          },
+          "smoothScrolling": {
+            "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults.",
+            "type": "boolean"
           },
           "timeoutMs": {
             "default": 120000,
@@ -3792,7 +3799,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Return an accessibility-tree snapshot with reusable element refs. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+      "description": "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid, while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
       "inputSchema": {
         "properties": {
           "compact": {
@@ -3875,7 +3882,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Clear saved state.",
+      "description": "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
       "inputSchema": {
         "properties": {
           "all": {

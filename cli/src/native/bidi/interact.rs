@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+use super::client::Script;
 use super::daemon::session;
 use super::frame_transform::{self, SETTLE_JS};
 use super::input::{
@@ -19,7 +20,8 @@ use crate::native::element::{
 };
 use crate::native::interaction::PendingRelease;
 use crate::native::interaction::{
-    dispatch_event_js, CLICK_HREF_JS, FOCUS_JS, HIGHLIGHT_JS, SCROLL_BY_JS, SCROLL_INTO_VIEW_JS,
+    dispatch_event_js, page_scroll_js, ScrollOutcome, CLICK_HREF_JS, FOCUS_JS, HIGHLIGHT_JS,
+    SCROLL_BY_JS, SCROLL_INTO_VIEW_JS,
 };
 use crate::native::pointer::{ClickPlan, Modifiers, MouseButton};
 
@@ -52,6 +54,21 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
                 return {{ x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2), stableX: rect.x, stableY: rect.y, width: rect.width, height: rect.height, visible: true, inView: inView(rect), connected: connected }};
             }};
             let point = measure();
+            if (point.visible && point.inView && el.scrollIntoView) {{
+                el.scrollIntoView({{ block: 'nearest', inline: 'nearest', behavior: 'instant' }});
+                const next = measure();
+                if (next.stableX !== point.stableX || next.stableY !== point.stableY) {{
+                    const settled = await frameSettle(measure);
+                    if (!settled.stable) {{
+                        return {{ error: settled.value && settled.value.connected === false
+                            ? 'the target is no longer in the page'
+                            : 'the page kept moving while the target was scrolled into view' }};
+                    }}
+                    point = settled.value;
+                }} else {{
+                    point = next;
+                }}
+            }}
             for (let attempt = 0; attempt < 3 && point.visible && !point.inView; attempt++) {{
                 el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
                 const settled = await frameSettle(measure);
@@ -1079,40 +1096,60 @@ pub async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     Ok(json!({ "dragged": true, "source": source, "target": target_selector }))
 }
 
+/// The selector could not be resolved. A clean message replaces the page's own
+/// exception text, which is not a useful daemon error. Every other error (a
+/// closed connection, a timeout, a stale or unknown ref) is the browser's answer
+/// and reaches the agent unchanged.
+fn scroll_target_error(selector: &str, error: String) -> String {
+    let ours = ["Unknown ref", "Stale ref for", "Element not found"];
+    if ours.iter().any(|prefix| error.starts_with(prefix)) {
+        return error;
+    }
+    if !error.starts_with("Could not resolve selector") {
+        return error;
+    }
+    if selector.starts_with('@') {
+        format!("Unknown or stale ref: {selector}. Run snapshot again and use a fresh ref.")
+    } else {
+        format!("Element not found: {selector}")
+    }
+}
+
 /// Scrolls an element, or the page when no selector is given.
 pub async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (mut dx, mut dy) = (
-        cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-        cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-    );
-    if let Some(direction) = cmd.get("direction").and_then(Value::as_str) {
-        let amount = cmd.get("amount").and_then(Value::as_f64).unwrap_or(300.0);
-        match direction {
-            "up" => dy = -amount,
-            "down" => dy = amount,
-            "left" => dx = -amount,
-            "right" => dx = amount,
-            _ => {}
-        }
-    }
+    let (dx, dy) = crate::native::interaction::scroll_delta(cmd);
+    let smooth = state.settings.smooth_scrolling();
 
-    if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
-        let target = resolve_target(state, selector).await?;
-        session(state)?
+    let outcome = if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
+        let target = resolve_target(state, selector)
+            .await
+            .map_err(|error| scroll_target_error(selector, error))?;
+        let reply = session(state)?
             .bidi
-            .call_function(
+            .run_function(
                 &target.context,
                 SCROLL_BY_JS,
-                Some(target.node_ref()),
-                vec![json!(dx), json!(dy)],
+                target.node_ref(),
+                vec![json!(dx), json!(dy), json!(smooth)],
             )
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
+        match reply {
+            Script::Returned(value) => ScrollOutcome::from_page_value(&value),
+            // A page that throws is a scroll that did not move, not an error.
+            Script::Threw(_) => ScrollOutcome::default(),
+        }
     } else {
-        session(state)?
-            .eval(&format!("window.scrollBy({dx}, {dy})"))
+        let value = session(state)?
+            .eval_lenient(&page_scroll_js(dx, dy, smooth))
             .await?;
-    }
-    Ok(json!({ "scrolled": true }))
+        ScrollOutcome::from_page_value(&value)
+    };
+    Ok(json!({
+        "scrolled": outcome.scrolled,
+        "x": outcome.x,
+        "y": outcome.y,
+    }))
 }
 
 /// Scrolls a ref or selector into view.
@@ -1122,13 +1159,14 @@ pub async fn scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .and_then(Value::as_str)
         .ok_or("Missing 'selector' parameter")?;
     let target = resolve_target(state, selector).await?;
+    let smooth = state.settings.smooth_scrolling();
     session(state)?
         .bidi
         .call_function(
             &target.context,
             SCROLL_INTO_VIEW_JS,
             Some(target.node_ref()),
-            Vec::new(),
+            vec![json!(smooth)],
         )
         .await?;
     Ok(json!({ "scrolled": selector }))
@@ -2180,6 +2218,11 @@ mod tests {
                     hop(params["target"]["context"].as_str().unwrap_or_default()),
                     scrolled,
                 ),
+                Some("script.callFunction")
+                    if params["this"].is_null() && function.contains("querySelector") =>
+                {
+                    json!({ "type": "success", "result": { "type": "node", "sharedId": "root" } })
+                }
                 Some("script.callFunction") if params["this"].is_null() => viewport_reply(),
                 Some("script.callFunction") => {
                     let next = {
@@ -2539,19 +2582,6 @@ mod tests {
             json!({ "dispatched": "click", "selector": "@e1" })
         );
         assert_eq!(
-            scroll(
-                &json!({ "selector": "@e1", "direction": "down", "amount": 120 }),
-                &mut state
-            )
-            .await
-            .unwrap(),
-            json!({ "scrolled": true })
-        );
-        assert_eq!(
-            scroll(&json!({ "y": 80 }), &mut state).await.unwrap(),
-            json!({ "scrolled": true })
-        );
-        assert_eq!(
             wheel(&json!({ "x": 5, "y": 6, "deltaY": 100 }), &mut state)
                 .await
                 .unwrap(),
@@ -2572,6 +2602,137 @@ mod tests {
                 .await
                 .unwrap(),
             json!({ "dragged": true, "source": "@e1", "target": "@e2" })
+        );
+    }
+
+    fn scrolled_reply(x: f64, y: f64) -> Value {
+        json!({ "type": "success", "result": { "type": "object", "value": [
+            ["scrolled", { "type": "boolean", "value": true }],
+            ["x", { "type": "number", "value": x }],
+            ["y", { "type": "number", "value": y }],
+        ] } })
+    }
+
+    fn found_node() -> Value {
+        json!({ "type": "success", "result": { "type": "node", "sharedId": "sid-1" } })
+    }
+
+    #[tokio::test]
+    async fn scroll_reports_the_deltas_the_page_measured() {
+        let (ff, _tx, _calls) =
+            fake_session_with_replies(|request| match request["method"].as_str() {
+                Some("script.callFunction") => {
+                    let function = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if function.contains("querySelector") {
+                        FakeReply::Result(found_node())
+                    } else {
+                        FakeReply::Result(scrolled_reply(0.0, 120.0))
+                    }
+                }
+                Some("script.evaluate") => FakeReply::Result(scrolled_reply(0.0, 120.0)),
+                _ => FakeReply::Result(json!({})),
+            })
+            .await;
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+
+        assert_eq!(
+            scroll(&json!({ "selector": "div.scroller", "y": 120 }), &mut state)
+                .await
+                .unwrap(),
+            json!({ "scrolled": true, "x": 0.0, "y": 120.0 }),
+            "an element scroll must report the delta it measured"
+        );
+        assert_eq!(
+            scroll(&json!({ "y": 120 }), &mut state).await.unwrap(),
+            json!({ "scrolled": true, "x": 0.0, "y": 120.0 }),
+            "a page scroll must report the delta it measured"
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_treats_a_page_exception_as_no_movement() {
+        let exception =
+            json!({ "type": "exception", "exceptionDetails": { "text": "cannot scroll" } });
+        let (ff, _tx, _calls) = {
+            let exception = exception.clone();
+            fake_session_with_replies(move |request| match request["method"].as_str() {
+                Some("script.callFunction") => {
+                    let function = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if function.contains("querySelector") {
+                        FakeReply::Result(found_node())
+                    } else {
+                        FakeReply::Result(exception.clone())
+                    }
+                }
+                Some("script.evaluate") => FakeReply::Result(exception.clone()),
+                _ => FakeReply::Result(json!({})),
+            })
+            .await
+        };
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+
+        assert_eq!(
+            scroll(&json!({ "selector": "div.scroller", "y": 120 }), &mut state)
+                .await
+                .unwrap(),
+            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
+        );
+        assert_eq!(
+            scroll(&json!({ "y": 120 }), &mut state).await.unwrap(),
+            json!({ "scrolled": false, "x": 0.0, "y": 0.0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_keeps_a_bidi_failure_instead_of_calling_it_a_missing_element() {
+        let (ff, _tx, _calls) =
+            fake_session_with_replies(|request| match request["method"].as_str() {
+                Some("script.callFunction") | Some("script.evaluate") => FakeReply::Error {
+                    error: "no such frame",
+                    message: "Browsing context ctx-active not found",
+                },
+                _ => FakeReply::Result(json!({})),
+            })
+            .await;
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+
+        for command in [
+            json!({ "selector": "div.scroller", "y": 120 }),
+            json!({ "y": 120 }),
+        ] {
+            let error = scroll(&command, &mut state).await.unwrap_err();
+            assert_eq!(
+                error, "no such frame: Browsing context ctx-active not found",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_errors_keep_browser_failures_verbatim() {
+        assert_eq!(
+            scroll_target_error("div", "BiDi connection closed".into()),
+            "BiDi connection closed"
+        );
+        assert_eq!(
+            scroll_target_error("div", "BiDi command script.evaluate timed out".into()),
+            "BiDi command script.evaluate timed out"
+        );
+        let stale = "Stale ref for role=button name=OK: the page changed since the snapshot. Run snapshot again and use a fresh ref.";
+        assert_eq!(scroll_target_error("@e1", stale.into()), stale);
+        assert_eq!(
+            scroll_target_error(
+                "div",
+                "Could not resolve selector 'div': SyntaxError".into()
+            ),
+            "Element not found: div"
         );
     }
 

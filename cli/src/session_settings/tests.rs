@@ -66,6 +66,8 @@ pub(crate) fn full_flags() -> Flags {
     f.cli_hide_scrollbars = true;
     f.webgpu = true;
     f.cli_webgpu = true;
+    f.smooth_scrolling = true;
+    f.cli_smooth_scrolling = true;
     f.no_webmcp = true;
     f.cli_no_webmcp = true;
     f.no_xvfb = true;
@@ -226,6 +228,7 @@ fn patch_carries_every_daemon_options_field() {
     assert_eq!(set(&p, Key::AllowFileAccess), json!(true)); // allow_file_access
     assert_eq!(set(&p, Key::HideScrollbars), json!(false)); // hide_scrollbars
     assert_eq!(set(&p, Key::Webgpu), json!(true)); // webgpu
+    assert_eq!(set(&p, Key::SmoothScrolling), json!(true));
     assert_eq!(set(&p, Key::Profile), json!("/profile")); // profile
     assert_eq!(set(&p, Key::StorageState), json!("/state.json")); // state
     assert_eq!(set(&p, Key::Provider), json!("browserless")); // provider
@@ -285,6 +288,7 @@ fn patch_carries_every_launch_envelope_field() {
     // hideScrollbars, webgpu, noXvfb
     assert_eq!(set(&p, Key::HideScrollbars), json!(false));
     assert_eq!(set(&p, Key::Webgpu), json!(true));
+    assert_eq!(set(&p, Key::SmoothScrolling), json!(true));
     assert_eq!(set(&p, Key::NoXvfb), json!(true));
     // executablePath, profile, storageState, userAgent, args, extensions
     assert_eq!(set(&p, Key::ExecutablePath), json!("/bin/chrome"));
@@ -413,6 +417,39 @@ fn no_auto_connect_resets_the_connection_and_beats_env_and_config() {
     assert_eq!(Patch::from_flags(&f).get(Key::AutoConnect), None);
 }
 
+/// A command that names no target at all is not a switch back to a local
+/// browser; it is what follows a daemon restart. Only a reset names a target
+/// as cleared, and that tells the daemon the caller means to go local.
+#[test]
+fn a_connection_reset_is_told_apart_from_a_command_that_names_no_target() {
+    assert!(
+        !Patch::from_flags(&blank_flags()).clears_connection_targets(),
+        "a targetless command is not a reset"
+    );
+
+    let mut f = blank_flags();
+    f.no_auto_connect = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.cdp = Some(String::new());
+    f.cli_cdp = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.provider = Some(String::new());
+    f.cli_provider = true;
+    assert!(Patch::from_flags(&f).clears_connection_targets());
+
+    let mut f = blank_flags();
+    f.cdp = Some("ws://a.example/cdp".to_string());
+    f.cli_cdp = true;
+    assert!(
+        !Patch::from_flags(&f).clears_connection_targets(),
+        "naming a browser is not a local switch"
+    );
+}
+
 #[test]
 fn restore_checks_clear_when_a_restore_key_is_set() {
     let mut f = blank_flags();
@@ -450,6 +487,20 @@ fn only_explicit_booleans_are_sent() {
     assert_eq!(
         set(&Patch::from_flags(&f), Key::HideScrollbars),
         json!(true)
+    );
+
+    let mut s = blank_flags();
+    s.smooth_scrolling = true;
+    assert_eq!(
+        set(&Patch::from_flags(&s), Key::SmoothScrolling),
+        json!(true)
+    );
+
+    let mut t = blank_flags();
+    t.cli_smooth_scrolling = true;
+    assert_eq!(
+        set(&Patch::from_flags(&t), Key::SmoothScrolling),
+        json!(false)
     );
 
     // An explicit --no-pin-tab reaches a session that was pinned before.
@@ -535,6 +586,7 @@ fn defaults_view() {
     assert!(!o.ignore_https_errors);
     assert!(o.hide_scrollbars);
     assert!(!o.webgpu);
+    assert!(!o.smooth_scrolling);
     assert!(o.webmcp);
     assert!(!o.no_xvfb);
     assert!(!o.restrict_webrtc);
@@ -574,6 +626,7 @@ fn launch_options_view_reads_every_launch_variable() {
         ("AGENT_BROWSER_DOWNLOAD_PATH", "/dl"),
         ("AGENT_BROWSER_HIDE_SCROLLBARS", "no"),
         ("AGENT_BROWSER_WEBGPU", "1"),
+        ("AGENT_BROWSER_SMOOTH_SCROLLING", "1"),
         ("AGENT_BROWSER_NO_WEBMCP", "yes"),
         ("AGENT_BROWSER_NO_XVFB", "true"),
         ("AGENT_BROWSER_ALLOWED_DOMAINS", "example.com"),
@@ -606,6 +659,7 @@ fn launch_options_view_reads_every_launch_variable() {
     assert_eq!(o.download_path.as_deref(), Some("/dl"));
     assert!(!o.hide_scrollbars);
     assert!(o.webgpu);
+    assert!(o.smooth_scrolling);
     assert!(!o.webmcp);
     assert!(o.no_xvfb);
     assert!(o.restrict_webrtc);
@@ -627,6 +681,16 @@ fn boolean_spellings_match_each_variable() {
         seeded(&[("AGENT_BROWSER_WEBGPU", "true")])
             .launch_options()
             .webgpu
+    );
+    assert!(
+        !seeded(&[("AGENT_BROWSER_SMOOTH_SCROLLING", "yes")])
+            .launch_options()
+            .smooth_scrolling
+    );
+    assert!(
+        seeded(&[("AGENT_BROWSER_SMOOTH_SCROLLING", "true")])
+            .launch_options()
+            .smooth_scrolling
     );
     // `1`, `true` or `yes`.
     assert!(seeded(&[("AGENT_BROWSER_PIN_TAB", "yes")]).pin_tab());
@@ -1015,6 +1079,20 @@ fn plan_table_running_by_patch() {
             running: vec![],
             patch: vec![is(Key::HideScrollbars, json!(false))],
             changed: vec![Key::HideScrollbars],
+            relaunch: true,
+        },
+        Case {
+            name: "smooth scrolling off is the default and free",
+            running: vec![],
+            patch: vec![is(Key::SmoothScrolling, json!(false))],
+            changed: vec![],
+            relaunch: false,
+        },
+        Case {
+            name: "smooth scrolling on relaunches a local session",
+            running: vec![],
+            patch: vec![is(Key::SmoothScrolling, json!(true))],
+            changed: vec![Key::SmoothScrolling],
             relaunch: true,
         },
         Case {
@@ -2392,6 +2470,20 @@ fn headed_and_no_xvfb_are_normalized_for_an_attached_browser_not_a_provider() {
             assert!(!plan.next.plugin_provider_headed());
         }
     }
+}
+
+#[test]
+fn smooth_scrolling_applies_in_place_on_an_attached_browser() {
+    let mut running = Running::defaults();
+    running.set(Key::Cdp, json!("ws://127.0.0.1:9333/devtools/browser/x"));
+    let patch = patch_of(&[is(Key::SmoothScrolling, json!(true))]);
+    let plan = running.plan(&patch);
+    assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
+    assert_eq!(changed_keys(&plan), vec![Key::SmoothScrolling]);
+    assert!(!plan.relaunch);
+    assert!(plan.changes[0].in_place);
+    assert_eq!(plan.changes[0].effect, super::spec::Effect::Live);
+    assert!(plan.next.smooth_scrolling());
 }
 
 #[test]

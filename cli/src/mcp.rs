@@ -270,7 +270,7 @@ impl ToolProfile {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Core => "Everyday browser automation with navigation, snapshots, common interaction, waits, screenshots, basic reads, tab basics, JavaScript eval, close, and profile discovery.",
+            Self::Core => "Everyday browser automation with navigation, snapshots, common interaction, waits, screenshots, basic reads, tab basics, JavaScript eval, JavaScript dialog recovery, close, and profile discovery.",
             Self::Network => "Network interception, request inspection, HAR capture, headers, credentials, and offline mode.",
             Self::State => "Cookies, storage, auth profiles, saved browser state, sessions, Chrome profiles, and bundled skills.",
             Self::Debug => "Console/errors, highlighting, DevTools, tracing, profiling, accessibility audits, PDF, downloads/uploads, recording, clipboard, plugin registry and plugin command.run, doctor, dashboard, install, upgrade, and chat.",
@@ -368,6 +368,9 @@ const CORE_PROFILE_TOOLS: &[&str] = &[
     TOOL_WAIT_FOR_SELECTOR,
     TOOL_WAIT_FOR_TEXT,
     TOOL_WAIT_FOR_LOAD,
+    TOOL_DIALOG_STATUS,
+    TOOL_DIALOG_ACCEPT,
+    TOOL_DIALOG_DISMISS,
     TOOL_SCREENSHOT,
     TOOL_GET_TEXT,
     TOOL_GET_URL,
@@ -521,7 +524,8 @@ const MOBILE_PROFILE_TOOLS: &[&str] = &[
 /// Run one MCP tool call without the stdio session, print its `tools/call`
 /// result as JSON, and return the process exit code: 0 on success, 1 when the
 /// tool reports an error, 2 when the call itself is invalid.
-pub fn run_mcp_call(args: &[String]) -> i32 {
+pub fn run_mcp_call(args: &[String], flags: &crate::flags::Flags) -> i32 {
+    init_server_settings(flags);
     let mut stdout = io::stdout();
     let output = match parse_mcp_call(args) {
         Ok((name, arguments, config)) => {
@@ -590,7 +594,8 @@ fn parse_mcp_call(args: &[String]) -> Result<(String, Value, McpConfig), String>
 
 /// Run the MCP stdio server until stdin closes or a `shutdown` request is
 /// received.
-pub fn run_mcp(args: &[String]) -> Result<(), String> {
+pub fn run_mcp(args: &[String], flags: &crate::flags::Flags) -> Result<(), String> {
+    init_server_settings(flags);
     let config = parse_mcp_config(args)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -842,6 +847,10 @@ fn tool_profile_summaries() -> Vec<Value> {
     .collect()
 }
 
+// There is intentionally no MCP tool for `poppy join`: it runs a local shell
+// command (the authorizer), and an MCP client must not be able to choose one.
+// Its WebRTC admission check stays in the daemon. Ordinary MCP Chrome launches
+// keep their policy choice; domain-restricted launches enforce confinement.
 fn tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
@@ -858,8 +867,9 @@ fn tools() -> Vec<Value> {
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
-                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." }
-                ,"webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." }
+                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
+                "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
+                "smoothScrolling": { "type": "boolean", "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults." }
             }),
             &[],
         ),
@@ -965,7 +975,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SNAPSHOT,
             "Snapshot page",
-            "Return an accessibility-tree snapshot with reusable element refs. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid, while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
             json!({
                 "interactive": { "type": "boolean", "default": true, "description": "Only include interactive elements." },
                 "compact": { "type": "boolean", "default": false, "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text." },
@@ -1124,8 +1134,8 @@ fn tools() -> Vec<Value> {
 
 fn parity_tools() -> Vec<Value> {
     vec![
-        tool(TOOL_BACK, "Back", "Navigate back.", json!({}), &[]),
-        tool(TOOL_FORWARD, "Forward", "Navigate forward.", json!({}), &[]),
+        tool(TOOL_BACK, "Back", "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
+        tool(TOOL_FORWARD, "Forward", "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
         tool(TOOL_RELOAD, "Reload", "Reload the page.", json!({}), &[]),
         tool(
             TOOL_DBLCLICK,
@@ -1675,7 +1685,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_AUTH_LOGIN,
             "Auth login",
-            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+            "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
             json!({
                 "name": { "type": "string" },
                 "noNavigate": {
@@ -1731,7 +1741,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_STATE_CLEAR,
             "State clear",
-            "Clear saved state.",
+            "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
             json!({ "name": { "type": "string" }, "all": { "type": "boolean" } }),
             &[],
         ),
@@ -1890,7 +1900,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_CONNECT,
             "Connect to browser via CDP or Firefox WebDriver BiDi",
-            "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
+            "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
             json!({
                 "target": { "type": "string", "description": "CDP port or URL, or a Firefox WebDriver BiDi endpoint such as ws://127.0.0.1:9333/session or http://127.0.0.1:9333?devtools=6080." },
                 "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; CDP only, rejected for Firefox attach). Explicit false disables a sticky pin; omitted leaves it unchanged." }
@@ -2232,7 +2242,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed).";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches are disabled on Windows because DevTools cannot isolate local accounts; use Chrome or launch Firefox on macOS or Linux.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2769,7 +2779,15 @@ fn call_cli_tool_at(
     stdin_body: Option<String>,
 ) -> Result<Value, ProtocolError> {
     validate_arguments_object(arguments)?;
-    let session = optional_string(arguments, "session")?;
+    let settings = server_settings();
+    let pinned_session = settings.pinned_session.as_deref();
+    // A server started with its own session keeps it: a tool's session argument
+    // is scoped under it instead of replacing it, so two MCP servers on one
+    // machine never share a browser.
+    let session = scoped_session(
+        pinned_session,
+        optional_string(arguments, "session")?.as_deref(),
+    );
     let timeout_ms = optional_timeout(arguments)?;
     let uses_session = !matches!(
         command_args.first().map(String::as_str),
@@ -2784,8 +2802,38 @@ fn call_cli_tool_at(
                 | "plugins"
         )
     );
+    if uses_session {
+        // The server's own session is reported as this call's session error
+        // before a tool argument can be examined.
+        if let Some(pinned) =
+            pinned_session.filter(|name| !crate::validation::is_valid_session_name(name))
+        {
+            return Err(ProtocolError::invalid_params(
+                crate::validation::session_name_error(pinned),
+            ));
+        }
+    }
     let cli_args = cli_tool_args_at(arguments, command_args, literal_start, session.as_deref())?;
     if uses_session {
+        if pinned_session.is_some() {
+            // Only the scoped name this call added may reach the child; an
+            // extraArgs --session would otherwise replace the server's session.
+            let forwarded = usize::from(session.is_some());
+            // Only flags before the end-of-options marker count. Anything after
+            // `--` is a literal operand, so `fill` or `type` with the text
+            // `--session` (or `--session=work`) must not look like an override.
+            let given = cli_args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .filter(|arg| *arg == "--session" || arg.starts_with("--session="))
+                .count();
+            if given > forwarded {
+                return Err(ProtocolError::invalid_params(
+                    "Tool arguments may not set --session; this MCP server's session comes from \
+                     AGENT_BROWSER_SESSION or its config, and a tool's session is scoped under it",
+                ));
+            }
+        }
         let flags =
             crate::flags::try_parse_flags(&cli_args).map_err(ProtocolError::invalid_params)?;
         if !crate::validation::is_valid_session_name(&flags.session) {
@@ -2798,7 +2846,111 @@ fn call_cli_tool_at(
     let run = run_cli(&cli_args, stdin_body, timeout_ms).map_err(|e| {
         ProtocolError::invalid_params(format!("Failed to run agent-browser: {}", e))
     })?;
-    Ok(tool_result_from_run(run))
+    Ok(tool_result_from_run_with_options(
+        run,
+        &settings.output_options(),
+    ))
+}
+
+/// What the MCP server resolved once from its own environment and config: the
+/// session it is pinned to, and the page-output safeguards for tool text.
+#[derive(Debug, Clone)]
+struct ServerSettings {
+    content_boundaries: bool,
+    max_output: Option<usize>,
+    pinned_session: Option<String>,
+}
+
+static SERVER_SETTINGS: std::sync::OnceLock<ServerSettings> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test server settings, so unit tests never share or freeze them.
+    static TEST_SERVER_SETTINGS: std::cell::RefCell<Option<ServerSettings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ServerSettings {
+    fn from_flags(flags: &crate::flags::Flags) -> Self {
+        Self {
+            content_boundaries: flags.content_boundaries,
+            max_output: flags.max_output,
+            pinned_session: (flags.session_source != "default").then(|| flags.session.clone()),
+        }
+    }
+
+    /// Fallback for a call made without a started server: read the session
+    /// from the environment only, so config warnings do not repeat for every
+    /// tool call.
+    fn from_env() -> Self {
+        Self {
+            content_boundaries: false,
+            max_output: None,
+            pinned_session: env::var("AGENT_BROWSER_SESSION").ok(),
+        }
+    }
+
+    fn output_options(&self) -> crate::output::OutputOptions {
+        crate::output::OutputOptions {
+            json: true,
+            content_boundaries: self.content_boundaries,
+            max_output: self.max_output,
+        }
+    }
+}
+
+fn init_server_settings(flags: &crate::flags::Flags) {
+    let _ = SERVER_SETTINGS.set(ServerSettings::from_flags(flags));
+}
+
+fn server_settings() -> ServerSettings {
+    #[cfg(test)]
+    if let Some(settings) = TEST_SERVER_SETTINGS.with(|slot| slot.borrow().clone()) {
+        return settings;
+    }
+    // The started server initialized these from its own flags; without one the
+    // environment is the only source that cannot repeat config warnings.
+    SERVER_SETTINGS
+        .get()
+        .cloned()
+        .unwrap_or_else(ServerSettings::from_env)
+}
+
+/// Names a tool's `session` inside the server's own session.
+///
+/// A scoped name is length-prefixed (`s<pinned chars>_<pinned>_<requested>`) so
+/// the split point between the two names is unambiguous: `(a, b--c)` and
+/// `(a--b, c)` can never share a browser even though `--` is legal inside
+/// either name. The prefix also keeps a scoped name different from the bare
+/// `<pinned>` name the server forwards when a tool omits `session`, so
+/// `(a--b, None)` and `(a, b)` stay distinct. Every character of the result is
+/// legal under `validation.rs`.
+///
+/// Scoping is idempotent: `session_info` reports the scoped name, and a tool
+/// that sends that name back must reach the same browser instead of scoping it
+/// a second time (`s6_server_s6_server_shop`). Only this exact server's prefix
+/// passes through, so another server's scoped name still lands under this pin
+/// and no server reaches a sibling's browser.
+fn scoped_session(pinned: Option<&str>, requested: Option<&str>) -> Option<String> {
+    match (pinned, requested) {
+        // Without a server session the tool's name passes through unchanged.
+        (None, requested) => requested.map(str::to_string),
+        // Asking for the server's own session is the server's session, and a
+        // tool that omits `session` must still name it so the child cannot fall
+        // back to `default` and drift from the pin.
+        (Some(pinned), None) => Some(pinned.to_string()),
+        (Some(pinned), Some(requested)) if pinned == requested => Some(pinned.to_string()),
+        (Some(pinned), Some(requested)) => {
+            let prefix = format!("s{}_{pinned}_", pinned.chars().count());
+            // The length prefix makes the split point unambiguous, so a name
+            // that starts with this pin's prefix belongs to this server alone:
+            // a scoped name from another pin cannot start with it.
+            if requested.starts_with(&prefix) && requested.len() > prefix.len() {
+                return Some(requested.to_string());
+            }
+            Some(format!("{prefix}{requested}"))
+        }
+    }
 }
 
 /// Global flags an MCP caller may pass in extraArgs; every other global flag must come from the server's environment or config.
@@ -2809,6 +2961,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--no-webmcp",
     "--debug",
     "--hide-scrollbars",
+    "--smooth-scrolling",
     "--annotate",
     "--pin-tab",
     "--no-pin-tab",
@@ -3186,6 +3339,10 @@ fn open_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
     if let Some(webmcp) = optional_bool(arguments, "webmcp")? {
         options.push("--no-webmcp".to_string());
         options.push((!webmcp).to_string());
+    }
+    if let Some(smooth_scrolling) = optional_bool(arguments, "smoothScrolling")? {
+        options.push("--smooth-scrolling".to_string());
+        options.push(smooth_scrolling.to_string());
     }
     options.push("open".to_string());
     let positionals: Vec<String> = optional_string(arguments, "url")?
@@ -5031,7 +5188,14 @@ fn append_timeout_message(stderr: String, timeout_ms: u64) -> String {
 }
 
 /// Convert CLI output into an MCP tool result.
+#[cfg(test)]
 fn tool_result_from_run(run: CliRun) -> Value {
+    tool_result_from_run_with_options(run, &crate::output::OutputOptions::default())
+}
+
+/// Convert CLI output into an MCP tool result, applying the server's
+/// `--max-output` and `--content-boundaries` settings to page content.
+fn tool_result_from_run_with_options(run: CliRun, opts: &crate::output::OutputOptions) -> Value {
     let parsed = serde_json::from_str::<Value>(run.stdout.trim()).ok();
     let cli_success = parsed
         .as_ref()
@@ -5041,7 +5205,7 @@ fn tool_result_from_run(run: CliRun) -> Value {
     let success = run.exit_code == Some(0) && cli_success;
     let mut content = vec![json!({
         "type": "text",
-        "text": tool_text(parsed.as_ref(), &run.stdout, &run.stderr),
+        "text": tool_text(parsed.as_ref(), &run.stdout, &run.stderr, opts),
     })];
 
     if success {
@@ -5066,7 +5230,12 @@ fn tool_result_from_run(run: CliRun) -> Value {
     })
 }
 
-fn tool_text(parsed: Option<&Value>, stdout: &str, stderr: &str) -> String {
+fn tool_text(
+    parsed: Option<&Value>,
+    stdout: &str,
+    stderr: &str,
+    opts: &crate::output::OutputOptions,
+) -> String {
     let mut text = match parsed {
         Some(value) => {
             // Render changed summaries once, through the same untrusted formatter as
@@ -5098,14 +5267,27 @@ fn tool_text(parsed: Option<&Value>, stdout: &str, stderr: &str) -> String {
                     .collect()
             };
 
-            let mut text = response_text(&primary).unwrap_or_else(|| {
-                serde_json::to_string_pretty(&primary).unwrap_or_else(|_| stdout.trim().to_string())
-            });
+            let nonce = response_nonce(&primary);
+            let mut text = match primary.as_array() {
+                // `batch` keeps each command's data under `result`; guard the
+                // page content of every item while its identity stays plain.
+                Some(items) => batch_text(items, opts, nonce),
+                None => response_body_text(
+                    &primary,
+                    || {
+                        serde_json::to_string_pretty(&primary)
+                            .unwrap_or_else(|_| stdout.trim().to_string())
+                    },
+                    opts,
+                    nonce,
+                ),
+            };
             // Most hosts put text content in the model context; preserving
-            // metadata only in structuredContent is not sufficient.
+            // metadata only in structuredContent is not sufficient. A warning
+            // can quote page text, so it is guarded like a CLI diagnostic.
             if let Some(warning) = primary.get("warning").and_then(Value::as_str) {
                 text.push_str("\n\nwarning: ");
-                text.push_str(warning);
+                text.push_str(&guard_page_text(warning, &primary, opts, nonce));
             }
             for context in contexts.into_iter().chain(flow_hint) {
                 text.push_str("\n\n");
@@ -5121,7 +5303,12 @@ fn tool_text(parsed: Option<&Value>, stdout: &str, stderr: &str) -> String {
         if !text.is_empty() {
             text.push_str("\n\nstderr:\n");
         }
-        text.push_str(stderr);
+        // Daemon diagnostics can quote page text, such as a dialog message, so
+        // they are guarded like the CLI's own diagnostic output.
+        let nonce = parsed
+            .map(response_nonce)
+            .unwrap_or_else(|| crate::output::boundary_nonce());
+        text.push_str(&guard_page_text(stderr, &Value::Null, opts, nonce));
     }
 
     if text.is_empty() {
@@ -5129,6 +5316,183 @@ fn tool_text(parsed: Option<&Value>, stdout: &str, stderr: &str) -> String {
     } else {
         text
     }
+}
+
+/// Responses whose text carries page-authored content: the CLI's
+/// `--max-output` and `--content-boundaries` safeguards cover `snapshot`,
+/// `get text`, `get html`, `eval`, `console`, `read`, `errors`, network request
+/// records with their headers and bodies, every `batch` item's `result`, and
+/// the browser-authored fields of `dialog status`.
+fn is_page_content_response(value: &Value) -> bool {
+    match value {
+        // `batch` stores each command's response under `result`.
+        Value::Array(items) => items.iter().any(|item| {
+            item.get("result")
+                .is_some_and(|result| result.as_object().is_some_and(is_page_content))
+        }),
+        Value::Object(_) => value
+            .get("data")
+            .and_then(Value::as_object)
+            .is_some_and(is_page_content),
+        _ => false,
+    }
+}
+
+/// Data fields a response takes from the page. `hasDialog` marks the
+/// browser-authored `message` and `defaultPrompt` of a `dialog status`
+/// response.
+fn is_page_content(data: &serde_json::Map<String, Value>) -> bool {
+    data.contains_key("hasDialog")
+        || [
+            "snapshot", "text", "html", "result", "messages", "content", "errors",
+        ]
+        .iter()
+        .any(|key| data.contains_key(*key))
+        // `network request <id>` carries page-authored headers and bodies, which
+        // the CLI formats into one guarded block.
+        || (data.contains_key("method") && data.contains_key("requestId"))
+}
+
+/// The nonce the CLI reported in `_boundary`, or this server's own when the
+/// response carries none (JSON `batch` output has no per-item boundary
+/// metadata), so every guarded segment of one response shares a delimiter.
+fn response_nonce(value: &Value) -> &str {
+    value
+        .get("_boundary")
+        .and_then(|boundary| boundary.get("nonce"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| crate::output::boundary_nonce())
+}
+
+/// Truncate page-authored text and wrap it in boundary markers, reusing the
+/// nonce and origin the CLI reported in `_boundary` so text and metadata match.
+fn guard_page_text(
+    text: &str,
+    value: &Value,
+    opts: &crate::output::OutputOptions,
+    nonce: &str,
+) -> String {
+    if !opts.content_boundaries && opts.max_output.is_none() {
+        return text.to_string();
+    }
+    let boundary = value.get("_boundary");
+    let origin = boundary
+        .and_then(|boundary| boundary.get("origin"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("data").and_then(crate::output::boundary_origin));
+    crate::output::format_with_boundaries_nonce(text, origin, opts, nonce)
+}
+
+/// Text for one response, guarding the parts the page authors and leaving the
+/// CLI's own metadata alone. `rendered` supplies the text for a response shape
+/// the CLI has no dedicated rendering for.
+fn response_body_text(
+    value: &Value,
+    rendered: impl FnOnce() -> String,
+    opts: &crate::output::OutputOptions,
+    nonce: &str,
+) -> String {
+    if let Some(data) = value.get("data") {
+        if let Some(text) = dialog_status_text(value, data, opts, nonce) {
+            return text;
+        }
+    }
+    let text = response_text(value).unwrap_or_else(rendered);
+    // A failed call renders its error text, which can quote page content such
+    // as a dialog message; a successful one renders page content when its data
+    // carries it. Both get the CLI's truncation and boundary markers.
+    let guarded = value.get("success").and_then(Value::as_bool) == Some(false)
+        || is_page_content_response(value);
+    if guarded {
+        guard_page_text(&text, value, opts, nonce)
+    } else {
+        text
+    }
+}
+
+/// `dialog status` text. `hasDialog` and `type` are the CLI's, while the
+/// message and default prompt come from the page, so only those are guarded.
+fn dialog_status_text(
+    value: &Value,
+    data: &Value,
+    opts: &crate::output::OutputOptions,
+    nonce: &str,
+) -> Option<String> {
+    let has_dialog = data.get("hasDialog")?.as_bool()?;
+    if !has_dialog {
+        return Some("No JavaScript dialog is open".to_string());
+    }
+    let dialog_type = data
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut text = format!("JavaScript {dialog_type} dialog is open:");
+    if let Some(page_text) = crate::output::dialog_page_text(data) {
+        text.push('\n');
+        text.push_str(&guard_page_text(&page_text, value, opts, nonce));
+    }
+    text.push_str(
+        "\nUse agent_browser_dialog_accept or agent_browser_dialog_dismiss to resolve it.",
+    );
+    Some(text)
+}
+
+/// Text for a `batch` response: each item's identity and status stay plain and
+/// its own page content is guarded, instead of wrapping the whole JSON body.
+fn batch_text(items: &[Value], opts: &crate::output::OutputOptions, nonce: &str) -> String {
+    if items.is_empty() {
+        return "[]".to_string();
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(position, item)| batch_item_text(position, item, opts, nonce))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn batch_item_text(
+    position: usize,
+    item: &Value,
+    opts: &crate::output::OutputOptions,
+    nonce: &str,
+) -> String {
+    let index = item
+        .get("index")
+        .and_then(Value::as_u64)
+        .map_or(position + 1, |index| index as usize + 1);
+    let mut text = format!("Command {index}:");
+    if let Some(command) = item.get("command") {
+        text.push(' ');
+        text.push_str(&match command {
+            Value::String(command) => command.clone(),
+            command => command.to_string(),
+        });
+    }
+    if item.get("success").and_then(Value::as_bool) == Some(false) {
+        text.push_str(" (failed)");
+    }
+    if let Some(result) = item.get("result").filter(|result| !result.is_null()) {
+        let response = json!({ "success": true, "data": result });
+        let body = response_body_text(
+            &response,
+            || serde_json::to_string_pretty(result).unwrap_or_default(),
+            opts,
+            nonce,
+        );
+        text.push('\n');
+        text.push_str(&body);
+    }
+    // A batch item's error and warning can quote page text too.
+    for key in ["error", "warning"] {
+        if let Some(message) = item.get(key).and_then(Value::as_str) {
+            text.push('\n');
+            text.push_str(key);
+            text.push_str(": ");
+            text.push_str(&guard_page_text(message, item, opts, nonce));
+        }
+    }
+    text
 }
 
 fn take_webmcp_context(data: &mut Value) -> Option<String> {
@@ -5158,6 +5522,30 @@ fn response_text(value: &Value) -> Option<String> {
             if let Some(token) = data.get("unserializable").and_then(Value::as_str) {
                 return Some(token.to_string());
             }
+            // Snapshot responses render as the same readable text as the CLI,
+            // while `structuredContent.response` keeps the full JSON patch.
+            if let Some(snapshot) = data.get("snapshot").and_then(Value::as_object) {
+                match snapshot.get("kind").and_then(Value::as_str) {
+                    Some("full") => {
+                        if let Some(tree) = snapshot.get("tree").and_then(Value::as_str) {
+                            return Some(crate::output::escape_multiline(tree));
+                        }
+                    }
+                    Some("unchanged") => {
+                        return Some(format!(
+                            "Unchanged (revision {})",
+                            snapshot
+                                .get("revision")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        ));
+                    }
+                    Some("delta") => {
+                        return Some(crate::output::format_snapshot_delta_body(snapshot));
+                    }
+                    _ => {}
+                }
+            }
             // Accessibility reports carry a URL alongside their findings. Use
             // the same report formatter as the CLI before the generic string
             // field fallback turns the MCP text content into only that URL.
@@ -5168,6 +5556,14 @@ fn response_text(value: &Value) -> Option<String> {
                     .is_some()
             {
                 return Some(crate::output::format_a11y_text(data));
+            }
+            // `network request <id>` carries a full request record. Format it
+            // the same way the CLI does, before the generic key list below
+            // turns the text content into only the bare `url`.
+            if data.get("requestId").is_some() && data.get("method").is_some() {
+                if let Some(text) = crate::output::format_request_detail_text(data) {
+                    return Some(text);
+                }
             }
             if data.get("verified").is_some() && data.get("steps").is_some() {
                 return crate::output::format_flow_text(Some("flow_run"), data);
@@ -5263,10 +5659,372 @@ mod tests {
     fn tool_text_keeps_response_warnings() {
         let value = json!({ "success": true, "data": { "url": "about:blank" },
                             "warning": "page_wedged: the active tab was replaced" });
-        let text = tool_text(Some(&value), "", "");
+        let text = tool_text(Some(&value), "", "", &Default::default());
         assert!(text.contains("about:blank"), "{text}");
         assert!(
             text.contains("page_wedged: the active tab was replaced"),
+            "{text}"
+        );
+    }
+
+    fn page_content_run(data: Value) -> CliRun {
+        CliRun {
+            exit_code: Some(0),
+            stdout: json!({ "success": true, "data": data }).to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    fn page_content_options(max_output: Option<usize>) -> crate::output::OutputOptions {
+        crate::output::OutputOptions {
+            json: true,
+            content_boundaries: true,
+            max_output,
+        }
+    }
+
+    #[test]
+    fn tool_text_truncates_and_marks_page_content() {
+        let run = CliRun {
+            exit_code: Some(0),
+            stdout: json!({
+                "success": true,
+                "data": { "snapshot": "x".repeat(400), "origin": "https://example.com" },
+                "_boundary": { "nonce": "abc123", "origin": "https://example.com" },
+            })
+            .to_string(),
+            stderr: String::new(),
+        };
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(Some(50)));
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        assert!(
+            text.starts_with(
+                "--- AGENT_BROWSER_PAGE_CONTENT nonce=abc123 origin=https://example.com ---\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("[truncated: showing 50 of 400 chars"),
+            "{text}"
+        );
+        assert!(
+            text.trim_end()
+                .ends_with("--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tool_text_renders_snapshot_delta_hunks_once_with_boundaries() {
+        let snapshot = json!({
+            "kind": "delta",
+            "baseRevision": 1,
+            "revision": 2,
+            "changes": [],
+            "treeChange": { "startLine": 0, "deleteCount": 1, "lines": ["new"] },
+            "hunks": [
+                { "startLine": 0, "deleteCount": 1, "removed": ["old"], "added": ["new"] }
+            ],
+        });
+        let run = CliRun {
+            exit_code: Some(0),
+            stdout: json!({
+                "success": true,
+                "data": {
+                    "snapshot": snapshot.clone(),
+                    "origin": "https://example.com",
+                },
+            })
+            .to_string(),
+            stderr: String::new(),
+        };
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        assert!(text.starts_with("--- AGENT_BROWSER_PAGE_CONTENT"), "{text}");
+        assert!(text.contains("origin=https://example.com"), "{text}");
+        assert!(
+            text.contains(&crate::output::format_snapshot_delta_body(
+                snapshot.as_object().unwrap()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("delta r1→r2"), "{text}");
+        assert!(text.contains("- old"), "{text}");
+        assert!(text.contains("+ new"), "{text}");
+        assert!(!text.contains("treeChange"), "{text}");
+        assert!(!text.contains("startLine"), "{text}");
+        assert_eq!(
+            text.matches("--- AGENT_BROWSER_PAGE_CONTENT").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("--- END_AGENT_BROWSER_PAGE_CONTENT").count(),
+            1,
+            "{text}"
+        );
+
+        let structured = &result["structuredContent"]["response"]["data"]["snapshot"];
+        assert_eq!(structured["kind"], "delta");
+        assert_eq!(structured["hunks"], snapshot["hunks"]);
+        assert_eq!(structured["treeChange"], snapshot["treeChange"]);
+    }
+
+    #[test]
+    fn tool_text_escapes_full_snapshot_tree_for_terminal() {
+        let tree = "row one\rrow two\n\u{1b}[31mred\n\u{202e}txet\nsep\u{2028}line";
+        let run = page_content_run(json!({
+            "snapshot": { "kind": "full", "revision": 3, "tree": tree },
+            "origin": "https://example.com",
+        }));
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\\u{000d}"), "{text}");
+        assert!(text.contains("\\u{001b}[31mred"), "{text}");
+        assert!(text.contains("\\u{202e}"), "{text}");
+        assert!(text.contains("\\u{2028}"), "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(!text.contains('\u{2028}'), "{text}");
+
+        // The machine-readable patch keeps the page bytes untouched.
+        assert_eq!(
+            result["structuredContent"]["response"]["data"]["snapshot"]["tree"],
+            tree
+        );
+    }
+
+    #[test]
+    fn tool_text_renders_full_and_unchanged_snapshots() {
+        let full = tool_result_from_run_with_options(
+            page_content_run(
+                json!({ "snapshot": { "kind": "full", "revision": 3, "tree": "tree text" } }),
+            ),
+            &page_content_options(None),
+        );
+        let text = full["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tree text"), "{text}");
+        assert!(!text.contains("\"kind\""), "{text}");
+
+        let unchanged = tool_result_from_run_with_options(
+            page_content_run(
+                json!({ "snapshot": { "kind": "unchanged", "baseRevision": 3, "revision": 4 } }),
+            ),
+            &page_content_options(None),
+        );
+        let text = unchanged["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Unchanged (revision 4)"), "{text}");
+    }
+
+    #[test]
+    fn tool_text_leaves_page_content_alone_without_the_settings() {
+        let result = tool_result_from_run_with_options(
+            page_content_run(json!({ "text": "hello" })),
+            &Default::default(),
+        );
+        assert_eq!(result["content"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn tool_text_settings_do_not_apply_to_other_responses() {
+        let result = tool_result_from_run_with_options(
+            page_content_run(json!({ "url": "https://example.com/a/very/long/path" })),
+            &page_content_options(Some(5)),
+        );
+        assert_eq!(
+            result["content"][0]["text"],
+            "https://example.com/a/very/long/path"
+        );
+    }
+
+    #[test]
+    fn page_content_covers_the_documented_response_types() {
+        for data in [
+            json!({ "snapshot": "" }),
+            json!({ "snapshot": { "kind": "delta", "baseRevision": 1, "revision": 2, "hunks": [] } }),
+            json!({ "text": "" }),
+            json!({ "html": "" }),
+            json!({ "result": 1 }),
+            json!({ "messages": [] }),
+            json!({ "content": "" }),
+            json!({ "errors": [] }),
+            json!({ "hasDialog": true, "type": "alert", "message": "" }),
+            // `network request <id>` carries page-authored headers and bodies.
+            json!({ "requestId": "1", "method": "GET", "responseBody": "" }),
+        ] {
+            assert!(is_page_content_response(&json!({ "data": data })), "{data}");
+        }
+        // The request list itself carries only the CLI's own metadata.
+        assert!(!is_page_content_response(&json!({
+            "data": { "requests": [{ "requestId": "1", "method": "GET", "url": "https://example.com" }] }
+        })));
+        // `batch` stores each command's response under `result`.
+        assert!(is_page_content_response(&json!([
+            { "command": ["open", "about:blank"], "success": true, "result": { "url": "about:blank" } },
+            { "index": 1, "success": true, "result": { "snapshot": "- heading" } },
+        ])));
+        assert!(!is_page_content_response(&json!([
+            { "command": ["tab", "list"], "success": true, "result": { "tabs": [] } },
+        ])));
+        assert!(!is_page_content_response(
+            &json!({ "data": { "url": "https://example.com" } })
+        ));
+        assert!(!is_page_content_response(&json!({ "success": false })));
+    }
+
+    /// `read` content, page errors, and network request bodies are page-authored
+    /// and the CLI wraps and truncates them, so tool text must do the same.
+    #[test]
+    fn tool_text_guards_read_content_page_errors_and_network_bodies() {
+        let cases = [
+            json!({ "content": "# Docs\n\n".to_string() + &"x".repeat(400),
+                    "finalUrl": "https://example.com/docs" }),
+            json!({ "errors": [{ "text": "y".repeat(400), "type": "error" }] }),
+            json!({ "requestId": "7", "method": "POST", "url": "https://example.com/api",
+                    "postData": "z".repeat(400), "responseBody": "w".repeat(400) }),
+        ];
+        for data in cases {
+            let result = tool_result_from_run_with_options(
+                page_content_run(data.clone()),
+                &page_content_options(Some(40)),
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("--- AGENT_BROWSER_PAGE_CONTENT nonce="),
+                "{data}: {text}"
+            );
+            assert!(text.contains("[truncated: showing 40 of"), "{data}: {text}");
+            assert!(
+                text.contains("--- END_AGENT_BROWSER_PAGE_CONTENT nonce="),
+                "{data}: {text}"
+            );
+        }
+    }
+
+    fn guarded_run(stdout: Value) -> CliRun {
+        CliRun {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    /// `batch` text keeps each item's identity plain and guards the page
+    /// content that item's `result` carries.
+    #[test]
+    fn batch_text_guards_item_results_without_wrapping_metadata() {
+        let batch = json!([
+            {
+                "command": ["open", "https://example.com"],
+                "success": true,
+                "result": { "url": "https://example.com", "origin": "https://example.com" }
+            },
+            {
+                "index": 1,
+                "success": true,
+                "result": { "snapshot": "x".repeat(400), "origin": "https://example.com" }
+            },
+            { "index": 2, "success": false, "error": "Evaluation error: boom", "result": null }
+        ]);
+        let result =
+            tool_result_from_run_with_options(guarded_run(batch), &page_content_options(Some(50)));
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        assert!(
+            text.contains("Command 1: [\"open\",\"https://example.com\"]\nhttps://example.com"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Command 2:\n--- AGENT_BROWSER_PAGE_CONTENT nonce="),
+            "{text}"
+        );
+        assert!(
+            text.contains("[truncated: showing 50 of 400 chars"),
+            "{text}"
+        );
+        assert!(
+            text.contains("--- END_AGENT_BROWSER_PAGE_CONTENT nonce="),
+            "{text}"
+        );
+        assert!(
+            text.contains("Command 3: (failed)\nerror: --- AGENT_BROWSER_PAGE_CONTENT nonce="),
+            "{text}"
+        );
+    }
+
+    /// A `dialog status` response takes its message and default prompt from the
+    /// page; `hasDialog` and `type` stay plain.
+    #[test]
+    fn dialog_status_text_guards_only_page_authored_fields() {
+        let run = guarded_run(json!({
+            "success": true,
+            "data": {
+                "hasDialog": true,
+                "type": "confirm",
+                "message": "Leave this page?",
+                "defaultPrompt": "Ada",
+                "url": "https://example.com",
+            }
+        }));
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        assert!(
+            text.starts_with(
+                "JavaScript confirm dialog is open:\n--- AGENT_BROWSER_PAGE_CONTENT nonce="
+            ),
+            "{text}"
+        );
+        assert!(text.contains("message: \"Leave this page?\""), "{text}");
+        assert!(text.contains("default prompt: \"Ada\""), "{text}");
+        assert!(
+            text.contains("--- END_AGENT_BROWSER_PAGE_CONTENT nonce="),
+            "{text}"
+        );
+        let marker = text.find("--- AGENT_BROWSER_PAGE_CONTENT").unwrap();
+        assert!(!text[..marker].contains("hasDialog"), "{text}");
+        assert!(text[..marker].contains("confirm"), "{text}");
+
+        let empty = tool_result_from_run_with_options(
+            guarded_run(json!({ "success": true, "data": { "hasDialog": false } })),
+            &page_content_options(None),
+        );
+        assert_eq!(empty["content"][0]["text"], "No JavaScript dialog is open");
+    }
+
+    #[test]
+    fn dialog_status_message_is_truncated() {
+        let run = guarded_run(json!({
+            "success": true,
+            "data": { "hasDialog": true, "type": "alert", "message": "a".repeat(200) }
+        }));
+        let result = tool_result_from_run_with_options(run, &page_content_options(Some(40)));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("message: \"aaaa"), "{text}");
+        assert!(text.contains("[truncated: showing 40 of "), "{text}");
+    }
+
+    /// `console` messages have no dedicated CLI text renderer, so they reach the
+    /// model as JSON; that fallback still has to be guarded.
+    #[test]
+    fn console_messages_are_guarded_through_the_json_fallback() {
+        let run = page_content_run(json!({
+            "messages": [{ "level": "error", "text": "page said boom" }]
+        }));
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("--- AGENT_BROWSER_PAGE_CONTENT nonce="),
+            "{text}"
+        );
+        assert!(text.contains("page said boom"), "{text}");
+        assert!(
+            text.contains("--- END_AGENT_BROWSER_PAGE_CONTENT nonce="),
             "{text}"
         );
     }
@@ -5585,6 +6343,7 @@ mod tests {
         assert!(props.get("headed").is_some());
         assert!(props.get("webgpu").is_some());
         assert!(props.get("webmcp").is_some());
+        assert!(props.get("smoothScrolling").is_some());
     }
 
     #[test]
@@ -5617,6 +6376,20 @@ mod tests {
         assert_eq!(
             open_args(&json!({ "webmcp": true })).unwrap().0,
             vec!["--no-webmcp", "false", "open"]
+        );
+    }
+
+    #[test]
+    fn open_args_forwards_smooth_scrolling() {
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": true, "url": "https://example.com" }))
+                .unwrap()
+                .0,
+            vec!["--smooth-scrolling", "true", "open", "https://example.com"]
+        );
+        assert_eq!(
+            open_args(&json!({ "smoothScrolling": false })).unwrap().0,
+            vec!["--smooth-scrolling", "false", "open"]
         );
     }
 
@@ -5844,6 +6617,27 @@ mod tests {
         assert!(result.get("nextCursor").is_none());
     }
 
+    /// A blocking JavaScript dialog fails every other tool, so the default
+    /// profile has to carry the three tools that recover the page.
+    #[test]
+    fn core_profile_includes_dialog_recovery_tools() {
+        let config = McpConfig::default();
+        for name in [TOOL_DIALOG_STATUS, TOOL_DIALOG_ACCEPT, TOOL_DIALOG_DISMISS] {
+            assert!(config.allows(name), "{name} must be in the core profile");
+        }
+        let listed_result = list_tools(None, &config).unwrap();
+        let listed: Vec<&str> = listed_result["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(listed.contains(&TOOL_DIALOG_STATUS), "{listed:?}");
+        assert!(listed.contains(&TOOL_DIALOG_ACCEPT), "{listed:?}");
+        assert!(listed.contains(&TOOL_DIALOG_DISMISS), "{listed:?}");
+        assert!(!listed.contains(&TOOL_FRAME_SWITCH), "{listed:?}");
+    }
+
     #[test]
     fn tools_list_supports_composed_profiles() {
         let config = McpConfig::from_profiles(vec![ToolProfile::Core, ToolProfile::React]);
@@ -5921,6 +6715,46 @@ mod tests {
             "{} is out of date. Run `pnpm mcp-tools:sync`.",
             path.display()
         );
+    }
+
+    /// The connect description and the CLI's `attach_required` error agree: a
+    /// targetless call after a daemon restart fails with the code the
+    /// description names, and the description names every flag the error
+    /// offers as the way back to the attached browser.
+    #[test]
+    fn connect_description_matches_the_attach_required_error() {
+        use crate::native::attach_record::{
+            attach_required_error, AttachVia, ATTACH_REQUIRED_PREFIX,
+        };
+        let description = tools()
+            .into_iter()
+            .find(|tool| tool["name"] == TOOL_CONNECT)
+            .and_then(|tool| tool["description"].as_str().map(str::to_string))
+            .unwrap();
+        let code = ATTACH_REQUIRED_PREFIX.trim_end_matches(':');
+        assert!(
+            description.contains(&format!("code={code}")),
+            "the connect description must document `{code}`: {description}"
+        );
+        let cases = [
+            (AttachVia::Cdp, "--cdp"),
+            (AttachVia::AutoConnect, "--auto-connect"),
+            (
+                AttachVia::Provider {
+                    name: "kernel".to_string(),
+                },
+                "--provider",
+            ),
+        ];
+        for (via, flag) in cases {
+            let error = attach_required_error("s", &via);
+            assert!(error.starts_with(ATTACH_REQUIRED_PREFIX), "{error}");
+            assert!(error.contains(flag), "{error}");
+            assert!(
+                description.contains(flag),
+                "the connect description must name `{flag}` too: {description}"
+            );
+        }
     }
 
     #[test]
@@ -6099,6 +6933,35 @@ mod tests {
         assert!(text.contains("[critical] image-alt"));
         assert!(text.contains("  - #hero"));
         assert_ne!(text, "https://example.com");
+    }
+
+    #[test]
+    fn response_text_formats_network_request_details() {
+        let text = response_text(&json!({
+            "success": true,
+            "data": {
+                "method": "GET",
+                "url": "https://example.com/api",
+                "requestId": "42",
+                "resourceType": "Fetch",
+                "status": 200,
+                "mimeType": "application/json",
+                "headers": {
+                    "Authorization": "Bearer secret-token",
+                    "Accept": "application/json"
+                },
+                "responseBody": "{\"ok\":true}"
+            }
+        }))
+        .unwrap();
+
+        assert!(text.starts_with("GET https://example.com/api"), "{text}");
+        assert!(text.contains("request id: 42"), "{text}");
+        assert!(text.contains("status: 200"), "{text}");
+        assert!(text.contains("Accept: application/json"), "{text}");
+        assert!(text.contains("Authorization: [redacted]"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+        assert_ne!(text, "https://example.com/api");
     }
 
     #[test]
@@ -6811,6 +7674,27 @@ mod tests {
     }
 
     #[test]
+    fn firefox_extra_args_use_the_canonical_cli_parser() {
+        let arguments = json!({"extraArgs": ["--engine", "firefox"]});
+        let args = cli_tool_args(
+            &arguments,
+            vec!["open".to_string(), "https://example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.engine.as_deref(), Some("firefox"));
+        let clean = crate::flags::clean_args(&args);
+        let command = crate::commands::parse_command(&clean, &flags).unwrap();
+        assert_eq!(command["action"], "navigate");
+        use crate::session_settings::{Key, Patch};
+        assert_eq!(
+            Patch::from_flags(&flags).value(Key::Engine),
+            Some(&json!("firefox"))
+        );
+    }
+
+    #[test]
     fn obscura_extra_args_use_the_canonical_cli_parser() {
         let guard = crate::test_utils::EnvGuard::new(&[
             "AGENT_BROWSER_EXECUTABLE_PATH",
@@ -7278,7 +8162,12 @@ mod tests {
             assert!(command.get("defaultInputMode").is_none());
             // Avoid launching Chrome: dispatch still exercises the shared mode handling.
             command["action"] = json!("unknown-test-command");
-            crate::native::actions::execute_command(&command, &mut state).await;
+            // The dispatch future is large in a dev build, so keep it off the
+            // test thread's 2 MiB stack instead of overflowing it.
+            Box::pin(crate::native::actions::execute_command(
+                &command, &mut state,
+            ))
+            .await;
             assert_eq!(state.input_mode, "instant");
         }
     }
@@ -7465,6 +8354,24 @@ mod tests {
     }
 
     #[test]
+    fn state_clear_arguments_match_cli_parser() {
+        let parse = |arguments: Value| {
+            let (args, literal_start) = state_clear_args(&arguments).unwrap();
+            let cli = cli_tool_args_at(&arguments, args, literal_start, None).unwrap();
+            let flags = crate::flags::parse_flags(&cli);
+            crate::commands::parse_command(&crate::flags::clean_args(&cli), &flags).unwrap()
+        };
+        assert_eq!(parse(json!({"name": "auth"}))["sessionName"], "auth");
+        assert_eq!(parse(json!({"all": true}))["all"], true);
+        let bare = parse(json!({}));
+        assert!(bare.get("sessionName").is_none() && bare.get("all").is_none());
+        let err = crate::native::state::dispatch_state_command(&bare)
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("needs a session name or --all"));
+    }
+
+    #[test]
     fn selected_webmcp_metadata_matches_cli_parser() {
         let args = webmcp_list_args(&json!({"tool": "search", "frameId": "frame-1"})).unwrap();
         let parsed =
@@ -7541,7 +8448,7 @@ mod tests {
         });
         assert_eq!(
             result["content"][0]["text"],
-            serde_json::to_string_pretty(&response).unwrap()
+            "Command 1: [\"open\",\"https://example.com\"]\nOrdinary page\n\nCommand 2: [\"snapshot\"]\n- button Search"
         );
         assert_eq!(result["structuredContent"]["response"], response);
         assert_eq!(result["isError"], false);
@@ -8377,6 +9284,230 @@ mod flag_shaped_values {
         );
         let runs = RECORDED_ARGV.with(|r| r.borrow_mut().take().unwrap_or_default());
         (result, runs)
+    }
+
+    /// Runs `call` with per-test server settings, so pinned sessions and
+    /// output safeguards never leak into other tests.
+    fn with_server_settings<T>(settings: ServerSettings, call: impl FnOnce() -> T) -> T {
+        TEST_SERVER_SETTINGS.with(|slot| *slot.borrow_mut() = Some(settings));
+        let value = call();
+        TEST_SERVER_SETTINGS.with(|slot| *slot.borrow_mut() = None);
+        value
+    }
+
+    #[test]
+    fn tool_session_is_scoped_under_the_server_session() {
+        assert_eq!(
+            scoped_session(Some("a"), Some("shop")).as_deref(),
+            Some("s1_a_shop")
+        );
+        assert!(crate::validation::is_valid_session_name(
+            &scoped_session(Some("a"), Some("shop")).unwrap()
+        ));
+        assert_eq!(scoped_session(Some("a"), Some("a")).as_deref(), Some("a"));
+        assert_eq!(scoped_session(None, Some("shop")).as_deref(), Some("shop"));
+        assert_eq!(scoped_session(None, None), None);
+    }
+
+    /// `--` is legal in both a server and a tool session name, so a plain
+    /// concatenation collides; the length prefix has to keep pairs apart while
+    /// every generated name stays valid and differs from a bare pin.
+    #[test]
+    fn scoped_session_names_are_injective_and_disjoint_from_base_names() {
+        let pairs = [
+            ("a", "b--c"),
+            ("a--b", "c"),
+            ("a", "b"),
+            ("a--b", "a"),
+            ("café", "東京_7"),
+            ("caf", "é東京_7"),
+        ];
+        let scoped: Vec<String> = pairs
+            .iter()
+            .map(|(server, session)| scoped_session(Some(server), Some(session)).unwrap())
+            .collect();
+        for (index, name) in scoped.iter().enumerate() {
+            assert!(crate::validation::is_valid_session_name(name), "{name}");
+            assert!(
+                scoped.iter().skip(index + 1).all(|other| other != name),
+                "{name} is reused: {scoped:?}"
+            );
+        }
+
+        // A tool that omits `session` keeps the bare pin, which no scoped name
+        // may equal.
+        for (server, _) in pairs {
+            let bare = scoped_session(Some(server), None).unwrap();
+            assert_eq!(bare, server);
+            assert!(
+                scoped.iter().all(|name| name != &bare),
+                "{server} collides with a scoped name: {scoped:?}"
+            );
+        }
+
+        assert_ne!(
+            scoped_session(Some("a"), Some("b--c")),
+            scoped_session(Some("a--b"), Some("c"))
+        );
+        assert_ne!(
+            scoped_session(Some("a--b"), None),
+            scoped_session(Some("a"), Some("b"))
+        );
+    }
+
+    /// `session_info` reports the scoped name, so a tool that sends that name
+    /// back must reach the same browser instead of scoping it again.
+    #[test]
+    fn scoped_session_is_idempotent_for_its_own_scoped_names() {
+        let scoped = scoped_session(Some("server"), Some("shop")).unwrap();
+        assert_eq!(scoped, "s6_server_shop");
+        assert_eq!(
+            scoped_session(Some("server"), Some(&scoped)).as_deref(),
+            Some("s6_server_shop")
+        );
+        assert_eq!(
+            scoped_session(Some("server"), Some("s6_server_s6_server_shop")).as_deref(),
+            Some("s6_server_s6_server_shop")
+        );
+
+        // A name this server scoped under another pin keeps its own prefix.
+        let nested = scoped_session(Some("server"), Some("s5_other_shop")).unwrap();
+        assert_eq!(nested, "s6_server_s5_other_shop");
+        assert_eq!(
+            scoped_session(Some("server"), Some(&nested)).as_deref(),
+            Some("s6_server_s5_other_shop")
+        );
+    }
+
+    /// Only the pinned server's own prefix passes through: a scoped name another
+    /// server reported still lands under this pin, so no server reaches a
+    /// sibling's browser through a name it read elsewhere.
+    #[test]
+    fn another_servers_scoped_name_is_still_scoped_under_the_pin() {
+        assert_eq!(
+            scoped_session(Some("other"), Some("s6_server_shop")).as_deref(),
+            Some("s5_other_s6_server_shop")
+        );
+        assert_eq!(
+            scoped_session(Some("serv"), Some("s6_server_shop")).as_deref(),
+            Some("s4_serv_s6_server_shop")
+        );
+        assert_eq!(
+            scoped_session(Some("server"), Some("s6_other_shop")).as_deref(),
+            Some("s6_server_s6_other_shop")
+        );
+
+        let other = scoped_session(Some("b"), Some("shop")).unwrap();
+        assert_eq!(other, "s1_b_shop");
+        let pinned_view = scoped_session(Some("a"), Some(&other)).unwrap();
+        assert_eq!(pinned_view, "s1_a_s1_b_shop");
+        assert_ne!(pinned_view, other);
+    }
+
+    fn pinned(pinned_session: Option<&str>) -> ServerSettings {
+        ServerSettings {
+            content_boundaries: false,
+            max_output: None,
+            pinned_session: pinned_session.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn tool_session_argument_never_replaces_the_server_session() {
+        let (result, runs) = with_server_settings(pinned(Some("server")), || {
+            record_call(
+                TOOL_OPEN,
+                json!({ "url": "about:blank", "session": "shop" }),
+            )
+        });
+        result.unwrap();
+        assert_eq!(
+            crate::flags::parse_flags(&runs[0]).session,
+            "s6_server_shop",
+            "{:?}",
+            runs[0]
+        );
+
+        let (result, runs) = with_server_settings(pinned(Some("server")), || {
+            record_call(
+                TOOL_CLICK,
+                json!({ "selector": "#a", "extraArgs": ["--session", "shop"] }),
+            )
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("--session"), "{}", err.message);
+        assert!(runs.is_empty(), "{runs:?}");
+    }
+
+    /// A pinned server still allows literal `--session` text: `fill` and `type`
+    /// put the text after `--`, so only flags before the marker can override.
+    #[test]
+    fn pinned_session_allows_literal_session_text_after_the_operand_marker() {
+        for tool in [TOOL_FILL, TOOL_TYPE] {
+            for literal in ["--session", "--session=work"] {
+                let (result, runs) = with_server_settings(pinned(Some("server")), || {
+                    record_call(tool, json!({ "selector": "#a", "text": literal }))
+                });
+                result.unwrap_or_else(|err| panic!("{tool} {literal}: {}", err.message));
+                let argv = &runs[0];
+                let marker = argv
+                    .iter()
+                    .position(|token| token == "--")
+                    .unwrap_or_else(|| panic!("{tool} {literal}: no marker in {argv:?}"));
+                assert_eq!(argv[marker + 1], literal, "{argv:?}");
+                assert_eq!(
+                    crate::flags::parse_flags(argv).session,
+                    "server",
+                    "{tool} {literal}: {argv:?}"
+                );
+            }
+        }
+
+        // An `extraArgs` --session stays before the marker and is still refused.
+        let (result, runs) = with_server_settings(pinned(Some("server")), || {
+            record_call(
+                TOOL_FILL,
+                json!({ "selector": "#a", "text": "hi", "extraArgs": ["--session", "work"] }),
+            )
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("--session"), "{}", err.message);
+        assert!(runs.is_empty(), "{runs:?}");
+    }
+
+    /// A tool that omits `session` still names the server's startup pin on the
+    /// child, so nothing after startup can drift to the CLI default session.
+    #[test]
+    fn tool_calls_without_a_session_still_forward_the_server_pin() {
+        let (result, runs) = with_server_settings(pinned(Some("server")), || {
+            record_call(TOOL_OPEN, json!({ "url": "about:blank" }))
+        });
+        result.unwrap();
+        assert!(
+            runs[0].iter().any(|arg| arg == "--session"),
+            "{:?}",
+            runs[0]
+        );
+        assert_eq!(
+            crate::flags::parse_flags(&runs[0]).session,
+            "server",
+            "{:?}",
+            runs[0]
+        );
+    }
+
+    #[test]
+    fn unpinned_server_keeps_the_tool_session_argument() {
+        let (result, runs) = with_server_settings(pinned(None), || {
+            record_call(
+                TOOL_CLICK,
+                json!({ "selector": "#a", "extraArgs": ["--session", "work"] }),
+            )
+        });
+        result.unwrap();
+        assert_eq!(crate::flags::parse_flags(&runs[0]).session, "work");
     }
 
     #[test]
