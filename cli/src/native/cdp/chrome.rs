@@ -903,6 +903,17 @@ const STALE_PROFILE_MIN_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 #[cfg(unix)]
 const STALE_PROFILE_MAX_PER_SWEEP: usize = 50;
 
+/// Budget for reading "DevTools listening on ..." from stderr after the
+/// DevToolsActivePort poll has already used its own. A browser that printed the
+/// line did so while starting up, so a short read is enough to reach it.
+const STDERR_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to keep draining stderr once the budget is gone. Chrome may have
+/// written the endpoint before the poll used up its deadline, and the reader
+/// thread needs a moment to hand that line over. Bounded so a silent browser
+/// cannot hold the launch open.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
 /// What the sweep makes of a temp directory entry. Only `Stale` is removed:
 /// `Active` has a live Chrome on its `SingletonLock`, `Recent` may belong to a
 /// launch still starting, and `Skip` is not a temp profile or cannot be judged.
@@ -1195,13 +1206,17 @@ fn try_launch_chrome_with_seed(
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
     })?;
 
-    // Shared overall deadline so we don't double-wait (poll + stderr fallback).
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // Two separate budgets. The poll and the stderr fallback used to share one
+    // deadline, so a browser that never writes DevToolsActivePort but does print
+    // "DevTools listening on ..." (snap Chromium on Ubuntu, #2673) spent the
+    // whole budget waiting for the file and then had no time left to read the
+    // line it had already printed.
+    let primary_deadline = std::time::Instant::now() + Duration::from_secs(30);
 
     // Primary path: use DevToolsActivePort written into user-data-dir.
     // This is more reliable on Windows than scraping stderr for "DevTools listening on ...",
     // which can be missing/empty depending on how Chrome is launched.
-    let ws_url = match wait_for_devtools_active_port(&mut child, &user_data_dir, deadline) {
+    let ws_url = match wait_for_devtools_active_port(&mut child, &user_data_dir, primary_deadline) {
         Ok(url) => url,
         Err(primary_err) => {
             // Fallback: scrape stderr (legacy behavior) for better diagnostics.
@@ -1211,7 +1226,12 @@ fn try_launch_chrome_with_seed(
                 "Failed to capture Chrome stderr".to_string()
             })?;
             let reader = BufReader::new(stderr);
-            match wait_for_ws_url_until(reader, deadline, sandboxed_chrome(chrome_path, &args)) {
+            let fallback_deadline = std::time::Instant::now() + STDERR_FALLBACK_TIMEOUT;
+            match wait_for_ws_url_until(
+                reader,
+                fallback_deadline,
+                sandboxed_chrome(chrome_path, &args),
+            ) {
                 Ok(url) => url,
                 Err(fallback_err) => {
                     terminate_launched_chrome(&mut child);
@@ -1290,33 +1310,67 @@ fn wait_for_devtools_active_port(
 }
 
 fn wait_for_ws_url_until(
-    reader: impl BufRead,
+    reader: impl BufRead + Send + 'static,
     deadline: std::time::Instant,
     sandboxed_chrome: Option<&Path>,
 ) -> Result<String, String> {
     let prefix = "DevTools listening on ";
+
+    // A pipe read blocks until a line arrives, so the loop cannot honour the
+    // deadline by itself: a browser that keeps stderr open without writing
+    // would park it forever. Read on a worker and poll the channel instead, so
+    // the deadline is real rather than advisory.
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::Builder::new()
+        .name("chrome-stderr-fallback".into())
+        .spawn(move || {
+            for line in reader.lines() {
+                let line = line.map_err(|e| format!("Failed to read Chrome stderr: {}", e));
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| format!("Failed to start the Chrome stderr reader: {}", e))?;
+
     let mut stderr_lines: Vec<String> = Vec::new();
-
-    for line in reader.lines() {
-        if std::time::Instant::now() > deadline {
-            return Err(chrome_launch_error(
-                "Timeout waiting for Chrome DevTools URL",
-                &stderr_lines,
-                sandboxed_chrome,
-            ));
+    // The worker drains whatever Chrome already wrote, so a line printed before
+    // the budget ran out can still be queued when `deadline` has passed. Allow
+    // one drain window, fixed here rather than renewed per line: otherwise a
+    // browser that keeps logging without an endpoint would extend the wait by
+    // another grace period on every line and never time out.
+    let drain_until = if std::time::Instant::now() >= deadline {
+        std::time::Instant::now() + STDERR_DRAIN_GRACE
+    } else {
+        deadline
+    };
+    loop {
+        let now = std::time::Instant::now();
+        match rx.recv_timeout(drain_until.saturating_duration_since(now)) {
+            Ok(Ok(line)) => {
+                if let Some(url) = line.strip_prefix(prefix) {
+                    return Ok(url.trim().to_string());
+                }
+                stderr_lines.push(line);
+            }
+            Ok(Err(e)) => return Err(e),
+            // The reader finished, so Chrome closed stderr without the URL.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(chrome_launch_error(
+                    "Chrome exited before providing DevTools URL",
+                    &stderr_lines,
+                    sandboxed_chrome,
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(chrome_launch_error(
+                    "Timeout waiting for Chrome DevTools URL",
+                    &stderr_lines,
+                    sandboxed_chrome,
+                ))
+            }
         }
-        let line = line.map_err(|e| format!("Failed to read Chrome stderr: {}", e))?;
-        if let Some(url) = line.strip_prefix(prefix) {
-            return Ok(url.trim().to_string());
-        }
-        stderr_lines.push(line);
     }
-
-    Err(chrome_launch_error(
-        "Chrome exited before providing DevTools URL",
-        &stderr_lines,
-        sandboxed_chrome,
-    ))
 }
 
 /// Returns the Chrome binary when it was launched with its sandbox enabled,
@@ -2438,6 +2492,140 @@ fn expand_tilde(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    /// A reader that yields its lines and then blocks forever without closing,
+    /// standing in for a browser that keeps stderr open and goes quiet.
+    struct StallingReader {
+        lines: Vec<u8>,
+        read: usize,
+    }
+
+    impl std::io::Read for StallingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.read < self.lines.len() {
+                let n = (self.lines.len() - self.read).min(buf.len());
+                buf[..n].copy_from_slice(&self.lines[self.read..self.read + n]);
+                self.read += n;
+                return Ok(n);
+            }
+            // Never returns: the pipe is open and silent.
+            std::thread::park();
+            unreachable!()
+        }
+    }
+
+    /// The deadline has to bound the wait even when no further line arrives.
+    /// Reading in the caller meant a silent-but-open stderr parked the launch
+    /// forever, and widening the fallback budget widened that window.
+    #[test]
+    fn stderr_fallback_times_out_when_the_pipe_stays_open_and_silent() {
+        let reader = std::io::BufReader::new(StallingReader {
+            lines: b"Some startup noise\n".to_vec(),
+            read: 0,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let started = std::time::Instant::now();
+
+        let error = wait_for_ws_url_until(reader, deadline, None).unwrap_err();
+
+        assert!(
+            error.contains("Timeout waiting for Chrome DevTools URL"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the deadline must bound the wait, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Endless startup logging without an endpoint must still time out. Renewing
+    /// the drain window on every line would extend the wait indefinitely. The
+    /// reader never waits, so a line is always available well inside any grace
+    /// period.
+    #[test]
+    fn stderr_fallback_times_out_while_the_browser_keeps_logging() {
+        struct NoisyReader;
+        impl std::io::Read for NoisyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // Always more noise, never the endpoint, never EOF, never a wait.
+                let line = b"still starting up\n";
+                let n = line.len().min(buf.len());
+                buf[..n].copy_from_slice(&line[..n]);
+                Ok(n)
+            }
+        }
+
+        let reader = std::io::BufReader::new(NoisyReader);
+        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        let started = std::time::Instant::now();
+
+        // Call on its own thread so a regression shows up as a failed assertion
+        // instead of a test binary that never returns.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(wait_for_ws_url_until(reader, deadline, None));
+        });
+
+        let result = done_rx.recv_timeout(Duration::from_secs(3));
+        assert!(
+            result.is_ok(),
+            "continuous logging must not extend the wait; nothing returned after 3 s"
+        );
+        let error = result.unwrap().unwrap_err();
+        assert!(
+            error.contains("Timeout waiting for Chrome DevTools URL"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The stderr fallback used to check its deadline before reading a line, so
+    /// a browser that had already printed the endpoint was still reported as a
+    /// timeout once the DevToolsActivePort poll spent the shared budget
+    /// (snap Chromium on Ubuntu, #2673).
+    #[test]
+    fn stderr_fallback_returns_a_url_printed_before_an_expired_deadline() {
+        let stderr = "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\n";
+        let expired = std::time::Instant::now() - Duration::from_secs(1);
+
+        let found = wait_for_ws_url_until(stderr.as_bytes(), expired, None)
+            .expect("a URL already on stderr must be returned");
+
+        assert_eq!(found, "ws://127.0.0.1:9222/devtools/browser/abc");
+    }
+
+    /// The URL must survive unrelated startup lines ahead of it.
+    #[test]
+    fn stderr_fallback_reaches_a_url_behind_startup_noise() {
+        let stderr =
+            "Some startup noise\nMore noise\nDevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\n";
+        let fresh = std::time::Instant::now() + Duration::from_secs(5);
+
+        let found = wait_for_ws_url_until(stderr.as_bytes(), fresh, None)
+            .expect("the URL after unrelated lines must be found");
+
+        assert_eq!(found, "ws://127.0.0.1:9222/devtools/browser/abc");
+    }
+
+    /// A browser that printed unrelated lines and then exited is reported as
+    /// having exited when the budget has not run out.
+    #[test]
+    fn stderr_fallback_reports_a_closed_stream_as_an_exit() {
+        let stderr = "Some startup noise\nAnother line\n";
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+        let error = wait_for_ws_url_until(stderr.as_bytes(), deadline, None).unwrap_err();
+
+        assert!(
+            error.contains("exited before providing DevTools URL"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
