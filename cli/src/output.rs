@@ -59,10 +59,26 @@ fn truncate_if_needed(content: &str, max: Option<usize>) -> String {
 }
 
 fn format_with_boundaries(content: &str, origin: Option<&str>, opts: &OutputOptions) -> String {
+    format_with_boundaries_nonce(content, origin, opts, get_boundary_nonce())
+}
+
+/// Boundary nonce for this process, so a caller that renders one response in
+/// several pieces can share the nonce the JSON path reports in `_boundary`.
+pub(crate) fn boundary_nonce() -> &'static str {
+    get_boundary_nonce()
+}
+
+/// [`format_with_boundaries`] with a caller-chosen nonce, used by the MCP
+/// server so its tool text and the CLI's `_boundary` metadata agree.
+pub(crate) fn format_with_boundaries_nonce(
+    content: &str,
+    origin: Option<&str>,
+    opts: &OutputOptions,
+    nonce: &str,
+) -> String {
     let content = truncate_if_needed(content, opts.max_output);
     if opts.content_boundaries {
         let origin_str = origin.unwrap_or("unknown");
-        let nonce = get_boundary_nonce();
         format!(
             "--- AGENT_BROWSER_PAGE_CONTENT nonce={} origin={} ---",
             nonce, origin_str
@@ -103,7 +119,21 @@ fn format_snapshot_delta(
     format_with_boundaries(&content, origin, opts)
 }
 
-fn boundary_origin(data: &serde_json::Value) -> Option<&str> {
+/// Text a `dialog status` response takes from the page: the dialog message and
+/// its default prompt. The CLI authors `hasDialog` and `type`, so only these
+/// fields count as untrusted page content.
+pub(crate) fn dialog_page_text(data: &serde_json::Value) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(message) = data.get("message").and_then(|v| v.as_str()) {
+        lines.push(format!("message: \"{}\"", message));
+    }
+    if let Some(default_prompt) = data.get("defaultPrompt").and_then(|v| v.as_str()) {
+        lines.push(format!("default prompt: \"{}\"", default_prompt));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+pub(crate) fn boundary_origin(data: &serde_json::Value) -> Option<&str> {
     for key in ["origin", "finalUrl", "url"] {
         if let Some(value) = data.get(key).and_then(|v| v.as_str()) {
             return Some(value);
@@ -1342,19 +1372,20 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                         .get("type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
-                    let message = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
                     let mut status = format!(
-                        "{} JavaScript {} dialog is open: \"{}\"",
+                        "{} JavaScript {} dialog is open:",
                         color::warning_indicator(),
-                        dtype,
-                        message
+                        dtype
                     );
-                    if let Some(default_prompt) = data.get("defaultPrompt").and_then(|v| v.as_str())
-                    {
-                        status
-                            .push_str(&format!("\n  Default prompt text: \"{}\"", default_prompt));
+                    if let Some(page_text) = dialog_page_text(data) {
+                        status.push('\n');
+                        status.push_str(&format_with_boundaries(
+                            &page_text,
+                            boundary_origin(data),
+                            opts,
+                        ));
                     }
-                    print_with_boundaries(&status, boundary_origin(data), opts);
+                    println!("{status}");
                     println!("  Use `dialog accept [text]` or `dialog dismiss` to resolve it");
                 } else {
                     println!("{} No dialog is currently open", color::success_indicator());

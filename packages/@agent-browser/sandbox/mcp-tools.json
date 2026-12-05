@@ -891,6 +891,7 @@
       },
       "name": "agent_browser_dialog_accept",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog accept"
@@ -912,6 +913,7 @@
       },
       "name": "agent_browser_dialog_dismiss",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog dismiss"
@@ -933,6 +935,7 @@
       },
       "name": "agent_browser_dialog_status",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog status"
