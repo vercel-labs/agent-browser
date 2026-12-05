@@ -4936,10 +4936,15 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // or not it launches. Only a command that launches (or attaches) can
     // replace the browser a session attached to, so only it answers to the
     // attach record; a `close` ends the session and launches nothing (#2857).
-    let attach_gate = if launches {
-        AttachGate::Enforce
-    } else {
+    // A launch that also names where it connects answers with that target,
+    // which the restore unit alone does not carry.
+    let attach_gate = if !launches {
         AttachGate::Skipped
+    } else {
+        match launch_patch.as_ref() {
+            Some(patch) => AttachGate::Requested(patch),
+            None => AttachGate::Enforce,
+        }
     };
     let restore_applied =
         match Box::pin(apply_restore_unit(state, &restore_patch, attach_gate)).await {
@@ -8636,11 +8641,12 @@ struct RestoreUnitApplied {
 /// and closes the running browser first, under the key and policy it ran with.
 /// `gate` says whether the attach record may refuse the transition: a command
 /// that launches no browser (a `close`) still applies the whole unit, because
-/// it ends the session rather than falling back into a local browser (#2857).
+/// it ends the session rather than falling back into a local browser (#2857),
+/// and a command that names its own target is judged by that connection (#2857).
 async fn apply_restore_unit(
     state: &mut DaemonState,
     unit: &Patch,
-    gate: AttachGate,
+    gate: AttachGate<'_>,
 ) -> Result<RestoreUnitApplied, String> {
     let before = state.settings.clone();
     let attached = state.attached_target.clone();
@@ -8764,11 +8770,16 @@ fn persist_pin_tab(session_id: &str, pin: bool) -> Result<bool, String> {
 /// launches no browser has nothing for it to refuse: its restore unit still
 /// takes effect as a whole, closing the browser that carried the old key.
 #[derive(Clone, Copy)]
-enum AttachGate {
+enum AttachGate<'a> {
     /// A fallback into a local browser is refused with `attach_required`.
     Enforce,
     /// The command launches no browser, so no fallback replaces anything.
     Skipped,
+    /// The command names where it connects, so the record judges that
+    /// connection instead of the one the running settings carry: the restore
+    /// unit this gate guards never names a target itself, and a reconnect that
+    /// also changes the restore key is not a fallback (#2857).
+    Requested(&'a Patch),
 }
 
 /// Which part of a settings patch a call applies.
@@ -8798,7 +8809,7 @@ async fn apply_settings_patch_with_engine(
     patch: &Patch,
     pass: SettingsPass,
     engine: Option<crate::session_settings::Engine>,
-    gate: AttachGate,
+    gate: AttachGate<'_>,
 ) -> Result<SettingsOutcome, String> {
     let launches = pass == SettingsPass::Launch;
     check_allowed_domains_setting(patch)?;
@@ -8868,8 +8879,21 @@ async fn apply_settings_patch_with_engine(
     let connection = plan.next.connection();
     let switch_to_local =
         launches && patch.clears_connection_targets() && matches!(connection, Connection::Local);
-    if will_launch && matches!(gate, AttachGate::Enforce) {
-        let local = if switch_to_local {
+    if will_launch && !matches!(gate, AttachGate::Skipped) {
+        // The patch this gate guards is the restore unit, which names no
+        // target, so its plan alone would judge a reconnect by the connection
+        // the session ran with (#2857). A command that asked for a target is
+        // judged by the connection it asked for.
+        let (connection, asked_for_local) = match gate {
+            AttachGate::Requested(requested_patch) => {
+                let connection = state.settings.plan(requested_patch).next.connection();
+                let asked_for_local = requested_patch.clears_connection_targets()
+                    && matches!(connection, Connection::Local);
+                (connection, asked_for_local)
+            }
+            _ => (connection, switch_to_local),
+        };
+        let local = if asked_for_local {
             attach_record::LocalLaunch::Requested
         } else {
             attach_record::LocalLaunch::Fallback
@@ -28454,6 +28478,145 @@ mod tests {
             Ok(None),
             "the close ends the session and clears the record"
         );
+    }
+
+    /// Fake CDP endpoint that finishes an attach and then answers every
+    /// command. It serves connections in a loop, so a reachability probe before
+    /// the attach does not consume the endpoint.
+    async fn spawn_attachable_cdp_server() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap_or_default() {
+                            "Target.getTargets" => json!({ "targetInfos": [] }),
+                            "Target.createTarget" => json!({ "targetId": "T-ATTACHED" }),
+                            "Target.attachToTarget" => json!({ "sessionId": "S-ATTACHED" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": command["id"], "result": result });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// A reconnect that also carries a new restore key names its own target, so
+    /// the attach record must judge that connection and not the local one the
+    /// session ran with: the restore unit alone never names a target, and
+    /// reading its plan as a fallback refused the reconnect (#2857).
+    #[tokio::test]
+    async fn test_reconnect_with_a_new_restore_key_keeps_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let url = spawn_attachable_cdp_server().await;
+
+        let resp = execute_command(
+            &json!({
+                "id": "reconnect-new-key",
+                "action": "launch",
+                "settings": { "cdp": url.clone(), "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(state.settings.connection(), Connection::Cdp(url), "{resp}");
+        assert!(state.browser.is_some(), "the reconnect attached: {resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::Cdp)),
+            "a reconnect under a new key stays attached"
+        );
+
+        let _ = handle_close(&mut state).await;
+    }
+
+    /// The reconnect above is only allowed because it names a target: the same
+    /// new restore key without one still falls back into a local browser, which
+    /// the record refuses before anything closes (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_without_a_target_is_still_refused_when_attached() {
+        for action in ["launch", "navigate"] {
+            let (_env, mut state) = isolated_state();
+            state.settings.set(Key::RestoreKey, json!("old-key"));
+            state.session_name = Some("old-key".to_string());
+            let session = state.session_id.clone();
+            super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+            let resp = execute_command(
+                &json!({
+                    "id": "relaunch-new-key",
+                    "action": action,
+                    "url": "https://example.com",
+                    "settings": { "restore-key": "new-key" }
+                }),
+                &mut state,
+            )
+            .await;
+
+            assert_eq!(resp["success"], false, "{action}: {resp}");
+            assert_eq!(resp["code"], json!("attach_required"), "{action}: {resp}");
+            assert!(
+                state.browser.is_none(),
+                "{action}: no local browser may launch"
+            );
+            assert_eq!(
+                state.session_name.as_deref(),
+                Some("old-key"),
+                "{action}: the refused command leaves the restore key alone"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::Cdp)),
+                "{action}: the record still stands"
+            );
+        }
+    }
+
+    /// An explicit reset back to a local browser ends the attachment, so a new
+    /// restore key alongside it is not refused as a fallback (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_with_an_explicit_local_reset_is_allowed() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let patch = Patch::from_wire(Some(&json!({
+            "restore-key": "new-key",
+            "auto-connect": false
+        })))
+        .unwrap();
+        let (reset, unit) = patch.split_restore_unit();
+
+        let applied = apply_restore_unit(&mut state, &unit, AttachGate::Requested(&reset)).await;
+
+        assert!(
+            applied.is_ok(),
+            "an explicit switch back to a local browser is not a fallback: {:?}",
+            applied.err()
+        );
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
     }
 
     /// `read` of the active tab after a new restore key fails once the old
