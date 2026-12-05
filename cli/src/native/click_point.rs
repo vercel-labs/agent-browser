@@ -403,6 +403,61 @@ pub(super) fn whole_pixel_candidates(center: ClickPoint) -> impl Iterator<Item =
         .filter_map(move |(index, point)| (!candidates[..index].contains(&point)).then_some(point))
 }
 
+/// Pick a hit-testable point before approaching a source with a fractional center.
+pub(super) async fn drag_source_point(
+    client: &CdpClient,
+    session: &str,
+    center: ClickPoint,
+    backend_node_id: i64,
+    source: &str,
+) -> Result<ClickPoint, String> {
+    if center == whole_pixels(center) {
+        return Ok(center);
+    }
+    let mut error = None;
+    for point in whole_pixel_candidates(center) {
+        match validate_drag_source(client, session, point, backend_node_id, source).await {
+            Ok(()) => return Ok(point),
+            Err(reason) => {
+                error.get_or_insert(reason);
+            }
+        }
+    }
+    Err(error.unwrap_or_else(|| format!("Cannot find a reachable press point for '{source}'")))
+}
+
+/// Verify that the saved press point still hits the original drag source after hover.
+pub(super) async fn validate_drag_source(
+    client: &CdpClient,
+    session: &str,
+    point: ClickPoint,
+    backend_node_id: i64,
+    source: &str,
+) -> Result<(), String> {
+    let (origin_x, origin_y) = viewport_origin(client, session).await?;
+    let receiver = hit_test(client, session, point, origin_x, origin_y, source).await?;
+    if receiver.backend_node_id == backend_node_id
+        || matches!(
+            node_activates_ref(
+                client,
+                session,
+                &receiver.frame_id,
+                &receiver,
+                backend_node_id,
+                Relation::Element
+            )
+            .await?,
+            Some(AcceptedBy::Element)
+        )
+    {
+        return Ok(());
+    }
+    let hit = describe_node(client, session, receiver.backend_node_id).await;
+    Err(format!(
+        "Cannot start drag on '{source}': the pointer would press <{hit}> instead."
+    ))
+}
+
 /// Translate a gesture point up to the page session. When a page point has
 /// already been moved to, check the live geometry and receiver of every frame.
 pub(super) async fn drag_point_in_page(
@@ -704,9 +759,19 @@ async fn node_activates_ref(
     else {
         return Ok(None);
     };
+    let release = async |id: &str| {
+        let _ = client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": id })),
+                Some(session),
+            )
+            .await;
+    };
     let Some(receiver_object) =
         resolve_in_context(client, session, receiver.backend_node_id, context_id).await
     else {
+        release(&ref_object).await;
         return Ok(None);
     };
     let response = client
@@ -720,13 +785,14 @@ async fn node_activates_ref(
             })),
             Some(session),
         )
-        .await
-        .map_err(|error| {
-            format!(
-                "Cannot compare the element with the one at the click point: {}",
-                error
-            )
-        })?;
+        .await;
+    tokio::join!(release(&ref_object), release(&receiver_object));
+    let response = response.map_err(|error| {
+        format!(
+            "Cannot compare the element with the one at the click point: {}",
+            error
+        )
+    })?;
     Ok(accepted_by(
         response
             .get("result")
