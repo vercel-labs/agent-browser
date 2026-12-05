@@ -515,9 +515,8 @@ pub struct LaunchOptions {
     /// CLI's current environment wins over the env a long-lived daemon was
     /// spawned with.
     pub no_xvfb: bool,
-    /// Restrict WebRTC to proxied transports (always enforced for Chrome) so
-    /// direct UDP cannot bypass the HTTP domain filter. Other engines enable
-    /// this automatically with `--allowed-domains`.
+    /// Restrict WebRTC to proxied transports so direct UDP cannot bypass the
+    /// HTTP domain filter. Enabled automatically with `--allowed-domains`.
     pub restrict_webrtc: bool,
 }
 
@@ -730,18 +729,20 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
 
     args.extend(user_args);
 
-    // Every owned Chrome can later run a Poppy join, including persistent
-    // profiles that we must not mutate. Enforce confinement independently of
-    // domain filtering and append it after user and plugin arguments.
-    args.retain(|arg| webrtc_policy_value(arg).is_none());
-    let policy_index = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    args.insert(
-        policy_index,
-        "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
-    );
+    if options.restrict_webrtc {
+        // Domain-restricted sessions must not leak through native WebRTC.
+        // Ordinary sessions retain their policy choice; Poppy admission checks
+        // for an explicit safe launch policy before allowing a join.
+        args.retain(|arg| webrtc_policy_value(arg).is_none());
+        let policy_index = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.insert(
+            policy_index,
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        );
+    }
 
     if should_disable_sandbox(&args) {
         args.push("--no-sandbox".to_string());
@@ -3150,7 +3151,7 @@ exec sleep 60
     }
 
     #[test]
-    fn test_build_args_always_confines_webrtc_including_persistent_profiles() {
+    fn test_build_args_confines_only_restricted_sessions_including_persistent_profiles() {
         for persistent in [false, true] {
             for restrict_webrtc in [false, true] {
                 let profile = tempfile::tempdir().unwrap();
@@ -3170,8 +3171,13 @@ exec sleep 60
                     .iter()
                     .filter_map(|arg| webrtc_policy_value(arg))
                     .collect();
-                assert_eq!(policies, vec!["disable_non_proxied_udp"]);
-                assert!(has_confined_webrtc(&result.args));
+                if restrict_webrtc {
+                    assert_eq!(policies, vec!["disable_non_proxied_udp"]);
+                    assert!(has_confined_webrtc(&result.args));
+                } else {
+                    assert_eq!(policies, vec!["default", "default", ""]);
+                    assert!(!has_confined_webrtc(&result.args));
+                }
                 if let Some(ref dir) = result.temp_user_data_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
@@ -3182,6 +3188,7 @@ exec sleep 60
     #[test]
     fn test_build_args_confines_webrtc_before_end_of_options() {
         let opts = LaunchOptions {
+            restrict_webrtc: true,
             args: vec!["--".to_string(), "about:blank".to_string()],
             ..Default::default()
         };
@@ -3189,6 +3196,35 @@ exec sleep 60
         assert!(has_confined_webrtc(&result.args));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_ordinary_chrome_preserves_explicit_webrtc_opt_in() {
+        for args in [
+            vec![],
+            vec!["--webrtc-ip-handling-policy=default".to_string()],
+            vec!["--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()],
+        ] {
+            let opts = LaunchOptions {
+                args: args.clone(),
+                ..Default::default()
+            };
+            let result = build_chrome_args(&opts).unwrap();
+            let policies: Vec<_> = result
+                .args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            let expected: Vec<_> = args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            assert_eq!(policies, expected);
+            assert_eq!(has_confined_webrtc(&result.args), has_confined_webrtc(&args));
+            if let Some(ref dir) = result.temp_user_data_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 

@@ -844,8 +844,8 @@ fn tool_profile_summaries() -> Vec<Value> {
 
 // There is intentionally no MCP tool for `poppy join`: it runs a local shell
 // command (the authorizer), and an MCP client must not be able to choose one.
-// Its WebRTC admission check stays in the daemon; Chrome's launch-time UDP
-// confinement applies to MCP-launched Chrome too, without a separate tool.
+// Its WebRTC admission check stays in the daemon. Ordinary MCP Chrome launches
+// keep their policy choice; domain-restricted launches enforce confinement.
 fn tools() -> Vec<Value> {
     let mut tools = vec![
         tool(

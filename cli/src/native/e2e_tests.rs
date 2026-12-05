@@ -32816,7 +32816,10 @@ async fn run_poppy_join_with_options(
     allowed_domains: Option<&[&str]>,
 ) -> Value {
     let mut state = DaemonState::new();
-    let mut launch = json!({ "id": "1", "action": "launch", "headless": true });
+    let mut launch = json!({
+        "id": "1", "action": "launch", "headless": true,
+        "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+    });
     if let Some(domains) = allowed_domains {
         launch["allowedDomains"] = json!(domains);
     }
@@ -33298,7 +33301,10 @@ async fn e2e_poppy_guard_fetch_rejects_like_native_fetch() {
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -33463,7 +33469,10 @@ async fn e2e_poppy_join_landing_scripts_run_unguarded_while_the_endpoint_stays_g
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -33748,7 +33757,10 @@ async fn e2e_poppy_join_refuses_ignore_https_errors_and_external_proxy() {
     // Both settings are refused before discovery, so no endpoint has to exist.
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -33970,6 +33982,83 @@ async fn e2e_poppy_join_blocks_websocket_with_allowed_domains() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
+async fn e2e_poppy_refuses_ordinary_webrtc_session_without_changing_it() {
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(profile.path().join("Default")).unwrap();
+    std::fs::write(
+        profile.path().join("Default/Preferences"),
+        json!({
+            "net": { "network_prediction_options": 2 },
+            "webrtc": { "ip_handling_policy": "default" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let mut state = DaemonState::new();
+    let launched = execute_command(
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "profile": profile.path().to_str().unwrap(),
+            "args": ["--webrtc-ip-handling-policy=default"],
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&launched);
+
+    let refused = execute_command(
+        &json!({
+            "id": "2", "action": "poppy_join",
+            "url": "http://127.0.0.1:1/", "authorizer": "true",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_error_code(&refused, "join_failed");
+    assert!(refused["error"]
+        .as_str()
+        .unwrap()
+        .contains("WebRTC UDP confinement"));
+    assert!(
+        state.browser.is_some(),
+        "admission must leave the ordinary browser alive"
+    );
+    let probe = execute_command(
+        &json!({
+            "id": "3", "action": "evaluate",
+            "script": format!(r#"(async () => {{
+                const pc = new RTCPeerConnection({{
+                    iceServers: [{{urls: 'stun:127.0.0.1:{port}'}}]
+                }});
+                pc.createDataChannel('probe');
+                await pc.setLocalDescription(await pc.createOffer());
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                pc.close();
+                return true;
+            }})()"#),
+        }),
+        &mut state,
+    )
+    .await;
+    let mut packet = [0u8; 2048];
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        udp.recv_from(&mut packet),
+    )
+    .await;
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&probe);
+    assert!(
+        matches!(received, Ok(Ok(_))),
+        "ordinary WebRTC must retain direct UDP"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
 async fn e2e_poppy_join_restores_constructors_on_landing_page() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
 
@@ -34010,7 +34099,7 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
         &json!({
             "id": "1", "action": "launch", "headless": true,
             "profile": profile.path().to_str().unwrap(),
-            "args": ["--webrtc-ip-handling-policy=default"],
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
         }),
         &mut state,
     )
@@ -34115,7 +34204,10 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34154,7 +34246,10 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
     let relink = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         execute_command(
-            &json!({ "id": "3", "action": "launch", "headless": true }),
+            &json!({
+                "id": "3", "action": "launch", "headless": true,
+                "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            }),
             &mut state,
         ),
     )
@@ -34235,7 +34330,10 @@ async fn e2e_poppy_join_closes_stalled_failed_page_fail_closed() {
 
     let mut state = DaemonState::new();
     let launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34287,7 +34385,10 @@ async fn e2e_poppy_join_failed_join_closes_the_browser_and_clears_the_guard() {
 
     let mut state = DaemonState::new();
     let launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34348,7 +34449,10 @@ async fn e2e_poppy_join_refuses_external_cdp_browser() {
     // Launch a separate Chrome instance to simulate an external --cdp browser.
     let mut external = DaemonState::new();
     let ext_launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut external,
     )
     .await;
@@ -34446,7 +34550,10 @@ async fn e2e_poppy_join_blocks_and_cleans_service_worker_on_failed_join() {
 
     let mut state = DaemonState::new();
     let launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;

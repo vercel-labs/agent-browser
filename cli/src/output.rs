@@ -5186,9 +5186,10 @@ Personal Agent Protocol (experimental):
                              refused URL, never the code. Requires a Chrome browser
                              launched by this session (no --cdp or --auto-connect), and
                              refuses --ignore-https-errors and an external --proxy.
-                             Chrome always disables non-proxied WebRTC UDP, including
-                             persistent profiles without --allowed-domains. Joins refuse
-                             a browser without verified launch-time UDP confinement.
+                             Without --allowed-domains, start a dedicated join session
+                             with --args '--webrtc-ip-handling-policy=disable_non_proxied_udp'.
+                             Joins refuse browsers without launch-time UDP confinement
+                             before discovery, leaving ordinary sessions unchanged.
                              Once the join guard is installed, any failure closes the browser
 
 Saved flows (experimental, open the session with --capture flow):

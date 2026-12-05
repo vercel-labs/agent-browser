@@ -1472,6 +1472,9 @@ pub(super) async fn handle_join(cmd: &Value, state: &mut DaemonState) -> Result<
             ),
         ));
     }
+    // Reject an existing ordinary session before discovery or proxy/context
+    // setup. A failed admission must not kill or reconfigure that browser.
+    require_webrtc_confinement(state).map_err(|e| fail("join_failed", e))?;
     // One deadline covers discovery, navigation, the authorizer and the submit.
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let discovery = discover(cmd, state, deadline).await?;
@@ -1819,6 +1822,24 @@ struct PreparedJoin {
     target_id: String,
 }
 
+/// Poppy cannot safely release its JavaScript transport guard unless Chrome
+/// was launched with a confined policy. Do not change an ordinary session's
+/// transport policy or infer safety from mutable profile preferences.
+fn require_webrtc_confinement(state: &DaemonState) -> Result<(), String> {
+    let args = state
+        .browser
+        .as_ref()
+        .map_or(&[][..], |mgr| mgr.launched_chrome_args());
+    if super::cdp::chrome::has_confined_webrtc(args) {
+        return Ok(());
+    }
+    Err(concat!(
+        "poppy join requires verified WebRTC UDP confinement; start a dedicated session ",
+        "with --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' before joining"
+    )
+    .to_string())
+}
+
 /// Creates the isolated context whose connections use `proxy`, then the join
 /// tab inside it, and returns the tab's session once it is ready. Every step is
 /// bounded by the join deadline, so a browser that stops answering cannot hold
@@ -1832,16 +1853,7 @@ async fn prepare_join_tab(
     // The landing document regains native RTCPeerConnection when its script
     // guard is withdrawn. Require process-wide UDP confinement before creating
     // any join target, including for persistent profiles with preloading off.
-    let args = state
-        .browser
-        .as_ref()
-        .map_or(&[][..], |mgr| mgr.launched_chrome_args());
-    if !super::cdp::chrome::has_confined_webrtc(args) {
-        return Err((
-            None,
-            "poppy join requires verified WebRTC UDP confinement; close the browser and launch a new session with agent-browser".to_string(),
-        ));
-    }
+    require_webrtc_confinement(state).map_err(|message| (None, message))?;
     let context_id = match timeout_at(deadline, create_join_context(state, proxy)).await {
         Ok(Ok(context_id)) => context_id,
         Ok(Err(message)) => return Err((None, message)),
@@ -2754,6 +2766,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let refused = handle_join(
+            &json!({
+                "authorizer": "true",
+                "url": "http://127.0.0.1:1/",
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("verified WebRTC UDP confinement"), "{refused}");
+        assert!(state.browser.is_some());
         let result = prepare_join_tab(&mut state, &proxy, &guard, deadline).await;
         let (context, error) = match result {
             Err(error) => error,
