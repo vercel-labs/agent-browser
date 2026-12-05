@@ -2454,6 +2454,43 @@ fn smooth_scrolling_applies_in_place_on_an_attached_browser() {
 }
 
 #[test]
+fn capture_applies_in_place_on_an_attached_cdp_browser() {
+    let mut running = Running::defaults();
+    running.set(Key::Cdp, json!("ws://127.0.0.1:9333/devtools/browser/x"));
+
+    let enable = patch_of(&[is(Key::Capture, json!(["flow"]))]);
+    let plan = running.plan(&enable);
+    assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
+    assert_eq!(changed_keys(&plan), vec![Key::Capture]);
+    assert!(!plan.relaunch);
+    assert!(plan.changes[0].in_place);
+    assert_eq!(plan.changes[0].effect, super::spec::Effect::Live);
+    assert!(plan.next.captures_flow());
+
+    let disable = patch_of(&[(Key::Capture, Requested::Default)]);
+    let clear_plan = plan.next.plan(&disable);
+    assert!(!clear_plan.relaunch);
+    assert!(clear_plan.changes[0].in_place);
+    assert_eq!(clear_plan.changes[0].effect, super::spec::Effect::Live);
+    assert!(!clear_plan.next.captures_flow());
+}
+
+#[test]
+fn capture_requires_relaunch_for_attached_firefox() {
+    let mut running = Running::defaults();
+    running.set(Key::Provider, json!("firefox-bidi"));
+    running.set(Key::Engine, json!("firefox"));
+
+    let enable = patch_of(&[is(Key::Capture, json!(["flow"]))]);
+    let plan = running.plan(&enable);
+    assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
+    assert_eq!(changed_keys(&plan), vec![Key::Capture]);
+    assert!(plan.relaunch);
+    assert!(!plan.changes[0].in_place);
+    assert_eq!(plan.changes[0].effect, super::spec::Effect::Launch);
+}
+
+#[test]
 fn an_envelope_target_wins_and_is_never_ambient() {
     let mut flags = ambient_flags(Some("9222"), None, None);
     flags.relaunch = true;

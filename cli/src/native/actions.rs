@@ -4948,8 +4948,14 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
     if let Some(patch) = settings_patch.as_ref() {
         if !needs_launch && action != "launch" && !(launches && launch_plan.is_some()) {
+            let was_flow_active = state.flow.active();
             match Box::pin(apply_settings_patch(state, patch, SettingsPass::InPlace)).await {
-                Ok(outcome) => settings_outcome.absorb_in_place(outcome),
+                Ok(outcome) => {
+                    settings_outcome.absorb_in_place(outcome);
+                    if !was_flow_active && state.flow.active() {
+                        begin_flow_step(action, cmd, state).await;
+                    }
+                }
                 Err(e) => {
                     close_prepared(prepared.take()).await;
                     let mut resp = error_response(&id, &e);
@@ -7852,6 +7858,35 @@ async fn handle_launch_with_deadline_prepared(
     result
 }
 
+/// Stops flow and HAR capture and returns the number of unsaved flow steps.
+fn stop_flow_capture(state: &mut DaemonState) -> usize {
+    state.har_recording = false;
+    state.har_entries.clear();
+    state.har_progress.clear();
+    state.har_body_total_bytes = 0;
+    state.flow.end_capture()
+}
+
+/// Starts or stops flow capture in place after `Key::Capture` changes without a relaunch.
+async fn sync_in_place_flow_capture(
+    state: &mut DaemonState,
+    previous: Running,
+) -> Result<(), String> {
+    if state.settings.captures_flow() {
+        if state.firefox.is_some() {
+            state.settings = previous;
+            return Err("--capture flow is not supported with --engine firefox".to_string());
+        }
+        if let Err(e) = Box::pin(start_flow_capture(state)).await {
+            state.settings = previous;
+            return Err(e);
+        }
+    } else if state.flow.active() {
+        stop_flow_capture(state);
+    }
+    Ok(())
+}
+
 /// Starts flow capture on a freshly launched browser when the session's
 /// `capture` setting asks for it. A session that already captures keeps its
 /// steps.
@@ -8959,7 +8994,12 @@ async fn apply_settings_patch_with_engine(
             state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
         }
     }
+    let prev_settings = (!will_launch && had_browser && was(Key::Capture))
+        .then(|| state.settings.clone());
     state.settings = next;
+    if let Some(previous) = prev_settings {
+        sync_in_place_flow_capture(state, previous).await?;
+    }
 
     if relaunch && had_browser {
         let _ = auto_save_restore_state(state).await;
@@ -9690,11 +9730,7 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         None
     };
     let unsaved = if state.flow.active() {
-        state.har_recording = false;
-        state.har_entries.clear();
-        state.har_progress.clear();
-        state.har_body_total_bytes = 0;
-        state.flow.end_capture()
+        stop_flow_capture(state)
     } else {
         0
     };
@@ -17345,7 +17381,7 @@ fn handle_flow_steps(_cmd: &Value, state: &DaemonState) -> Result<Value, String>
 }
 
 const NOT_CAPTURING: &str =
-    "this session is not capturing flows; pass `--capture flow` on the next command and the session relaunches with capture on";
+    "this session is not capturing flows; pass `--capture flow` on the next command (relaunches local browsers, or enables capture in place on attached CDP sessions)";
 
 async fn handle_flow_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if !state.flow.active() {
@@ -34050,6 +34086,71 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         // Later commands that repeat it or omit it leave the browser alone.
         assert!(plan.next.plan(&flow).is_empty());
         assert!(plan.next.plan(&Patch::default()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn attached_cdp_session_enables_flow_capture_in_place_after_first_command() {
+        let mut state = state_with_snapshot_ref().await;
+        state.default_timeout_ms = 1;
+        state
+            .settings
+            .set(Key::Cdp, json!("ws://127.0.0.1:9333/devtools/browser/x"));
+        assert!(!state.flow.active());
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "wait",
+                "timeout": 1,
+                "settings": { "capture": ["flow"] }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(resp["data"]["lifecycle"]["launched"], false, "{resp}");
+        assert_eq!(
+            resp["data"]["lifecycle"]["relaunchedBrowser"], false,
+            "{resp}"
+        );
+        assert_eq!(resp["data"]["lifecycle"]["reused"], true, "{resp}");
+        assert_eq!(
+            resp["data"]["lifecycle"]["settings"]["changes"][0]["option"],
+            "capture",
+            "{resp}"
+        );
+        assert_eq!(
+            resp["data"]["lifecycle"]["settings"]["changes"][0]["effect"],
+            "live",
+            "{resp}"
+        );
+        assert_eq!(
+            resp["data"]["lifecycle"]["settings"]["changes"][0]["applied"],
+            true,
+            "{resp}"
+        );
+        assert!(state.flow.active());
+        assert!(state.har_recording);
+        let steps = handle_flow_steps(&json!({}), &state).unwrap();
+        assert_eq!(steps["steps"].as_array().unwrap().len(), 1, "{steps}");
+
+        let cleared = execute_command(
+            &json!({
+                "id": "2",
+                "action": "wait",
+                "timeout": 1,
+                "settings": { "capture": null }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(cleared["success"], true, "{cleared}");
+        assert_eq!(
+            cleared["data"]["lifecycle"]["relaunchedBrowser"], false,
+            "{cleared}"
+        );
+        assert!(!state.flow.active());
+        assert!(!state.har_recording);
     }
 
     #[tokio::test]
