@@ -729,19 +729,54 @@ impl CdpClient {
         Self::connect_request(request, ws_config, connector).await
     }
 
+    /// Open the WebSocket, through the environment's HTTP proxy when one
+    /// applies to the endpoint. A proxied endpoint is dialed with CONNECT; TLS
+    /// and the handshake then run over the tunnel exactly as on a direct dial.
+    async fn open_websocket(
+        request: Request<()>,
+        ws_config: WebSocketConfig,
+        connector: Option<Connector>,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        String,
+    > {
+        let target = url::Url::parse(&request.uri().to_string())
+            .map_err(|e| format!("Invalid WebSocket URL: {}", e))?;
+        let tunnel = super::proxy::proxy_for(&target, &|name: &str| std::env::var(name).ok())?;
+        let result = match tunnel {
+            Some(tunnel) => {
+                let stream = tunnel.open().await?;
+                tokio_tungstenite::client_async_tls_with_config(
+                    request,
+                    stream,
+                    Some(ws_config),
+                    connector,
+                )
+                .await
+            }
+            None => {
+                tokio_tungstenite::connect_async_tls_with_config(
+                    request,
+                    Some(ws_config),
+                    false,
+                    connector,
+                )
+                .await
+            }
+        };
+        result
+            .map(|(stream, _)| stream)
+            .map_err(|e| format!("CDP WebSocket connect failed: {}", e))
+    }
+
     async fn connect_request(
         request: Request<()>,
         ws_config: WebSocketConfig,
         connector: Option<Connector>,
     ) -> Result<Self, String> {
-        let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            Some(ws_config),
-            false,
-            connector,
-        )
-        .await
-        .map_err(|e| format!("CDP WebSocket connect failed: {}", e))?;
+        let ws_stream = Self::open_websocket(request, ws_config, connector).await?;
 
         enable_tcp_keepalive(ws_stream.get_ref());
         let tcp_stream = underlying_tcp_stream(ws_stream.get_ref())
