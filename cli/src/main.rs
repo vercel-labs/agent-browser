@@ -1366,7 +1366,25 @@ fn run_close_all(flags: &Flags) {
     });
     sessions.extend(orphans.into_iter().map(|name| (name, None)));
 
-    if sessions.is_empty() {
+    // A session whose daemon is gone but whose attach record survives holds no
+    // browser to close and no stored settings a daemon would enforce, so it is
+    // closed in place: the record and the tab binding go (#2780). Both happen
+    // under the spawn lock that decided the session was idle.
+    let mut closed: Vec<String> = Vec::new();
+    for session in native::attach_record::recorded_sessions() {
+        if sessions.iter().any(|(name, _)| *name == session) {
+            continue;
+        }
+        let idle = connection::close_without_daemon(&session, || {
+            native::tab_binding::clear(&session);
+            native::attach_record::clear(&session);
+        });
+        if idle == Ok(true) {
+            closed.push(session);
+        }
+    }
+
+    if sessions.is_empty() && closed.is_empty() {
         if flags.json {
             print_json_value(json!({
                 "success": true,
@@ -1378,7 +1396,6 @@ fn run_close_all(flags: &Flags) {
         return;
     }
 
-    let mut closed: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for (session, pid) in &sessions {
@@ -1400,6 +1417,9 @@ fn run_close_all(flags: &Flags) {
         });
         match result {
             Ok(resp) if close_completed(&resp) => {
+                // The session is over, so the record that says it drives a
+                // browser it did not launch must not survive it.
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1455,6 +1475,11 @@ fn run_close_all(flags: &Flags) {
                     }
                 }
                 cleanup_stale_files(session);
+                // A force-killed daemon never runs its own close cleanup, so
+                // the session's attach record is removed here instead. Without
+                // this the record outlives the session and the next command for
+                // it refuses to launch a local browser (#2780).
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1988,6 +2013,42 @@ fn main() {
     };
 
     let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
+    // A `close` with no daemon to answer it and no stored settings to enforce
+    // is a no-op: answer it here instead of starting a daemon only to shut it
+    // down again (issue #2709).
+    if is_close {
+        // The session is over: its persisted tab binding and attach record go
+        // with it, as an answered close would drop them. That cleanup runs
+        // under the same spawn lock as the decision, so a daemon starting at
+        // the same moment cannot find the session already picked clean.
+        let idle = connection::close_without_daemon(&flags.session, || {
+            native::tab_binding::clear(&flags.session);
+            native::attach_record::clear(&flags.session);
+        });
+        match idle {
+            Ok(true) => {
+                let resp = connection::Response {
+                    success: true,
+                    data: Some(json!({ "closed": false })),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                };
+                print_response_with_opts(&resp, Some("close"), &OutputOptions::from_flags(&flags));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if flags.json {
+                    print_json_error(e);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), e);
+                }
+                exit(1);
+            }
+        }
+    }
     let daemon_result = match ensure_daemon_for(&flags.session, &daemon_opts, is_close) {
         Ok(result) => result,
         Err(e) => {
