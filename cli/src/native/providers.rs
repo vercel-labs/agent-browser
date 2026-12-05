@@ -1,6 +1,6 @@
 //! Browser provider connections for remote CDP sessions.
 //!
-//! Supports AgentCore, Browserbase, Browserless, Browser Use, and Kernel providers.
+//! Supports AgentCore, Browserbase, Browserless, Browser Use, Kernel, and Serpbit providers.
 //! Each provider returns a CDP WebSocket URL for connecting via BrowserManager.
 
 use crate::session_settings::Running;
@@ -11,6 +11,7 @@ use std::time::Duration;
 const BROWSER_USE_API_BASE: &str = "https://api.browser-use.com/api/v4";
 const BROWSER_USE_CREATE_DEADLINE: Duration = Duration::from_secs(10);
 const BROWSER_USE_STOP_DEADLINE: Duration = Duration::from_secs(4);
+const SERPBIT_CONNECT_URL: &str = "wss://connect.serpbit.com";
 
 /// Provider session info for cleanup on failure.
 #[derive(Debug, Clone)]
@@ -142,6 +143,17 @@ async fn connect_provider_with_plugins_options_and_trust(
                 metadata: None,
             })
         }
+        "serpbit" => {
+            let url = serpbit_connect_url_from_lookup(|name| env::var(name).ok())?;
+            // The session opens when the CDP client connects and ends when it
+            // disconnects, so there is no provider session to close.
+            Ok(ProviderConnection {
+                ws_url: url,
+                session: None,
+                direct_page: false,
+                metadata: None,
+            })
+        }
         _ => {
             connect_plugin_provider_with_plugins_and_options(
                 provider_name,
@@ -260,7 +272,7 @@ pub async fn connect_plugin_provider_with_plugins_and_options(
 ) -> Result<ProviderConnection, String> {
     if crate::plugins::find_plugin(plugins, provider_name).is_none() {
         return Err(format!(
-            "Unknown provider '{}'. Supported: browserbase, browserless, browser-use, kernel, agentcore, or a configured plugin with browser.provider",
+            "Unknown provider '{}'. Supported: browserbase, browserless, browser-use, kernel, agentcore, serpbit, or a configured plugin with browser.provider",
             provider_name
         ));
     }
@@ -702,6 +714,64 @@ async fn connect_kernel(
             session_id,
         }),
     ))
+}
+
+/// Builds the Serpbit connect URL from `SERPBIT_*` settings. Serpbit opens a
+/// session when the CDP client connects to this URL and ends it when the client
+/// disconnects. The URL carries the API key, so errors never include it.
+fn serpbit_connect_url_from_lookup<F>(mut lookup: F) -> Result<String, String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut setting = |name: &str| {
+        lookup(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+
+    let api_key = setting("SERPBIT_API_KEY")
+        .ok_or_else(|| "SERPBIT_API_KEY environment variable is not set".to_string())?;
+    let base = setting("SERPBIT_CONNECT_URL").unwrap_or_else(|| SERPBIT_CONNECT_URL.to_string());
+    let country = setting("SERPBIT_COUNTRY").map(|value| value.to_ascii_lowercase());
+    let block = setting("SERPBIT_BLOCK");
+    let site = setting("SERPBIT_SITE");
+
+    if let Some(country) = &country {
+        if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err(format!(
+                "SERPBIT_COUNTRY \"{}\" is not a two-letter country code",
+                country
+            ));
+        }
+    }
+
+    let mut url = url::Url::parse(&base)
+        .map_err(|e| format!("SERPBIT_CONNECT_URL is not a valid URL: {}", e))?;
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return Err(format!(
+            "SERPBIT_CONNECT_URL must use ws:// or wss://, not {}://",
+            url.scheme()
+        ));
+    }
+
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("key", &api_key);
+        if let Some(country) = &country {
+            query.append_pair("country", country);
+        }
+        if let Some(site) = &site {
+            // With a site, Serpbit picks Chrome's platform for it and still
+            // gives a CDP client Chrome.
+            query.append_pair("engine", "auto");
+            query.append_pair("site", site);
+        }
+        if let Some(block) = &block {
+            query.append_pair("block", block);
+        }
+    }
+
+    Ok(url.to_string())
 }
 
 // ============================================================================
@@ -1326,6 +1396,114 @@ mod tests {
             guard.remove(name);
         }
         guard
+    }
+
+    const SERPBIT_TEST_KEY: &str = "sb_test/key+do-not-echo";
+
+    fn serpbit_lookup<'a>(
+        vars: &'a [(&'a str, &'a str)],
+    ) -> impl FnMut(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    #[test]
+    fn test_serpbit_url_with_key_only_uses_default_base() {
+        let url = serpbit_connect_url_from_lookup(serpbit_lookup(&[(
+            "SERPBIT_API_KEY",
+            SERPBIT_TEST_KEY,
+        )]))
+        .unwrap();
+        assert_eq!(
+            url,
+            "wss://connect.serpbit.com/?key=sb_test%2Fkey%2Bdo-not-echo"
+        );
+    }
+
+    #[test]
+    fn test_serpbit_url_from_all_settings() {
+        let url = serpbit_connect_url_from_lookup(serpbit_lookup(&[
+            ("SERPBIT_API_KEY", SERPBIT_TEST_KEY),
+            ("SERPBIT_COUNTRY", "DE"),
+            ("SERPBIT_BLOCK", "image,font,media"),
+            ("SERPBIT_SITE", "www.amazon.de"),
+            ("SERPBIT_CONNECT_URL", "ws://127.0.0.1:9000"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            url,
+            "ws://127.0.0.1:9000/?key=sb_test%2Fkey%2Bdo-not-echo&country=de&engine=auto&site=www.amazon.de&block=image%2Cfont%2Cmedia"
+        );
+    }
+
+    #[test]
+    fn test_serpbit_url_ignores_empty_optional_settings() {
+        let url = serpbit_connect_url_from_lookup(serpbit_lookup(&[
+            ("SERPBIT_API_KEY", "k"),
+            ("SERPBIT_COUNTRY", ""),
+            ("SERPBIT_BLOCK", " "),
+            ("SERPBIT_SITE", ""),
+            ("SERPBIT_CONNECT_URL", ""),
+        ]))
+        .unwrap();
+        assert_eq!(url, "wss://connect.serpbit.com/?key=k");
+    }
+
+    #[test]
+    fn test_serpbit_missing_key() {
+        for vars in [&[][..], &[("SERPBIT_API_KEY", "  ")][..]] {
+            let err = serpbit_connect_url_from_lookup(serpbit_lookup(vars)).unwrap_err();
+            assert_eq!(err, "SERPBIT_API_KEY environment variable is not set");
+        }
+    }
+
+    #[test]
+    fn test_serpbit_errors_do_not_echo_key() {
+        let cases: &[(&str, &str)] = &[
+            ("SERPBIT_COUNTRY", "usa"),
+            ("SERPBIT_CONNECT_URL", "not a url"),
+            ("SERPBIT_CONNECT_URL", "https://connect.serpbit.com"),
+        ];
+        for (name, value) in cases {
+            let vars = [("SERPBIT_API_KEY", SERPBIT_TEST_KEY), (*name, *value)];
+            let err = serpbit_connect_url_from_lookup(serpbit_lookup(&vars)).unwrap_err();
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(!err.contains(SERPBIT_TEST_KEY), "{name}: {err}");
+            assert!(!err.contains("sb_test"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_connect_provider_serpbit_from_env() {
+        let vars = [
+            "SERPBIT_API_KEY",
+            "SERPBIT_COUNTRY",
+            "SERPBIT_BLOCK",
+            "SERPBIT_SITE",
+            "SERPBIT_CONNECT_URL",
+            "AGENT_BROWSER_PLUGINS",
+        ];
+        let guard = EnvGuard::new(&vars);
+        for name in vars {
+            guard.remove(name);
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let err = rt.block_on(connect_provider("serpbit")).unwrap_err();
+        assert_eq!(err, "SERPBIT_API_KEY environment variable is not set");
+
+        guard.set("SERPBIT_API_KEY", SERPBIT_TEST_KEY);
+        guard.set("SERPBIT_COUNTRY", "gb");
+        let conn = rt.block_on(connect_provider("Serpbit")).unwrap();
+        assert_eq!(
+            conn.ws_url,
+            "wss://connect.serpbit.com/?key=sb_test%2Fkey%2Bdo-not-echo&country=gb"
+        );
+        assert!(conn.session.is_none());
+        assert!(!conn.direct_page);
     }
 
     #[test]
