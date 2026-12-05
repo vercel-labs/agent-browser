@@ -857,7 +857,7 @@ The default tools profile is `core`, which keeps MCP context small for everyday 
 
 Profiles:
 
-- `core` - Default. Navigation, snapshots, interaction, waits, reads, screenshots, JavaScript eval, close, tab basics, and profile discovery
+- `core` - Default. Navigation, snapshots, interaction, waits, reads, screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery
 - `network` - Network routes, request inspection, HAR, headers, credentials, offline
 - `state` - Cookies, storage, auth, saved state, sessions, profiles, skills
 - `debug` - Console/errors, tracing, profiling, recording, accessibility audits, clipboard, plugins, doctor, dashboard, install, upgrade, chat, diff, batch, confirm/deny
@@ -900,7 +900,9 @@ Each tool has typed fields such as `url`, `selector`, `text`, and `key`, so MCP 
 
 Every tool also accepts the shared arguments `session`, `restore`, `allowedDomains`, `extraArgs`, `timeoutMs`, `namespace`, `restoreSave`, `restoreCheckUrl`, `restoreCheckText`, `restoreCheckFn`, `caCert`, `useSystemCa`, `clearCaCert`, `idleTimeout`, and `relaunch`. A tool's schema lists only the ones that usually matter for it: `session` on every tool, `restore` and `relaunch` on `open` and `tab_new`, `allowedDomains` and `extraArgs` on `open`, `tab_new`, and `read`, and `timeoutMs` on tools that navigate, wait, or run scripts. The server's `initialize` instructions describe all of them. `allowedDomains` maps to `--allowed-domains`, activates the same WebRTC containment and launch-mode restrictions, and is rejected when the server already sets allowed domains. `idleTimeout` maps to `--idle-timeout`, accepts values such as `30s`, `5m`, `1h`, or raw milliseconds, and accepts `0` to disable idle shutdown. `relaunch: true` maps to `--relaunch`. `extraArgs` carries per-command options and display or emulation flags such as `--engine`; it cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config.
 
-By default, tool invocations use the same config discovery and environment variables as the CLI. Use `session` in the tool arguments, or set `AGENT_BROWSER_SESSION`, to isolate browser state.
+By default, tool invocations use the same config discovery and environment variables as the CLI. Use `session` in the tool arguments, or set `AGENT_BROWSER_SESSION`, to isolate browser state. A server started with its own session (`--session`, `AGENT_BROWSER_SESSION`, or a config `session`) keeps it: every tool call names that session on the child process, a tool's `session` argument is scoped inside it with a length-prefixed name (`s<server length>_<server>_<name>`) so a scoped name cannot collide with another tool session's name or be mistaken for the server's own name, and `extraArgs` may not set `--session`. Two servers never share a browser.
+
+`--content-boundaries` and `--max-output` apply to MCP tool text the same way they apply to CLI text output. When the server has them from its environment or config, page content from `agent_browser_snapshot`, `agent_browser_get_text`, `agent_browser_get_html`, `agent_browser_eval`, and `agent_browser_console` is truncated and wrapped in boundary markers inside `content`, using the `nonce` and `origin` that the same response reports in `structuredContent.response._boundary`. The same safeguards cover each `agent_browser_batch` item result, the page-authored `message` and `defaultPrompt` of `agent_browser_dialog_status`, and error or warning text that can quote the page.
 
 Pass `--config <trusted-path>` to `agent-browser mcp` or `agent-browser mcp call` to select one trusted config file. MCP tool child processes load only that file, replacing default user/project discovery. Put any required safety policy in it. Environment variables and accepted per-tool CLI arguments keep their normal precedence.
 
