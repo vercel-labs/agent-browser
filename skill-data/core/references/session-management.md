@@ -115,9 +115,11 @@ Use `agent-browser session info --json` for diagnostics:
 agent-browser --session "$SESSION" session info --json
 ```
 
+If restore reports `loaded_partial`, read `runtime.restoreStorageFailures` for the skipped origins and reasons. For example, the attached browser may lack CDP DOMStorage support. Cookies and storage for other origins can still load. The default `--restore-save auto` policy keeps the previous state file after a partial restore.
+
 ### Manual State Files
 
-Use `state save`, `state load`, and `--state <path>` when you need an explicit portable JSON file. `state save` overwrites its target. Do not make agents construct paths under `~/.agent-browser/sessions/`; prefer `--restore` for reusable agent sessions. New automatically saved files use `v2@.<restore-key>.<session-id>.json`, or `.json.enc` when encrypted. A namespace uses its own sessions directory. `state clear <name>` removes only that restore key's saved states, including backups; `state clear --all` removes every saved state, and bare `state clear` is an error.
+Use `state save`, `state load`, and `--state <path>` when you need an explicit portable JSON file. `state save` overwrites its target. Check `storageFailures` in `state load --json` for storage that could not be restored. New automatically saved files use `v2@.<restore-key>.<session-id>.json`, or `.json.enc` when encrypted. A namespace uses its own sessions directory. `state clear <name>` removes only that restore key's saved states, including backups; `state clear --all` removes every saved state, and bare `state clear` is an error. Do not make agents construct paths under `~/.agent-browser/sessions/`; prefer `--restore` for reusable agent sessions.
 
 ### Ambiguous legacy state files
 

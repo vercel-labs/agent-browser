@@ -484,6 +484,14 @@
         "to": "# Clear states for a specific restore key"
       },
       {
+        "from": "With the default `--restore-save auto` policy, failed restore or failed validation skips auto-save.",
+        "to": "If the browser loads the file but skips an origin's storage, the restore status is `loaded_partial`. With the default `--restore-save auto` policy, a partial restore, failed restore, or failed validation skips auto-save to preserve the previous file."
+      },
+      {
+        "from": "With the default --restore-save auto policy, failed restore or failed validation skips auto-save.",
+        "to": "If the browser loads the file but skips an origin's storage, the restore status is loaded_partial. With the default --restore-save auto policy, a partial restore, failed restore, or failed validation skips auto-save to preserve the previous file."
+      },
+      {
         "from": "Session and restore names must contain only alphanumeric characters, hyphens, and underscores. Use `agent-browser session id` to generate a valid key:",
         "to": "Session and restore names accept Unicode letters and numbers, hyphens, and underscores only. For example, `café-東京_7` is valid, while `my session` is rejected because it contains a space.\n\nUse `agent-browser session id` to generate a valid key:"
       },
