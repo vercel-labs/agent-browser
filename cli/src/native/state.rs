@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::{
@@ -1018,36 +1020,62 @@ fn clear_state_files(dir: &Path, name: Option<&str>, all: bool) -> Result<Value,
     Ok(result)
 }
 
+const DEFAULT_STATE_EXPIRE_DAYS: u64 = 30;
+
+/// Read the automatic expiration policy. An explicit zero disables expiration.
+pub(crate) fn state_expiration_days() -> Option<u64> {
+    let days = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(DEFAULT_STATE_EXPIRE_DAYS);
+    (days != 0).then_some(days)
+}
+
+pub(crate) fn state_max_age_duration(days: u64) -> Result<Duration, String> {
+    days.checked_mul(86_400)
+        .map(Duration::from_secs)
+        .ok_or_else(|| "state expiration exceeds the supported duration".to_string())
+}
+
+pub(crate) fn is_state_file_entry(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_file()) && is_state_file(&entry.path())
+}
+
+pub(crate) fn state_file_is_expired(
+    entry: &fs::DirEntry,
+    now: SystemTime,
+    max_age: Duration,
+) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age > max_age)
+}
+
 pub fn state_clean(max_age_days: u64) -> Result<Value, String> {
+    let max_age = state_max_age_duration(max_age_days)?;
     let dir = get_sessions_dir();
     if !dir.exists() {
         return Ok(json!({ "cleaned": 0, "keptCount": 0, "days": max_age_days }));
     }
 
-    let now = std::time::SystemTime::now();
-    let max_age = std::time::Duration::from_secs(max_age_days * 86400);
+    let now = SystemTime::now();
     let mut deleted = 0;
     let mut kept = 0;
 
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_state_file(&path) {
+            if !is_state_file_entry(&entry) {
                 continue;
             }
-
-            if let Ok(metadata) = fs::metadata(&path) {
-                if let Ok(modified) = metadata.modified() {
-                    if let Ok(age) = now.duration_since(modified) {
-                        if age > max_age {
-                            let _ = fs::remove_file(&path);
-                            deleted += 1;
-                            continue;
-                        }
-                    }
-                }
+            if state_file_is_expired(&entry, now, max_age) && fs::remove_file(entry.path()).is_ok()
+            {
+                deleted += 1;
+            } else {
+                kept += 1;
             }
-            kept += 1;
         }
     }
 
@@ -1299,6 +1327,37 @@ pub fn get_sessions_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_expiration_days_zero_disables_expiration() {
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_STATE_EXPIRE_DAYS"]);
+        guard.set("AGENT_BROWSER_STATE_EXPIRE_DAYS", "0");
+        assert_eq!(state_expiration_days(), None);
+    }
+
+    #[test]
+    fn state_expiration_days_positive_value_is_preserved() {
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_STATE_EXPIRE_DAYS"]);
+        guard.set("AGENT_BROWSER_STATE_EXPIRE_DAYS", "7");
+        assert_eq!(state_expiration_days(), Some(7));
+        assert_eq!(state_max_age_duration(7), Ok(Duration::from_secs(604_800)));
+    }
+
+    #[test]
+    fn state_expiration_days_invalid_and_unset_use_default() {
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_STATE_EXPIRE_DAYS"]);
+        guard.remove("AGENT_BROWSER_STATE_EXPIRE_DAYS");
+        assert_eq!(state_expiration_days(), Some(30));
+
+        guard.set("AGENT_BROWSER_STATE_EXPIRE_DAYS", "not-a-number");
+        assert_eq!(state_expiration_days(), Some(30));
+    }
+
+    #[test]
+    fn state_expiration_overflow_is_reported() {
+        assert!(state_max_age_duration(u64::MAX).is_err());
+        assert!(state_clean(u64::MAX).is_err());
+    }
 
     fn write_state_fixture(path: &std::path::Path) {
         let state = StorageState {
