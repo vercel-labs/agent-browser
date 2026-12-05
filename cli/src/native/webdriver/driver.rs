@@ -1,6 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+/// Ladybird's WebDriver server, newest name first. Ladybird renamed it from
+/// `WebDriver` to `ladybird-driver` in November 2026 (LadybirdBrowser/ladybird
+/// 2d58a93); builds from before then still ship the old name.
+const LADYBIRD_DRIVER_NAMES: [&str; 2] = ["ladybird-driver", "WebDriver"];
+
+/// Finds Ladybird's WebDriver server in `dir`, under either name.
+fn ladybird_driver_in(dir: &Path) -> Option<PathBuf> {
+    LADYBIRD_DRIVER_NAMES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.exists())
+}
 
 pub struct DriverProcess {
     child: Child,
@@ -57,19 +70,23 @@ impl LocalDriver {
     }
 
     fn find(self) -> Option<PathBuf> {
-        let (candidates, on_path): (&[&str], &str) = match self {
-            Self::Safari => (&["/usr/bin/safaridriver"], "safaridriver"),
-            Self::Ladybird => (
-                &[
-                    "/opt/ladybird/bin/WebDriver",
-                    "/Applications/Ladybird.app/Contents/MacOS/WebDriver",
-                ],
-                "ladybird",
-            ),
+        let found = match self {
+            Self::Safari => Some(PathBuf::from("/usr/bin/safaridriver")).filter(|p| p.exists()),
+            Self::Ladybird => [
+                "/opt/ladybird/bin",
+                "/Applications/Ladybird.app/Contents/MacOS",
+            ]
+            .iter()
+            .find_map(|dir| ladybird_driver_in(Path::new(dir))),
         };
-        if let Some(path) = candidates.iter().map(PathBuf::from).find(|p| p.exists()) {
-            return Some(path);
+        if found.is_some() {
+            return found;
         }
+
+        let on_path = match self {
+            Self::Safari => "safaridriver",
+            Self::Ladybird => "ladybird",
+        };
 
         let output = Command::new("which").arg(on_path).output().ok()?;
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -82,8 +99,7 @@ impl LocalDriver {
                 .canonicalize()
                 .ok()?
                 .parent()
-                .map(|dir| dir.join("WebDriver"))
-                .filter(|p| p.exists()),
+                .and_then(ladybird_driver_in),
         }
     }
 
@@ -135,5 +151,33 @@ mod tests {
                 assert!(path.exists());
             }
         }
+    }
+
+    #[test]
+    fn test_ladybird_driver_in_finds_either_name() {
+        let renamed = tempfile::tempdir().unwrap();
+        std::fs::write(renamed.path().join("ladybird-driver"), "").unwrap();
+        assert_eq!(
+            ladybird_driver_in(renamed.path()),
+            Some(renamed.path().join("ladybird-driver"))
+        );
+
+        let old = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join("WebDriver"), "").unwrap();
+        assert_eq!(
+            ladybird_driver_in(old.path()),
+            Some(old.path().join("WebDriver"))
+        );
+
+        let both = tempfile::tempdir().unwrap();
+        std::fs::write(both.path().join("WebDriver"), "").unwrap();
+        std::fs::write(both.path().join("ladybird-driver"), "").unwrap();
+        assert_eq!(
+            ladybird_driver_in(both.path()),
+            Some(both.path().join("ladybird-driver"))
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(ladybird_driver_in(empty.path()), None);
     }
 }
