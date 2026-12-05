@@ -4933,16 +4933,24 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     // Past every gate: the restore unit takes effect for any command, whether
-    // or not it launches.
-    let restore_applied = match Box::pin(apply_restore_unit(state, &restore_patch)).await {
-        Ok(applied) => applied,
-        Err(e) => {
-            close_prepared(prepared.take()).await;
-            let mut resp = error_response(&id, &e);
-            attach_settings_outcome(&mut resp, &settings_outcome);
-            return resp;
-        }
+    // or not it launches. Only a command that launches (or attaches) can
+    // replace the browser a session attached to, so only it answers to the
+    // attach record; a `close` ends the session and launches nothing (#2857).
+    let attach_gate = if launches {
+        AttachGate::Enforce
+    } else {
+        AttachGate::Skipped
     };
+    let restore_applied =
+        match Box::pin(apply_restore_unit(state, &restore_patch, attach_gate)).await {
+            Ok(applied) => applied,
+            Err(e) => {
+                close_prepared(prepared.take()).await;
+                let mut resp = error_response(&id, &e);
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        };
     settings_outcome
         .changes
         .extend(restore_applied.changes.iter().cloned());
@@ -4970,6 +4978,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     patch,
                     SettingsPass::Launch,
                     resolved_engine,
+                    AttachGate::Enforce,
                 ))
                 .await
                 {
@@ -5118,6 +5127,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     patch,
                     SettingsPass::Launch,
                     resolved_engine,
+                    AttachGate::Enforce,
                 ))
                 .await
                 .map(|outcome| settings_outcome.absorb(outcome)),
@@ -8624,13 +8634,18 @@ struct RestoreUnitApplied {
 
 /// Applies the restore key, save policy and checks together. A new key saves
 /// and closes the running browser first, under the key and policy it ran with.
+/// `gate` says whether the attach record may refuse the transition: a command
+/// that launches no browser (a `close`) still applies the whole unit, because
+/// it ends the session rather than falling back into a local browser (#2857).
 async fn apply_restore_unit(
     state: &mut DaemonState,
     unit: &Patch,
+    gate: AttachGate,
 ) -> Result<RestoreUnitApplied, String> {
     let before = state.settings.clone();
     let attached = state.attached_target.clone();
-    let outcome = apply_settings_patch(state, unit, SettingsPass::Launch).await?;
+    let outcome =
+        apply_settings_patch_with_engine(state, unit, SettingsPass::Launch, None, gate).await?;
     Ok(RestoreUnitApplied {
         before,
         attached,
@@ -8744,6 +8759,18 @@ fn persist_pin_tab(session_id: &str, pin: bool) -> Result<bool, String> {
     }
 }
 
+/// Whether a patch may replace the browser a session attached to with a local
+/// one. The attach record exists to stop a fallback launch, so a command that
+/// launches no browser has nothing for it to refuse: its restore unit still
+/// takes effect as a whole, closing the browser that carried the old key.
+#[derive(Clone, Copy)]
+enum AttachGate {
+    /// A fallback into a local browser is refused with `attach_required`.
+    Enforce,
+    /// The command launches no browser, so no fallback replaces anything.
+    Skipped,
+}
+
 /// Which part of a settings patch a call applies.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPass {
@@ -8763,7 +8790,7 @@ async fn apply_settings_patch(
     patch: &Patch,
     pass: SettingsPass,
 ) -> Result<SettingsOutcome, String> {
-    apply_settings_patch_with_engine(state, patch, pass, None).await
+    apply_settings_patch_with_engine(state, patch, pass, None, AttachGate::Enforce).await
 }
 
 async fn apply_settings_patch_with_engine(
@@ -8771,6 +8798,7 @@ async fn apply_settings_patch_with_engine(
     patch: &Patch,
     pass: SettingsPass,
     engine: Option<crate::session_settings::Engine>,
+    gate: AttachGate,
 ) -> Result<SettingsOutcome, String> {
     let launches = pass == SettingsPass::Launch;
     check_allowed_domains_setting(patch)?;
@@ -8826,7 +8854,9 @@ async fn apply_settings_patch_with_engine(
     // browser the session attached to (#2780): validating after the close
     // would end the attachment and then fail. A command that resets the
     // connection on purpose is a switch back to a local browser, so it ends
-    // the attachment instead of being refused.
+    // the attachment instead of being refused. A command that launches no
+    // browser at all (`close`, `read`) cannot fall back into one, so it asks
+    // the record nothing and its restore unit applies (#2857).
     let had_browser = has_active_browser_session(state);
     let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
         || state
@@ -8838,7 +8868,7 @@ async fn apply_settings_patch_with_engine(
     let connection = plan.next.connection();
     let switch_to_local =
         launches && patch.clears_connection_targets() && matches!(connection, Connection::Local);
-    if will_launch {
+    if will_launch && matches!(gate, AttachGate::Enforce) {
         let local = if switch_to_local {
             attach_record::LocalLaunch::Requested
         } else {
@@ -28250,7 +28280,9 @@ mod tests {
     ) -> (RestoreUnitApplied, SettingsOutcome) {
         let patch = Patch::from_wire(Some(&settings)).unwrap();
         let (_, unit) = patch.split_restore_unit();
-        let applied = apply_restore_unit(state, &unit).await.unwrap();
+        let applied = apply_restore_unit(state, &unit, AttachGate::Enforce)
+            .await
+            .unwrap();
         (applied, SettingsOutcome::default())
     }
 
@@ -28391,6 +28423,36 @@ mod tests {
                 .iter()
                 .all(|line| !line.contains("relaunched browser")),
             "{notices:?}"
+        );
+    }
+
+    /// A `close` that carries a new restore key still ends the session when an
+    /// attach record is saved for it: the command launches no browser, so the
+    /// record cannot refuse its restore unit, and the close clears it (#2857).
+    #[tokio::test]
+    async fn test_close_with_a_new_restore_key_clears_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+        let resp = execute_command(
+            &json!({
+                "id": "close-attached-new-key",
+                "action": "close",
+                "settings": { "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the close ends the session and clears the record"
         );
     }
 
