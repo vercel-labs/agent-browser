@@ -2923,6 +2923,12 @@ fn server_settings() -> ServerSettings {
 /// `<pinned>` name the server forwards when a tool omits `session`, so
 /// `(a--b, None)` and `(a, b)` stay distinct. Every character of the result is
 /// legal under `validation.rs`.
+///
+/// Scoping is idempotent: `session_info` reports the scoped name, and a tool
+/// that sends that name back must reach the same browser instead of scoping it
+/// a second time (`s6_server_s6_server_shop`). Only this exact server's prefix
+/// passes through, so another server's scoped name still lands under this pin
+/// and no server reaches a sibling's browser.
 fn scoped_session(pinned: Option<&str>, requested: Option<&str>) -> Option<String> {
     match (pinned, requested) {
         // Without a server session the tool's name passes through unchanged.
@@ -2933,7 +2939,14 @@ fn scoped_session(pinned: Option<&str>, requested: Option<&str>) -> Option<Strin
         (Some(pinned), None) => Some(pinned.to_string()),
         (Some(pinned), Some(requested)) if pinned == requested => Some(pinned.to_string()),
         (Some(pinned), Some(requested)) => {
-            Some(format!("s{}_{pinned}_{requested}", pinned.chars().count()))
+            let prefix = format!("s{}_{pinned}_", pinned.chars().count());
+            // The length prefix makes the split point unambiguous, so a name
+            // that starts with this pin's prefix belongs to this server alone:
+            // a scoped name from another pin cannot start with it.
+            if requested.starts_with(&prefix) && requested.len() > prefix.len() {
+                return Some(requested.to_string());
+            }
+            Some(format!("{prefix}{requested}"))
         }
     }
 }
@@ -9168,6 +9181,55 @@ mod flag_shaped_values {
             scoped_session(Some("a--b"), None),
             scoped_session(Some("a"), Some("b"))
         );
+    }
+
+    /// `session_info` reports the scoped name, so a tool that sends that name
+    /// back must reach the same browser instead of scoping it again.
+    #[test]
+    fn scoped_session_is_idempotent_for_its_own_scoped_names() {
+        let scoped = scoped_session(Some("server"), Some("shop")).unwrap();
+        assert_eq!(scoped, "s6_server_shop");
+        assert_eq!(
+            scoped_session(Some("server"), Some(&scoped)).as_deref(),
+            Some("s6_server_shop")
+        );
+        assert_eq!(
+            scoped_session(Some("server"), Some("s6_server_s6_server_shop")).as_deref(),
+            Some("s6_server_s6_server_shop")
+        );
+
+        // A name this server scoped under another pin keeps its own prefix.
+        let nested = scoped_session(Some("server"), Some("s5_other_shop")).unwrap();
+        assert_eq!(nested, "s6_server_s5_other_shop");
+        assert_eq!(
+            scoped_session(Some("server"), Some(&nested)).as_deref(),
+            Some("s6_server_s5_other_shop")
+        );
+    }
+
+    /// Only the pinned server's own prefix passes through: a scoped name another
+    /// server reported still lands under this pin, so no server reaches a
+    /// sibling's browser through a name it read elsewhere.
+    #[test]
+    fn another_servers_scoped_name_is_still_scoped_under_the_pin() {
+        assert_eq!(
+            scoped_session(Some("other"), Some("s6_server_shop")).as_deref(),
+            Some("s5_other_s6_server_shop")
+        );
+        assert_eq!(
+            scoped_session(Some("serv"), Some("s6_server_shop")).as_deref(),
+            Some("s4_serv_s6_server_shop")
+        );
+        assert_eq!(
+            scoped_session(Some("server"), Some("s6_other_shop")).as_deref(),
+            Some("s6_server_s6_other_shop")
+        );
+
+        let other = scoped_session(Some("b"), Some("shop")).unwrap();
+        assert_eq!(other, "s1_b_shop");
+        let pinned_view = scoped_session(Some("a"), Some(&other)).unwrap();
+        assert_eq!(pinned_view, "s1_a_s1_b_shop");
+        assert_ne!(pinned_view, other);
     }
 
     fn pinned(pinned_session: Option<&str>) -> ServerSettings {

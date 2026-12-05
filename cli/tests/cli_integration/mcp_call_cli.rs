@@ -604,3 +604,24 @@ fn server_session_scopes_tool_session_arguments() {
     assert_mcp_session(&calls[0]["result"], "s6_server_shop");
     assert_mcp_session(&calls[1]["result"], "server");
 }
+
+/// `session_info` reports the scoped name, so sending that name back must reach
+/// the same session rather than a new one scoped under it again.
+#[test]
+fn server_session_accepts_the_scoped_name_it_reports() {
+    let home = tempfile::tempdir().unwrap();
+    let (output, calls) = mcp_stdio(
+        command(&home)
+            .env("AGENT_BROWSER_SESSION", "server")
+            .args(["mcp", "--tools", "state"]),
+        &[
+            json!({ "session": "shop" }),
+            json!({ "session": "s6_server_shop" }),
+            json!({ "session": "s6_server_s6_server_shop" }),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_mcp_session(&calls[0]["result"], "s6_server_shop");
+    assert_mcp_session(&calls[1]["result"], "s6_server_shop");
+    assert_mcp_session(&calls[2]["result"], "s6_server_s6_server_shop");
+}
