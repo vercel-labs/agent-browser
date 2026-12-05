@@ -2775,7 +2775,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(refused.contains("verified WebRTC UDP confinement"), "{refused}");
+        assert!(
+            refused.contains("verified WebRTC UDP confinement"),
+            "{refused}"
+        );
         assert!(state.browser.is_some());
         let result = prepare_join_tab(&mut state, &proxy, &guard, deadline).await;
         let (context, error) = match result {

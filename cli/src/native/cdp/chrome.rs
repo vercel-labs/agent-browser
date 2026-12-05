@@ -3221,7 +3221,10 @@ exec sleep 60
                 .filter_map(|arg| webrtc_policy_value(arg))
                 .collect();
             assert_eq!(policies, expected);
-            assert_eq!(has_confined_webrtc(&result.args), has_confined_webrtc(&args));
+            assert_eq!(
+                has_confined_webrtc(&result.args),
+                has_confined_webrtc(&args)
+            );
             if let Some(ref dir) = result.temp_user_data_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
