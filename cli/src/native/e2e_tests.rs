@@ -5302,6 +5302,398 @@ async fn e2e_fill_range_compares_with_the_value_the_browser_stored() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_fill_range_commits_via_native_keyup_issue_2861() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let html = concat!(
+        "data:text/html,<!doctype html><html><body>",
+        "<input id='r' type='range' min='0' max='20000' step='100' value='15000' aria-label='Max'>",
+        "<p id='committed'>15000</p>",
+        "<script>",
+        "window.__events = [];",
+        "for (const t of ['input','change','keydown','keyup']) {",
+        "  r.addEventListener(t, e => window.__events.push({ type: t, key: e.key || null, trusted: e.isTrusted, value: r.value }));",
+        "}",
+        "r.addEventListener('keyup', () => committed.textContent = r.value);",
+        "r.addEventListener('pointerup', () => committed.textContent = r.value);",
+        "</script></body></html>"
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": html }),
+            &mut state,
+        )
+        .await,
+    );
+    let snap = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let slider_ref = get_data(&snap)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, node)| node["role"] == "slider" && node["name"] == "Max")
+        .map(|(r, _)| format!("@{r}"))
+        .expect("slider ref");
+
+    let fill = execute_command(
+        &json!({ "id": "4", "action": "fill", "selector": slider_ref, "value": "5000" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&fill);
+    assert_eq!(get_data(&fill)["filled"], slider_ref);
+    assert!(fill["warning"].is_null(), "unexpected warning: {fill}");
+    assert!(state.pending_key_releases.is_empty());
+
+    let observed = evaluate_value(
+        &mut state,
+        "({ value: r.value, committed: committed.textContent, events: window.__events })",
+    )
+    .await;
+    assert_eq!(observed["value"], "5000");
+    assert_eq!(observed["committed"], "5000");
+    let events = observed["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e["type"].as_str().unwrap(), e["value"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("keydown", "4900"),
+            ("input", "5000"),
+            ("change", "5000"),
+            ("keyup", "5000"),
+        ],
+        "expected exactly one trusted key sequence without emitting intermediate input/change: {events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e["trusted"] == true),
+        "all events must be browser-trusted: {events:?}"
+    );
+
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_range_edge_cases() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let html = concat!(
+        "data:text/html,<!doctype html><html><body>",
+        "<input id='r' type='range' min='0' max='20000' step='100' value='15000'>",
+        "<input id='frac' type='range' min='0' max='10' step='0.25' value='1'>",
+        "<input id='any1' type='range' min='0' max='200' step='any' value='10'>",
+        "<input id='any2' type='range' min='0' max='1' step='any' value='0.2'>",
+        "<input id='fixed' type='range' min='5' max='5' value='5'>",
+        "<input id='rtl' type='range' dir='rtl' min='0' max='100' step='10' value='80'>",
+        "<input id='vlr' type='range' min='0' max='100' step='10' value='80' style='writing-mode: vertical-lr'>",
+        "<input id='vrl' type='range' min='0' max='100' step='10' value='80' style='writing-mode: vertical-rl'>",
+        "<input id='vlr_rtl' type='range' dir='rtl' min='0' max='100' step='10' value='80' style='writing-mode: vertical-lr'>",
+        "<input id='vlr_any' type='range' min='0' max='200' step='any' value='10' style='writing-mode: vertical-lr'>",
+        "<input id='slr' type='range' min='0' max='100' step='10' value='80' style='writing-mode: sideways-lr'>",
+        "<input id='srl' type='range' min='0' max='100' step='10' value='80' style='writing-mode: sideways-rl'>",
+        "<input id='blocked' type='range' min='0' max='20000' step='100' value='15000'>",
+        "<input id='dlg' type='range' min='0' max='20000' step='100' value='15000'>",
+        "<input id='rep' type='range' min='0' max='20000' step='100' value='15000' aria-label='Replaceable'>",
+        "<p id='committed'></p>",
+        "<script>",
+        "window.__keys = [];",
+        "for (const id of ['r','frac','any1','any2','fixed','rtl','vlr','vrl','vlr_rtl','vlr_any','slr','srl','blocked','dlg']) {",
+        "  const el = document.getElementById(id);",
+        "  el.addEventListener('keydown', e => window.__keys.push({ id, type: 'keydown', key: e.key, trusted: e.isTrusted, value: el.value }));",
+        "  el.addEventListener('keyup', e => { window.__keys.push({ id, type: 'keyup', key: e.key, trusted: e.isTrusted, value: el.value }); committed.textContent = id + ':' + el.value; });",
+        "}",
+        "blocked.addEventListener('keydown', e => e.preventDefault());",
+        "dlg.addEventListener('keydown', () => confirm('commit?'));",
+        "rep.addEventListener('input', () => rep.remove());",
+        "</script></body></html>"
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": html }),
+            &mut state,
+        )
+        .await,
+    );
+
+    for (selector, target, expected_key, expected_committed) in [
+        ("#r", "5000", "ArrowUp", "r:5000"),
+        // Target equal to current still emits a full key gesture and commits.
+        ("#r", "5000", "ArrowUp", "r:5000"),
+        // Increase and boundaries: min stages above (ArrowDown), max stages below (ArrowUp).
+        ("#r", "0", "ArrowDown", "r:0"),
+        ("#r", "20000", "ArrowUp", "r:20000"),
+        // Fractional step.
+        ("#frac", "3.75", "ArrowUp", "frac:3.75"),
+        ("#frac", "0", "ArrowDown", "frac:0"),
+        // step="any" uses Blink's (max - min) / 100 increment.
+        ("#any1", "50", "ArrowUp", "any1:50"),
+        ("#any1", "0", "ArrowDown", "any1:0"),
+        ("#any2", "0.57", "ArrowUp", "any2:0.57"),
+        ("#any2", "0.005", "ArrowDown", "any2:0.005"),
+        // min == max sends a no-op key gesture and verifies the fixed value.
+        ("#fixed", "5", "ArrowUp", "fixed:5"),
+        // dir="rtl": ArrowUp/ArrowDown still adjust in numeric direction.
+        ("#rtl", "30", "ArrowUp", "rtl:30"),
+        ("#rtl", "0", "ArrowDown", "rtl:0"),
+        ("#rtl", "100", "ArrowUp", "rtl:100"),
+        // Vertical writing modes: LTR vertical-lr/vertical-rl/sideways-rl decrease on ArrowUp.
+        ("#vlr", "30", "ArrowDown", "vlr:30"),
+        ("#vlr", "0", "ArrowUp", "vlr:0"),
+        ("#vrl", "30", "ArrowDown", "vrl:30"),
+        ("#vlr_rtl", "30", "ArrowUp", "vlr_rtl:30"),
+        ("#vlr_any", "50", "ArrowDown", "vlr_any:50"),
+        ("#vlr_any", "0", "ArrowUp", "vlr_any:0"),
+        ("#slr", "30", "ArrowUp", "slr:30"),
+        ("#srl", "30", "ArrowDown", "srl:30"),
+    ] {
+        evaluate_value(&mut state, "window.__keys = []; committed.textContent = ''").await;
+        let resp = execute_command(
+            &json!({ "id": "x", "action": "fill", "selector": selector, "value": target }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert!(
+            resp["warning"].is_null(),
+            "unexpected warning for {selector} -> {target}: {resp}"
+        );
+        let obs = evaluate_value(
+            &mut state,
+            &format!(
+                "({{ value: document.querySelector('{selector}').value, committed: committed.textContent, keys: window.__keys }})"
+            ),
+        )
+        .await;
+        assert_eq!(obs["value"], target, "{selector} -> {target}: {obs}");
+        assert_eq!(
+            obs["committed"], expected_committed,
+            "{selector} -> {target}: {obs}"
+        );
+        let keys = obs["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "{selector} -> {target}: {keys:?}");
+        assert_eq!(keys[0]["type"], "keydown");
+        assert_eq!(keys[0]["key"], expected_key);
+        assert_eq!(keys[0]["trusted"], true);
+        assert_eq!(keys[1]["type"], "keyup");
+        assert_eq!(keys[1]["key"], expected_key);
+        assert_eq!(keys[1]["trusted"], true);
+    }
+
+    // Prevented keydown leaves the range at the staged value and reports a warning
+    // without forcing the requested value afterwards.
+    let blocked_resp = execute_command(
+        &json!({ "id": "blk", "action": "fill", "selector": "#blocked", "value": "5000" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&blocked_resp);
+    assert!(
+        blocked_resp["warning"].is_string(),
+        "expected mismatch warning when keydown is prevented: {blocked_resp}"
+    );
+    assert_eq!(evaluate_value(&mut state, "blocked.value").await, "4900");
+
+    // Dialog during keydown preserves pending key release until dismissed.
+    evaluate_value(&mut state, "committed.textContent = ''").await;
+    let dlg_resp = execute_command(
+        &json!({ "id": "dlg", "action": "fill", "selector": "#dlg", "value": "5000" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&dlg_resp);
+    assert_eq!(get_data(&dlg_resp)["dialogOpened"], true);
+    assert!(
+        !state.pending_key_releases.is_empty(),
+        "keyUp debt must be tracked while dialog is open"
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "acc", "action": "dialog", "response": "accept" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(
+        state.pending_key_releases.is_empty(),
+        "keyUp debt must flush after dialog closes"
+    );
+    assert_eq!(
+        evaluate_value(&mut state, "committed.textContent").await,
+        "dlg:5000"
+    );
+
+    // Replacing the element during the action preserves unverified warning behavior.
+    let snap = execute_command(&json!({ "id": "s", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let rep_ref = get_data(&snap)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, node)| node["role"] == "slider" && node["name"] == "Replaceable")
+        .map(|(r, _)| format!("@{r}"))
+        .expect("replaceable slider ref");
+    let rep_resp = execute_command(
+        &json!({ "id": "rep", "action": "fill", "selector": rep_ref, "value": "5000" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&rep_resp);
+    assert_eq!(
+        rep_resp["warning"], "could not verify the result: the page could not be inspected",
+        "unexpected warning on removed element: {rep_resp}"
+    );
+
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_range_in_same_process_and_oopif_frames() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let body = if request.starts_with("GET /same ")
+                    || request.starts_with("GET /oopif ")
+                {
+                    let label = if request.starts_with("GET /same ") {
+                        "Same slider"
+                    } else {
+                        "OOPIF slider"
+                    };
+                    format!(
+                        "<!doctype html><html><body>\
+                        <input id='r' type='range' min='0' max='100' step='10' value='80' aria-label='{label}'>\
+                        <p id='committed'>80</p>\
+                        <script>r.addEventListener('keyup', e => {{ if (e.isTrusted) committed.textContent = r.value; }});</script>\
+                        </body></html>"
+                    )
+                } else {
+                    format!(
+                        "<!doctype html><html><body>\
+                        <iframe id='same' src='http://127.0.0.1:{port}/same'></iframe>\
+                        <iframe id='oopif' src='http://localhost:{port}/oopif'></iframe>\
+                        </body></html>"
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    for (id, cmd) in [
+        ("1", json!({ "action": "launch", "headless": true })),
+        ("2", json!({ "action": "navigate", "url": url })),
+    ] {
+        let mut cmd = cmd;
+        cmd["id"] = json!(id);
+        assert_success(&execute_command(&cmd, &mut state).await);
+    }
+    wait_for_oopif_frame(&mut state, "/oopif").await;
+
+    let snap = execute_command(&json!({ "id": "3", "action": "snapshot" }), &mut state).await;
+    assert_success(&snap);
+    let refs = get_data(&snap)["refs"].as_object().unwrap();
+    let find_slider = |label: &str| {
+        refs.iter()
+            .find(|(_, node)| node["role"] == "slider" && node["name"] == label)
+            .map(|(r, _)| format!("@{r}"))
+            .unwrap_or_else(|| panic!("missing slider ref for {label}: {refs:?}"))
+    };
+    let same_ref = find_slider("Same slider");
+    let oopif_ref = find_slider("OOPIF slider");
+
+    for (selector, target) in [(&same_ref, "30"), (&oopif_ref, "90")] {
+        let resp = execute_command(
+            &json!({ "id": "f", "action": "fill", "selector": selector, "value": target }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert!(resp["warning"].is_null(), "unexpected warning: {resp}");
+    }
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "fs", "action": "frame", "selector": "#same" }),
+            &mut state,
+        )
+        .await,
+    );
+    let same_obs = evaluate_value(&mut state, "({ v: r.value, c: committed.textContent })").await;
+    assert_eq!(same_obs, json!({ "v": "30", "c": "30" }));
+
+    assert_success(
+        &execute_command(&json!({ "id": "fm", "action": "mainframe" }), &mut state).await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "fo", "action": "frame", "selector": "#oopif" }),
+            &mut state,
+        )
+        .await,
+    );
+    let oopif_obs = evaluate_value(&mut state, "({ v: r.value, c: committed.textContent })").await;
+    assert_eq!(oopif_obs, json!({ "v": "90", "c": "90" }));
+
+    // Confirm a dialog opened during keydown inside the OOPIF still tracks and
+    // flushes the keyUp release back to the OOPIF session.
+    evaluate_value(
+        &mut state,
+        "committed.textContent = ''; r.addEventListener('keydown', () => confirm('oopif?'), { once: true });",
+    )
+    .await;
+    let oopif_dlg = execute_command(
+        &json!({ "id": "fd", "action": "fill", "selector": oopif_ref, "value": "40" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&oopif_dlg);
+    assert_eq!(get_data(&oopif_dlg)["dialogOpened"], true);
+    assert!(!state.pending_key_releases.is_empty());
+    assert_success(
+        &execute_command(
+            &json!({ "id": "da", "action": "dialog", "response": "accept" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(state.pending_key_releases.is_empty());
+    let oopif_after_dlg =
+        evaluate_value(&mut state, "({ v: r.value, c: committed.textContent })").await;
+    assert_eq!(oopif_after_dlg, json!({ "v": "40", "c": "40" }));
+
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_select_option_label_override_names() {
     let mut state = DaemonState::new();
     let resp = execute_command(
