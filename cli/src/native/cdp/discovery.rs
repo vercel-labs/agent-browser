@@ -65,6 +65,28 @@ pub async fn discover_cdp_url_with_headers_and_tls(
         headers,
         secure,
         trust,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn discover_cdp_target_with_tls(
+    host: &str,
+    port: u16,
+    query: Option<&str>,
+    headers: &[(String, String)],
+    secure: bool,
+    trust: &crate::tls::TrustOptions,
+) -> Result<String, String> {
+    discover(
+        host,
+        port,
+        query,
+        DEFAULT_DISCOVERY_TIMEOUT,
+        headers,
+        secure,
+        trust,
+        false,
     )
     .await
 }
@@ -84,6 +106,7 @@ pub async fn discover_cdp_url_with_timeout(
         &[],
         false,
         &crate::tls::TrustOptions::default(),
+        true,
     )
     .await
 }
@@ -98,6 +121,7 @@ fn discovery_schemes(secure: bool) -> (&'static str, &'static str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn discover(
     host: &str,
     port: u16,
@@ -106,6 +130,7 @@ async fn discover(
     headers: &[(String, String)],
     secure: bool,
     trust: &crate::tls::TrustOptions,
+    probe_fallback: bool,
 ) -> Result<String, String> {
     // Primary: /json/version (standard path)
     let version_err = match fetch_cdp_info(host, port, timeout, headers, secure, trust).await {
@@ -121,6 +146,7 @@ async fn discover(
                 host, port
             )
         }
+        Err(e) if is_terminal_error(&e) => return Err(e),
         Err(e) => e,
     };
 
@@ -132,14 +158,27 @@ async fn discover(
                 query,
             ))
         }
+        Err(e) if is_terminal_error(&e) => return Err(e),
         Err(e) => e,
     };
+
+    if !probe_fallback {
+        let (_, scheme) = discovery_schemes(secure);
+        let ws_url = format!(
+            "{}://{}:{}/devtools/browser",
+            scheme,
+            bracket_ipv6(host),
+            port
+        );
+        return Ok(append_query(&ws_url, query));
+    }
 
     // Final fallback: direct WebSocket at /devtools/browser.
     // Chrome 136+ with UI-based remote debugging (chrome://inspect) exposes
     // CDP over WebSocket but does not serve HTTP discovery endpoints.
     match discover_cdp_ws(host, port, timeout, headers, secure, trust).await {
         Ok(ws_url) => Ok(append_query(&ws_url, query)),
+        Err(ws_err) if is_terminal_error(&ws_err) => Err(ws_err),
         Err(ws_err) => Err(format!(
             "All CDP discovery methods failed for {}:{}: /json/version: {}; /json/list: {}; WebSocket: {}",
             host, port, version_err, list_err, ws_err
@@ -175,8 +214,7 @@ async fn fetch_cdp_info(
 
     let body = tokio::time::timeout(timeout, reqwest_get_string(&url, headers, trust))
         .await
-        .map_err(|_| format!("Timeout connecting to CDP at {}:{}", host, port))?
-        .map_err(|e| format!("Failed to connect to CDP at {}:{}: {}", host, port, e))?;
+        .map_err(|_| format!("Timeout connecting to CDP at {}:{}", host, port))??;
 
     serde_json::from_str(&body).map_err(|e| format!("Invalid /json/version response: {}", e))
 }
@@ -243,13 +281,7 @@ async fn fetch_cdp_list(
 
     let body = tokio::time::timeout(timeout, reqwest_get_string(&url, headers, trust))
         .await
-        .map_err(|_| format!("Timeout connecting to /json/list at {}:{}", host, port))?
-        .map_err(|e| {
-            format!(
-                "Failed to connect to /json/list at {}:{}: {}",
-                host, port, e
-            )
-        })?;
+        .map_err(|_| format!("Timeout connecting to /json/list at {}:{}", host, port))??;
 
     let targets: Vec<serde_json::Value> =
         serde_json::from_str(&body).map_err(|e| format!("Invalid /json/list response: {}", e))?;
@@ -309,7 +341,20 @@ async fn discover_cdp_ws(
         let (mut ws_stream, _) =
             tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
                 .await
-                .map_err(|e| format!("WebSocket connect failed at {}: {}", ws_url, e))?;
+                .map_err(|e| match &e {
+                    tokio_tungstenite::tungstenite::Error::Http(response)
+                        if matches!(response.status().as_u16(), 401 | 403) =>
+                    {
+                        format!(
+                            "CDP authentication failed (HTTP {})",
+                            response.status().as_u16()
+                        )
+                    }
+                    tokio_tungstenite::tungstenite::Error::Tls(_) => {
+                        format!("CDP TLS error: {e}")
+                    }
+                    _ => format!("WebSocket connect failed at {}: {}", ws_url, e),
+                })?;
 
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
         ws_stream
@@ -344,6 +389,21 @@ async fn discover_cdp_ws(
     .map(|()| ws_url)
 }
 
+fn is_terminal_error(error: &str) -> bool {
+    error.starts_with("CDP authentication failed (") || error.starts_with("CDP TLS error:")
+}
+
+fn request_error(error: reqwest::Error) -> String {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
+            return format!("CDP TLS error: {tls}");
+        }
+        cause = current.source();
+    }
+    format!("CDP request failed: {}", error.without_url())
+}
+
 async fn reqwest_get_string(
     url: &str,
     headers: &[(String, String)],
@@ -370,8 +430,14 @@ async fn reqwest_get_string(
     for (key, value) in headers {
         request = request.header(key, value);
     }
-    let resp = request.send().await.map_err(|e| e.to_string())?;
-    resp.text().await.map_err(|e| e.to_string())
+    let resp = request.send().await.map_err(request_error)?;
+    if matches!(resp.status().as_u16(), 401 | 403) {
+        return Err(format!(
+            "CDP authentication failed (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
+    resp.text().await.map_err(request_error)
 }
 
 #[cfg(test)]
@@ -395,6 +461,29 @@ mod tests {
         let mut buf = [0u8; 1024];
         let _ = s.read(&mut buf).await;
         s.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authentication_failure_stops_discovery() {
+        for status in [401, 403] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let response = format!(
+                    "HTTP/1.1 {status} Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                accept_http(&listener, &response).await;
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err()
+            });
+            let error = discover_cdp_url("127.0.0.1", port, None).await.unwrap_err();
+            assert!(error.contains(&format!("HTTP {status}")), "{error}");
+            assert!(
+                server.await.unwrap(),
+                "discovery retried after HTTP {status}"
+            );
+        }
     }
 
     #[tokio::test]

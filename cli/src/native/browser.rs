@@ -9,7 +9,7 @@ use super::cdp::chrome::{auto_connect_cdp, launch_chrome, ChromeProcess, LaunchO
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
 };
-use super::cdp::discovery::discover_cdp_url_with_headers_and_tls;
+use super::cdp::discovery::{discover_cdp_target_with_tls, discover_cdp_url_with_headers_and_tls};
 use super::cdp::lightpanda::{launch_lightpanda, LightpandaLaunchOptions, LightpandaProcess};
 use super::cdp::obscura::{
     launch_obscura, stealth_from_env as obscura_stealth_from_env, ObscuraLaunchOptions,
@@ -809,7 +809,8 @@ pub struct PreparedCdp {
 }
 
 impl PreparedCdp {
-    fn new(ws_url: String, client: CdpClient) -> Self {
+    /// Wraps an existing CDP client and its WebSocket URL.
+    pub fn from_client(client: CdpClient, ws_url: String) -> Self {
         Self {
             ws_url,
             client: Some(Arc::new(client)),
@@ -1253,9 +1254,37 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<PreparedCdp, String> {
-        wait_while_cdp_port_refuses(input, CDP_PORT_WAIT).await;
-        let ws_url = resolve_cdp_url(input, headers.as_deref().unwrap_or_default(), trust).await?;
-        let address = cdp_port_address(input);
+        Self::resolve_cdp_target_with_discovery(input, headers, trust, false).await
+    }
+
+    pub(crate) async fn resolve_cdp_target_with_discovery(
+        input: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+        explicit_port: bool,
+    ) -> Result<PreparedCdp, String> {
+        let address = cdp_port_address(input).or_else(|| {
+            if !explicit_port {
+                return None;
+            }
+            let url = url::Url::parse(input).ok()?;
+            Some(format!(
+                "{}:{}",
+                url.host_str()?,
+                url.port_or_known_default()?
+            ))
+        });
+        if let Some(address) = &address {
+            wait_for_cdp_address(address, CDP_PORT_WAIT).await;
+        }
+        let ws_url = resolve_cdp_url(
+            input,
+            headers.as_deref().unwrap_or_default(),
+            trust,
+            true,
+            explicit_port,
+        )
+        .await?;
         let client = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
             CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust),
@@ -1267,7 +1296,7 @@ impl BrowserManager {
         })??;
         // Guard the socket from the upgrade on: a dropped or failed probe closes
         // the transport instead of leaving it to the `Drop` fallback.
-        let prepared = PreparedCdp::new(ws_url, client);
+        let prepared = PreparedCdp::from_client(client, ws_url);
         let probe = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
             prepared
@@ -1334,7 +1363,14 @@ impl BrowserManager {
         headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        let ws_url = resolve_cdp_url(url, headers.as_deref().unwrap_or_default(), trust).await?;
+        let ws_url = resolve_cdp_url(
+            url,
+            headers.as_deref().unwrap_or_default(),
+            trust,
+            false,
+            false,
+        )
+        .await?;
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
         Self::from_connected_client(client, ws_url, direct_page).await
@@ -4176,14 +4212,19 @@ fn cdp_port_address(input: &str) -> Option<String> {
 }
 
 /// Polls the CDP port until it stops refusing connections or `window` elapses.
+#[cfg(test)]
 async fn wait_while_cdp_port_refuses(input: &str, window: Duration) {
     let Some(address) = cdp_port_address(input) else {
         return;
     };
+    wait_for_cdp_address(&address, window).await;
+}
+
+async fn wait_for_cdp_address(address: &str, window: Duration) {
     let deadline = Instant::now() + window;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(&address)).await {
+        match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(address)).await {
             Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
             _ => return,
         }
@@ -4198,6 +4239,8 @@ async fn resolve_cdp_url(
     input: &str,
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
+    retain_probe: bool,
+    explicit_port: bool,
 ) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
@@ -4208,7 +4251,10 @@ async fn resolve_cdp_url(
         // If no explicit port and path is empty/root, this is likely a provider
         // WebSocket endpoint (e.g. https://xxx.cdp0.browser-use.com). Convert
         // the scheme to ws/wss and connect directly instead of probing :9222.
-        if parsed.port().is_none() && (parsed.path().is_empty() || parsed.path() == "/") {
+        if !explicit_port
+            && parsed.port().is_none()
+            && (parsed.path().is_empty() || parsed.path() == "/")
+        {
             let ws_scheme = if input.starts_with("https://") {
                 "wss"
             } else {
@@ -4221,33 +4267,39 @@ async fn resolve_cdp_url(
         let host = parsed
             .host_str()
             .ok_or_else(|| format!("No host in CDP URL: {}", input))?;
-        let port = parsed.port().unwrap_or(9222);
+        let port = if explicit_port {
+            parsed.port_or_known_default()
+        } else {
+            parsed.port()
+        }
+        .unwrap_or(9222);
         let query = parsed.query().map(|q| q.to_string());
         // Preserve the input's encryption: an https:// CDP URL must discover
         // over https/wss so CDP auth headers are never sent in plaintext.
         let secure = parsed.scheme() == "https";
-        return discover_cdp_url_with_headers_and_tls(
-            host,
-            port,
-            query.as_deref(),
-            headers,
-            secure,
-            trust,
-        )
-        .await;
+        return if retain_probe {
+            discover_cdp_target_with_tls(host, port, query.as_deref(), headers, secure, trust).await
+        } else {
+            discover_cdp_url_with_headers_and_tls(
+                host,
+                port,
+                query.as_deref(),
+                headers,
+                secure,
+                trust,
+            )
+            .await
+        };
     }
 
     // Try as numeric port
     if let Ok(port) = input.parse::<u16>() {
-        return discover_cdp_url_with_headers_and_tls(
-            "127.0.0.1",
-            port,
-            None,
-            headers,
-            false,
-            trust,
-        )
-        .await;
+        return if retain_probe {
+            discover_cdp_target_with_tls("127.0.0.1", port, None, headers, false, trust).await
+        } else {
+            discover_cdp_url_with_headers_and_tls("127.0.0.1", port, None, headers, false, trust)
+                .await
+        };
     }
 
     Err(format!(
@@ -4519,6 +4571,74 @@ mod tests {
             format!("ws://127.0.0.1:{}/devtools/browser/from-http", port)
         );
         assert_eq!(*methods.lock().unwrap(), ["Browser.getVersion"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_cdp_fallback_retains_the_only_websocket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = [0; 64];
+                let n = loop {
+                    let n = stream.peek(&mut head).await.unwrap();
+                    if n == 0 || n >= 17 {
+                        break n;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                if n == 0 {
+                    continue;
+                }
+                if head.starts_with(b"GET /json/") {
+                    let mut request = [0; 2048];
+                    let _ = stream.read(&mut request).await.unwrap();
+                    stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected command")
+                };
+                let command: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(command["method"], "Browser.getVersion");
+                ws.send(Message::Text(
+                    json!({"id":command["id"],"result":{}}).to_string(),
+                ))
+                .await
+                .unwrap();
+                let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected command")
+                };
+                let command: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(command["method"], "Browser.getVersion");
+                ws.send(Message::Text(
+                    json!({"id":command["id"],"result":{}}).to_string(),
+                ))
+                .await
+                .unwrap();
+                break;
+            }
+        });
+        let prepared = BrowserManager::resolve_cdp_target(&port.to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.ws_url(),
+            format!("ws://127.0.0.1:{port}/devtools/browser")
+        );
+        prepared
+            .client()
+            .send_command("Browser.getVersion", None, None)
+            .await
+            .unwrap();
+        prepared.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -535,7 +535,7 @@ const FRAME_NAMES_JS: &str = r#"() => Array.from(document.querySelectorAll('ifra
 
 /// Frame names of every descendant context, keyed by context id, read from the frame elements that own them.
 async fn frame_names(
-    ff: &super::session::FirefoxSession,
+    ff: &super::session::BidiSession,
     tree: &Value,
 ) -> Result<HashMap<String, String>, String> {
     let mut names = HashMap::new();
@@ -775,17 +775,14 @@ mod tests {
         ff.contexts
             .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
         ff.contexts.activate("ctx-frame");
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.active_frame_id = Some("ctx-frame".into());
 
         assert_eq!(
             mainframe(&mut state).await.unwrap(),
             json!({"frame": "main"})
         );
-        assert_eq!(
-            state.firefox.as_ref().unwrap().contexts.active(),
-            "ctx-active"
-        );
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), "ctx-active");
         assert!(state.active_frame_id.is_none());
     }
 
@@ -814,7 +811,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = frame(&json!({"selector": "#f"}), &mut state)
             .await
@@ -822,7 +819,7 @@ mod tests {
 
         assert_eq!(error, "Could not find frame for selector");
         assert!(state.active_frame_id.is_none());
-        let ff = state.firefox.as_ref().unwrap();
+        let ff = state.bidi.as_ref().unwrap();
         assert_eq!(ff.contexts.active(), "ctx-active");
         assert_eq!(ff.contexts.tab_of("ctx-active"), Some("ctx-active"));
         let requests = requests.lock().unwrap();
@@ -882,7 +879,7 @@ mod tests {
                 })
                 .await;
             let mut state = DaemonState::new();
-            state.firefox = Some(ff);
+            state.bidi = Some(ff);
 
             let response = isenabled(&json!({ "selector": "#m1" }), &mut state)
                 .await

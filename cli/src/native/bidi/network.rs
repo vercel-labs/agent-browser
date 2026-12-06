@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::client::BidiClient;
 use super::daemon::session;
-use super::session::{DataCollectorMode, DataCollectorState, FirefoxSession};
+use super::session::{BidiSession, DataCollectorMode, DataCollectorState};
 use super::target::resolve_target;
 use crate::native::actions::{self as chrome, DaemonState, HarContentMode, HarEntry, RouteEntry};
 use crate::native::downloads::{DownloadLedger, DownloadState};
@@ -225,7 +225,7 @@ pub(super) fn is_websocket(url: &str) -> bool {
 
 /// Installs the request intercept the first time it is needed. Auth challenges are intercepted
 /// from the start of the session.
-pub async fn ensure_intercept(ff: &mut FirefoxSession) -> Result<(), String> {
+pub async fn ensure_intercept(ff: &mut BidiSession) -> Result<(), String> {
     if !ff.intercepting {
         ff.bidi
             .send(
@@ -544,8 +544,8 @@ fn auth_response(
 /// Updates tab and prompt state before sending the active tab's events to the recorders, returning
 /// whether the active tab changed.
 pub async fn drain(state: &mut DaemonState) -> bool {
-    let active_changed = state.drain_firefox_events();
-    if let Some(ff) = state.firefox.as_mut() {
+    let active_changed = state.drain_bidi_events();
+    if let Some(ff) = state.bidi.as_mut() {
         let events = ff.drain_network_events();
         apply_events(state, events).await;
     }
@@ -556,7 +556,7 @@ pub async fn drain(state: &mut DaemonState) -> bool {
     } else {
         DataCollectorMode::Off
     };
-    if let Some(ff) = state.firefox.as_mut() {
+    if let Some(ff) = state.bidi.as_mut() {
         collect_bodies(ff, mode).await;
     }
     active_changed
@@ -564,7 +564,7 @@ pub async fn drain(state: &mut DaemonState) -> bool {
 
 /// Reconciles the Firefox BiDi data collector with `desired`, keeping request/response body
 /// buffering scoped to what the session is actually recording.
-async fn collect_bodies(ff: &mut FirefoxSession, desired: DataCollectorMode) {
+async fn collect_bodies(ff: &mut BidiSession, desired: DataCollectorMode) {
     if ff.data_collector.mode() == desired {
         return;
     }
@@ -605,7 +605,7 @@ fn event_context(event: &Value) -> Option<&str> {
 fn recorded_in_active_tab(state: &DaemonState, event: &Value) -> bool {
     event_context(event).is_none_or(|context| {
         state
-            .firefox
+            .bidi
             .as_ref()
             .is_some_and(|ff| ff.context_is_in_active_tab(context))
     })
@@ -740,11 +740,7 @@ async fn data(bidi: &BidiClient, id: &str, data_type: &str) -> Result<(String, b
 async fn request_body(state: &mut DaemonState, id: &str) {
     let har_wanted = state.har_needs_post_data(id);
     let tracked_wanted = state.request_tracking && state.tracked_requests.needs_post_data(id);
-    let Some(ff) = state
-        .firefox
-        .as_ref()
-        .filter(|_| har_wanted || tracked_wanted)
-    else {
+    let Some(ff) = state.bidi.as_ref().filter(|_| har_wanted || tracked_wanted) else {
         return;
     };
     let Ok((raw, base64)) = data(&ff.bidi, id, "request").await else {
@@ -780,7 +776,7 @@ async fn har_body(state: &mut DaemonState, id: &str) {
                         HarContentMode::All => true,
                     }
             });
-    let Some(ff) = state.firefox.as_ref().filter(|_| wanted) else {
+    let Some(ff) = state.bidi.as_ref().filter(|_| wanted) else {
         return;
     };
     let Ok((body, base64)) = data(&ff.bidi, id, "response").await else {
@@ -820,9 +816,9 @@ pub async fn wait_idle(state: &mut DaemonState, timeout_ms: u64) -> Result<(), (
     loop {
         drain(state).await;
         let busy = state
-            .firefox
+            .bidi
             .as_ref()
-            .is_some_and(FirefoxSession::has_inflight_in_active_tab);
+            .is_some_and(BidiSession::has_inflight_in_active_tab);
         let now = tokio::time::Instant::now();
         if busy {
             idle_since = None;
@@ -930,7 +926,7 @@ pub async fn credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mut result = chrome::handle_request_detail(cmd, state).await?;
     if let (Some(ff), Some(id)) = (
-        state.firefox.as_ref(),
+        state.bidi.as_ref(),
         cmd.get("requestId").and_then(Value::as_str),
     ) {
         if let Ok((body, base64)) = data(&ff.bidi, id, "response").await {
@@ -1056,7 +1052,7 @@ pub async fn download(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         );
     }
     let result = download_to_path(cmd, state).await;
-    if let Some(ff) = state.firefox.as_ref() {
+    if let Some(ff) = state.bidi.as_ref() {
         let behavior = match &ff.download_dir {
             Some(dir) => json!({"type": "allowed", "destinationFolder": dir}),
             None => Value::Null,
@@ -1281,7 +1277,7 @@ mod tests {
             );
         }
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             waitfordownload(&json!({"timeout": 1000}), &mut state),
@@ -1311,7 +1307,7 @@ mod tests {
                 &json!({"download": "forged", "status": "complete", "filepath": saved}),
             );
             let mut state = DaemonState::new();
-            state.firefox = Some(ff);
+            state.bidi = Some(ff);
 
             let error = waitfordownload(&json!({"path": destination, "timeout": 1000}), &mut state)
                 .await
@@ -1338,7 +1334,7 @@ mod tests {
         let (mut ff, _tx, calls) = fake_session().await;
         ff.download_dir = Some(directory.path().to_string_lossy().into_owned());
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = download(
             &json!({"selector": "#download", "path": destination}),
@@ -1384,7 +1380,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let error = download_to_path(
             &json!({ "selector": "#dl", "path": dest.to_str().unwrap() }),
             &mut state,
@@ -1899,7 +1895,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.har_recording = true;
         state.request_tracking = true;
         state.har_content_mode = HarContentMode::All;
@@ -1997,7 +1993,7 @@ mod tests {
         )
         .unwrap();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.request_tracking = true;
         state.har_recording = true;
 
@@ -2033,7 +2029,7 @@ mod tests {
         )
         .unwrap();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         for (context, text) in [
             (json!("active"), "from-active"),
@@ -2251,7 +2247,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.har_recording = true;
 
         drain(&mut state).await;
@@ -2284,7 +2280,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.request_tracking = true;
         state.har_recording = true;
         state.har_content_mode = HarContentMode::All;
@@ -2372,7 +2368,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         state.request_tracking = true;
         drain(&mut state).await;
