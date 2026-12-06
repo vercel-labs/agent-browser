@@ -12,7 +12,7 @@ use super::input::{
     key_chord_actions, key_event_actions, key_from_raw, key_text_actions, pointer_click, Origin,
 };
 use super::interact::{act_element, perform_actions, PointerAction};
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use super::target::{resolve_target, Target};
 use crate::native::actions::{
     self as chrome, check_upload_files, raw_key, upload_browser_is_remote, upload_files,
@@ -101,7 +101,7 @@ fn require<'a>(cmd: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 pub(super) async fn run(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: &Target,
     js: &str,
     args: Vec<Value>,
@@ -160,7 +160,7 @@ pub(super) async fn focused_context(
 
 /// The context an edit runs in: the target's own, or without a target the tab or the frame
 /// focused inside it.
-async fn edit_context(ff: &FirefoxSession, target: Option<&Target>) -> Result<String, String> {
+async fn edit_context(ff: &BidiSession, target: Option<&Target>) -> Result<String, String> {
     if let Some(target) = target {
         return Ok(target.context.clone());
     }
@@ -170,7 +170,7 @@ async fn edit_context(ff: &FirefoxSession, target: Option<&Target>) -> Result<St
 /// Replaces the target's value, or types `text` at the focused element. Typing at a target stays
 /// in the target's document, so text meant for it never reaches another frame that took focus.
 async fn literal_edit_in_context(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     target: Option<&Target>,
     text: &str,
@@ -199,7 +199,7 @@ async fn literal_edit_in_context(
 }
 
 async fn literal_edit(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: Option<&Target>,
     text: &str,
     replace: bool,
@@ -211,7 +211,7 @@ async fn literal_edit(
 }
 
 /// Whether the target's document is still the one its context shows, asked in the sandbox.
-async fn in_current_document(ff: &FirefoxSession, target: &Target) -> bool {
+async fn in_current_document(ff: &BidiSession, target: &Target) -> bool {
     ff.bidi
         .call_function_on_in_sandbox(
             &target.context,
@@ -226,7 +226,7 @@ async fn in_current_document(ff: &FirefoxSession, target: &Target) -> bool {
 /// Types `text` one character at a time. Typing ends early, still as a success, when a dialog opens
 /// or a navigation replaces the target's document.
 async fn send_text(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: Option<&Target>,
     text: &str,
     delay_ms: Option<u64>,
@@ -295,7 +295,7 @@ impl<'a> FirefoxControl<'a> {
         })
     }
 
-    fn session(&mut self) -> Result<&mut FirefoxSession, CallError> {
+    fn session(&mut self) -> Result<&mut BidiSession, CallError> {
         session(self.state).map_err(CallError::Failed)
     }
 }
@@ -611,9 +611,9 @@ mod tests {
     use crate::native::bidi::session::tests::{fake_session, fake_session_with, Calls};
     use crate::native::browser::precondition_code;
 
-    fn state_with(ff: FirefoxSession) -> DaemonState {
+    fn state_with(ff: BidiSession) -> DaemonState {
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
     }
 
@@ -867,7 +867,7 @@ mod tests {
             input_keyboard(&json!({"type": "keyDown", "code": "Launch42"}), &mut state)
                 .await
                 .unwrap_err(),
-            "Raw key code Launch42 is not supported on Firefox"
+            "Raw key code Launch42 is not supported on BiDi"
         );
         assert_eq!(
             requests.lock().unwrap()[0]["params"]["actions"],

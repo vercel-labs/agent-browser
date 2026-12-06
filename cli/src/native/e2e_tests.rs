@@ -25431,7 +25431,7 @@ async fn e2e_firefox_attach_undoes_changes_with_a_privileged_tab_open() {
     .await;
     assert_success(&resp);
 
-    let bidi = state.firefox.as_ref().unwrap().bidi.clone();
+    let bidi = state.bidi.as_ref().unwrap().bidi.clone();
     let tree = bidi
         .send("browsingContext.getTree", json!({"maxDepth": 0}))
         .await
@@ -26663,7 +26663,7 @@ async fn e2e_firefox_smoke() {
     firefox_open(&mut state, &fixture.url).await;
     firefox_eval(&mut state, "localStorage.setItem('visited', 'from-a')").await;
     let saved_path = {
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         let path = super::bidi::storage::save_auto_state(ff, "firefox-smoke", "autosave")
             .await
             .unwrap();
@@ -26675,7 +26675,7 @@ async fn e2e_firefox_smoke() {
         path
     };
     firefox_open(&mut state, &fixture.other).await;
-    let ff = state.firefox.as_mut().unwrap();
+    let ff = state.bidi.as_mut().unwrap();
     let first_path = super::bidi::storage::save_auto_state(ff, "firefox-first", "autosave")
         .await
         .unwrap();
@@ -27178,7 +27178,7 @@ async fn e2e_firefox_stream_modifier_masks() {
         }"#,
     )
     .await;
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let live = super::bidi::stream::FirefoxLive {
         bidi: Arc::clone(&ff.bidi),
         context: ff.contexts.active_tab().to_string(),
@@ -27292,7 +27292,7 @@ async fn e2e_firefox_stream_paste_isolates_clipboard() {
     );
 
     let live = {
-        let ff = state.firefox.as_ref().unwrap();
+        let ff = state.bidi.as_ref().unwrap();
         super::bidi::stream::FirefoxLive {
             bidi: Arc::clone(&ff.bidi),
             context: ff.contexts.active_tab().to_string(),
@@ -27485,7 +27485,7 @@ async fn e2e_firefox_click_new_tab_retargets_live_view() {
     launch_firefox(&mut state, json!({})).await;
     firefox_open(&mut state, &fixture.url).await;
     let first = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27505,7 +27505,7 @@ async fn e2e_firefox_click_new_tab_retargets_live_view() {
     let failed = firefox_act(&mut state, "click", &broken, json!({ "newTab": true })).await;
     assert_eq!(failed["success"], false, "{failed}");
     let second = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27526,7 +27526,7 @@ async fn e2e_firefox_click_new_tab_retargets_live_view() {
     let link = firefox_ref(&mut state, "Live tab").await;
     assert_success(&firefox_act(&mut state, "click", &link, json!({ "newTab": true })).await);
     let third = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27711,7 +27711,7 @@ async fn e2e_firefox_iframe_and_shadow_root_refs() {
     .await;
     assert_success(&navigated);
     assert_eq!(get_data(&navigated)["url"], target_url);
-    let session = state.firefox.as_ref().unwrap();
+    let session = state.bidi.as_ref().unwrap();
     assert_eq!(session.contexts.active(), session.contexts.active_tab());
     assert_eq!(firefox_title(&mut state).await, "Frame");
     firefox_close(&mut state).await;
@@ -27812,7 +27812,7 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     launch_firefox(&mut state, json!({})).await;
     firefox_open(&mut state, &fixture.url).await;
     let owner_context = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27844,7 +27844,7 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     let resp = firefox_command(&mut state, json!({ "id": "third", "action": "tab_new" })).await;
     assert_success(&resp);
     let opener_context = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27856,13 +27856,13 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     );
     for _ in 0..100 {
         state.drain_cdp_events_background().await.unwrap();
-        if state.firefox.as_ref().unwrap().contexts.active_tab() != opener_context {
+        if state.bidi.as_ref().unwrap().contexts.active_tab() != opener_context {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
     let popup_context = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27870,24 +27870,24 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
         .to_string();
     assert_ne!(popup_context, opener_context);
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active(),
+        state.bidi.as_ref().unwrap().contexts.active(),
         popup_context
     );
 
     assert_eq!(firefox_eval(&mut state, "window.close(); 1").await, 1);
     for _ in 0..100 {
         state.drain_cdp_events_background().await.unwrap();
-        if state.firefox.as_ref().unwrap().contexts.active_tab() == opener_context {
+        if state.bidi.as_ref().unwrap().contexts.active_tab() == opener_context {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active_tab(),
+        state.bidi.as_ref().unwrap().contexts.active_tab(),
         opener_context
     );
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active(),
+        state.bidi.as_ref().unwrap().contexts.active(),
         opener_context
     );
     assert_eq!(firefox_eval(&mut state, "1 + 1").await, 2);
@@ -27895,13 +27895,13 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     assert_eq!(firefox_eval(&mut state, "window.close(); 1").await, 1);
     for _ in 0..100 {
         state.drain_cdp_events_background().await.unwrap();
-        if state.firefox.as_ref().unwrap().contexts.active_tab() != opener_context {
+        if state.bidi.as_ref().unwrap().contexts.active_tab() != opener_context {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
     assert_eq!(firefox_eval(&mut state, "1 + 1").await, 2);
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     assert_ne!(ff.contexts.active_tab(), opener_context);
     assert_eq!(ff.contexts.active(), ff.contexts.active_tab());
     firefox_close(&mut state).await;
@@ -27937,7 +27937,7 @@ async fn e2e_firefox_vanished_prompt_releases_the_held_button() {
         .and_then(|dialog| dialog.session_id.clone())
         .expect("the prompt must name the context that opened it");
     state
-        .firefox
+        .bidi
         .as_ref()
         .expect("Firefox must be running")
         .bidi
@@ -28124,7 +28124,7 @@ async fn e2e_firefox_screenshot_annotate_excludes_iframe_overlays() {
         .iter()
         .map(|label| label.as_str().unwrap().parse::<u64>().unwrap())
         .collect::<Vec<_>>();
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let in_frame = |annotation: &Value| {
         annotation["ref"]
             .as_str()
@@ -28150,7 +28150,7 @@ async fn e2e_firefox_screenshot_annotate_excludes_iframe_overlays() {
 }
 
 async fn firefox_text_of(state: &mut DaemonState, target: &Target) -> String {
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let this = json!({ "sharedId": target.shared_id });
     let text = ff
         .bidi
@@ -28166,7 +28166,7 @@ async fn firefox_text_of(state: &mut DaemonState, target: &Target) -> String {
 }
 
 async fn firefox_value_of(state: &mut DaemonState, target: &Target) -> String {
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let this = json!({ "sharedId": target.shared_id });
     let value = ff
         .bidi
@@ -28198,13 +28198,7 @@ async fn e2e_firefox_resolve_target() {
     let go = firefox_ref(&mut state, "Go").await;
     let shadow = firefox_ref(&mut state, "Shadow button").await;
     let frame = firefox_ref(&mut state, "Frame button").await;
-    let top = state
-        .firefox
-        .as_ref()
-        .unwrap()
-        .contexts
-        .active()
-        .to_string();
+    let top = state.bidi.as_ref().unwrap().contexts.active().to_string();
 
     for (selector, text) in [(&first, "First"), (&shadow, "Shadow button")] {
         let target = resolve_target(&mut state, selector).await.unwrap();
@@ -28927,7 +28921,7 @@ async fn e2e_firefox_download() {
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "downloaded");
 
     let wait_dest = out.path().join("waited.txt");
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let bidi = ff.bidi.clone();
     let context = ff.contexts.active_tab().to_string();
     let trigger = tokio::spawn(async move {
@@ -29231,14 +29225,14 @@ async fn e2e_firefox_emulation() {
     );
 
     let original = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
         .active_tab()
         .to_string();
     let created = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .bidi
@@ -29250,10 +29244,7 @@ async fn e2e_firefox_emulation() {
         .unwrap();
     let background = created["context"].as_str().unwrap().to_string();
     tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
-    assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active_tab(),
-        original
-    );
+    assert_eq!(state.bidi.as_ref().unwrap().contexts.active_tab(), original);
     assert_eq!(
         firefox_eval(&mut state, "document.visibilityState").await,
         json!("visible")
@@ -29456,7 +29447,7 @@ async fn e2e_firefox_popup_has_the_session_emulation_before_it_loads() {
     .await;
     assert_success(&firefox_act(&mut state, "click", "#pop", json!({})).await);
 
-    let bidi = state.firefox.as_ref().unwrap().bidi.clone();
+    let bidi = state.bidi.as_ref().unwrap().bidi.clone();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let probe = loop {
         let tree = bidi
@@ -29682,12 +29673,9 @@ async fn e2e_firefox_relaunch_keeps_session_setup() {
     }
 
     let forced = json!({"id":"relaunch", "action":"evaluate", "script":"true", "settings":{"relaunch":true}});
-    let previous = state.firefox.as_ref().unwrap().bidi.clone();
+    let previous = state.bidi.as_ref().unwrap().bidi.clone();
     assert_success(&firefox_command(&mut state, forced.clone()).await);
-    assert!(!Arc::ptr_eq(
-        &previous,
-        &state.firefox.as_ref().unwrap().bidi
-    ));
+    assert!(!Arc::ptr_eq(&previous, &state.bidi.as_ref().unwrap().bidi));
     assert_eq!(firefox_eval(&mut state, "[innerWidth, innerHeight, devicePixelRatio, navigator.userAgent, Intl.DateTimeFormat().resolvedOptions().timeZone, Intl.NumberFormat().resolvedOptions().locale, matchMedia('(prefers-color-scheme: dark)').matches, navigator.onLine]").await,
         json!([800, 600, 1.5, "runtime agent", "Asia/Tokyo", "fr-FR", true, false]));
 
@@ -29712,13 +29700,10 @@ async fn e2e_firefox_relaunch_keeps_session_setup() {
         )
         .await,
     );
-    let previous = state.firefox.as_ref().unwrap().bidi.clone();
+    let previous = state.bidi.as_ref().unwrap().bidi.clone();
     let implicit = firefox_command(&mut state, json!({"id":"new-flags", "action":"launch", "userAgent":"new launch agent", "colorScheme":"light"})).await;
     assert_success(&implicit);
-    assert!(!Arc::ptr_eq(
-        &previous,
-        &state.firefox.as_ref().unwrap().bidi
-    ));
+    assert!(!Arc::ptr_eq(&previous, &state.bidi.as_ref().unwrap().bidi));
     firefox_open(&mut state, &fixture.url).await;
     assert_eq!(
         firefox_eval(&mut state, headers).await,
@@ -29733,12 +29718,9 @@ async fn e2e_firefox_relaunch_keeps_session_setup() {
         )
         .await,
     );
-    let previous = state.firefox.as_ref().unwrap().bidi.clone();
+    let previous = state.bidi.as_ref().unwrap().bidi.clone();
     assert_success(&firefox_command(&mut state, forced).await);
-    assert!(!Arc::ptr_eq(
-        &previous,
-        &state.firefox.as_ref().unwrap().bidi
-    ));
+    assert!(!Arc::ptr_eq(&previous, &state.bidi.as_ref().unwrap().bidi));
     firefox_open(&mut state, &fixture.url).await;
     assert_eq!(firefox_eval(&mut state, headers).await, json!([null, null]));
     firefox_close(&mut state).await;
@@ -29833,13 +29815,7 @@ async fn e2e_firefox_review_live_dialog_setting() {
     let mut state = DaemonState::new();
     launch_firefox(&mut state, json!({})).await;
     firefox_open(&mut state, &fixture.url).await;
-    let context = state
-        .firefox
-        .as_ref()
-        .unwrap()
-        .contexts
-        .active()
-        .to_string();
+    let context = state.bidi.as_ref().unwrap().contexts.active().to_string();
     let before = firefox_command(&mut state, json!({"id":"before", "action":"session_info"})).await;
     assert_success(&before);
     for disabled in [true, false] {
@@ -29895,7 +29871,7 @@ async fn e2e_firefox_review_live_dialog_setting() {
             get_data(&before)["launchHash"],
             get_data(&after)["launchHash"]
         );
-        assert_eq!(state.firefox.as_ref().unwrap().contexts.active(), context);
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), context);
     }
     firefox_eval(
         &mut state,
@@ -30458,7 +30434,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
     )
     .await;
     let path = super::bidi::storage::save_auto_state(
-        state.firefox.as_mut().unwrap(),
+        state.bidi.as_mut().unwrap(),
         "blocked-storage",
         "autosave",
     )
@@ -30484,7 +30460,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
         )
         .await;
         super::bidi::storage::save_auto_state(
-            state.firefox.as_mut().unwrap(),
+            state.bidi.as_mut().unwrap(),
             "blocked-storage",
             "autosave",
         )
@@ -30501,7 +30477,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
 
     firefox_open(&mut state, "about:blank").await;
     super::bidi::storage::save_auto_state(
-        state.firefox.as_mut().unwrap(),
+        state.bidi.as_mut().unwrap(),
         "blocked-storage",
         "autosave",
     )
@@ -30517,7 +30493,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
     )
     .await;
     super::bidi::storage::save_auto_state(
-        state.firefox.as_mut().unwrap(),
+        state.bidi.as_mut().unwrap(),
         "blocked-storage",
         "autosave",
     )

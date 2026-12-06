@@ -241,9 +241,9 @@ pub fn unsupported_error(action: &str, protocol: Protocol) -> Option<String> {
     Some(match protocol {
         Protocol::Bidi => {
             if spec(action).is_some_and(|entry| entry.on == Protocols::CDP) {
-                format!("`{action}` requires Chrome (CDP) and is not supported on Firefox")
+                format!("`{action}` requires Chrome (CDP) and is not supported on BiDi")
             } else {
-                format!("`{action}` is not supported on Firefox")
+                format!("`{action}` is not supported on BiDi")
             }
         }
         Protocol::WebDriver => {

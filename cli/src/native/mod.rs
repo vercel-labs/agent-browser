@@ -11,6 +11,7 @@ pub mod cdp;
 #[allow(dead_code)]
 pub mod click_point;
 pub mod command_spec;
+pub mod connect;
 #[allow(dead_code)]
 pub mod cookies;
 #[allow(dead_code)]
@@ -23,6 +24,8 @@ pub mod dom_walk;
 pub mod downloads;
 #[allow(dead_code)]
 pub mod element;
+#[cfg(test)]
+pub(crate) mod test_wire;
 
 pub mod bidi;
 #[allow(dead_code)]

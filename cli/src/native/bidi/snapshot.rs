@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::client::SANDBOX;
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use super::target::current_document_id;
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::cdp::types::AXNode;
@@ -59,7 +59,7 @@ fn closed_shadow_pairs_arg(pairs: &[(String, String)]) -> Value {
 /// Finds the closed shadow roots below `context` and pairs each host with its root.
 /// It walks the hosts of roots it has already found so nested closed roots are covered.
 async fn closed_shadow_roots(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
 ) -> Result<Vec<(String, String)>, String> {
     let mut found = Vec::new();
@@ -162,11 +162,7 @@ fn walker_args(
 
 /// Whether the browser parses `selector` as CSS; a selector it rejects is resolved with the
 /// element locators instead.
-async fn selector_is_css(
-    ff: &FirefoxSession,
-    context: &str,
-    selector: &str,
-) -> Result<bool, String> {
+async fn selector_is_css(ff: &BidiSession, context: &str, selector: &str) -> Result<bool, String> {
     let js = format!(
         "() => {{ try {{ document.querySelectorAll({selector}); return true; }} catch (error) {{ return false; }} }}",
         selector = serde_json::to_string(selector).unwrap_or_default()
@@ -181,7 +177,7 @@ async fn selector_is_css(
 /// Every node a non-CSS selector matches in `context`, using the same `xpath=` and `text=` rules
 /// the element commands use.
 async fn resolve_scope_nodes(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     selector: &str,
 ) -> Result<Vec<String>, String> {
@@ -216,7 +212,7 @@ async fn resolve_scope_nodes(
 /// The nodes a non-CSS selector matched at the snapshot root, or `None` when the selector is CSS
 /// and the walker can query it itself.
 async fn scope_nodes_for(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     selector: &str,
 ) -> Result<Option<Vec<String>>, String> {
@@ -232,7 +228,7 @@ async fn scope_nodes_for(
 /// Fails when any captured frame shows a different document now, such as a child frame that
 /// navigated while its siblings were walked.
 async fn documents_unchanged(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     document_ids: &HashMap<String, String>,
 ) -> Result<(), String> {
     for (context, expected) in document_ids {
@@ -246,7 +242,7 @@ async fn documents_unchanged(
     Ok(())
 }
 
-async fn prepare_snapshot(ff: &mut FirefoxSession, context: &str) -> Result<(), String> {
+async fn prepare_snapshot(ff: &mut BidiSession, context: &str) -> Result<(), String> {
     let _ = tokio::time::timeout(
         PAINT_WAIT,
         ff.bidi.call_function(context, SETTLE_JS, None, vec![]),
@@ -266,7 +262,7 @@ fn backend_ids_for_shared_ids(shared_ids: &[Option<String>]) -> Vec<Option<i64>>
 
 #[allow(clippy::too_many_arguments)]
 fn capture_frame_tree_recursive<'a>(
-    ff: &'a mut FirefoxSession,
+    ff: &'a mut BidiSession,
     context: &'a str,
     selector: Option<&'a str>,
     scope_nodes: Option<&'a [String]>,
@@ -380,7 +376,7 @@ fn merge_capture(parent: &mut WalkCapture, iframe_index: usize, mut child: WalkC
 }
 
 async fn capture_frame_tree(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     context: &str,
     selector: Option<&str>,
     with_urls: bool,
@@ -430,7 +426,7 @@ fn backend_ids_and_metadata(capture: WalkCapture) -> (Vec<AXNode>, Vec<(String, 
 /// node keeps its live element so a role that cannot take a snapshot ref, such as an unnamed
 /// landmark, still resolves to a target.
 pub(crate) async fn role_nodes(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     context: &str,
 ) -> Result<(Vec<AXNode>, Vec<(String, String)>), String> {
     let capture = capture_frame_tree(ff, context, None, false, true).await?;
@@ -444,7 +440,7 @@ struct SnapshotCheckpoint {
 }
 
 impl SnapshotCheckpoint {
-    fn capture(ff: &FirefoxSession) -> Self {
+    fn capture(ff: &BidiSession) -> Self {
         Self {
             refs: ff.refs.clone(),
             next_node_id: ff.next_node_id,
@@ -452,20 +448,20 @@ impl SnapshotCheckpoint {
         }
     }
 
-    fn restore(self, ff: &mut FirefoxSession) {
+    fn restore(self, ff: &mut BidiSession) {
         ff.refs = self.refs;
         ff.next_node_id = self.next_node_id;
         ff.shadow_ids = self.shadow_ids;
     }
 }
 
-fn recover_failed_capture(ff: &mut FirefoxSession, checkpoint: SnapshotCheckpoint) {
+fn recover_failed_capture(ff: &mut BidiSession, checkpoint: SnapshotCheckpoint) {
     checkpoint.restore(ff);
 }
 
 /// Renders the active tab as a Chrome-format snapshot, including iframes and shadow roots.
 pub async fn take_snapshot(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     options: &SnapshotOptions,
     ref_map: &mut RefMap,
 ) -> Result<SnapshotOutput, String> {
@@ -506,7 +502,7 @@ pub async fn take_snapshot(
         let mut shared_ids = HashMap::new();
         let mut backend_ids = Vec::with_capacity(capture.nodes.len());
         let bidi = ff.bidi.clone();
-        let FirefoxSession {
+        let BidiSession {
             refs,
             next_node_id,
             shadow_ids,
@@ -598,7 +594,7 @@ pub async fn take_snapshot(
 /// Handles the `snapshot` action.
 pub async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let options = chrome::snapshot_options(cmd);
-    let ff = state.firefox.as_mut().ok_or("Browser not launched")?;
+    let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
     let previous_refs = state.ref_map.ref_ids();
     let mut staged_ref_map = state.ref_map.for_snapshot();
     let checkpoint = SnapshotCheckpoint::capture(ff);
@@ -618,7 +614,7 @@ pub async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 /// Handles the `diff_snapshot` action.
 pub async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let session_id = state
-        .firefox
+        .bidi
         .as_ref()
         .ok_or("Browser not launched")?
         .contexts
@@ -626,7 +622,7 @@ pub async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .to_string();
     let scope = chrome::diff_snapshot_scope(cmd, state, &session_id)?;
     let options = scope.options();
-    let ff = state.firefox.as_mut().ok_or("Browser not launched")?;
+    let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
     let checkpoint = SnapshotCheckpoint::capture(ff);
     let mut current_ref_map = state.ref_map.for_snapshot();
     let current = match Box::pin(take_snapshot(ff, &options, &mut current_ref_map)).await {
@@ -639,7 +635,7 @@ pub async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let result =
         chrome::diff_snapshot_response(cmd, state, session_id, scope, current, current_ref_map);
     if result.is_err() {
-        if let Some(ff) = state.firefox.as_mut() {
+        if let Some(ff) = state.bidi.as_mut() {
             recover_failed_capture(ff, checkpoint);
         }
     }
