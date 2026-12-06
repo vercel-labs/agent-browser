@@ -5522,6 +5522,30 @@ fn response_text(value: &Value) -> Option<String> {
             if let Some(token) = data.get("unserializable").and_then(Value::as_str) {
                 return Some(token.to_string());
             }
+            // Snapshot responses render as the same readable text as the CLI,
+            // while `structuredContent.response` keeps the full JSON patch.
+            if let Some(snapshot) = data.get("snapshot").and_then(Value::as_object) {
+                match snapshot.get("kind").and_then(Value::as_str) {
+                    Some("full") => {
+                        if let Some(tree) = snapshot.get("tree").and_then(Value::as_str) {
+                            return Some(crate::output::escape_multiline(tree));
+                        }
+                    }
+                    Some("unchanged") => {
+                        return Some(format!(
+                            "Unchanged (revision {})",
+                            snapshot
+                                .get("revision")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        ));
+                    }
+                    Some("delta") => {
+                        return Some(crate::output::format_snapshot_delta_body(snapshot));
+                    }
+                    _ => {}
+                }
+            }
             // Accessibility reports carry a URL alongside their findings. Use
             // the same report formatter as the CLI before the generic string
             // field fallback turns the MCP text content into only that URL.
@@ -5693,6 +5717,111 @@ mod tests {
     }
 
     #[test]
+    fn tool_text_renders_snapshot_delta_hunks_once_with_boundaries() {
+        let snapshot = json!({
+            "kind": "delta",
+            "baseRevision": 1,
+            "revision": 2,
+            "changes": [],
+            "treeChange": { "startLine": 0, "deleteCount": 1, "lines": ["new"] },
+            "hunks": [
+                { "startLine": 0, "deleteCount": 1, "removed": ["old"], "added": ["new"] }
+            ],
+        });
+        let run = CliRun {
+            exit_code: Some(0),
+            stdout: json!({
+                "success": true,
+                "data": {
+                    "snapshot": snapshot.clone(),
+                    "origin": "https://example.com",
+                },
+            })
+            .to_string(),
+            stderr: String::new(),
+        };
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        assert!(text.starts_with("--- AGENT_BROWSER_PAGE_CONTENT"), "{text}");
+        assert!(text.contains("origin=https://example.com"), "{text}");
+        assert!(
+            text.contains(&crate::output::format_snapshot_delta_body(
+                snapshot.as_object().unwrap()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("delta r1→r2"), "{text}");
+        assert!(text.contains("- old"), "{text}");
+        assert!(text.contains("+ new"), "{text}");
+        assert!(!text.contains("treeChange"), "{text}");
+        assert!(!text.contains("startLine"), "{text}");
+        assert_eq!(
+            text.matches("--- AGENT_BROWSER_PAGE_CONTENT").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("--- END_AGENT_BROWSER_PAGE_CONTENT").count(),
+            1,
+            "{text}"
+        );
+
+        let structured = &result["structuredContent"]["response"]["data"]["snapshot"];
+        assert_eq!(structured["kind"], "delta");
+        assert_eq!(structured["hunks"], snapshot["hunks"]);
+        assert_eq!(structured["treeChange"], snapshot["treeChange"]);
+    }
+
+    #[test]
+    fn tool_text_escapes_full_snapshot_tree_for_terminal() {
+        let tree = "row one\rrow two\n\u{1b}[31mred\n\u{202e}txet\nsep\u{2028}line";
+        let run = page_content_run(json!({
+            "snapshot": { "kind": "full", "revision": 3, "tree": tree },
+            "origin": "https://example.com",
+        }));
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\\u{000d}"), "{text}");
+        assert!(text.contains("\\u{001b}[31mred"), "{text}");
+        assert!(text.contains("\\u{202e}"), "{text}");
+        assert!(text.contains("\\u{2028}"), "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(!text.contains('\u{2028}'), "{text}");
+
+        // The machine-readable patch keeps the page bytes untouched.
+        assert_eq!(
+            result["structuredContent"]["response"]["data"]["snapshot"]["tree"],
+            tree
+        );
+    }
+
+    #[test]
+    fn tool_text_renders_full_and_unchanged_snapshots() {
+        let full = tool_result_from_run_with_options(
+            page_content_run(
+                json!({ "snapshot": { "kind": "full", "revision": 3, "tree": "tree text" } }),
+            ),
+            &page_content_options(None),
+        );
+        let text = full["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tree text"), "{text}");
+        assert!(!text.contains("\"kind\""), "{text}");
+
+        let unchanged = tool_result_from_run_with_options(
+            page_content_run(
+                json!({ "snapshot": { "kind": "unchanged", "baseRevision": 3, "revision": 4 } }),
+            ),
+            &page_content_options(None),
+        );
+        let text = unchanged["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Unchanged (revision 4)"), "{text}");
+    }
+
+    #[test]
     fn tool_text_leaves_page_content_alone_without_the_settings() {
         let result = tool_result_from_run_with_options(
             page_content_run(json!({ "text": "hello" })),
@@ -5717,6 +5846,7 @@ mod tests {
     fn page_content_covers_the_documented_response_types() {
         for data in [
             json!({ "snapshot": "" }),
+            json!({ "snapshot": { "kind": "delta", "baseRevision": 1, "revision": 2, "hunks": [] } }),
             json!({ "text": "" }),
             json!({ "html": "" }),
             json!({ "result": 1 }),
