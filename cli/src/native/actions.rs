@@ -33,6 +33,7 @@ use super::cdp::types::{
     JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
     TargetInfoChangedEvent,
 };
+use super::command_spec::{self, Protocol};
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
@@ -54,8 +55,8 @@ use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
 use super::webdriver::appium::AppiumManager;
-use super::webdriver::backend::{WebDriverBackend, WEBDRIVER_UNSUPPORTED_ACTIONS};
-use super::webdriver::driver::{DriverProcess, LocalDriver};
+use super::webdriver::backend::{OwnedDriver, WebDriverSession};
+use super::webdriver::driver::LocalDriver;
 use super::webdriver::ios;
 use super::webmcp;
 
@@ -237,11 +238,6 @@ pub struct FetchPausedRequest {
     /// Original request headers from the Fetch.requestPaused event, needed
     /// because Fetch.continueRequest replaces (not merges) headers.
     pub request_headers: Option<serde_json::Map<String, Value>>,
-}
-
-pub enum BackendType {
-    Cdp,
-    WebDriver,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -751,12 +747,9 @@ const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
 
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
-    pub appium: Option<AppiumManager>,
-    pub local_driver: Option<DriverProcess>,
-    pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
+    pub webdriver: Option<WebDriverSession>,
     pub firefox: Option<bidi::session::FirefoxSession>,
     pub firefox_poller: Option<bidi::stream::Poller>,
-    pub backend_type: BackendType,
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
@@ -992,6 +985,18 @@ fn record_har_entry_into(
 }
 
 impl DaemonState {
+    pub fn protocol(&self) -> Option<Protocol> {
+        if self.firefox.is_some() {
+            Some(Protocol::Bidi)
+        } else if self.webdriver.is_some() {
+            Some(Protocol::WebDriver)
+        } else if self.browser.is_some() {
+            Some(Protocol::Cdp)
+        } else {
+            None
+        }
+    }
+
     /// Fails when this session is attached through `--auto-connect`, which
     /// is the user's own browser, not one the agent controls.
     pub(super) fn refuse_auto_connect(&self) -> Result<(), String> {
@@ -1052,10 +1057,7 @@ impl DaemonState {
     pub(super) fn require_owned_browser(&self) -> Result<(), String> {
         // Only Chrome has a process tree the daemon can kill and confirm dead,
         // which a failed join depends on.
-        let other_backend = self.firefox.is_some()
-            || self.webdriver_backend.is_some()
-            || self.local_driver.is_some()
-            || self.appium.is_some();
+        let other_backend = self.firefox.is_some() || self.webdriver.is_some();
         if self.attached_target.is_some()
             || !matches!(self.settings.connection(), Connection::Local)
             || other_backend
@@ -1143,12 +1145,9 @@ impl DaemonState {
         }
         Self {
             browser: None,
-            appium: None,
-            local_driver: None,
-            webdriver_backend: None,
+            webdriver: None,
             firefox: None,
             firefox_poller: None,
-            backend_type: BackendType::Cdp,
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
@@ -1273,8 +1272,11 @@ impl DaemonState {
     /// connections remain eligible because the daemon owns their lifecycle.
     pub(crate) fn blocks_default_idle_shutdown(&self) -> bool {
         default_idle_shutdown_is_blocked(
-            matches!(self.backend_type, BackendType::WebDriver)
-                && !self.local_driver.as_ref().is_some_and(|d| d.headless),
+            self.protocol() == Some(Protocol::WebDriver)
+                && !self
+                    .webdriver
+                    .as_ref()
+                    .is_some_and(WebDriverSession::is_headless),
             self.active_provider_connection,
             self.browser
                 .as_ref()
@@ -3782,9 +3784,7 @@ fn has_active_browser_session(state: &DaemonState) -> bool {
     state.browser.is_some()
         || state.firefox.is_some()
         || state.active_provider_session.is_some()
-        || state.webdriver_backend.is_some()
-        || state.appium.is_some()
-        || state.local_driver.is_some()
+        || state.webdriver.is_some()
 }
 
 async fn close_before_implicit_relaunch(state: &mut DaemonState) -> Result<(), String> {
@@ -4074,19 +4074,10 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
     let close_result = close_current_browser(state).await;
 
-    if let Some(ref mut webdriver) = state.webdriver_backend {
+    if let Some(ref mut webdriver) = state.webdriver {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), webdriver.close()).await;
     }
-    state.webdriver_backend = None;
-    if let Some(ref mut appium) = state.appium {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), appium.close()).await;
-    }
-    state.appium = None;
-    if let Some(ref mut driver) = state.local_driver {
-        driver.kill();
-    }
-    state.local_driver = None;
-    state.backend_type = BackendType::Cdp;
+    state.webdriver = None;
 
     close_result
 }
@@ -4125,44 +4116,10 @@ pub(crate) fn command_launches_browser(cmd: &Value) -> bool {
 }
 
 fn skip_launch_action(action: &str) -> bool {
-    if action == INTERNAL_DAEMON_SHUTDOWN_ACTION {
-        return true;
-    }
-
-    matches!(
-        action,
-        "" | "launch"
-            | "close"
-            | "read"
-            | "har_stop"
-            | "flow_save"
-            | "flow_steps"
-            | "flow_run"
-            | "flow_list"
-            | "credentials_set"
-            | "credentials_get"
-            | "credentials_delete"
-            | "credentials_list"
-            | "auth_save"
-            | "auth_show"
-            | "auth_delete"
-            | "auth_list"
-            | "confirm"
-            | "deny"
-            | "state_list"
-            | "state_show"
-            | "state_clear"
-            | "state_clean"
-            | "state_rename"
-            | "device_list"
-            | "stream_enable"
-            | "stream_disable"
-            | "stream_status"
-            | "session_info"
-            | "cdp_url"
-            | "webmcp_result"
-            | "webmcp_cancel"
-    )
+    action.is_empty()
+        || action == INTERNAL_DAEMON_SHUTDOWN_ACTION
+        || action == "launch"
+        || !command_spec::launches_browser(action)
 }
 
 fn should_validate_restore_after_action(action: &str) -> bool {
@@ -4220,6 +4177,193 @@ fn handle_flow_command<'a>(
     run_flow: Option<Box<super::flow::Flow>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
     Box::pin(async move { run_flow_command(action, cmd, state, run_flow).await })
+}
+
+/// Dispatches CDP and protocol-neutral actions in a boxed future so their stack frames stay out of `execute_command_inner`.
+fn dispatch_cdp_action<'a>(
+    action: &'a str,
+    cmd: &'a Value,
+    state: &'a mut DaemonState,
+    run_flow: Option<Box<super::flow::Flow>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        match action {
+            "navigate" => Box::pin(handle_navigate(cmd, state)).await,
+            "poppy_join" => super::poppy::handle_join(cmd, state).await,
+            "read" => Box::pin(handle_read(cmd, state)).await,
+            "url" => handle_url(state).await,
+            "cdp_url" => handle_cdp_url(state).await,
+            "inspect" => handle_inspect(state).await,
+            "title" => handle_title(state).await,
+            "content" => handle_content(state).await,
+            "evaluate" => handle_evaluate(cmd, state).await,
+            "close" => handle_close(state).await,
+            "snapshot" => Box::pin(handle_snapshot(cmd, state)).await,
+            "screenshot" => handle_screenshot(cmd, state).await,
+            "click" => handle_click(cmd, state, 1).await,
+            "dblclick" => handle_click(cmd, state, 2).await,
+            "fill" => handle_fill(cmd, state).await,
+            "type" => handle_type(cmd, state).await,
+            "press" => handle_press(cmd, state).await,
+            "hover" => handle_hover(cmd, state).await,
+            "scroll" => handle_scroll(cmd, state).await,
+            "select" => handle_select(cmd, state).await,
+            "check" => handle_check(cmd, state).await,
+            "uncheck" => handle_uncheck(cmd, state).await,
+            "wait" => handle_wait(cmd, state).await,
+            "gettext" => handle_gettext(cmd, state).await,
+            "getattribute" => handle_getattribute(cmd, state).await,
+            "isvisible" => handle_isvisible(cmd, state).await,
+            "isenabled" => handle_isenabled(cmd, state).await,
+            "ischecked" => handle_ischecked(cmd, state).await,
+            "back" => Box::pin(handle_history(state, -1)).await,
+            "forward" => Box::pin(handle_history(state, 1)).await,
+            "reload" => handle_reload(state).await,
+            "cookies_get" => handle_cookies_get(cmd, state).await,
+            "cookies_set" => handle_cookies_set(cmd, state).await,
+            "cookies_clear" => handle_cookies_clear(state).await,
+            "storage_get" => handle_storage_get(cmd, state).await,
+            "storage_set" => handle_storage_set(cmd, state).await,
+            "storage_clear" => handle_storage_clear(cmd, state).await,
+            "setcontent" => handle_setcontent(cmd, state).await,
+            "headers" => handle_headers(cmd, state).await,
+            "offline" => handle_offline(cmd, state).await,
+            "console" => handle_console(cmd, state).await,
+            "errors" => handle_errors(cmd, state).await,
+            "session_info" => handle_session_info(state).await,
+            "state_save" => handle_state_save(cmd, state).await,
+            "state_load" => handle_state_load(cmd, state).await,
+            "state_list" | "state_show" | "state_clear" | "state_clean" | "state_rename" => {
+                state::dispatch_state_command(cmd)
+                    .expect("dispatch_state_command must handle all state_* actions matched here")
+            }
+            "trace_start" => handle_trace_start(state).await,
+            "trace_stop" => handle_trace_stop(cmd, state).await,
+            "profiler_start" => handle_profiler_start(cmd, state).await,
+            "profiler_stop" => handle_profiler_stop(cmd, state).await,
+            "recording_start" => handle_recording_start(cmd, state).await,
+            "recording_stop" => handle_recording_stop(state).await,
+            "recording_restart" => handle_recording_restart(cmd, state).await,
+            "pdf" => handle_pdf(cmd, state).await,
+            "tab_list" => handle_tab_list(state).await,
+            "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
+            "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
+            "tab_close" => Box::pin(handle_tab_close(cmd, state)).await,
+            "tab_keep" => handle_tab_keep(cmd, state).await,
+            "viewport" => handle_viewport(cmd, state).await,
+            "useragent" | "user_agent" => handle_user_agent(cmd, state).await,
+            "set_media" => handle_set_media(cmd, state).await,
+            "download" => handle_download(cmd, state).await,
+            "diff_snapshot" => Box::pin(handle_diff_snapshot(cmd, state)).await,
+            "diff_url" => Box::pin(handle_diff_url(cmd, state)).await,
+            "credentials_set" => handle_credentials_set(cmd).await,
+            "credentials_get" => handle_credentials_get(cmd).await,
+            "credentials_delete" => handle_credentials_delete(cmd).await,
+            "credentials_list" => handle_credentials_list().await,
+            "mouse" => handle_mouse(cmd, state).await,
+            "keyboard" => handle_keyboard(cmd, state).await,
+            "focus" => handle_focus(cmd, state).await,
+            "clear" => handle_clear(cmd, state).await,
+            "selectall" => handle_selectall(cmd, state).await,
+            "scrollintoview" => handle_scrollintoview(cmd, state).await,
+            "dispatch" => handle_dispatch(cmd, state).await,
+            "highlight" => handle_highlight(cmd, state).await,
+            "tap" => handle_tap(cmd, state).await,
+            "boundingbox" => handle_boundingbox(cmd, state).await,
+            "innertext" => handle_innertext(cmd, state).await,
+            "innerhtml" => handle_innerhtml(cmd, state).await,
+            "inputvalue" => handle_inputvalue(cmd, state).await,
+            "setvalue" => handle_setvalue(cmd, state).await,
+            "count" => handle_count(cmd, state).await,
+            "styles" => handle_styles(cmd, state).await,
+            "bringtofront" => handle_bringtofront(state).await,
+            "timezone" => handle_timezone(cmd, state).await,
+            "locale" => handle_locale(cmd, state).await,
+            "geolocation" => handle_geolocation(cmd, state).await,
+            "permissions" => handle_permissions(cmd, state).await,
+            "dialog" => handle_dialog(cmd, state).await,
+            "upload" => handle_upload(cmd, state).await,
+            "addscript" => handle_addscript(cmd, state).await,
+            "addinitscript" => handle_addinitscript(cmd, state).await,
+            "removeinitscript" => handle_removeinitscript(cmd, state).await,
+            "addstyle" => handle_addstyle(cmd, state).await,
+            "react_tree" => handle_react_tree(cmd, state).await,
+            "react_inspect" => handle_react_inspect(cmd, state).await,
+            "react_renders_start" => handle_react_renders_start(cmd, state).await,
+            "react_renders_stop" => handle_react_renders_stop(cmd, state).await,
+            "react_suspense" => handle_react_suspense(cmd, state).await,
+            "vitals" => handle_vitals(cmd, state).await,
+            "a11y" => handle_a11y(cmd, state).await,
+            "pushstate" => handle_pushstate(cmd, state).await,
+            "clipboard" => handle_clipboard(cmd, state).await,
+            "wheel" => handle_wheel(cmd, state).await,
+            "device" => handle_device(cmd, state).await,
+            "screencast_start" => handle_screencast_start(cmd, state).await,
+            "screencast_stop" => handle_screencast_stop(state).await,
+            "stream_enable" => handle_stream_enable(cmd, state).await,
+            "stream_disable" => handle_stream_disable(state).await,
+            "stream_status" => handle_stream_status(state).await,
+            "webmcp_list" => handle_webmcp_list(cmd, state).await,
+            "webmcp_invoke" => handle_webmcp_invoke(cmd, state).await,
+            "webmcp_result" => handle_webmcp_result(cmd, state).await,
+            "webmcp_cancel" => handle_webmcp_cancel(cmd, state).await,
+            "waitforurl" => handle_waitforurl(cmd, state).await,
+            "waitforloadstate" => handle_waitforloadstate(cmd, state).await,
+            "waitforfunction" => handle_waitforfunction(cmd, state).await,
+            "frame" => handle_frame(cmd, state).await,
+            "mainframe" => handle_mainframe(state).await,
+            "getbyrole" => handle_getbyrole(cmd, state).await,
+            "getbytext" => handle_getbytext(cmd, state).await,
+            "getbylabel" => handle_getbylabel(cmd, state).await,
+            "getbyplaceholder" => handle_getbyplaceholder(cmd, state).await,
+            "getbyalttext" => handle_getbyalttext(cmd, state).await,
+            "getbytitle" => handle_getbytitle(cmd, state).await,
+            "getbytestid" => handle_getbytestid(cmd, state).await,
+            "nth" => handle_nth(cmd, state).await,
+            "find" => handle_find(cmd, state).await,
+            "evalhandle" => handle_evalhandle(cmd, state).await,
+            "drag" => handle_drag(cmd, state).await,
+            "expose" => handle_expose(cmd, state).await,
+            "pause" => handle_pause(state).await,
+            "multiselect" => handle_multiselect(cmd, state).await,
+            "responsebody" => handle_responsebody(cmd, state).await,
+            "waitfordownload" => handle_waitfordownload(cmd, state).await,
+            "window_new" => handle_window_new(cmd, state).await,
+            "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
+            "video_start" => handle_video_start(cmd, state).await,
+            "video_stop" => handle_video_stop(state).await,
+            "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
+                handle_flow_command(action, cmd, state, run_flow).await
+            }
+            "har_start" => handle_har_start(cmd, state).await,
+            "har_stop" => handle_har_stop(cmd, state).await,
+            "route" => handle_route(cmd, state).await,
+            "unroute" => handle_unroute(cmd, state).await,
+            "requests" => handle_requests(cmd, state).await,
+            "request_detail" => handle_request_detail(cmd, state).await,
+            "credentials" => handle_http_credentials(cmd, state).await,
+            "emulatemedia" => handle_set_media(cmd, state).await,
+            "auth_save" => handle_auth_save(cmd).await,
+            "auth_login" => handle_auth_login(cmd, state).await,
+            "auth_list" => handle_credentials_list().await,
+            "auth_delete" => handle_credentials_delete(cmd).await,
+            "auth_show" => handle_auth_show(cmd).await,
+            "confirm" => Box::pin(handle_confirm(cmd, state)).await,
+            "deny" => handle_deny(cmd, state).await,
+            "swipe" => handle_swipe(cmd, state).await,
+            "device_list" => handle_device_list().await,
+            "input_mouse" => handle_input_mouse(cmd, state).await,
+            "input_keyboard" => handle_input_keyboard(cmd, state).await,
+            "input_touch" => handle_input_touch(cmd, state).await,
+            "keydown" => handle_keydown(cmd, state).await,
+            "keyup" => handle_keyup(cmd, state).await,
+            "inserttext" => handle_inserttext(cmd, state).await,
+            "mousemove" => handle_mousemove(cmd, state).await,
+            "mousedown" => handle_mousedown(cmd, state).await,
+            "mouseup" => handle_mouseup(cmd, state).await,
+            _ => Err(format!("Not yet implemented: {}", action)),
+        }
+    })
 }
 
 async fn run_flow_command(
@@ -4724,15 +4868,19 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         // actions are gated when recovery relaunches would invoke plugins.
         if launch_plan.is_some() || restore_replaces_browser {
             true
-        } else if state.engine == "firefox" {
-            match state.firefox.as_mut() {
-                Some(ff) => ff.has_exited(),
+        } else {
+            match state.protocol() {
+                Some(Protocol::Bidi) => state.firefox.as_mut().is_some_and(|ff| ff.has_exited()),
+                Some(Protocol::Cdp) => {
+                    let mgr = state
+                        .browser
+                        .as_mut()
+                        .expect("CDP protocol requires a browser");
+                    mgr.has_process_exited() || !mgr.is_connection_alive().await
+                }
+                Some(Protocol::WebDriver) => false,
                 None => true,
             }
-        } else if let Some(ref mut mgr) = state.browser {
-            mgr.has_process_exited() || !mgr.is_connection_alive().await
-        } else {
-            state.webdriver_backend.is_none()
         }
     } else {
         false
@@ -4873,11 +5021,24 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         return resp;
     }
 
-    let engine = launch_plan
+    let next = launch_plan
         .as_ref()
-        .map_or(state.settings.engine(), |plan| plan.next.engine());
-    if needs_launch && engine.as_deref() == Some("firefox") {
-        if let Some(error) = bidi::actions::unsupported_error(action) {
+        .map(|plan| &plan.next)
+        .unwrap_or(&state.settings);
+    let target_protocol = if needs_launch || state.protocol().is_none() {
+        if next.engine().as_deref() == Some("firefox") {
+            Some(Protocol::Bidi)
+        } else if matches!(next.connection(), Connection::Provider(ref name) if name.eq_ignore_ascii_case("ios") || LocalDriver::from_provider(&name.to_lowercase()).is_some())
+        {
+            Some(Protocol::WebDriver)
+        } else {
+            Some(Protocol::Cdp)
+        }
+    } else {
+        state.protocol()
+    };
+    if let Some(protocol) = target_protocol {
+        if let Some(error) = command_spec::unsupported_error(action, protocol) {
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4912,8 +5073,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     } else {
         (None, None)
     };
-    if needs_launch && resolved_engine == Some(Engine::Firefox) {
-        if let Some(error) = bidi::actions::unsupported_error(action) {
+    if needs_launch && resolved_engine == Some(Engine::Bidi) {
+        if let Some(error) = command_spec::unsupported_error(action, Protocol::Bidi) {
             close_prepared(prepared.take()).await;
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
@@ -5070,28 +5231,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         mgr.thaw_active_tab(unpinned).await;
     }
 
-    // `poppy join` answers every engine from its own handler, so a Firefox
-    // session gets the documented `browser_not_owned` envelope instead of a
-    // generic BiDi "not supported" error.
-    let firefox_routed = state.engine == "firefox"
+    let firefox_routed = state.protocol() == Some(Protocol::Bidi)
         && !matches!(action, "launch" | "confirm" | "poppy_join")
         && (!skip_launch || bidi::actions::handles(action));
+    let webdriver_routed =
+        state.protocol() == Some(Protocol::WebDriver) && super::webdriver::actions::handles(action);
 
-    // WebDriver backend: reject unsupported CDP-only actions
-    if !firefox_routed
-        && matches!(state.backend_type, BackendType::WebDriver)
-        && WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&action)
-    {
-        let mut resp = error_response(
-            &id,
-            &format!(
-                "Action '{}' is not supported on the WebDriver backend",
-                action
-            ),
-        );
-        // The launch above may have run; report what it applied.
-        attach_settings_outcome(&mut resp, &settings_outcome);
-        return resp;
+    if let Some(protocol) = state.protocol() {
+        if let Some(error) = command_spec::unsupported_error(action, protocol) {
+            let mut resp = error_response(&id, &error);
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
     }
 
     if !firefox_routed {
@@ -5105,6 +5256,9 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
 
     let mut result = match action {
+        _ if webdriver_routed => {
+            Box::pin(super::webdriver::actions::execute(action, cmd, state)).await
+        }
         _ if firefox_routed => {
             let before = state
                 .firefox
@@ -5171,180 +5325,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await),
             }
         }
-        "navigate" => Box::pin(handle_navigate(cmd, state)).await,
-        "poppy_join" => super::poppy::handle_join(cmd, state).await,
-        "read" => handle_read(cmd, state).await,
-        "url" => handle_url(state).await,
-        "cdp_url" => handle_cdp_url(state).await,
-        "inspect" => handle_inspect(state).await,
-        "title" => handle_title(state).await,
-        "content" => handle_content(state).await,
-        "evaluate" => handle_evaluate(cmd, state).await,
-        "close" => handle_close(state).await,
-        "snapshot" => Box::pin(handle_snapshot(cmd, state)).await,
-        "screenshot" => handle_screenshot(cmd, state).await,
-        "click" => handle_click(cmd, state, 1).await,
-        "dblclick" => handle_click(cmd, state, 2).await,
-        "fill" => handle_fill(cmd, state).await,
-        "type" => handle_type(cmd, state).await,
-        "press" => handle_press(cmd, state).await,
-        "hover" => handle_hover(cmd, state).await,
-        "scroll" => handle_scroll(cmd, state).await,
-        "select" => handle_select(cmd, state).await,
-        "check" => handle_check(cmd, state).await,
-        "uncheck" => handle_uncheck(cmd, state).await,
-        "wait" => handle_wait(cmd, state).await,
-        "gettext" => handle_gettext(cmd, state).await,
-        "getattribute" => handle_getattribute(cmd, state).await,
-        "isvisible" => handle_isvisible(cmd, state).await,
-        "isenabled" => handle_isenabled(cmd, state).await,
-        "ischecked" => handle_ischecked(cmd, state).await,
-        "back" => Box::pin(handle_history(state, -1)).await,
-        "forward" => Box::pin(handle_history(state, 1)).await,
-        "reload" => handle_reload(state).await,
-        "cookies_get" => handle_cookies_get(cmd, state).await,
-        "cookies_set" => handle_cookies_set(cmd, state).await,
-        "cookies_clear" => handle_cookies_clear(state).await,
-        "storage_get" => handle_storage_get(cmd, state).await,
-        "storage_set" => handle_storage_set(cmd, state).await,
-        "storage_clear" => handle_storage_clear(cmd, state).await,
-        "setcontent" => handle_setcontent(cmd, state).await,
-        "headers" => handle_headers(cmd, state).await,
-        "offline" => handle_offline(cmd, state).await,
-        "console" => handle_console(cmd, state).await,
-        "errors" => handle_errors(cmd, state).await,
-        "session_info" => handle_session_info(state).await,
-        "state_save" => handle_state_save(cmd, state).await,
-        "state_load" => handle_state_load(cmd, state).await,
-        "state_list" | "state_show" | "state_clear" | "state_clean" | "state_rename" => {
-            state::dispatch_state_command(cmd)
-                .expect("dispatch_state_command must handle all state_* actions matched here")
-        }
-        "trace_start" => handle_trace_start(state).await,
-        "trace_stop" => handle_trace_stop(cmd, state).await,
-        "profiler_start" => handle_profiler_start(cmd, state).await,
-        "profiler_stop" => handle_profiler_stop(cmd, state).await,
-        "recording_start" => handle_recording_start(cmd, state).await,
-        "recording_stop" => handle_recording_stop(state).await,
-        "recording_restart" => handle_recording_restart(cmd, state).await,
-        "pdf" => handle_pdf(cmd, state).await,
-        "tab_list" => handle_tab_list(state).await,
-        "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
-        "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
-        "tab_close" => Box::pin(handle_tab_close(cmd, state)).await,
-        "tab_keep" => handle_tab_keep(cmd, state).await,
-        "viewport" => handle_viewport(cmd, state).await,
-        "useragent" | "user_agent" => handle_user_agent(cmd, state).await,
-        "set_media" => handle_set_media(cmd, state).await,
-        "download" => handle_download(cmd, state).await,
-        "diff_snapshot" => Box::pin(handle_diff_snapshot(cmd, state)).await,
-        "diff_url" => Box::pin(handle_diff_url(cmd, state)).await,
-        "credentials_set" => handle_credentials_set(cmd).await,
-        "credentials_get" => handle_credentials_get(cmd).await,
-        "credentials_delete" => handle_credentials_delete(cmd).await,
-        "credentials_list" => handle_credentials_list().await,
-        "mouse" => handle_mouse(cmd, state).await,
-        "keyboard" => handle_keyboard(cmd, state).await,
-        "focus" => handle_focus(cmd, state).await,
-        "clear" => handle_clear(cmd, state).await,
-        "selectall" => handle_selectall(cmd, state).await,
-        "scrollintoview" => handle_scrollintoview(cmd, state).await,
-        "dispatch" => handle_dispatch(cmd, state).await,
-        "highlight" => handle_highlight(cmd, state).await,
-        "tap" => handle_tap(cmd, state).await,
-        "boundingbox" => handle_boundingbox(cmd, state).await,
-        "innertext" => handle_innertext(cmd, state).await,
-        "innerhtml" => handle_innerhtml(cmd, state).await,
-        "inputvalue" => handle_inputvalue(cmd, state).await,
-        "setvalue" => handle_setvalue(cmd, state).await,
-        "count" => handle_count(cmd, state).await,
-        "styles" => handle_styles(cmd, state).await,
-        "bringtofront" => handle_bringtofront(state).await,
-        "timezone" => handle_timezone(cmd, state).await,
-        "locale" => handle_locale(cmd, state).await,
-        "geolocation" => handle_geolocation(cmd, state).await,
-        "permissions" => handle_permissions(cmd, state).await,
-        "dialog" => handle_dialog(cmd, state).await,
-        "upload" => handle_upload(cmd, state).await,
-        "addscript" => handle_addscript(cmd, state).await,
-        "addinitscript" => handle_addinitscript(cmd, state).await,
-        "removeinitscript" => handle_removeinitscript(cmd, state).await,
-        "addstyle" => handle_addstyle(cmd, state).await,
-        "react_tree" => handle_react_tree(cmd, state).await,
-        "react_inspect" => handle_react_inspect(cmd, state).await,
-        "react_renders_start" => handle_react_renders_start(cmd, state).await,
-        "react_renders_stop" => handle_react_renders_stop(cmd, state).await,
-        "react_suspense" => handle_react_suspense(cmd, state).await,
-        "vitals" => handle_vitals(cmd, state).await,
-        "a11y" => handle_a11y(cmd, state).await,
-        "pushstate" => handle_pushstate(cmd, state).await,
-        "clipboard" => handle_clipboard(cmd, state).await,
-        "wheel" => handle_wheel(cmd, state).await,
-        "device" => handle_device(cmd, state).await,
-        "screencast_start" => handle_screencast_start(cmd, state).await,
-        "screencast_stop" => handle_screencast_stop(state).await,
-        "stream_enable" => handle_stream_enable(cmd, state).await,
-        "stream_disable" => handle_stream_disable(state).await,
-        "stream_status" => handle_stream_status(state).await,
-        "webmcp_list" => handle_webmcp_list(cmd, state).await,
-        "webmcp_invoke" => handle_webmcp_invoke(cmd, state).await,
-        "webmcp_result" => handle_webmcp_result(cmd, state).await,
-        "webmcp_cancel" => handle_webmcp_cancel(cmd, state).await,
-        "waitforurl" => handle_waitforurl(cmd, state).await,
-        "waitforloadstate" => handle_waitforloadstate(cmd, state).await,
-        "waitforfunction" => handle_waitforfunction(cmd, state).await,
-        "frame" => handle_frame(cmd, state).await,
-        "mainframe" => handle_mainframe(state).await,
-        "getbyrole" => handle_getbyrole(cmd, state).await,
-        "getbytext" => handle_getbytext(cmd, state).await,
-        "getbylabel" => handle_getbylabel(cmd, state).await,
-        "getbyplaceholder" => handle_getbyplaceholder(cmd, state).await,
-        "getbyalttext" => handle_getbyalttext(cmd, state).await,
-        "getbytitle" => handle_getbytitle(cmd, state).await,
-        "getbytestid" => handle_getbytestid(cmd, state).await,
-        "nth" => handle_nth(cmd, state).await,
-        "find" => handle_find(cmd, state).await,
-        "evalhandle" => handle_evalhandle(cmd, state).await,
-        "drag" => handle_drag(cmd, state).await,
-        "expose" => handle_expose(cmd, state).await,
-        "pause" => handle_pause(state).await,
-        "multiselect" => handle_multiselect(cmd, state).await,
-        "responsebody" => handle_responsebody(cmd, state).await,
-        "waitfordownload" => handle_waitfordownload(cmd, state).await,
-        "window_new" => handle_window_new(cmd, state).await,
-        "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
-        "video_start" => handle_video_start(cmd, state).await,
-        "video_stop" => handle_video_stop(state).await,
-        "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
-            handle_flow_command(action, cmd, state, run_flow.take()).await
-        }
-        "har_start" => handle_har_start(cmd, state).await,
-        "har_stop" => handle_har_stop(cmd, state).await,
-        "route" => handle_route(cmd, state).await,
-        "unroute" => handle_unroute(cmd, state).await,
-        "requests" => handle_requests(cmd, state).await,
-        "request_detail" => handle_request_detail(cmd, state).await,
-        "credentials" => handle_http_credentials(cmd, state).await,
-        "emulatemedia" => handle_set_media(cmd, state).await,
-        "auth_save" => handle_auth_save(cmd).await,
-        "auth_login" => handle_auth_login(cmd, state).await,
-        "auth_list" => handle_credentials_list().await,
-        "auth_delete" => handle_credentials_delete(cmd).await,
-        "auth_show" => handle_auth_show(cmd).await,
-        "confirm" => handle_confirm(cmd, state).await,
-        "deny" => handle_deny(cmd, state).await,
-        "swipe" => handle_swipe(cmd, state).await,
-        "device_list" => handle_device_list().await,
-        "input_mouse" => handle_input_mouse(cmd, state).await,
-        "input_keyboard" => handle_input_keyboard(cmd, state).await,
-        "input_touch" => handle_input_touch(cmd, state).await,
-        "keydown" => handle_keydown(cmd, state).await,
-        "keyup" => handle_keyup(cmd, state).await,
-        "inserttext" => handle_inserttext(cmd, state).await,
-        "mousemove" => handle_mousemove(cmd, state).await,
-        "mousedown" => handle_mousedown(cmd, state).await,
-        "mouseup" => handle_mouseup(cmd, state).await,
-        _ => Err(format!("Not yet implemented: {}", action)),
+        _ => dispatch_cdp_action(action, cmd, state, run_flow.take()).await,
     };
 
     Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
@@ -8121,7 +8102,7 @@ async fn prepare_transition(
         _ => None,
     };
     let engine = match prepared.as_ref() {
-        Some(AttachConnection::Firefox(_)) => Some(Engine::Firefox),
+        Some(AttachConnection::Firefox(_)) => Some(Engine::Bidi),
         Some(AttachConnection::Cdp(_)) => Some(Engine::Other),
         None => None,
     };
@@ -8148,7 +8129,7 @@ async fn prepare_transition(
             !matches!(&connection, Connection::Local),
         )?;
     }
-    let firefox = matches!(engine, Some(Engine::Firefox))
+    let firefox = matches!(engine, Some(Engine::Bidi))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
     if firefox {
         let plugins = plan
@@ -8929,7 +8910,7 @@ async fn apply_settings_patch_with_engine(
             .browser
             .as_mut()
             .is_some_and(|mgr| !mgr.has_process_exited())
-        || state.webdriver_backend.is_some();
+        || state.webdriver.is_some();
     let will_launch = launches && (plan.relaunch || !browser_is_live);
     let connection = plan.next.connection();
     let switch_to_local =
@@ -9270,7 +9251,7 @@ async fn handle_launch_inner_prepared(
     let had_browser_before_launch = had_browser_before_launch || planned_relaunched;
     let reusable = !outcome.relaunched_browser
         && !planned_relaunched
-        && match (state.browser.as_mut(), state.webdriver_backend.as_ref()) {
+        && match (state.browser.as_mut(), state.webdriver.as_ref()) {
             (Some(mgr), _) => !mgr.has_process_exited() && mgr.is_connection_alive().await,
             (None, Some(webdriver)) => webdriver.is_connection_alive().await,
             (None, None) => match state.firefox.as_mut() {
@@ -9337,14 +9318,11 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .create_ios_session(Some(&device.name), platform_version)
         .await?;
 
-    // Create a WebDriverBackend from the Appium session for common commands
-    if let Some(sid) = appium.client.session_id_pub().map(String::from) {
-        let wd_client = super::webdriver::client::WebDriverClient::new_with_session(4723, sid);
-        state.webdriver_backend = Some(WebDriverBackend::new(wd_client));
-    }
-
-    state.appium = Some(appium);
-    state.backend_type = BackendType::WebDriver;
+    let client = appium.take_client().ok_or("No active WebDriver client")?;
+    state.webdriver = Some(WebDriverSession::with_driver(
+        client,
+        OwnedDriver::Appium(appium),
+    ));
     state.engine = "safari".to_string();
     write_engine_file(&state.session_id, &state.engine);
     write_provider_file(&state.session_id, "ios");
@@ -9395,9 +9373,10 @@ async fn launch_local_driver(
         }))
         .await?;
 
-    state.local_driver = Some(driver);
-    state.webdriver_backend = Some(WebDriverBackend::new(client));
-    state.backend_type = BackendType::WebDriver;
+    state.webdriver = Some(WebDriverSession::with_driver(
+        client,
+        OwnedDriver::Local(driver),
+    ));
     state.engine = local.name().to_string();
     write_engine_file(&state.session_id, &state.engine);
     write_provider_file(&state.session_id, local.name());
@@ -9419,18 +9398,6 @@ pub(super) async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Res
         .ok_or("Missing 'url' parameter")?;
 
     state.ensure_navigation_allowed(url).await?;
-
-    // WebDriver backend path
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            state.webmcp.clear_invocations();
-            state.ref_map.invalidate_all_documents();
-            wb.navigate(url).await?;
-            let new_url = wb.get_url().await.unwrap_or_else(|_| url.to_string());
-            let title = wb.get_title().await.unwrap_or_default();
-            return Ok(json!({ "url": new_url, "title": title }));
-        }
-    }
 
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
 
@@ -9555,12 +9522,6 @@ async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
     if state.firefox.is_some() {
         return bidi::page::url(state).await;
     }
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let url = wb.get_url().await?;
-            return Ok(json!({ "url": url }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let url = mgr.get_url().await?;
     Ok(json!({ "url": url }))
@@ -9579,7 +9540,11 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         return crate::read::run_read(url, options).await;
     }
 
-    let url_data = handle_url(state).await?;
+    let url_data = if state.protocol() == Some(Protocol::WebDriver) {
+        super::webdriver::actions::execute("url", cmd, state).await?
+    } else {
+        handle_url(state).await?
+    };
     let active_url = url_data
         .get("url")
         .and_then(|v| v.as_str())
@@ -9591,7 +9556,11 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         return crate::read::run_read(active_url, options).await;
     }
 
-    let content_data = handle_content(state).await?;
+    let content_data = if state.protocol() == Some(Protocol::WebDriver) {
+        super::webdriver::actions::execute("content", cmd, state).await?
+    } else {
+        handle_content(state).await?
+    };
     let html = content_data
         .get("html")
         .and_then(|v| v.as_str())
@@ -9656,12 +9625,6 @@ fn open_url_in_browser(url: &str) {
 }
 
 async fn handle_title(state: &DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let title = wb.get_title().await?;
-            return Ok(json!({ "title": title }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let title = mgr.get_title().await?;
     Ok(json!({ "title": title }))
@@ -9671,13 +9634,6 @@ async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
     if state.firefox.is_some() {
         return bidi::page::content(state).await;
     }
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let html = wb.get_content().await?;
-            let url = wb.get_url().await.unwrap_or_default();
-            return Ok(json!({ "html": html, "origin": url }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let html = mgr.get_content().await?;
     let url = mgr.get_url().await.unwrap_or_default();
@@ -9685,17 +9641,6 @@ async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
 }
 
 async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let script = cmd
-                .get("script")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'script' parameter")?;
-            let result = wb.evaluate(script).await?;
-            let url = wb.get_url().await.unwrap_or_default();
-            return Ok(json!({ "result": result, "origin": url }));
-        }
-    }
     let script = cmd
         .get("script")
         .and_then(|v| v.as_str())
@@ -9950,15 +9895,6 @@ pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
 }
 
 async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_mut()) {
-        let options = snapshot_options(cmd);
-        let previous_refs = state.ref_map.ref_ids();
-        let mut staged = state.ref_map.for_snapshot();
-        let (output, url) = wb.snapshot(&options, &mut staged).await?;
-        let session_id = wb.session_key()?;
-        state.ref_map = staged;
-        return snapshot_response(cmd, state, session_id, &options, previous_refs, output, url);
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -10199,7 +10135,7 @@ fn changed_pixel_ratio(
 /// Compares decoded pixels with the last returned conditional screenshot.
 /// Suppressed captures retain that baseline so small changes can accumulate.
 /// Encoded image metadata therefore cannot create a false positive.
-fn observe_screenshot(
+pub(super) fn observe_screenshot(
     state: &mut DaemonState,
     key: String,
     signature: String,
@@ -10287,46 +10223,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let mut options = screenshot_options(cmd)?;
     let format_warning = options.format_warning.take();
 
-    let (session_id, result, staged_refs) = if let Some(wb) = state
-        .webdriver_backend
-        .as_ref()
-        .filter(|_| state.browser.is_none())
-    {
-        if annotate {
-            return Err(
-                "Annotated screenshots are not yet implemented on the WebDriver backend"
-                    .to_string(),
-            );
-        }
-        options.path.get_or_insert_with(|| {
-            let ext = if options.format == "jpeg" {
-                "jpg"
-            } else {
-                "png"
-            };
-            format!(
-                "/tmp/screenshot-{}.{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0),
-                ext
-            )
-        });
-        // W3C WebDriver only returns PNG; encode JPEG when one was requested.
-        let mut base64 = wb.screenshot().await?;
-        if options.format == "jpeg" {
-            base64 = screenshot::png_screenshot_base64_to_jpeg(&base64, options.quality)?;
-        }
-        (
-            "webdriver-active".to_string(),
-            screenshot::ScreenshotResult {
-                base64,
-                annotations: Vec::new(),
-            },
-            None,
-        )
-    } else {
+    let (session_id, result, staged_refs) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
         let staged_refs = if annotate {
@@ -10414,29 +10311,6 @@ async fn handle_click(
         .get("selector")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
-
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            match plan {
-                ClickPlan::Pointer(spec) if spec.is_plain() => {
-                    wb.click(&state.ref_map, selector).await?;
-                    return Ok(json!({ "clicked": selector }));
-                }
-                ClickPlan::Pointer(_) => {
-                    return Err(
-                        "The Safari and iOS backends only support a plain left click; --button, --modifiers, and dblclick need a Chrome session"
-                            .to_string(),
-                    )
-                }
-                ClickPlan::NewTab => {
-                    return Err(
-                        "The Safari and iOS backends cannot open a tab from a click; use `tab new <url>`"
-                            .to_string(),
-                    )
-                }
-            }
-        }
-    }
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -10583,13 +10457,6 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .get("value")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'value' parameter")?;
-
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            wb.fill(&state.ref_map, selector, value).await?;
-            return Ok(json!({ "filled": selector }));
-        }
-    }
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -10826,10 +10693,6 @@ async fn handle_hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .get("selector")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
-    if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_ref()) {
-        wb.hover(&state.ref_map, selector).await?;
-        return Ok(json!({ "hovered": selector }));
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -11176,22 +11039,6 @@ enum HistoryOutcome {
 }
 
 async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, String> {
-    if let Some(wb) = state
-        .webdriver_backend
-        .as_ref()
-        .filter(|_| state.browser.is_none())
-    {
-        if delta < 0 {
-            wb.back().await?;
-        } else {
-            wb.forward().await?;
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-        let url = wb.get_url().await.unwrap_or_default();
-        state.ref_map.invalidate_all_documents();
-        return Ok(json!({ "url": url, "refsValid": false }));
-    }
-
     state.drain_cdp_events_background().await?;
     let session_id = state
         .browser
@@ -11479,15 +11326,6 @@ async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, St
 }
 
 async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            wb.reload().await?;
-            tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-            let url = wb.get_url().await.unwrap_or_default();
-            state.ref_map.invalidate_all_documents();
-            return Ok(json!({ "url": url }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -12127,12 +11965,6 @@ async fn poll_until_true(
 // ---------------------------------------------------------------------------
 
 async fn handle_cookies_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let cookies_list = wb.get_cookies().await?;
-            return Ok(json!({ "cookies": cookies_list }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -13911,16 +13743,6 @@ async fn handle_highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd.get("selector").and_then(|v| v.as_str());
 
-    // Route through Appium for iOS/WebDriver using coordinate-based tap
-    if let Some(ref appium) = state.appium {
-        if state.browser.is_none() {
-            let x = cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let y = cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            appium.tap(x, y).await?;
-            return Ok(json!({ "tapped": true, "x": x, "y": y }));
-        }
-    }
-
     let sel = selector.ok_or("Missing 'selector' parameter")?;
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -15112,7 +14934,11 @@ async fn handle_stream_status(state: &DaemonState) -> Result<Value, String> {
 async fn webmcp_page_context(
     state: &DaemonState,
 ) -> Result<(Arc<CdpClient>, String, String), String> {
-    if matches!(state.backend_type, BackendType::WebDriver) || state.engine != "chrome" {
+    if state
+        .protocol()
+        .is_some_and(|protocol| protocol != Protocol::Cdp)
+        || state.engine != "chrome"
+    {
         return Err(webmcp::unsupported_error(&format!(
             "active backend is {}",
             state.engine
@@ -15258,7 +15084,9 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
 async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
     if !state.webmcp_enabled
         || state.engine != "chrome"
-        || matches!(state.backend_type, BackendType::WebDriver)
+        || state
+            .protocol()
+            .is_some_and(|protocol| protocol != Protocol::Cdp)
     {
         return Err("WebMCP observation disabled".to_string());
     }
@@ -20450,43 +20278,6 @@ pub(crate) async fn handle_deny(_cmd: &Value, state: &mut DaemonState) -> Result
 // ---------------------------------------------------------------------------
 
 async fn handle_swipe(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    // Route through Appium for iOS/WebDriver
-    if let Some(ref appium) = state.appium {
-        if state.browser.is_none() {
-            let start_x = cmd.get("startX").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let start_y = cmd.get("startY").and_then(|v| v.as_f64()).unwrap_or(400.0);
-            let end_x = cmd.get("endX").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let end_y = cmd.get("endY").and_then(|v| v.as_f64()).unwrap_or(100.0);
-
-            if let Some(direction) = cmd.get("direction").and_then(|v| v.as_str()) {
-                let distance = cmd
-                    .get("distance")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(300.0);
-                let (dx, dy) = match direction {
-                    "up" => (0.0, -distance),
-                    "down" => (0.0, distance),
-                    "left" => (-distance, 0.0),
-                    "right" => (distance, 0.0),
-                    _ => (0.0, -distance),
-                };
-                let actual_end_x = start_x + dx;
-                let actual_end_y = start_y + dy;
-                let duration = cmd.get("duration").and_then(|v| v.as_u64()).unwrap_or(800);
-                appium
-                    .swipe(start_x, start_y, actual_end_x, actual_end_y, duration)
-                    .await?;
-                return Ok(json!({ "swiped": direction }));
-            }
-
-            let duration = cmd.get("duration").and_then(|v| v.as_u64()).unwrap_or(800);
-            appium
-                .swipe(start_x, start_y, end_x, end_y, duration)
-                .await?;
-            return Ok(json!({ "swiped": true, "from": [start_x, start_y], "to": [end_x, end_y] }));
-        }
-    }
-
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -21165,7 +20956,9 @@ fn includes_webmcp_context(action: &str) -> bool {
 
 async fn attach_webmcp_availability(resp: &mut Value, action: &str, state: &mut DaemonState) {
     if !includes_webmcp_context(action)
-        || matches!(state.backend_type, BackendType::WebDriver)
+        || state
+            .protocol()
+            .is_some_and(|protocol| protocol != Protocol::Cdp)
         || state.engine != "chrome"
         || !state.webmcp_enabled
         || state.browser.is_none()
@@ -21618,6 +21411,7 @@ mod tests {
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();
         state.engine = "firefox".into();
+        state.settings.set(Key::Engine, json!("firefox"));
         state.policy = None;
         state.confirm_actions = None;
         let pending = || PendingConfirmation {
@@ -21647,7 +21441,7 @@ mod tests {
         assert_eq!(response["success"], false);
         assert_eq!(
             response["error"],
-            "`webmcp_result` is Chrome-only and is not available with --engine firefox"
+            "`webmcp_result` requires Chrome (CDP) and is not supported on Firefox"
         );
         assert!(state.pending_confirmation.is_some());
 
@@ -25122,6 +24916,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_webdriver_actions_do_not_fall_through_to_cdp() {
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.webdriver = Some(WebDriverSession::stub());
+        let response =
+            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+        assert_eq!(response["success"], false);
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("not supported on the WebDriver backend"),
+            "{error}"
+        );
+        assert!(!error.contains("Browser not launched"), "{error}");
+        assert!(state.webdriver.is_some());
+    }
+
+    #[tokio::test]
+    async fn unsupported_webdriver_action_does_not_launch_a_driver() {
+        let mut state = DaemonState::new();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.settings = safari_settings();
+        let response =
+            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("not supported on the WebDriver backend"),
+            "{error}"
+        );
+        assert!(state.webdriver.is_none());
+        assert!(state.browser.is_none());
+    }
+
+    #[tokio::test]
     async fn ordinary_commands_keep_the_active_webdriver_session() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROVIDER"]);
         guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/missing/chrome-for-test");
@@ -25138,8 +24968,7 @@ mod tests {
         ])
         .await;
         let mut state = DaemonState::new();
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
+        state.webdriver = Some(WebDriverSession::new(
             crate::native::webdriver::client::WebDriverClient::new_with_session(
                 port,
                 "test-session".to_string(),
@@ -25156,7 +24985,7 @@ mod tests {
             assert_eq!(response["success"], true);
             assert_eq!(response["data"]["url"], "https://example.test/first");
             assert!(state.browser.is_none());
-            assert!(state.webdriver_backend.is_some());
+            assert!(state.webdriver.is_some());
         }
 
         assert_eq!(server.await.unwrap(), 2);
@@ -25213,8 +25042,7 @@ mod tests {
             responses.push(("DELETE /session/test-session", invalid_session));
             let (port, server) = start_webdriver_response_server(responses).await;
             let mut state = DaemonState::new();
-            state.backend_type = BackendType::WebDriver;
-            state.webdriver_backend = Some(WebDriverBackend::new(
+            state.webdriver = Some(WebDriverSession::new(
                 crate::native::webdriver::client::WebDriverClient::new_with_session(
                     port,
                     "test-session".to_string(),
@@ -25225,13 +25053,13 @@ mod tests {
             let response = handle_launch_inner(&cmd, &mut state).await.unwrap();
 
             assert_eq!(response["reused"], true);
-            assert!(state.webdriver_backend.is_some());
+            assert!(state.webdriver.is_some());
             if changed_config {
                 cmd["ignoreHTTPSErrors"] = json!(true);
             }
             let result = handle_launch_inner(&cmd, &mut state).await;
             assert!(result.is_err());
-            assert!(state.webdriver_backend.is_none());
+            assert!(state.webdriver.is_none());
             assert!(state.browser.is_none());
             assert_eq!(server.await.unwrap(), if changed_config { 2 } else { 3 });
         }
@@ -30329,8 +30157,7 @@ mod tests {
         )])
         .await;
         let mut state = DaemonState::new();
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
+        state.webdriver = Some(WebDriverSession::new(
             crate::native::webdriver::client::WebDriverClient::new_with_session(
                 port,
                 "test-session".to_string(),
@@ -30363,8 +30190,7 @@ mod tests {
             let mut df = state.domain_filter.write().await;
             *df = Some(DomainFilter::new("example.com"));
         }
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
+        state.webdriver = Some(WebDriverSession::new(
             crate::native::webdriver::client::WebDriverClient::new_with_session(
                 port,
                 "test-session".to_string(),
@@ -30398,8 +30224,7 @@ mod tests {
         ])
         .await;
         let mut state = DaemonState::new();
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
+        state.webdriver = Some(WebDriverSession::new(
             crate::native::webdriver::client::WebDriverClient::new_with_session(
                 port,
                 "test-session".to_string(),
@@ -40060,10 +39885,10 @@ mod firefox_routing_tests {
     }
 
     #[tokio::test]
-    async fn chrome_only_action_errors_after_checking_attached_firefox_liveness() {
+    async fn unsupported_action_errors_after_checking_attached_firefox_liveness() {
         let _guard = clean_env();
         let (mut state, calls) = firefox_state().await;
-        state.backend_type = BackendType::WebDriver;
+        state.webdriver = Some(WebDriverSession::stub());
         state.pending_dialog = Some(PendingDialog {
             dialog_type: "alert".into(),
             message: "hi".into(),
@@ -40072,7 +39897,10 @@ mod firefox_routing_tests {
         });
         let resp = execute_command(&json!({"id":"1","action":"trace_start"}), &mut state).await;
         let error = resp["error"].as_str().unwrap();
-        assert!(error.contains("`trace_start` is Chrome-only"), "{error}");
+        assert!(
+            error.contains("`trace_start` requires Chrome (CDP) and is not supported on Firefox"),
+            "{error}"
+        );
         assert!(!error.contains("WebDriver backend"), "{error}");
         let resp = execute_command(&json!({"id":"2","action":"vitals"}), &mut state).await;
         assert!(resp["error"]
@@ -40089,7 +39917,10 @@ mod firefox_routing_tests {
         state.engine = "firefox".into();
         state.settings.set(Key::Engine, json!("firefox"));
         let resp = execute_command(&json!({"id":"1","action":"vitals"}), &mut state).await;
-        assert_eq!(resp["error"], "`vitals` is not supported on Firefox");
+        assert_eq!(
+            resp["error"],
+            "`vitals` requires Chrome (CDP) and is not supported on Firefox"
+        );
         assert!(state.firefox.is_none(), "no browser was launched");
     }
 

@@ -5,32 +5,7 @@ use super::{
     capture, emulation, forms, interact, network, page, permissions, query, snapshot, storage, tabs,
 };
 use crate::native::actions::{self as chrome, DaemonState};
-
-/// Actions that exist only on Chrome and fail on Firefox with a clear reason.
-pub const CHROME_ONLY_ACTIONS: &[&str] = &[
-    "trace_start",
-    "trace_stop",
-    "profiler_start",
-    "profiler_stop",
-    "webmcp_list",
-    "webmcp_invoke",
-    "webmcp_result",
-    "webmcp_cancel",
-    "screencast_start",
-    "screencast_stop",
-    "recording_start",
-    "recording_stop",
-    "recording_restart",
-    "video_start",
-    "video_stop",
-    "a11y",
-    "react_tree",
-    "react_inspect",
-    "react_renders_start",
-    "react_renders_stop",
-    "react_suspense",
-    "cdp_url",
-];
+use crate::native::command_spec;
 
 const SAFE_DURING_DIALOG: &[&str] = &[
     "dialog",
@@ -75,22 +50,15 @@ fn pin_gone_error(action: &str, cmd: &Value, state: &DaemonState) -> Option<Stri
 
 macro_rules! firefox_actions {
     ($action:ident, $cmd:ident, $state:ident; $($($name:literal)|+ => $handler:expr),+ $(,)?) => {
-        /// True when Firefox handles the action, including a Chrome-only error.
+        /// True when Firefox handles the action.
         pub fn handles(action: &str) -> bool {
-            matches!(action, $($($name)|+)|+) || CHROME_ONLY_ACTIONS.contains(&action)
+            matches!(action, $($($name)|+)|+)
         }
 
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
         pub fn unsupported_error(action: &str) -> Option<String> {
-            if CHROME_ONLY_ACTIONS.contains(&action) {
-                Some(format!(
-                    "`{action}` is Chrome-only and is not available with --engine firefox"
-                ))
-            } else if !handles(action) {
-                Some(format!("`{action}` is not supported on Firefox"))
-            } else {
-                None
-            }
+            command_spec::unsupported_error(action, command_spec::Protocol::Bidi)
+                .or_else(|| (!handles(action)).then(|| format!("`{action}` is not supported on Firefox")))
         }
 
         /// Runs a Firefox command after capability, pin, and dialog checks.
@@ -247,14 +215,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chrome_only_and_unknown_actions_fail_without_touching_the_browser() {
+    async fn unsupported_and_unknown_actions_fail_without_touching_the_browser() {
         let mut state = DaemonState::new();
-        for action in CHROME_ONLY_ACTIONS {
-            let e = execute(action, &json!({}), &mut state).await.unwrap_err();
-            assert!(e.contains(action) && e.contains("Chrome-only"), "{e}");
+        for spec in command_spec::SPECS
+            .iter()
+            .filter(|spec| !spec.on.contains(command_spec::Protocol::Bidi))
+        {
+            let e = execute(spec.action, &json!({}), &mut state)
+                .await
+                .unwrap_err();
+            assert!(
+                e.contains(spec.action) && e.contains("not supported"),
+                "{e}"
+            );
         }
         let e = execute("vitals", &json!({}), &mut state).await.unwrap_err();
-        assert_eq!(e, "`vitals` is not supported on Firefox");
+        assert_eq!(
+            e,
+            "`vitals` requires Chrome (CDP) and is not supported on Firefox"
+        );
         assert!(state.firefox.is_none());
     }
 
@@ -330,12 +309,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.contains("confirm dialog is blocking the page"), "{e}");
-        assert_eq!(
-            execute("trace_start", &json!({}), &mut state)
-                .await
-                .unwrap_err(),
-            "`trace_start` is Chrome-only and is not available with --engine firefox"
-        );
+        for spec in command_spec::SPECS
+            .iter()
+            .filter(|spec| spec.on == command_spec::Protocols::CDP)
+        {
+            assert_eq!(
+                execute(spec.action, &json!({}), &mut state)
+                    .await
+                    .unwrap_err(),
+                format!(
+                    "`{}` requires Chrome (CDP) and is not supported on Firefox",
+                    spec.action
+                )
+            );
+        }
         assert_eq!(
             execute("unknown_action", &json!({}), &mut state)
                 .await

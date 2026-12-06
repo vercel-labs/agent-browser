@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::backend::{ElementHandle, WebDriverBackend, MAX_RETAINED_ELEMENTS};
+use super::backend::{ElementHandle, WebDriverSession, MAX_RETAINED_ELEMENTS};
 use super::client::ELEMENT_KEY;
 use crate::native::cdp::types::{AXNode, AXProperty, AXValue};
 use crate::native::element::RefMap;
@@ -302,7 +302,7 @@ struct WalkedNode {
     href: Option<String>,
 }
 
-impl WebDriverBackend {
+impl WebDriverSession {
     /// Renders the page as a Chrome-format snapshot, descending into iframes and open shadow
     /// roots, and records the refs it hands out in `ref_map`.
     pub async fn snapshot(
@@ -387,7 +387,7 @@ impl WebDriverBackend {
                         .iter()
                         .map(|(_, id)| json!({ ELEMENT_KEY: id }))
                         .collect();
-                    if WebDriverBackend::enter(client, frames).await.is_ok() {
+                    if WebDriverSession::enter(client, frames).await.is_ok() {
                         if let Ok(Value::Array(values)) = client
                             .execute_script(&script, vec![Value::Array(args)])
                             .await
@@ -797,7 +797,7 @@ mod tests {
             ])
             .await;
             let mut backend =
-                WebDriverBackend::new(WebDriverClient::new_with_session(port, "s1".into()));
+                WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
             let options = SnapshotOptions {
                 selector: Some(selector.to_string()),
                 ..SnapshotOptions::default()
