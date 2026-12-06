@@ -144,6 +144,12 @@ pub(crate) fn format_snapshot_delta_body(
         if index > 0 {
             lines.push(String::new());
         }
+        let line_no = hunk
+            .get("startLine")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        lines.push(format!("@@ line {line_no}"));
         for (key, indicator) in [("removed", '-'), ("added", '+')] {
             let Some(entries) = hunk.get(key).and_then(|value| value.as_array()) else {
                 continue;
@@ -6488,11 +6494,41 @@ hydration: -  phases: 0  hydratedComponents: 0"
             &OutputOptions::default(),
         );
         assert!(rendered.starts_with("delta r1→r2"), "{rendered}");
+        assert!(rendered.contains("@@ line 4"), "{rendered}");
         assert!(rendered.contains("- old"), "{rendered}");
         assert!(rendered.contains("+ new"), "{rendered}");
         assert!(rendered.contains("removed: @e2"), "{rendered}");
         assert!(!rendered.contains("startLine"), "{rendered}");
         assert!(!rendered.contains("treeChange"), "{rendered}");
+    }
+
+    #[test]
+    fn test_format_snapshot_delta_disambiguates_insertion_only_hunks_by_position() {
+        let top = json!({
+            "kind": "delta",
+            "baseRevision": 1,
+            "revision": 2,
+            "changes": [],
+            "hunks": [
+                {"startLine": 0, "deleteCount": 0, "removed": [], "added": ["- status \"Saved\""]}
+            ]
+        });
+        let bottom = json!({
+            "kind": "delta",
+            "baseRevision": 1,
+            "revision": 2,
+            "changes": [],
+            "hunks": [
+                {"startLine": 41, "deleteCount": 0, "removed": [], "added": ["- status \"Saved\""]}
+            ]
+        });
+        let rendered_top =
+            format_snapshot_delta(top.as_object().unwrap(), None, &OutputOptions::default());
+        let rendered_bottom =
+            format_snapshot_delta(bottom.as_object().unwrap(), None, &OutputOptions::default());
+        assert_ne!(rendered_top, rendered_bottom);
+        assert!(rendered_top.contains("@@ line 1"), "{rendered_top}");
+        assert!(rendered_bottom.contains("@@ line 42"), "{rendered_bottom}");
     }
 
     #[test]
