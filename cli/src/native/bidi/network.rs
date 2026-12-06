@@ -117,17 +117,24 @@ pub(crate) fn decide_request(
     }
 }
 
-/// BiDi events the session subscribes to for network, console and download handling.
-pub const NETWORK_EVENTS: [&str; 8] = [
+/// Network events the session subscribes to for request handling; a partial BiDi browser may
+/// refuse the whole group, so the subscription is optional.
+pub const NETWORK_EVENTS: &[&str] = &[
     "network.beforeRequestSent",
     "network.responseStarted",
     "network.responseCompleted",
     "network.fetchError",
     "network.authRequired",
-    "log.entryAdded",
+];
+
+/// Download events, subscribed separately since not every BiDi implementation reports them.
+pub const DOWNLOAD_EVENTS: &[&str] = &[
     "browsingContext.downloadWillBegin",
     "browsingContext.downloadEnd",
 ];
+
+/// Console events, subscribed separately so a browser without the log module still opens.
+pub const LOG_EVENTS: &[&str] = &["log.entryAdded"];
 
 const IDLE_WINDOW: Duration = Duration::from_millis(500);
 const DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
@@ -146,6 +153,8 @@ pub struct NetContext {
     /// finished before the command arrived.
     pub downloads: Arc<Mutex<DownloadLedger>>,
     pub blank_contexts: Arc<RwLock<HashSet<String>>>,
+    /// Requests an intercept is holding, released when the session that installed it closes.
+    pub paused: Arc<Mutex<HashSet<String>>>,
 }
 
 impl NetContext {
@@ -227,13 +236,20 @@ pub(super) fn is_websocket(url: &str) -> bool {
 /// from the start of the session.
 pub async fn ensure_intercept(ff: &mut BidiSession) -> Result<(), String> {
     if !ff.intercepting {
-        ff.bidi
-            .send(
-                "network.addIntercept",
-                json!({"phases": ["beforeRequestSent"]}),
-            )
-            .await?;
+        add_intercept(ff, json!(["beforeRequestSent"])).await?;
         ff.intercepting = true;
+    }
+    Ok(())
+}
+
+/// Adds an intercept for `phases` and records its id so the session can remove it on close.
+pub(super) async fn add_intercept(ff: &mut BidiSession, phases: Value) -> Result<(), String> {
+    let created = ff
+        .bidi
+        .send("network.addIntercept", json!({ "phases": phases }))
+        .await?;
+    if let Some(intercept) = created["intercept"].as_str() {
+        ff.owned_intercepts.push(intercept.to_string());
     }
     Ok(())
 }
@@ -328,6 +344,7 @@ pub fn spawn_dispatcher(
                         Some(event) => {
                             if let Some(id) = event["params"]["request"]["request"].as_str() {
                                 net.proxy_auth_requests.write().await.remove(id);
+                                net.paused.lock().await.remove(id);
                             }
                         }
                         None if events.completed.has_lost_events() => {
@@ -376,6 +393,9 @@ pub fn spawn_dispatcher(
                 }
             }
             if e["params"]["isBlocked"] == true {
+                if let Some(id) = e["params"]["request"]["request"].as_str() {
+                    net.paused.lock().await.insert(id.to_string());
+                }
                 tokio::spawn(resolve(bidi.clone(), net.clone(), e));
             }
         }
@@ -404,11 +424,15 @@ async fn resolve(bidi: Arc<BidiClient>, net: NetContext, event: Value) {
             "network.continueWithAuth",
             json!({"request": id, "action": "cancel"}),
         ),
-        _ => return,
+        _ => {
+            net.paused.lock().await.remove(&id);
+            return;
+        }
     };
     if result.is_err() {
         let _ = bidi.send(fallback, fallback_params).await;
     }
+    net.paused.lock().await.remove(&id);
 }
 
 async fn before_request(

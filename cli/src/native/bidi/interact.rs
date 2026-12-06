@@ -3075,7 +3075,7 @@ mod tests {
 
     /// A batch that fails moved nothing in the browser, so it must record nothing and report the
     /// failure instead of pretending the fingers are down.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_touch_batch_that_fails_records_nothing_and_reports_the_error() {
         let (ff, _tx, _calls) = fake_session_with_replies(|request| {
             if request["method"] == "input.performActions" {
@@ -3085,6 +3085,7 @@ mod tests {
             }
         })
         .await;
+        tokio::time::pause();
         let mut state = DaemonState::new();
         state.bidi = Some(ff);
 

@@ -12,6 +12,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 
 const BUFFERED_EVENT_CAPACITY: usize = 65_536;
@@ -41,6 +43,58 @@ impl fmt::Display for BidiError {
             Some(code) => write!(f, "{code}: {}", self.message),
             None => f.write_str(&self.message),
         }
+    }
+}
+
+/// Removes secrets a browser may echo in a protocol error: URL credentials and query strings, and
+/// authorization tokens. The text is capped so a noisy endpoint cannot flood the daemon's output.
+fn sanitize_error_message(message: &str) -> String {
+    let mut words = Vec::new();
+    let mut redact_next = false;
+    for token in message.split_whitespace() {
+        let token = scrub_token(token);
+        if redact_next {
+            words.push("[redacted]".to_string());
+            redact_next = is_auth_scheme(&token);
+            continue;
+        }
+        redact_next = is_auth_scheme(&token)
+            || token.eq_ignore_ascii_case("authorization:")
+            || token.eq_ignore_ascii_case("authorization");
+        words.push(token);
+    }
+    let joined = words.join(" ");
+    if joined.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+        let mut capped: String = joined.chars().take(MAX_ERROR_MESSAGE_CHARS - 3).collect();
+        capped.push_str("...");
+        return capped;
+    }
+    joined
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    let token = token.trim_end_matches(':');
+    token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic")
+}
+
+/// Drops userinfo, query and fragment from a URL token, and any query from a path token.
+fn scrub_token(token: &str) -> String {
+    match token.split_once("://") {
+        Some((scheme, tail)) => {
+            let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+            let (authority, path) = tail.split_at(end);
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            let path = path.split(['?', '#']).next().unwrap_or_default();
+            format!("{scheme}://{host}{path}")
+        }
+        None if token.contains('/') => token
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+        None => token.to_string(),
     }
 }
 
@@ -151,7 +205,8 @@ impl BidiClient {
         Self::connect_with_options(url, &[], &crate::tls::TrustOptions::default()).await
     }
 
-    /// Connects with the supplied headers and TLS trust settings.
+    /// Connects with the supplied headers and TLS trust settings, waiting at most ten seconds for
+    /// the handshake so a stalled endpoint cannot hang the daemon.
     pub async fn connect_with_options(
         url: &str,
         headers: &[(String, String)],
@@ -168,13 +223,22 @@ impl BidiClient {
         } else {
             None
         };
-        let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            Some(config),
-            false,
-            connector,
+        let (ws, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                Some(config),
+                false,
+                connector,
+            ),
         )
         .await
+        .map_err(|_| {
+            format!(
+                "BiDi connect timed out after {} seconds",
+                CONNECT_TIMEOUT.as_secs()
+            )
+        })?
         .map_err(|e| format!("BiDi connect failed: {e}"))?;
         Ok(Self::from_stream(ws, 1))
     }
@@ -247,10 +311,11 @@ impl BidiClient {
                             Ok(v["result"].clone())
                         } else {
                             let code = v["error"].as_str().map(str::to_string);
-                            let message = v["message"].as_str().unwrap_or("");
+                            let message =
+                                sanitize_error_message(v["message"].as_str().unwrap_or(""));
                             Err(BidiError {
                                 message: if code.is_some() {
-                                    message.to_string()
+                                    message
                                 } else {
                                     format!("unknown error: {message}")
                                 },
@@ -980,5 +1045,38 @@ mod tests {
             .unwrap();
         assert_eq!(result, json!({}));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn server_errors_hide_url_credentials_queries_and_authorization_tokens() {
+        let message = sanitize_error_message(
+            "Failed to open wss://user:secret@example.com:9222/session/abc?token=xyz \
+             with Bearer abc.def Authorization: Basic dXNlcjpwYXNz",
+        );
+        assert_eq!(
+            message,
+            "Failed to open wss://example.com:9222/session/abc with Bearer [redacted] Authorization: [redacted] [redacted]"
+        );
+        assert!(!message.contains("secret"));
+        assert!(!message.contains("token=xyz"));
+        assert!(!message.contains("abc.def"));
+        assert!(!message.contains("dXNlcjpwYXNz"));
+    }
+
+    #[test]
+    fn server_errors_are_capped() {
+        let message = sanitize_error_message(&"x".repeat(4000));
+        assert_eq!(message.chars().count(), MAX_ERROR_MESSAGE_CHARS);
+        assert!(message.ends_with("..."));
+    }
+
+    #[test]
+    fn scrub_token_keeps_the_host_and_path() {
+        assert_eq!(
+            scrub_token("https://user:pw@host.test:81/a/b?q=1#frag"),
+            "https://host.test:81/a/b"
+        );
+        assert_eq!(scrub_token("/session/abc?token=x"), "/session/abc");
+        assert_eq!(scrub_token("plain"), "plain");
     }
 }

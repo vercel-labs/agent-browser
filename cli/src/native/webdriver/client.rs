@@ -17,6 +17,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REDIRECTS: usize = 10;
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SMALL_RESPONSE: usize = 2 * 1024 * 1024;
+const MAX_LARGE_RESPONSE: usize = 64 * 1024 * 1024;
+const MAX_DETAIL_CHARS: usize = 512;
+const REDACTED: &str = "<redacted>";
+const SECRET_KEYS: [&str; 10] = [
+    "authorization",
+    "token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "key",
+    "password",
+    "passwd",
+    "secret",
+    "cookie",
+];
 
 /// A failure talking to a WebDriver endpoint. `error` is the W3C error code when
 /// the endpoint sent one, and Display renders the message the CLI shows.
@@ -59,6 +76,15 @@ impl ProtocolError {
     fn is_authentication_failure(&self) -> bool {
         matches!(self.status, Some(401 | 403))
     }
+
+    /// Whether the driver says the session no longer exists, so teardown is already done.
+    fn is_gone(&self) -> bool {
+        matches!(self.status, Some(404))
+            || self
+                .error
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case("invalid session id"))
+    }
 }
 
 impl std::fmt::Display for ProtocolError {
@@ -84,6 +110,7 @@ pub struct WebDriverClient {
     session_id: Option<String>,
     capabilities: Value,
     timeout: Duration,
+    dead: std::sync::atomic::AtomicBool,
 }
 
 impl WebDriverClient {
@@ -127,6 +154,7 @@ impl WebDriverClient {
             session_id: None,
             capabilities: Value::Null,
             timeout: REQUEST_TIMEOUT,
+            dead: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -155,16 +183,26 @@ impl WebDriverClient {
             session_id,
             capabilities: Value::Null,
             timeout: REQUEST_TIMEOUT,
+            dead: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Deletes the session within a bounded cleanup budget.
+    ///
+    /// A session the driver already dropped counts as closed; a real network or
+    /// server failure is reported so teardown is not silently skipped.
     pub async fn delete_session(&mut self) -> Result<(), String> {
-        if self.session_id.is_some() {
-            let result = self.call(Method::DELETE, "", None).await;
-            self.session_id = None;
-            result?;
+        let Some(session_id) = self.session_id.take() else {
+            return Ok(());
+        };
+        let path = format!("/session/{session_id}");
+        match tokio::time::timeout(CLEANUP_TIMEOUT, self.request(Method::DELETE, &path, None)).await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if error.is_gone() => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("Timed out deleting the WebDriver session".to_string()),
         }
-        Ok(())
     }
 
     pub async fn navigate(&self, url: &str) -> Result<(), String> {
@@ -263,6 +301,18 @@ impl WebDriverClient {
         Ok(response["value"].as_str().unwrap_or("").to_string())
     }
 
+    /// Screenshots one element, which the session must already be switched into.
+    pub async fn element_screenshot(&self, element_id: &str) -> Result<String, String> {
+        let response = self
+            .call(
+                Method::GET,
+                &format!("/element/{}/screenshot", element_id),
+                None,
+            )
+            .await?;
+        Ok(response["value"].as_str().unwrap_or("").to_string())
+    }
+
     pub async fn get_cookies(&self) -> Result<Value, String> {
         let response = self.call(Method::GET, "/cookie", None).await?;
         Ok(response.get("value").cloned().unwrap_or(Value::Null))
@@ -353,6 +403,11 @@ impl WebDriverClient {
         &self.base_url
     }
 
+    /// Whether a previous session request proved the session is gone or the endpoint is unreachable.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Sends a W3C command for the active session.
     pub async fn call(
         &self,
@@ -361,9 +416,21 @@ impl WebDriverClient {
         body: Option<&Value>,
     ) -> Result<Value, String> {
         let path = format!("/session/{}{}", self.session_id()?, session_path);
-        self.request(method, &path, body)
-            .await
-            .map_err(String::from)
+        match self.request(method, &path, body).await {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                let lost = err
+                    .error
+                    .as_deref()
+                    .is_some_and(|code| code.eq_ignore_ascii_case("invalid session id"))
+                    || (err.status.is_none()
+                        && err.message.starts_with("WebDriver request failed:"));
+                if lost {
+                    self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(String::from(err))
+            }
+        }
     }
 
     async fn request(
@@ -382,7 +449,7 @@ impl WebDriverClient {
 
         let resp = request.send().await.map_err(send_error)?;
         let status = resp.status();
-        let json_body = resp.text().await.map_err(read_error)?;
+        let json_body = read_body(resp, response_limit(path)).await?;
 
         if json_body.trim().is_empty() {
             if !status.is_success() {
@@ -394,7 +461,7 @@ impl WebDriverClient {
         let response: Value = match serde_json::from_str(&json_body) {
             Ok(response) => response,
             Err(error) => {
-                let detail = json_body.chars().take(100).collect::<String>();
+                let detail = sanitize_detail(&json_body);
                 return Err(if status.is_success() {
                     ProtocolError::new(format!(
                         "Invalid JSON response: {} (body: {})",
@@ -410,7 +477,7 @@ impl WebDriverClient {
                 let message = response["value"]["message"].as_str().unwrap_or_default();
                 return Err(ProtocolError::command(
                     error.to_string(),
-                    message.to_string(),
+                    sanitize_detail(message),
                     status.as_u16(),
                 ));
             }
@@ -516,6 +583,135 @@ fn read_error(error: reqwest::Error) -> ProtocolError {
     } else {
         ProtocolError::new(format!("Read failed: {}", error.without_url()))
     }
+}
+
+/// The largest body a command may return, which is generous only where the payload is an image,
+/// a PDF, or the page source.
+fn response_limit(path: &str) -> usize {
+    const LARGE: [&str; 3] = ["/screenshot", "/print", "/source"];
+    if LARGE.iter().any(|suffix| path.ends_with(suffix)) {
+        MAX_LARGE_RESPONSE
+    } else {
+        MAX_SMALL_RESPONSE
+    }
+}
+
+/// Reads a response body in chunks, failing once it passes `limit` instead of buffering it all.
+async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<String, ProtocolError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(oversized(limit));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(read_error)? {
+        if body.len() + chunk.len() > limit {
+            return Err(oversized(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body)
+        .map_err(|_| ProtocolError::new("WebDriver response was not valid UTF-8"))
+}
+
+fn oversized(limit: usize) -> ProtocolError {
+    ProtocolError::new(format!(
+        "WebDriver response exceeded the {} MiB limit",
+        limit / (1024 * 1024)
+    ))
+}
+
+/// One line of driver or proxy text with credentials, query strings, and secret values removed,
+/// cut to a fixed length so an error never carries a whole page or a token.
+fn sanitize_detail(raw: &str) -> String {
+    let bounded: String = raw.chars().take(MAX_DETAIL_CHARS * 8).collect();
+    let tokens: Vec<&str> = bounded.split_whitespace().collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        index += 1;
+        if let Some((key, value)) = token.split_once('=') {
+            if !value.is_empty() && is_secret_key(key) {
+                kept.push(format!("{key}={REDACTED}"));
+                continue;
+            }
+        }
+        if let Some(key) = token.strip_suffix(':') {
+            if is_secret_key(key) {
+                kept.push(format!("{key}: {REDACTED}"));
+                if tokens
+                    .get(index)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("bearer"))
+                {
+                    index += 1;
+                }
+                index += 1;
+                continue;
+            }
+        }
+        if token.eq_ignore_ascii_case("bearer") && index < tokens.len() {
+            kept.push(format!("Bearer {REDACTED}"));
+            index += 1;
+            continue;
+        }
+        if token.contains("://") {
+            kept.push(redact_url(token));
+            continue;
+        }
+        kept.push(token.to_string());
+    }
+    truncate_chars(&kept.join(" "), MAX_DETAIL_CHARS)
+}
+
+fn is_secret_key(name: &str) -> bool {
+    let name = name
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .replace('-', "_")
+        .to_ascii_lowercase();
+    SECRET_KEYS.contains(&name.as_str())
+}
+
+/// Drops the userinfo and the query from a URL, keeping the host the reader needs.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest
+        .find(|c: char| {
+            matches!(
+                c,
+                '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | ','
+            )
+        })
+        .unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let tail = &rest[end..];
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{REDACTED}@{host}"),
+        None => authority.to_string(),
+    };
+    let without_query = tail.split_once('?').map_or(tail, |(head, _)| head);
+    let without_query = without_query
+        .split_once('#')
+        .map_or(without_query, |(head, _)| head);
+    let has_query = tail.contains('?');
+    let suffix = if has_query {
+        format!("?{REDACTED}")
+    } else {
+        String::new()
+    };
+    format!("{scheme}://{authority}{without_query}{suffix}")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max.saturating_sub(3)).collect();
+    truncated.push_str("...");
+    truncated
 }
 
 #[cfg(test)]
@@ -1043,5 +1239,105 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/session/abc/actions");
         assert_eq!(requests[0].body, actions);
+    }
+
+    /// An error message reaches the CLI, so URLs lose their userinfo and query and secret
+    /// values are replaced without leaking the text they carried.
+    #[test]
+    fn details_redact_credentials_query_tokens_and_secret_values() {
+        let detail = sanitize_detail(
+            "failed at https://user:secret@grid.test/wd/hub?token=abc123 Authorization: Bearer tok123",
+        );
+        assert_eq!(
+            detail,
+            "failed at https://<redacted>@grid.test/wd/hub?<redacted> Authorization: <redacted>"
+        );
+        assert!(!detail.contains("secret"));
+        assert!(!detail.contains("abc123"));
+        assert!(!detail.contains("tok123"));
+        assert_eq!(
+            sanitize_detail("token=abc api_key=def password=ghi"),
+            "token=<redacted> api_key=<redacted> password=<redacted>"
+        );
+        assert_eq!(sanitize_detail("upstream said no"), "upstream said no");
+    }
+
+    #[test]
+    fn long_details_are_cut_to_a_bounded_length() {
+        let detail = sanitize_detail(&"x".repeat(4096));
+        assert_eq!(detail.chars().count(), MAX_DETAIL_CHARS);
+        assert!(detail.ends_with("..."));
+    }
+
+    #[test]
+    fn bulk_payloads_are_the_only_ones_allowed_a_large_body() {
+        assert_eq!(response_limit("/session/s1/screenshot"), MAX_LARGE_RESPONSE);
+        assert_eq!(
+            response_limit("/session/s1/element/e1/screenshot"),
+            MAX_LARGE_RESPONSE
+        );
+        assert_eq!(response_limit("/session/s1/print"), MAX_LARGE_RESPONSE);
+        assert_eq!(response_limit("/session/s1/source"), MAX_LARGE_RESPONSE);
+        assert_eq!(response_limit("/session/s1/url"), MAX_SMALL_RESPONSE);
+    }
+
+    /// The driver's own message is the part a proxy or a capability echo leaks through.
+    #[tokio::test]
+    async fn a_w3c_error_message_is_sanitized() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"unknown error","message":"failed at https://user:secret@grid.test/wd?token=abc123 Authorization: Bearer tok123"}}"#,
+        )])
+        .await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .request(Method::GET, "/status", None)
+            .await
+            .expect_err("a 500 must fail");
+
+        assert_eq!(error.error.as_deref(), Some("unknown error"));
+        let message = error.to_string();
+        assert!(message.contains("<redacted>"), "got: {message}");
+        for secret in ["secret", "abc123", "tok123"] {
+            assert!(!message.contains(secret), "{secret} leaked: {message}");
+        }
+        server.await.unwrap();
+    }
+
+    /// A driver that already dropped the session needs no teardown, so close succeeds.
+    #[tokio::test]
+    async fn deleting_a_gone_session_counts_as_closed() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "404 Not Found",
+            r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
+        )])
+        .await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        assert_eq!(client.delete_session().await, Ok(()));
+        assert!(client.session_id_pub().is_none());
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].path, "/session/s1");
+    }
+
+    /// A real teardown failure must surface instead of looking like a clean close.
+    #[tokio::test]
+    async fn deleting_a_session_reports_a_server_error() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"unknown error","message":"driver crashed"}}"#,
+        )])
+        .await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .delete_session()
+            .await
+            .expect_err("a 500 must fail teardown");
+        assert!(error.contains("driver crashed"), "got: {error}");
+        assert!(client.session_id_pub().is_none());
+        server.await.unwrap();
     }
 }

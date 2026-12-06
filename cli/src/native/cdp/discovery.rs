@@ -8,6 +8,12 @@ use super::types::BrowserVersionInfo;
 /// Default timeout for CDP discovery HTTP requests.
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Largest discovery response body that is read before failing.
+const MAX_DISCOVERY_BODY: usize = 2 * 1024 * 1024;
+
+/// Redirects a discovery request follows before the chain is cut.
+const MAX_DISCOVERY_REDIRECTS: usize = 5;
+
 /// Discover the CDP WebSocket URL for the given host and port.
 ///
 /// Tries three methods in order: `/json/version`, `/json/list`, and a direct
@@ -409,35 +415,54 @@ async fn reqwest_get_string(
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
 ) -> Result<String, String> {
-    let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?;
-    if !headers.is_empty() {
-        // Custom auth headers would follow a redirect to any host; keep them on
-        // the origin the user supplied.
-        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt
-                .previous()
-                .first()
-                .is_some_and(|first| first.origin() == attempt.url().origin());
-            if same_origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }));
-    }
+    let builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?
+        .redirect(reqwest::redirect::Policy::custom(discovery_redirect));
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(url);
     for (key, value) in headers {
         request = request.header(key, value);
     }
     let resp = request.send().await.map_err(request_error)?;
-    if matches!(resp.status().as_u16(), 401 | 403) {
-        return Err(format!(
-            "CDP authentication failed (HTTP {})",
-            resp.status().as_u16()
-        ));
+    let status = resp.status().as_u16();
+    if matches!(status, 401 | 403) {
+        return Err(format!("CDP authentication failed (HTTP {status})"));
     }
-    resp.text().await.map_err(request_error)
+    if (300..400).contains(&status) {
+        return Err(format!("CDP discovery redirect refused (HTTP {status})"));
+    }
+    read_discovery_body(resp).await
+}
+
+/// Keeps a discovery redirect only on the original origin and within the limit.
+fn discovery_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if redirects_to_origin(attempt.previous(), attempt.url()) {
+        attempt.follow()
+    } else {
+        attempt.stop()
+    }
+}
+
+/// Returns true when `next` keeps the first request's origin and stays under
+/// [`MAX_DISCOVERY_REDIRECTS`], so discovery never crosses origins or drops TLS.
+fn redirects_to_origin(previous: &[url::Url], next: &url::Url) -> bool {
+    previous.len() < MAX_DISCOVERY_REDIRECTS
+        && previous
+            .first()
+            .is_some_and(|origin| origin.origin() == next.origin())
+}
+
+/// Reads a discovery body up to [`MAX_DISCOVERY_BODY`] bytes.
+async fn read_discovery_body(mut response: reqwest::Response) -> Result<String, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if body.len() + chunk.len() > MAX_DISCOVERY_BODY {
+            return Err(format!(
+                "CDP discovery response exceeded {MAX_DISCOVERY_BODY} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "CDP discovery response was not UTF-8".to_string())
 }
 
 #[cfg(test)]
@@ -743,5 +768,69 @@ mod tests {
             .unwrap();
         assert_eq!(ws_url, format!("ws://127.0.0.1:{}/?mode=Hello", port));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn redirect_policy_stays_on_the_original_origin() {
+        let origin = url::Url::parse("https://grid.example/json/version").unwrap();
+        let same_origin = url::Url::parse("https://grid.example/json/list").unwrap();
+        assert!(redirects_to_origin(
+            std::slice::from_ref(&origin),
+            &same_origin
+        ));
+        for other in [
+            "http://grid.example/json/list",
+            "https://grid.example:9222/json/list",
+            "https://other.example/json/list",
+        ] {
+            let next = url::Url::parse(other).unwrap();
+            assert!(
+                !redirects_to_origin(std::slice::from_ref(&origin), &next),
+                "{other}"
+            );
+        }
+
+        let chain: Vec<url::Url> = (0..MAX_DISCOVERY_REDIRECTS)
+            .map(|_| origin.clone())
+            .collect();
+        assert!(redirects_to_origin(
+            &chain[..MAX_DISCOVERY_REDIRECTS - 1],
+            &same_origin
+        ));
+        assert!(!redirects_to_origin(&chain, &same_origin));
+    }
+
+    #[tokio::test]
+    async fn headerless_discovery_refuses_cross_origin_redirects() {
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let other_server = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(500), other.accept())
+                .await
+                .is_ok()
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/json/version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(redirect.as_bytes()).await;
+            }
+        });
+
+        let error = discover_cdp_url("127.0.0.1", port, None).await.unwrap_err();
+        assert!(error.contains("redirect refused"), "{error}");
+        assert!(
+            !other_server.await.unwrap(),
+            "a headerless https discovery followed a cross-origin redirect"
+        );
     }
 }

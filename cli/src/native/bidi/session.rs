@@ -12,7 +12,7 @@ use super::contexts::{Contexts, Removed};
 use super::emulation::{self, Emulation, Settings as EmulationSettings};
 use super::firefox::{check_firefox_capabilities, find_firefox, FirefoxProcess};
 use super::interact::closed_prompt_owns_hold;
-use super::network::{AbortOnDrop, NetContext, NETWORK_EVENTS};
+use super::network::{AbortOnDrop, NetContext, DOWNLOAD_EVENTS, LOG_EVENTS, NETWORK_EVENTS};
 use super::permissions;
 use super::types::UserPromptOpened;
 use crate::native::actions::{EmulatedMedia, PendingDialog};
@@ -26,18 +26,20 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTACHED_RESET_TIMEOUT: Duration = Duration::from_secs(1);
-const CONTEXT_EVENTS: [&str; 6] = [
+const INTERCEPT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The lifecycle and prompt events every BiDi session must receive; failing to subscribe to them
+/// aborts the session open.
+pub const CORE_CONTEXT_EVENTS: &[&str] = &[
     "browsingContext.contextCreated",
     "browsingContext.contextDestroyed",
-    "browsingContext.domContentLoaded",
     "browsingContext.navigationStarted",
+    "browsingContext.domContentLoaded",
     "browsingContext.load",
-    "browsingContext.fragmentNavigated",
-];
-const PROMPT_EVENTS: [&str; 2] = [
     "browsingContext.userPromptOpened",
     "browsingContext.userPromptClosed",
 ];
+const FRAGMENT_EVENTS: &[&str] = &["browsingContext.fragmentNavigated"];
 
 /// Outcome of draining buffered BiDi lifecycle events.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +115,12 @@ impl BidiLink {
         };
         Self::new(client, end, bound)
     }
+
+    /// Closes the socket and runs the teardown the link owes the browser. The result only reports
+    /// a failed WebDriver session deletion.
+    pub async fn close(self) -> Result<(), String> {
+        self.end.run(self.client).await
+    }
 }
 
 impl SessionEnd {
@@ -121,22 +129,28 @@ impl SessionEnd {
         matches!(self, Self::HttpDelete(_, Some(_)))
     }
 
-    /// Runs this teardown on `client`, closing the socket on every path.
-    async fn run(self, client: Arc<BidiClient>) {
+    /// Runs this teardown on `client`, closing the socket on every path and reporting a failed
+    /// session deletion.
+    async fn run(self, client: Arc<BidiClient>) -> Result<(), String> {
         match self {
             SessionEnd::SessionEnd => {
                 let _ = client
                     .send_timeout("session.end", json!({}), SHUTDOWN_TIMEOUT)
                     .await;
                 client.close().await;
+                Ok(())
             }
             SessionEnd::HttpDelete(mut session, driver) => {
                 client.close().await;
                 drop(client);
-                let _ = session.delete_session().await;
+                let deleted = session.delete_session().await;
                 drop(driver);
+                deleted
             }
-            SessionEnd::SocketOnly => client.close().await,
+            SessionEnd::SocketOnly => {
+                client.close().await;
+                Ok(())
+            }
         }
     }
 }
@@ -174,6 +188,8 @@ pub struct BidiSession {
     pub net: NetContext,
     /// True once the single global network intercept is installed; it is never installed twice.
     pub intercepting: bool,
+    /// Every intercept id this session installed, removed when the session closes.
+    pub owned_intercepts: Vec<String>,
     /// Unfinished requests mapped to their reported browsing contexts.
     pub inflight: HashMap<String, Option<String>>,
     /// Origins of pages this session navigated to, kept so state saves still cover them after the tab moves on.
@@ -249,6 +265,20 @@ async fn within_attach_deadline<T>(
             .map_err(|_| "Browser attach timed out after 15 seconds".to_string())?,
         None => future.await,
     }
+}
+
+/// True when the browser refused an event group because it does not implement it.
+fn subscription_unsupported(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "invalid argument",
+        "unsupported operation",
+        "unknown command",
+        "unknown method",
+        "method not found",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
 }
 
 /// Makes an attached browser tab-scoped, keeping a color scheme the caller already set.
@@ -345,6 +375,7 @@ impl BidiSession {
             network_events,
             net,
             intercepting: false,
+            owned_intercepts: Vec::new(),
             inflight: HashMap::new(),
             visited_origins: HashSet::new(),
             _dispatcher: None,
@@ -415,22 +446,22 @@ impl BidiSession {
                 .unwrap_or_default()
                 .to_string();
         }
-        let events_to_watch: Vec<&str> = CONTEXT_EVENTS
-            .into_iter()
-            .chain(PROMPT_EVENTS)
-            .chain(NETWORK_EVENTS)
-            .collect();
+        let required: Vec<&str> = CORE_CONTEXT_EVENTS.to_vec();
         within_attach_deadline(
             deadline,
             self.bidi
-                .send("session.subscribe", json!({"events": events_to_watch})),
+                .send("session.subscribe", json!({"events": required})),
+        )
+        .await?;
+        self.subscribe_optional(
+            &[FRAGMENT_EVENTS, LOG_EVENTS, NETWORK_EVENTS, DOWNLOAD_EVENTS],
+            deadline,
         )
         .await?;
         if !self.is_attached() {
             within_attach_deadline(
                 deadline,
-                self.bidi
-                    .send("network.addIntercept", json!({"phases": ["authRequired"]})),
+                super::network::add_intercept(self, json!(["authRequired"])),
             )
             .await?;
         }
@@ -479,6 +510,29 @@ impl BidiSession {
         }
         if self.net.needs_request_intercept().await {
             within_attach_deadline(deadline, super::network::ensure_intercept(self)).await?;
+        }
+        Ok(())
+    }
+
+    /// Subscribes to event groups a partial BiDi implementation may not know. A browser that
+    /// refuses a group keeps the session; any other failure aborts it.
+    async fn subscribe_optional(
+        &self,
+        groups: &[&[&str]],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), String> {
+        for events in groups {
+            let subscribed = within_attach_deadline(
+                deadline,
+                self.bidi
+                    .send("session.subscribe", json!({"events": events})),
+            )
+            .await;
+            match subscribed {
+                Ok(_) => {}
+                Err(error) if subscription_unsupported(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -723,8 +777,9 @@ impl BidiSession {
             .await
             .unwrap_or_default();
         let settings = self.emulation.settings.read().unwrap().clone();
-        for command in emulation::resets(&settings) {
-            emulation::send_to_tabs(&self.bidi, &tabs, &command, ATTACHED_RESET_TIMEOUT).await;
+        for (command, targets) in emulation::resets(&settings) {
+            let targets = targets.as_deref().unwrap_or(&tabs);
+            emulation::send_to_tabs(&self.bidi, targets, &command, ATTACHED_RESET_TIMEOUT).await;
         }
         emulation::reset_window_viewports(&self.bidi, &settings, ATTACHED_RESET_TIMEOUT).await;
         self.permissions
@@ -734,19 +789,54 @@ impl BidiSession {
             .await;
     }
 
-    /// Undoes what it changed, then runs the teardown its link owes the browser.
-    pub async fn close(self) {
+    /// Removes every network intercept this session installed and releases the requests those
+    /// intercepts paused, so detaching never leaves another client's requests blocked.
+    async fn release_intercepts(&mut self, timeout: Duration) {
+        let intercepts = std::mem::take(&mut self.owned_intercepts);
+        for intercept in intercepts {
+            let _ = self
+                .bidi
+                .send_timeout(
+                    "network.removeIntercept",
+                    json!({"intercept": intercept}),
+                    timeout,
+                )
+                .await;
+        }
+        let paused: Vec<String> = self.net.paused.lock().await.drain().collect();
+        for request in paused {
+            let continued = self
+                .bidi
+                .send_timeout(
+                    "network.continueRequest",
+                    json!({"request": request}),
+                    timeout,
+                )
+                .await;
+            if continued.is_err() {
+                let _ = self
+                    .bidi
+                    .send_timeout("network.failRequest", json!({"request": request}), timeout)
+                    .await;
+            }
+        }
+    }
+
+    /// Undoes what it changed, removes its intercepts, then runs the teardown its link owes the
+    /// browser, reporting a failed teardown instead of hiding it.
+    pub async fn close_checked(mut self) -> Result<(), String> {
         if self.started {
             self.undo_attached_changes().await;
         }
-        let Self {
-            end,
-            bidi,
-            _dispatcher,
-            ..
-        } = self;
-        drop(_dispatcher);
-        end.run(bidi).await;
+        self._dispatcher.take();
+        self.release_intercepts(INTERCEPT_RELEASE_TIMEOUT).await;
+        let Self { end, bidi, .. } = self;
+        end.run(bidi).await
+    }
+
+    /// Undoes what it changed, then runs the teardown its link owes the browser.
+    pub async fn close(self) {
+        let _ = self.close_checked().await;
     }
 
     /// Applies buffered BiDi events and returns whether the active context changed.
@@ -1338,6 +1428,11 @@ pub(crate) mod tests {
         Silent,
     }
 
+    async fn fake_bidi_client(url: &str) -> Arc<BidiClient> {
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        Arc::new(BidiClient::from_stream(ws, 1))
+    }
+
     /// Same as `fake_session`, with `responder` deciding each command's `result`.
     pub(crate) async fn fake_session_with(
         responder: impl Fn(&Value) -> Value + Send + 'static,
@@ -1347,7 +1442,7 @@ pub(crate) mod tests {
         Calls,
     ) {
         let (url, tx, calls, _) = fake_bidi_with(responder).await;
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let bidi = fake_bidi_client(&url).await;
         (session_over_bidi(bidi).await, tx, calls)
     }
 
@@ -1361,7 +1456,7 @@ pub(crate) mod tests {
         Calls,
     ) {
         let (url, tx, calls, _) = fake_bidi_with_replies(responder).await;
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let bidi = fake_bidi_client(&url).await;
         (session_over_bidi(bidi).await, tx, calls)
     }
 
@@ -1492,6 +1587,7 @@ pub(crate) mod tests {
             network_events,
             net: NetContext::default(),
             intercepting: false,
+            owned_intercepts: Vec::new(),
             inflight: HashMap::new(),
             _dispatcher: None,
             browser_name: "firefox".into(),
@@ -2258,6 +2354,97 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .any(|method| method == "session.end"));
+    }
+
+    #[tokio::test]
+    async fn a_browser_without_network_or_download_events_still_opens() {
+        let (url, _tx, calls, _) = fake_bidi_with_replies(|v: &Value| {
+            let network_group = v["params"]["events"].as_array().is_some_and(|events| {
+                events.iter().any(|event| {
+                    event
+                        .as_str()
+                        .is_some_and(|event| event.starts_with("network."))
+                })
+            });
+            if v["method"] == "session.subscribe" && network_group {
+                return FakeReply::Error {
+                    error: "invalid argument",
+                    message: "event group not supported",
+                };
+            }
+            match v["method"].as_str() {
+                Some("session.new") => FakeReply::Result(json!({
+                    "capabilities": {"browserName": "firefox", "browserVersion": "150.0"}
+                })),
+                Some("browsingContext.getTree") => {
+                    FakeReply::Result(json!({"contexts": [{"context": "ctx-active"}]}))
+                }
+                Some("browsingContext.create") => {
+                    FakeReply::Result(json!({"context": "ctx-active"}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let link = BidiLink::new(
+            BidiClient::connect(&url).await.unwrap(),
+            SessionEnd::SessionEnd,
+            false,
+        );
+        let session = BidiSession::open(
+            link,
+            None,
+            &LaunchOptions::default(),
+            NetContext::default(),
+            false,
+            EmulationSettings::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        session.close().await;
+
+        let subscribes = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "session.subscribe")
+            .count();
+        assert_eq!(
+            subscribes, 5,
+            "core plus fragment, log, network and download groups"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socket_only_close_removes_intercepts_and_releases_paused_requests() {
+        let (url, _tx, _calls, messages) = fake_bidi_with(|v: &Value| {
+            if v["method"] == "browsingContext.getTree" {
+                json!({"contexts": [{"context": "ctx-active"}]})
+            } else {
+                json!({})
+            }
+        })
+        .await;
+        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let events = bidi.subscribe_matching(lifecycle_event);
+        let network_events = bidi.subscribe_buffered();
+        let mut session = test_session_with(bidi, events, network_events, SessionEnd::SocketOnly);
+        session.owned_intercepts.push("int-1".to_string());
+        session.net.paused.lock().await.insert("req-1".to_string());
+
+        session.close_checked().await.unwrap();
+
+        let messages = messages.lock().unwrap();
+        assert!(messages.iter().any(|message| {
+            message["method"] == "network.removeIntercept"
+                && message["params"]["intercept"] == "int-1"
+        }));
+        assert!(messages.iter().any(|message| {
+            message["method"] == "network.continueRequest"
+                && message["params"]["request"] == "req-1"
+        }));
     }
 
     #[tokio::test]

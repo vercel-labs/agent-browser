@@ -170,6 +170,12 @@ impl Running {
     /// The browser this patch lands the session on, decided before any setting
     /// is, so no reach decision depends on the order the patch names keys.
     pub fn destination(&self, patch: &Patch) -> Destination {
+        self.destination_for(patch, false)
+    }
+
+    /// The destination of `patch` when `live_bidi` says the attached browser
+    /// already running in this session speaks BiDi.
+    fn destination_for(&self, patch: &Patch, live_bidi: bool) -> Destination {
         let named_firefox = patch.value(Key::Engine).and_then(Value::as_str) == Some(FIREFOX);
         let mut targets = self.clone();
         for key in CONNECTION_KEYS {
@@ -197,7 +203,8 @@ impl Running {
             Some(Requested::Default) => false,
             None => self.engine().as_deref() == Some(FIREFOX),
         };
-        let engine = if named_firefox || (records_firefox && !moved) {
+        let live = live_bidi && !moved;
+        let engine = if named_firefox || (records_firefox && !moved) || live {
             Engine::Bidi
         } else if moved && matches!(to, Connection::Cdp(_)) {
             Engine::Undetected
@@ -208,14 +215,21 @@ impl Running {
             transition,
             to,
             engine,
-            selects_bidi: named_firefox || self.engine().as_deref() == Some(FIREFOX),
+            selects_bidi: named_firefox || self.engine().as_deref() == Some(FIREFOX) || live,
             ambient_targets,
         }
     }
 
     /// Plans `patch` for the destination the session and the patch name.
     pub fn plan(&self, patch: &Patch) -> Plan {
-        let destination = self.destination(patch);
+        self.plan_live(patch, false)
+    }
+
+    /// Plans `patch` for a session whose running attached browser speaks BiDi
+    /// when `live_bidi` is set, so the settings a BiDi browser takes in place
+    /// apply without reattaching.
+    pub fn plan_live(&self, patch: &Patch, live_bidi: bool) -> Plan {
+        let destination = self.destination_for(patch, live_bidi);
         self.plan_for(&destination, patch)
     }
 

@@ -16,11 +16,12 @@ use url::Url;
 use super::bidi::client::BidiClient;
 use super::browser::{BrowserManager, PreparedCdp};
 use super::cdp::client::CdpClient;
-use super::command_spec::Protocol;
 use crate::tls::TrustOptions;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+const MAX_PROBE_BODY: usize = 2 * 1024 * 1024;
 
 type WsStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -102,19 +103,6 @@ impl Endpoint {
         &self.trust
     }
 
-    /// Returns false for `localhost` and loopback addresses.
-    #[allow(dead_code)]
-    pub fn is_remote(&self) -> bool {
-        match self.url.host() {
-            Some(url::Host::Domain(domain)) => !domain
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case("localhost"),
-            Some(url::Host::Ipv4(address)) => !address.is_loopback(),
-            Some(url::Host::Ipv6(address)) => !address.is_loopback(),
-            None => true,
-        }
-    }
-
     /// Returns `scheme://host:port` without userinfo, path, or query.
     pub fn label(&self) -> String {
         match (self.url.host_str(), self.url.port_or_known_default()) {
@@ -157,22 +145,8 @@ impl Endpoint {
         Ok(request)
     }
 
-    fn permits_headers_for(&self, target: &Url) -> bool {
-        let endpoint_secure = matches!(self.url.scheme(), "https" | "wss");
-        let target_secure = matches!(target.scheme(), "https" | "wss");
-        if endpoint_secure && !target_secure {
-            return false;
-        }
-        self.url.host() == target.host()
-            && self.url.port_or_known_default() == target.port_or_known_default()
-    }
-
     fn headers_for_derived(&self, target: &Url) -> &[(String, String)] {
-        if self.permits_headers_for(target) {
-            &self.headers
-        } else {
-            &[]
-        }
+        headers_on_origin(&self.url, target, &self.headers)
     }
 
     fn websocket_root(&self) -> Url {
@@ -187,10 +161,9 @@ impl Endpoint {
     }
 
     fn direct_bidi_url(&self) -> Url {
-        let mut url = self.url.clone();
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        let _ = url.set_scheme(scheme);
-        url.set_path("/session");
+        let mut url = self.websocket_root();
+        let base = url.path().trim_end_matches('/').to_string();
+        url.set_path(&format!("{base}/session"));
         url
     }
 
@@ -240,6 +213,27 @@ impl Endpoint {
     }
 }
 
+/// Returns `headers` only when `target` keeps `origin`'s host and port and does
+/// not drop TLS, so endpoint credentials never leave the configured origin.
+pub(crate) fn headers_on_origin<'a>(
+    origin: &Url,
+    target: &Url,
+    headers: &'a [(String, String)],
+) -> &'a [(String, String)] {
+    let origin_secure = matches!(origin.scheme(), "https" | "wss");
+    let target_secure = matches!(target.scheme(), "https" | "wss");
+    if origin_secure && !target_secure {
+        return &[];
+    }
+    if origin.host() == target.host()
+        && origin.port_or_known_default() == target.port_or_known_default()
+    {
+        headers
+    } else {
+        &[]
+    }
+}
+
 /// Returns true when `target` is an explicit WebSocket URL whose path starts with `/session`.
 pub fn is_bidi_session_url(target: &str) -> bool {
     let Ok(url) = Url::parse(target.trim()) else {
@@ -252,25 +246,11 @@ pub fn is_bidi_session_url(target: &str) -> bool {
 /// What a probe found on the wire, with any already-dialed transport.
 pub enum Probe {
     Cdp(PreparedCdp),
-    Bidi {
-        client: BidiClient,
-        bound: bool,
-        #[allow(dead_code)]
-        url: String,
-    },
+    Bidi { client: BidiClient, bound: bool },
     WebDriver,
 }
 
 impl Probe {
-    #[allow(dead_code)]
-    pub fn protocol(&self) -> Protocol {
-        match self {
-            Probe::Cdp(_) => Protocol::Cdp,
-            Probe::Bidi { .. } => Protocol::Bidi,
-            Probe::WebDriver => Protocol::WebDriver,
-        }
-    }
-
     /// Closes a probed transport without ending a session it does not own.
     pub async fn close(self) {
         match self {
@@ -324,56 +304,138 @@ async fn probe_inner(endpoint: &Endpoint) -> Result<Probe, Failure> {
     match endpoint.url().scheme() {
         "ws" | "wss" => probe_websocket(endpoint, endpoint.url(), true).await,
         "http" | "https" if !endpoint.explicit_port && is_root_path(endpoint.url()) => {
-            let root = endpoint.websocket_root();
-            match probe_websocket(endpoint, &root, true).await {
-                Ok(probe) => Ok(probe),
-                Err(failure) if failure.terminal => Err(failure),
-                Err(failure) => match probe_webdriver(endpoint).await {
-                    Ok(WebDriverProbe::Ready) => Ok(Probe::WebDriver),
-                    Ok(WebDriverProbe::Unrecognized) => Err(failure),
-                    Err(error) => Err(error),
-                },
-            }
+            probe_http_root(endpoint).await
         }
-        "http" | "https" => {
-            let cdp_error = match BrowserManager::resolve_cdp_target_with_discovery(
-                endpoint.url().as_str(),
-                Some(endpoint.headers().to_vec()),
-                endpoint.trust(),
-                endpoint.explicit_port,
-            )
-            .await
-            {
-                Ok(prepared) => return Ok(Probe::Cdp(prepared)),
-                Err(error) if is_terminal_error(&error) => return Err(Failure::terminal(error)),
-                Err(error) => error,
-            };
-
-            let webdriver_error = match probe_webdriver(endpoint).await {
-                Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
-                Ok(WebDriverProbe::Unrecognized) => None,
-                Err(failure) if failure.terminal => return Err(failure),
-                Err(failure) => Some(failure.message),
-            };
-
-            let bidi_url = endpoint.direct_bidi_url();
-            let bidi_error = match probe_websocket(endpoint, &bidi_url, false).await {
-                Ok(probe) => return Ok(probe),
-                Err(failure) if failure.terminal => return Err(failure),
-                Err(failure) => failure.message,
-            };
-
-            Err(Failure::retry(format!(
-                "Could not connect to {}: CDP: {}; WebDriver: {}; WebDriver BiDi: {}",
-                endpoint.label(),
-                cdp_error,
-                webdriver_error.unwrap_or_else(|| "no /status response".to_string()),
-                bidi_error
-            )))
-        }
+        "http" | "https" => probe_http_endpoint(endpoint).await,
         scheme => Err(Failure::terminal(format!(
             "Unsupported endpoint scheme '{scheme}'"
         ))),
+    }
+}
+
+/// Probes a root HTTP(S) endpoint without a port: the root as a WebSocket, then
+/// CDP discovery on the default port, WebDriver, and a BiDi session.
+async fn probe_http_root(endpoint: &Endpoint) -> Result<Probe, Failure> {
+    let root = endpoint.websocket_root();
+    let ws_error = match probe_websocket(endpoint, &root, false).await {
+        Ok(probe) => return Ok(probe),
+        Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) => failure.message,
+    };
+
+    let (cdp_failure, credentials_rejected) =
+        match BrowserManager::resolve_cdp_target_with_http_discovery(
+            endpoint.url().as_str(),
+            Some(endpoint.headers().to_vec()),
+            endpoint.trust(),
+        )
+        .await
+        {
+            Ok(prepared) => return Ok(Probe::Cdp(prepared)),
+            Err(error) => classify_cdp_failure(error),
+        };
+    if cdp_failure.terminal {
+        return Err(cdp_failure);
+    }
+
+    let webdriver_error = match probe_webdriver(endpoint).await {
+        Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
+        Ok(WebDriverProbe::Unrecognized) => None,
+        Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) => Some(failure.message),
+    };
+
+    let bidi_url = session_url(&root);
+    let bidi_error = match probe_websocket(endpoint, &bidi_url, false).await {
+        Ok(probe) => return Ok(probe),
+        Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) => failure.message,
+    };
+
+    Err(connect_failure(
+        &endpoint.label(),
+        Some(ws_error),
+        cdp_failure.message,
+        webdriver_error,
+        bidi_error,
+        credentials_rejected,
+    ))
+}
+
+/// Probes an HTTP(S) endpoint with CDP discovery, WebDriver, and then a BiDi session.
+async fn probe_http_endpoint(endpoint: &Endpoint) -> Result<Probe, Failure> {
+    let (cdp_failure, credentials_rejected) =
+        match BrowserManager::resolve_cdp_target_with_discovery(
+            endpoint.url().as_str(),
+            Some(endpoint.headers().to_vec()),
+            endpoint.trust(),
+            endpoint.explicit_port,
+        )
+        .await
+        {
+            Ok(prepared) => return Ok(Probe::Cdp(prepared)),
+            Err(error) => classify_cdp_failure(error),
+        };
+    if cdp_failure.terminal {
+        return Err(cdp_failure);
+    }
+
+    let webdriver_error = match probe_webdriver(endpoint).await {
+        Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
+        Ok(WebDriverProbe::Unrecognized) => None,
+        Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) => Some(failure.message),
+    };
+
+    let bidi_url = endpoint.direct_bidi_url();
+    let bidi_error = match probe_websocket(endpoint, &bidi_url, false).await {
+        Ok(probe) => return Ok(probe),
+        Err(failure) if failure.terminal => return Err(failure),
+        Err(failure) => failure.message,
+    };
+
+    Err(connect_failure(
+        &endpoint.label(),
+        None,
+        cdp_failure.message,
+        webdriver_error,
+        bidi_error,
+        credentials_rejected,
+    ))
+}
+
+/// Sorts a failed CDP attempt into a terminal or retryable failure and reports
+/// whether the endpoint rejected the credentials, which alone is not terminal.
+fn classify_cdp_failure(error: String) -> (Failure, bool) {
+    if is_tls_error(&error) {
+        return (Failure::terminal(error), false);
+    }
+    let credentials_rejected = is_authentication_error(&error);
+    (Failure::retry(error), credentials_rejected)
+}
+
+/// Builds the failure once every protocol attempt failed; rejected credentials
+/// make it terminal.
+fn connect_failure(
+    label: &str,
+    websocket_error: Option<String>,
+    cdp_error: String,
+    webdriver_error: Option<String>,
+    bidi_error: String,
+    credentials_rejected: bool,
+) -> Failure {
+    let mut message = format!("Could not connect to {label}");
+    if let Some(error) = websocket_error {
+        message.push_str(&format!(": WebSocket: {error}"));
+    }
+    message.push_str(&format!(
+        ": CDP: {cdp_error}; WebDriver: {}; WebDriver BiDi: {bidi_error}",
+        webdriver_error.as_deref().unwrap_or("no /status response")
+    ));
+    if credentials_rejected {
+        Failure::terminal(message)
+    } else {
+        Failure::retry(message)
     }
 }
 
@@ -407,7 +469,6 @@ async fn probe_websocket(
         Wire::Bidi { bound } => Ok(Probe::Bidi {
             client: BidiClient::from_stream(stream, 3),
             bound,
-            url: selected.as_str().to_string(),
         }),
     }
 }
@@ -426,8 +487,8 @@ async fn dial_websocket(
         None
     };
     let config = WebSocketConfig {
-        max_message_size: None,
-        max_frame_size: None,
+        max_message_size: Some(MAX_MESSAGE_SIZE),
+        max_frame_size: Some(MAX_MESSAGE_SIZE),
         ..Default::default()
     };
     let label = endpoint.label();
@@ -611,10 +672,12 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
         return Ok(WebDriverProbe::Unrecognized);
     }
 
-    let body = match response.json::<Value>().await {
+    let body = match read_probe_body(response, &label).await {
         Ok(body) => body,
-        Err(error) if error.is_decode() => return Ok(WebDriverProbe::Unrecognized),
-        Err(error) => return Err(request_failure(error, &label)),
+        Err(failure) => return Err(failure),
+    };
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return Ok(WebDriverProbe::Unrecognized);
     };
     let value = &body["value"];
     match value.get("ready").and_then(Value::as_bool) {
@@ -632,6 +695,24 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
         }
         None => Ok(WebDriverProbe::Unrecognized),
     }
+}
+
+/// Reads a `/status` body up to [`MAX_PROBE_BODY`] bytes before parsing it.
+async fn read_probe_body(mut response: reqwest::Response, label: &str) -> Result<Vec<u8>, Failure> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| request_failure(error, label))?
+    {
+        if body.len() + chunk.len() > MAX_PROBE_BODY {
+            return Err(Failure::retry(format!(
+                "WebDriver status response from {label} exceeded {MAX_PROBE_BODY} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn request_failure(error: reqwest::Error, label: &str) -> Failure {
@@ -652,11 +733,13 @@ fn authentication_failure(status: u16, label: &str) -> String {
     format!("Endpoint authentication failed (HTTP {status}) at {label}")
 }
 
-fn is_terminal_error(error: &str) -> bool {
+fn is_tls_error(error: &str) -> bool {
+    error.starts_with("CDP TLS error:") || error.starts_with("Endpoint TLS error:")
+}
+
+fn is_authentication_error(error: &str) -> bool {
     error.starts_with("CDP authentication failed (")
-        || error.starts_with("CDP TLS error:")
         || error.starts_with("Endpoint authentication failed (")
-        || error.starts_with("Endpoint TLS error:")
 }
 
 fn authority_has_port(target: &str) -> bool {
@@ -1064,7 +1147,7 @@ mod tests {
         .await;
         let target = format!("http://127.0.0.1:{}/wd/hub", server.port);
         let probe = probe(&endpoint(&target)).await.unwrap();
-        assert_eq!(probe.protocol(), Protocol::WebDriver);
+        assert!(matches!(probe, Probe::WebDriver));
         assert!(paths(&server).iter().any(|path| path == "/wd/hub/status"));
     }
 
@@ -1079,8 +1162,29 @@ mod tests {
         let mut endpoint = endpoint(&format!("http://127.0.0.1:{}", server.port));
         endpoint.explicit_port = false;
         let probe = probe(&endpoint).await.unwrap();
-        assert_eq!(probe.protocol(), Protocol::WebDriver);
+        assert!(matches!(probe, Probe::WebDriver));
         assert!(paths(&server).iter().any(|path| path == "/status"));
+    }
+
+    #[tokio::test]
+    async fn root_http_endpoint_without_explicit_port_probes_cdp_discovery() {
+        let server = http_server(
+            Some("/devtools/browser/root"),
+            Some(("/status", 200, json!({"value": {"ready": true}}))),
+            vec![("/devtools/browser/root", FakeWire::Cdp)],
+        )
+        .await;
+        let mut endpoint = endpoint(&format!("http://127.0.0.1:{}", server.port));
+        endpoint.explicit_port = false;
+        let probe = probe(&endpoint).await.unwrap();
+        assert!(matches!(&probe, Probe::Cdp(_)));
+        let paths = paths(&server);
+        assert!(
+            paths.iter().any(|path| path == "/json/version"),
+            "{paths:?}"
+        );
+        assert!(!paths.iter().any(|path| path == "/status"), "{paths:?}");
+        probe.close().await;
     }
 
     #[tokio::test]
@@ -1122,6 +1226,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speculative_json_version_auth_does_not_block_webdriver_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let records = Arc::new(StdMutex::new(Vec::new()));
+        let messages = Arc::new(StdMutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let records = records.clone();
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let records = records.clone();
+                    tokio::spawn(async move {
+                        let Some(head) = peek_head(&stream).await else {
+                            return;
+                        };
+                        if head.is_empty() {
+                            return;
+                        }
+                        let path = request_path(&head);
+                        record(&records, &path, &head);
+                        drain_head(&mut stream).await;
+                        match path.as_str() {
+                            "/json/version" => respond(&mut stream, 403, "").await,
+                            "/wd/hub/status" => {
+                                let body = json!({"value": {"ready": true}}).to_string();
+                                respond(&mut stream, 200, &body).await
+                            }
+                            _ => respond(&mut stream, 404, "").await,
+                        }
+                    });
+                }
+            }
+        });
+        let server = FakeServer {
+            port,
+            records,
+            messages,
+            task,
+        };
+
+        let target = format!("http://127.0.0.1:{}/wd/hub", server.port);
+        let probe = probe(&endpoint(&target)).await.unwrap();
+        assert!(matches!(probe, Probe::WebDriver));
+        let paths = paths(&server);
+        let version = paths
+            .iter()
+            .position(|path| path == "/json/version")
+            .unwrap_or_else(|| panic!("no /json/version request: {paths:?}"));
+        let status = paths
+            .iter()
+            .position(|path| path == "/wd/hub/status")
+            .unwrap_or_else(|| panic!("no /status request: {paths:?}"));
+        assert!(version < status, "{paths:?}");
+    }
+
+    #[tokio::test]
     async fn http_fallback_reuses_the_unbound_bidi_socket() {
         let server = http_server(
             None,
@@ -1132,11 +1294,10 @@ mod tests {
         let target = format!("http://127.0.0.1:{}", server.port);
         let headers = vec![("Authorization".to_string(), "Bearer token".to_string())];
         let endpoint = Endpoint::parse(&target, headers, TrustOptions::default()).unwrap();
-        let Probe::Bidi { client, bound, url } = probe(&endpoint).await.unwrap() else {
+        let Probe::Bidi { client, bound } = probe(&endpoint).await.unwrap() else {
             panic!("expected a BiDi probe");
         };
         assert!(!bound);
-        assert_eq!(url, format!("ws://127.0.0.1:{}/session", server.port));
 
         client.send("session.new", json!({})).await.unwrap();
         let ids: Vec<u64> = messages(&server).into_iter().map(|(_, id)| id).collect();
@@ -1162,7 +1323,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_root_falls_back_to_session_and_reports_it() {
+    async fn http_fallback_keeps_the_base_path_for_bidi() {
+        let server = http_server(
+            None,
+            None,
+            vec![("/proxy/session", FakeWire::Bidi { bound: false })],
+        )
+        .await;
+        let target = format!("http://127.0.0.1:{}/proxy", server.port);
+        let probe = probe(&endpoint(&target)).await.unwrap();
+        assert!(matches!(&probe, Probe::Bidi { bound: false, .. }));
+        assert_eq!(
+            paths(&server)
+                .iter()
+                .filter(|path| path.as_str() == "/proxy/session")
+                .count(),
+            1
+        );
+        probe.close().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_root_falls_back_to_the_session_url() {
         let server = http_server(
             None,
             None,
@@ -1170,11 +1352,10 @@ mod tests {
         )
         .await;
         let target = format!("ws://127.0.0.1:{}", server.port);
-        let Probe::Bidi { url, bound, .. } = probe(&endpoint(&target)).await.unwrap() else {
+        let Probe::Bidi { bound, .. } = probe(&endpoint(&target)).await.unwrap() else {
             panic!("expected a BiDi probe");
         };
         assert!(!bound);
-        assert_eq!(url, format!("ws://127.0.0.1:{}/session", server.port));
         assert!(paths(&server).iter().any(|path| path == "/"));
         assert_eq!(
             paths(&server)
@@ -1191,13 +1372,10 @@ mod tests {
         let target = format!("ws://127.0.0.1:{}/custom/proxy/path", server.port);
         let probe = probe(&endpoint(&target)).await.unwrap();
         match &probe {
-            Probe::Bidi { bound, url, .. } => {
-                assert!(bound);
-                assert_eq!(url, &target);
-            }
+            Probe::Bidi { bound, .. } => assert!(bound),
             _ => panic!("expected a BiDi probe"),
         }
-        assert_eq!(paths(&server).len(), 1);
+        assert_eq!(paths(&server), vec!["/custom/proxy/path".to_string()]);
         probe.close().await;
         assert!(!messages(&server)
             .iter()
@@ -1292,6 +1470,34 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_headers_never_follow_a_guessed_port() {
+        let headers = vec![("Authorization".to_string(), "Bearer secret".to_string())];
+        let endpoint = Endpoint::parse(
+            "https://grid.example/wd/hub",
+            headers.clone(),
+            TrustOptions::default(),
+        )
+        .unwrap();
+
+        let discovery = Url::parse("https://grid.example:443/json/version").unwrap();
+        assert_eq!(endpoint.headers_for(&discovery), headers.as_slice());
+
+        for other in [
+            "https://grid.example:9222/json/version",
+            "http://grid.example:443/json/version",
+            "https://other.example:443/json/version",
+        ] {
+            let target = Url::parse(other).unwrap();
+            assert!(endpoint.headers_for(&target).is_empty(), "{other}");
+        }
+
+        let derived = Url::parse("wss://grid.example:443/session").unwrap();
+        assert_eq!(endpoint.headers_for_derived(&derived), headers.as_slice());
+        let downgraded = Url::parse("ws://grid.example:443/session").unwrap();
+        assert!(endpoint.headers_for_derived(&downgraded).is_empty());
+    }
+
+    #[test]
     fn endpoint_parsing_keeps_paths_and_rejects_bad_targets() {
         let parsed = Endpoint::parse(
             " http://[::1]:9222/wd/hub?x=1 ",
@@ -1301,7 +1507,6 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.url().path(), "/wd/hub");
         assert_eq!(parsed.url().query(), Some("x=1"));
-        assert!(!parsed.is_remote());
         assert_eq!(parsed.label(), "http://[::1]:9222");
         assert!(parsed.explicit_port);
         assert!(

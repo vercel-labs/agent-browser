@@ -18,9 +18,9 @@ const SHARED_ID_KEY: &str = "sharedId";
 /// returns `{nodes, doc, scoped}`. Each node is
 /// `[parent, role, name, element, properties, value, cursor, href, inShadow, window]`, and
 /// `arguments` are the selector, the URL flag, the ref roles, the content roles, the closed shadow
-/// roots, and whether iframe nodes return their window.
+/// roots, whether iframe nodes return their window, and the nodes a non-CSS selector matched.
 const WALKER_BODY: &str = r#"
-const [selector, withUrls, refRoles, contentRoles, closedPairs, withWindows] = arguments;
+const [selector, withUrls, refRoles, contentRoles, closedPairs, withWindows, scopeNodes] = arguments;
 const closedRoots = new Map(closedPairs || []);
 const REF = new Set(refRoles), CONTENT = new Set(contentRoles);
 const FROM_CONTENT = new Set(['button', 'link', 'heading', 'cell', 'gridcell', 'columnheader', 'rowheader', 'option', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch', 'treeitem', 'DisclosureTriangle', 'tooltip']);
@@ -282,7 +282,8 @@ const visit = (el, parent, depth, domDepth, inShadow) => {
 const root = push(-1, 'RootWebArea', ws(document.title), document.documentElement, null, null, null, null);
 const rootEl = document.body || document.documentElement;
 if (selector) {
-  matched = new Set([...document.querySelectorAll(selector)].slice(0, MAX_NODES));
+  const scope = Array.isArray(scopeNodes) ? scopeNodes.filter((el) => el && el.nodeType === 1) : null;
+  matched = new Set((scope || [...document.querySelectorAll(selector)]).slice(0, MAX_NODES));
   if (!matched.size) return null;
   if (matched.has(document.documentElement) || (rootEl && matched.has(rootEl))) {
     scoped.push(root);

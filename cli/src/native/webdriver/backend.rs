@@ -5,16 +5,18 @@ use serde_json::{json, Value};
 use url::Url;
 
 use super::super::bidi::client::BidiClient;
-use super::super::bidi::session::{BidiLink, SessionEnd};
+use super::super::bidi::session::{BidiLink, SessionEnd, CORE_CONTEXT_EVENTS};
 use super::appium::AppiumManager;
 use super::client::{ProtocolError, WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
+use crate::native::browser::format_tab_id;
 use crate::native::connect::Endpoint;
 use crate::native::element::{
     intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
 };
 
 const BIDI_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
+const BIDI_UPGRADE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// An element the browser handed out, with the iframe elements leading to its frame from the top.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -51,6 +53,12 @@ pub struct WebDriverSession {
     pub(super) document: Option<String>,
     /// The last snapshot on this session, the implicit baseline of `diff snapshot`.
     pub(super) baseline: Option<SnapshotBaseline>,
+    /// The frames the caller selected, which every element lookup and action starts from.
+    pub(super) active_frames: Vec<String>,
+    /// The stable `tN` id of each open window handle, kept across reordering by the driver.
+    pub(super) tab_ids: Vec<(String, String)>,
+    /// The next tab number to hand out. Ids are never reused, so a closed tab stays recognizable.
+    pub(super) next_tab_id: u64,
 }
 
 /// A rendered snapshot kept as the implicit baseline for `diff snapshot`.
@@ -85,6 +93,9 @@ impl WebDriverSession {
             generation: 0,
             document: None,
             baseline: None,
+            active_frames: Vec::new(),
+            tab_ids: Vec::new(),
+            next_tab_id: 1,
         }
     }
 
@@ -107,6 +118,43 @@ impl WebDriverSession {
             self.owned_driver.as_ref(),
             Some(OwnedDriver::Local(driver)) if driver.headless
         )
+    }
+
+    /// Whether the driver this session spawned has exited, so callers can stop before their own
+    /// timeouts. A session attached to a remote endpoint has no process of ours and never does.
+    pub fn has_exited(&mut self) -> bool {
+        if self.client.is_dead() {
+            return true;
+        }
+        match self.owned_driver.as_mut() {
+            Some(OwnedDriver::Local(driver)) => driver.has_exited(),
+            Some(OwnedDriver::Appium(manager)) => manager.has_exited(),
+            None => false,
+        }
+    }
+
+    /// Assigns a stable `tN` id to every open handle, keeping the id a handle already has, so a
+    /// driver that reorders `/window/handles` cannot rename the tabs under the caller.
+    pub(super) fn sync_tabs(&mut self, handles: &[String]) -> Vec<(String, String)> {
+        let mut tabs = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let existing = self
+                .tab_ids
+                .iter()
+                .find(|(_, open)| open == handle)
+                .map(|(id, _)| id.clone());
+            let stable = match existing {
+                Some(id) => id,
+                None => {
+                    let id = format_tab_id(self.next_tab_id as u32);
+                    self.next_tab_id += 1;
+                    id
+                }
+            };
+            tabs.push((stable, handle.clone()));
+        }
+        self.tab_ids = tabs.clone();
+        tabs
     }
 
     /// The WebDriver session id, which scopes refs the way a CDP session does.
@@ -180,12 +228,15 @@ impl WebDriverSession {
         Ok(())
     }
 
-    /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector in the top-level frame to an element.
+    /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector in the caller's frame chain to an element.
     async fn resolve(&self, ref_map: &RefMap, selector: &str) -> Result<ElementHandle, String> {
         let Some(ref_id) = parse_ref(selector) else {
+            if !self.active_frames.is_empty() {
+                Self::enter(&self.client, &self.active_frames).await?;
+            }
             let id = self.client.find_element("css selector", selector).await?;
             return Ok(ElementHandle {
-                frames: Vec::new(),
+                frames: self.active_frames.clone(),
                 id,
             });
         };
@@ -212,16 +263,52 @@ impl WebDriverSession {
         self.resolve(ref_map, selector).await
     }
 
+    /// Switches the session back to the caller's frame chain after an action ran in an element's
+    /// frame. A chain the driver can no longer enter is forgotten, so later work does not build on it.
+    async fn restore_frames(&mut self, from: &[String]) -> Result<(), String> {
+        if from == self.active_frames.as_slice() {
+            return Ok(());
+        }
+        let frames = self.active_frames.clone();
+        match Self::enter(&self.client, &frames).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.active_frames.clear();
+                Err(error)
+            }
+        }
+    }
+
+    /// Forgets the caller's frame chain, which a navigation or a tab switch has already reset.
+    pub(super) fn clear_frames(&mut self) {
+        self.active_frames.clear();
+    }
+
     /// Runs `script` in the element's frame with the element as `arguments[0]`, then returns to
-    /// the top-level frame. A gone element or frame in a ref reports that the page changed.
+    /// the caller's frame chain. A gone element or frame in a ref reports that the page changed.
     pub(super) async fn call_on_element(
-        &self,
+        &mut self,
         ref_map: &RefMap,
         selector: &str,
         script: &str,
         args: Vec<Value>,
     ) -> Result<Value, String> {
         let handle = self.resolve(ref_map, selector).await?;
+        self.check_on_element(&handle, script, args)
+            .await
+            .map_err(|error| match parse_ref(selector) {
+                Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
+                _ => error,
+            })
+    }
+
+    /// Runs `script` on an element the caller already resolved, in that element's frame.
+    pub(super) async fn check_on_element(
+        &mut self,
+        handle: &ElementHandle,
+        script: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
         let mut call_args = Vec::with_capacity(args.len() + 1);
         call_args.push(json!({ ELEMENT_KEY: handle.id }));
         call_args.extend(args);
@@ -230,18 +317,21 @@ impl WebDriverSession {
             self.client.execute_script(script, call_args).await
         }
         .await;
-        if !handle.frames.is_empty() {
-            let _ = self.client.switch_to_frame(None).await;
-        }
-        result.map_err(|error| match parse_ref(selector) {
-            Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
-            _ => error,
-        })
+        self.restore_frames(&handle.frames).await?;
+        result
+    }
+
+    /// Whether the element is an `<input type="file">`, checked in its own frame.
+    pub(super) async fn is_file_input(&mut self, handle: &ElementHandle) -> Result<bool, String> {
+        let script = "return arguments[0].localName === 'input' && arguments[0].type === 'file';";
+        self.check_on_element(handle, script, vec![])
+            .await
+            .map(|value| value.as_bool() == Some(true))
     }
 
     /// Types `text` into the element after switching to its frame.
     pub(super) async fn send_keys_to(
-        &self,
+        &mut self,
         ref_map: &RefMap,
         selector: &str,
         text: &str,
@@ -252,9 +342,7 @@ impl WebDriverSession {
             self.client.send_keys(&handle.id, text).await
         }
         .await;
-        if !handle.frames.is_empty() {
-            let _ = self.client.switch_to_frame(None).await;
-        }
+        self.restore_frames(&handle.frames).await?;
         result.map_err(|error| match parse_ref(selector) {
             Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
             _ => error,
@@ -268,10 +356,18 @@ impl WebDriverSession {
             .await
     }
 
-    /// Performs `action` on the element inside its frame, then returns to the top-level frame.
-    /// A ref whose element or frame left the page reports that the page changed.
+    /// Inserts `text` at the caret of the focused element, refusing a target that cannot take it.
+    pub async fn insert_text(&mut self, text: &str) -> Result<Value, String> {
+        Self::enter(&self.client, &self.active_frames).await?;
+        self.client
+            .execute_script(insert_text_js(), vec![json!(text)])
+            .await
+    }
+
+    /// Performs `action` on the element inside its frame, then returns to the caller's frame
+    /// chain. A ref whose element or frame left the page reports that the page changed.
     async fn perform(
-        &self,
+        &mut self,
         ref_map: &RefMap,
         selector: &str,
         action: Action<'_>,
@@ -336,9 +432,7 @@ impl WebDriverSession {
             self.client.execute_actions(&pointer).await
         }
         .await;
-        if !handle.frames.is_empty() {
-            let _ = self.client.switch_to_frame(None).await;
-        }
+        self.restore_frames(&handle.frames).await?;
         result.map_err(|error| match parse_ref(selector) {
             Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
             _ => error,
@@ -409,15 +503,34 @@ impl WebDriverSession {
         self.client.screenshot().await
     }
 
+    /// Screenshots one element inside its own frame, then returns to the caller's frame chain.
+    pub async fn element_screenshot(
+        &mut self,
+        ref_map: &RefMap,
+        selector: &str,
+    ) -> Result<String, String> {
+        let handle = self.element_handle(ref_map, selector).await?;
+        let result = async {
+            Self::enter(&self.client, &handle.frames).await?;
+            self.client.element_screenshot(&handle.id).await
+        }
+        .await;
+        self.restore_frames(&handle.frames).await?;
+        result.map_err(|error| match parse_ref(selector) {
+            Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
+            _ => error,
+        })
+    }
+
     /// Scrolls the element into view and clicks its center with a pointer action, which also
     /// reaches elements in open shadow roots, where WebDriver Element Click fails.
-    pub async fn click(&self, ref_map: &RefMap, selector: &str) -> Result<(), String> {
+    pub async fn click(&mut self, ref_map: &RefMap, selector: &str) -> Result<(), String> {
         self.perform(ref_map, selector, Action::Click(1)).await
     }
 
     /// Clicks the element's center `count` times, so a double click is two pointer pairs.
     pub async fn click_count(
-        &self,
+        &mut self,
         ref_map: &RefMap,
         selector: &str,
         count: u8,
@@ -426,16 +539,21 @@ impl WebDriverSession {
     }
 
     /// Scrolls the element into view and moves the pointer to its center.
-    pub async fn hover(&self, ref_map: &RefMap, selector: &str) -> Result<(), String> {
+    pub async fn hover(&mut self, ref_map: &RefMap, selector: &str) -> Result<(), String> {
         self.perform(ref_map, selector, Action::Hover).await
     }
 
     /// Clears the field and types `value` into it.
-    pub async fn fill(&self, ref_map: &RefMap, selector: &str, value: &str) -> Result<(), String> {
+    pub async fn fill(
+        &mut self,
+        ref_map: &RefMap,
+        selector: &str,
+        value: &str,
+    ) -> Result<(), String> {
         self.perform(ref_map, selector, Action::Fill(value)).await
     }
 
-    pub async fn close(&mut self) -> Result<(), String> {
+    pub async fn close(mut self) -> Result<(), String> {
         let result = self.client.delete_session().await;
         let _ = self.owned_driver.take();
         result
@@ -496,12 +614,94 @@ impl WebDriverSession {
         }
         Self::enter(&self.client, frames).await
     }
+
+    /// Maps the center of `handle` out to the top-level viewport, so a pointer action dispatched
+    /// at the top level lands on an element that lives inside iframes.
+    pub(super) async fn top_level_point(
+        &self,
+        handle: &ElementHandle,
+    ) -> Result<(f64, f64), String> {
+        Self::enter(&self.client, &handle.frames).await?;
+        let script = "const el = arguments[0]; \
+                      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); \
+                      const r = el.getBoundingClientRect(); \
+                      return { x: r.x + r.width / 2, y: r.y + r.height / 2, \
+                               vw: window.innerWidth || document.documentElement.clientWidth, \
+                               vh: window.innerHeight || document.documentElement.clientHeight };";
+        let center = self
+            .client
+            .execute_script(script, vec![json!({ ELEMENT_KEY: handle.id })])
+            .await?;
+        let (Some(mut x), Some(mut y), Some(mut vw), Some(mut vh)) = (
+            center["x"].as_f64(),
+            center["y"].as_f64(),
+            center["vw"].as_f64(),
+            center["vh"].as_f64(),
+        ) else {
+            return Err(format!("Could not measure the element {}", handle.id));
+        };
+        let script = ancestor_blocker_js();
+        for frame_id in handle.frames.iter().rev() {
+            self.client.switch_to_parent_frame().await?;
+            let mapped = self
+                .client
+                .execute_script(
+                    &script,
+                    vec![
+                        json!({ ELEMENT_KEY: frame_id }),
+                        json!(x),
+                        json!(y),
+                        json!(vw),
+                        json!(vh),
+                    ],
+                )
+                .await?;
+            let (Some(px), Some(py), Some(pvw), Some(pvh)) = (
+                mapped["x"].as_f64(),
+                mapped["y"].as_f64(),
+                mapped["vw"].as_f64(),
+                mapped["vh"].as_f64(),
+            ) else {
+                return Err("Could not map the point out of its frame".to_string());
+            };
+            x = px;
+            y = py;
+            vw = pvw;
+            vh = pvh;
+        }
+        Ok((x, y))
+    }
+
+    /// Dispatches W3C action sources inside `frames`, then returns to the caller's frame chain.
+    pub(super) async fn run_actions_in(
+        &mut self,
+        frames: &[String],
+        sources: Value,
+    ) -> Result<(), String> {
+        let result = async {
+            Self::enter(&self.client, frames).await?;
+            self.run_actions(sources).await
+        }
+        .await;
+        self.restore_frames(frames).await?;
+        result
+    }
+
+    /// Returns the session to the caller's frame chain after a command dispatched at the top level.
+    pub(super) async fn restore_active_frames(&mut self) -> Result<(), String> {
+        if self.active_frames.is_empty() {
+            return Ok(());
+        }
+        let frames = self.active_frames.clone();
+        Self::enter(&self.client, &frames).await
+    }
 }
 
 /// Opens a W3C session and upgrades it to the BiDi socket the endpoint negotiated.
 ///
-/// A driver that rejects the BiDi capability gets one retry without it, a socket
-/// that fails its guards is closed, and the HTTP session stays on the same client.
+/// A driver that rejects the BiDi capability gets one retry without it, and a socket
+/// that fails its guards within the upgrade deadline is closed. Either way the HTTP
+/// session stays on the same client, so a refused upgrade costs a round trip, not the session.
 pub async fn open(
     endpoint: &Endpoint,
     capabilities: Value,
@@ -511,7 +711,7 @@ pub async fn open(
     let client = match WebDriverClient::new_session(endpoint, negotiated).await {
         Ok(client) => client,
         Err(error) if requested && rejects_bidi_capability(&error) => {
-            WebDriverClient::new_session(endpoint, without_bidi(capabilities))
+            WebDriverClient::new_session(endpoint, capabilities)
                 .await
                 .map_err(String::from)?
         }
@@ -519,23 +719,28 @@ pub async fn open(
     };
 
     if let Some(target) = bidi_target(endpoint, client.negotiated_capabilities()) {
-        if let Ok(bidi) = BidiClient::connect_with_options(
-            target.as_str(),
-            bidi_headers(endpoint, &target),
-            endpoint.trust(),
-        )
-        .await
-        {
-            if bind_bidi(&bidi).await.is_ok() {
-                return Ok(Opened::Bidi {
-                    link: BidiLink::new(
-                        bidi,
-                        SessionEnd::HttpDelete(Box::new(client), owned_driver),
-                        true,
-                    ),
-                });
+        let upgrade = tokio::time::timeout(BIDI_UPGRADE_TIMEOUT, async {
+            let bidi = BidiClient::connect_with_options(
+                target.as_str(),
+                bidi_headers(endpoint, &target),
+                endpoint.trust(),
+            )
+            .await?;
+            if let Err(error) = bind_bidi(&bidi).await {
+                bidi.close().await;
+                return Err(error);
             }
-            bidi.close().await;
+            Ok(bidi)
+        })
+        .await;
+        if let Ok(Ok(bidi)) = upgrade {
+            return Ok(Opened::Bidi {
+                link: BidiLink::new(
+                    bidi,
+                    SessionEnd::HttpDelete(Box::new(client), owned_driver),
+                    true,
+                ),
+            });
         }
     }
     Ok(Opened::Classic(WebDriverSession::with_driver(
@@ -544,22 +749,27 @@ pub async fn open(
     )))
 }
 
-/// Proves the socket is bound to the HTTP session before it is handed out, without `session.new`.
+/// Proves the socket is bound to the HTTP session, and that the core context events this daemon
+/// relies on are subscribed, before it is handed out. No `session.new` is sent.
 async fn bind_bidi(client: &BidiClient) -> Result<(), String> {
-    client
+    let tree = client
         .send_timeout("browsingContext.getTree", json!({}), BIDI_GUARD_TIMEOUT)
         .await?;
+    if tree.get("contexts").and_then(Value::as_array).is_none() {
+        return Err("the BiDi socket reported no browsing contexts".to_string());
+    }
     client
         .send_timeout(
             "session.subscribe",
-            json!({ "events": ["browsingContext.contextCreated"] }),
+            json!({ "events": CORE_CONTEXT_EVENTS }),
             BIDI_GUARD_TIMEOUT,
         )
         .await?;
     Ok(())
 }
 
-/// Adds a `webSocketUrl: true` preference via `firstMatch` unless the caller already chose a value.
+/// Adds a `webSocketUrl: true` preference to the `firstMatch` arms that do not name one, so the
+/// caller's arm order and any explicit `webSocketUrl: false` arm survive exactly as given.
 fn request_bidi(capabilities: &Value) -> (bool, Value) {
     let Some(object) = capabilities.as_object() else {
         return (false, capabilities.clone());
@@ -579,23 +789,27 @@ fn request_bidi(capabilities: &Value) -> (bool, Value) {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut next_first = Vec::new();
+        let mut requested = false;
+        let mut next_first = Vec::with_capacity(existing.len().max(2));
         if existing.is_empty() {
             next_first.push(json!({ "webSocketUrl": true }));
             next_first.push(json!({}));
-        } else {
-            for arm in &existing {
-                if let Some(mut map) = arm.as_object().cloned() {
+            requested = true;
+        }
+        for arm in existing {
+            match arm {
+                Value::Object(mut map) => {
                     if !map.contains_key("webSocketUrl") {
                         map.insert("webSocketUrl".to_string(), Value::Bool(true));
-                        next_first.push(Value::Object(map));
+                        requested = true;
                     }
+                    next_first.push(Value::Object(map));
                 }
+                other => next_first.push(other),
             }
-            next_first.extend(existing);
         }
         wrapped.insert("firstMatch".to_string(), Value::Array(next_first));
-        return (true, Value::Object(wrapped));
+        return (requested, Value::Object(wrapped));
     }
     if object.contains_key("webSocketUrl") {
         return (false, capabilities.clone());
@@ -607,10 +821,6 @@ fn request_bidi(capabilities: &Value) -> (bool, Value) {
             "firstMatch": [{ "webSocketUrl": true }, {}],
         }),
     )
-}
-
-fn without_bidi(capabilities: Value) -> Value {
-    capabilities
 }
 
 /// Whether the driver refused the session over the BiDi capability itself, so dropping it can succeed.
@@ -710,6 +920,32 @@ const blocker = blockerAt(document, fe, px, py, false)
 return {{ blocker, x: px, y: py, vw: pvw, vh: pvh }};
 "#
     )
+}
+
+/// Reports whether the focused element took the inserted text, so a target that cannot be
+/// edited fails instead of reporting a fake success.
+fn insert_text_js() -> &'static str {
+    r#"
+const el = document.activeElement;
+if (!el) return { error: 'no element has focus' };
+const tag = el.localName;
+const field = tag === 'input' || tag === 'textarea';
+if (!field && !el.isContentEditable) {
+    return { error: 'the focused element is not editable' };
+}
+const read = () => (field ? el.value : el.textContent) || '';
+const before = read();
+let handled = false;
+try {
+    handled = document.execCommand('insertText', false, arguments[0]);
+} catch (error) {
+    handled = false;
+}
+if (read() === before && !handled) {
+    return { error: 'the browser did not insert the text' };
+}
+return { inserted: true };
+"#
 }
 
 /// An interaction with one element.
@@ -1290,10 +1526,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let Opened::Classic(mut session) = opened else {
+        let Opened::Classic(session) = opened else {
             panic!("no socket was offered");
         };
-        session.close().await.unwrap();
         session.close().await.unwrap();
 
         let requests = finish(server).await;
@@ -1457,7 +1692,7 @@ mod tests {
         ])
         .await;
 
-        let backend =
+        let mut backend =
             WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
         let err = backend
             .click(&RefMap::new(), "#btn")
@@ -1472,5 +1707,60 @@ mod tests {
             "enter must start from the top"
         );
         assert!(reqs[2].0.contains("/execute/sync"));
+    }
+
+    /// The caller's arm order and an explicit `webSocketUrl: false` arm survive, so a BiDi
+    /// preference never jumps ahead of an arm the caller deliberately ranked lower.
+    #[test]
+    fn test_request_bidi_keeps_the_callers_arm_order() {
+        let (requested, caps) = request_bidi(&json!({
+            "alwaysMatch": { "browserName": "safari" },
+            "firstMatch": [{ "platformName": "mac" }, { "webSocketUrl": false }],
+        }));
+        assert!(requested);
+        assert_eq!(
+            caps["firstMatch"],
+            json!([
+                { "platformName": "mac", "webSocketUrl": true },
+                { "webSocketUrl": false }
+            ])
+        );
+
+        let (requested, caps) = request_bidi(&json!({ "firstMatch": [] }));
+        assert!(requested);
+        assert_eq!(caps["firstMatch"], json!([{ "webSocketUrl": true }, {}]));
+
+        let (requested, caps) = request_bidi(&json!({ "alwaysMatch": { "webSocketUrl": false } }));
+        assert!(!requested);
+        assert_eq!(caps, json!({ "alwaysMatch": { "webSocketUrl": false } }));
+    }
+
+    /// A driver may list windows in any order, so the id a handle got the first time must follow
+    /// that handle rather than its position in the list.
+    #[test]
+    fn test_tab_ids_follow_handles_across_reordering() {
+        let mut session = WebDriverSession::stub();
+        assert_eq!(
+            session.sync_tabs(&["a".to_string(), "b".to_string()]),
+            vec![
+                ("t1".to_string(), "a".to_string()),
+                ("t2".to_string(), "b".to_string())
+            ]
+        );
+        assert_eq!(
+            session.sync_tabs(&["b".to_string(), "a".to_string(), "c".to_string()]),
+            vec![
+                ("t2".to_string(), "b".to_string()),
+                ("t1".to_string(), "a".to_string()),
+                ("t3".to_string(), "c".to_string()),
+            ]
+        );
+        assert_eq!(
+            session.sync_tabs(&["a".to_string(), "c".to_string()]),
+            vec![
+                ("t1".to_string(), "a".to_string()),
+                ("t3".to_string(), "c".to_string())
+            ]
+        );
     }
 }

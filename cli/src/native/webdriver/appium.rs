@@ -128,6 +128,14 @@ impl AppiumManager {
             let _ = child.wait();
         }
     }
+
+    /// Whether the Appium server this manager started has exited. An attached server is never ours.
+    pub fn has_exited(&mut self) -> bool {
+        match self.appium_process.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => false,
+        }
+    }
 }
 
 impl Drop for AppiumManager {

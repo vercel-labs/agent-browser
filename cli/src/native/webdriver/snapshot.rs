@@ -14,21 +14,22 @@ use crate::native::snapshot::{
 };
 
 impl WebDriverSession {
-    /// Renders the page as a Chrome-format snapshot, descending into iframes and open shadow
-    /// roots, and records the refs it hands out in `ref_map`.
+    /// Renders the page as a Chrome-format snapshot, starting from the caller's frame chain and
+    /// descending into iframes and open shadow roots, and records the refs it hands out in `ref_map`.
     pub async fn snapshot(
         &mut self,
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
     ) -> Result<(SnapshotOutput, String), String> {
-        self.client.switch_to_frame(None).await?;
-        let (mut walked, document, scoped) = self.walk_frame(&[], options).await?;
+        WebDriverSession::enter(&self.client, &self.active_frames).await?;
+        let start_frames = self.active_frames.clone();
+        let (mut walked, document, scoped) = self.walk_frame(&start_frames, options).await?;
         let mut frames = 0;
         let result = self
             .walk_child_frames(&mut walked, 0, 0, &mut frames, options)
             .await;
         if frames > 0 {
-            let _ = self.client.switch_to_frame(None).await;
+            let _ = WebDriverSession::enter(&self.client, &start_frames).await;
         }
         result?;
         dom_walk::validate_walked_graph(&walked)?;
@@ -118,6 +119,9 @@ impl WebDriverSession {
             },
         )
         .await;
+        if !start_frames.is_empty() {
+            WebDriverSession::enter(&self.client, &start_frames).await?;
+        }
         let root = self
             .client
             .execute_script(
@@ -186,7 +190,7 @@ impl WebDriverSession {
 
     /// Walks every iframe found from `start` on, at most `MAX_IFRAME_SNAPSHOT_DEPTH` levels down,
     /// and appends each frame's nodes under its Iframe node. The session ends in a child frame
-    /// when `frames` was incremented, so the caller switches back to the top.
+    /// when `frames` was incremented, so the caller switches back to its own frame chain.
     async fn walk_child_frames(
         &self,
         walked: &mut Vec<WalkedNode<ElementHandle>>,
