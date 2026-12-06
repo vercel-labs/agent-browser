@@ -331,7 +331,7 @@ mod tests {
             ])
             .await;
             let mut backend =
-                WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
+                WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
             let options = SnapshotOptions {
                 selector: Some(selector.to_string()),
                 ..SnapshotOptions::default()

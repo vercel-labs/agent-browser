@@ -53,7 +53,7 @@ use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
 use super::webdriver::appium::AppiumManager;
-use super::webdriver::backend::{OwnedDriver, WebDriverSession};
+use super::webdriver::backend::{open as open_webdriver, Opened, OwnedDriver, WebDriverSession};
 use super::webdriver::driver::LocalDriver;
 use super::webdriver::ios;
 use super::webmcp;
@@ -6884,11 +6884,57 @@ async fn launch_browser_from_settings(
                 connection,
                 contained,
                 strict_state,
-                Some(BidiAttach { client, bound }),
+                Some(BidiAttach {
+                    link: BidiLink::probed(client, bound),
+                }),
             ))
             .await;
         }
-        Some(Probe::WebDriver) => return Err(WEBDRIVER_ATTACH_UNSUPPORTED.to_string()),
+        Some(Probe::WebDriver) => {
+            let Some(target) = cdp.as_deref() else {
+                return Err(WEBDRIVER_ATTACH_UNSUPPORTED.to_string());
+            };
+            let endpoint = connect::Endpoint::parse(
+                target,
+                cdp_headers_for(state, target)
+                    .or_else(|| cdp_headers_from_settings(&state.settings))
+                    .unwrap_or_default(),
+                state.trust.clone(),
+            )?;
+            let requested_engine = state.settings.engine();
+            let opened = open_webdriver(
+                &endpoint,
+                webdriver_capabilities(requested_engine.as_deref()),
+                None,
+            )
+            .await?;
+            match opened {
+                Opened::Bidi { link, .. } => {
+                    return Box::pin(launch_bidi_session(
+                        state,
+                        options,
+                        plugins,
+                        connection,
+                        contained,
+                        strict_state,
+                        Some(BidiAttach { link }),
+                    ))
+                    .await;
+                }
+                Opened::Classic(mut session) => {
+                    if requested_engine.as_deref() == Some("firefox") {
+                        let _ = session.close().await;
+                        return Err(format!(
+                            "No WebDriver BiDi endpoint at {}",
+                            endpoint.label()
+                        ));
+                    }
+                    let engine = requested_engine.unwrap_or_else(|| "webdriver".to_string());
+                    adopt_webdriver_session(state, session, &engine, None).await;
+                    return Ok(json!({ "backend": "webdriver" }));
+                }
+            }
+        }
         Some(Probe::Cdp(cdp)) => Some(cdp),
         None => None,
     };
@@ -8145,15 +8191,16 @@ async fn validate_firefox_launch(
     })
 }
 
-/// A probed BiDi endpoint a launch attaches to, reusing the probe's live socket.
+/// A probed BiDi-capable endpoint a launch attaches to, reusing the link the
+/// probe or the WebDriver backend made.
 struct BidiAttach {
-    client: bidi::client::BidiClient,
-    bound: bool,
+    link: BidiLink,
 }
 
-/// Why a bare W3C WebDriver endpoint cannot carry a launch yet: opening that
-/// session belongs to the WebDriver provider path.
-const WEBDRIVER_ATTACH_UNSUPPORTED: &str = "Remote WebDriver connection is not wired yet";
+/// Why a WebDriver endpoint cannot carry a launch it was probed for: no
+/// connection target remains on the session to open it again.
+const WEBDRIVER_ATTACH_UNSUPPORTED: &str =
+    "The session has no connection target for the WebDriver endpoint it probed";
 
 /// Starts or attaches to Firefox with the session's resolved settings.
 #[cfg(test)]
@@ -8217,9 +8264,9 @@ async fn launch_bidi_session(
     );
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
     let mut session = match attach {
-        Some(BidiAttach { client, bound }) => {
+        Some(BidiAttach { link }) => {
             bidi::session::BidiSession::open(
-                BidiLink::probed(client, bound),
+                link,
                 None,
                 &options,
                 net,
@@ -8263,6 +8310,80 @@ async fn launch_bidi_session(
     load_storage_state_for_launch(state, &storage_state, strict_state).await?;
     state.session_setup = setup;
     Ok(json!({}))
+}
+
+/// `alwaysMatch` capabilities for a WebDriver endpoint. Only an engine the
+/// session names becomes a `browserName`, so a generic endpoint keeps the
+/// browser it would otherwise start.
+fn webdriver_capabilities(engine: Option<&str>) -> Value {
+    match engine {
+        Some(engine) => json!({ "browserName": engine }),
+        None => json!({}),
+    }
+}
+
+/// Adopts a classic WebDriver session the backend opened, for an attach or a
+/// driver provider, and records the engine the session reports.
+async fn adopt_webdriver_session(
+    state: &mut DaemonState,
+    session: WebDriverSession,
+    engine: &str,
+    provider: Option<&str>,
+) {
+    state.reset_input_state();
+    state.webdriver = Some(session);
+    state.engine = engine.to_string();
+    write_engine_file(&state.session_id, &state.engine);
+    write_extensions_file(&state.session_id, &state.settings);
+    if let Some(provider) = provider {
+        write_provider_file(&state.session_id, provider);
+    }
+    state.launch_identity = Some(state.settings.launch_identity());
+    state.update_stream_client().await;
+}
+
+/// Adopts the BiDi session a driver provider's endpoint negotiated.
+async fn adopt_provider_bidi(
+    state: &mut DaemonState,
+    link: BidiLink,
+    engine: &str,
+    provider: &str,
+) -> Result<(), String> {
+    let options = state.settings.launch_options();
+    let headers = state
+        .session_setup
+        .extra_headers
+        .clone()
+        .unwrap_or_default();
+    let net = bidi::network::NetContext::from_state(state, headers);
+    let mut session = bidi::session::BidiSession::open(
+        link,
+        None,
+        &options,
+        net,
+        state.auto_dialog,
+        bidi::emulation::Settings::default(),
+        false,
+    )
+    .await?;
+    if state.proxy_credentials.read().await.is_some()
+        || !state.routes.read().await.is_empty()
+        || !state.origin_headers.read().await.is_empty()
+    {
+        if let Err(error) = bidi::network::ensure_intercept(&mut session).await {
+            session.close().await;
+            return Err(error);
+        }
+    }
+    state.engine = engine.to_string();
+    write_engine_file(&state.session_id, &state.engine);
+    write_extensions_file(&state.session_id, &state.settings);
+    write_provider_file(&state.session_id, provider);
+    state.launch_identity = Some(state.settings.launch_identity());
+    state.bidi = Some(session);
+    state.start_dialog_handler();
+    state.update_stream_client().await;
+    Ok(())
 }
 
 /// The settings a `launch` command names, as a patch. A client that speaks
@@ -9113,31 +9234,32 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         ios::boot_simulator(&device.udid)?;
     }
 
-    // Start Appium
-    let mut appium = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
-
-    // Create iOS Safari session
-    appium
-        .create_ios_session(Some(&device.name), platform_version)
-        .await?;
-
-    let client = appium.take_client().ok_or("No active WebDriver client")?;
-    state.webdriver = Some(WebDriverSession::with_driver(
-        client,
-        OwnedDriver::Appium(appium),
-    ));
-    state.engine = "safari".to_string();
-    write_engine_file(&state.session_id, &state.engine);
-    write_provider_file(&state.session_id, "ios");
-    write_extensions_file(&state.session_id, &state.settings);
-    state.reset_input_state();
+    // Start Appium and open the iOS Safari session it drives.
+    let (appium, endpoint) = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
+    let capabilities = AppiumManager::build_ios_capabilities(
+        Some(&device.udid),
+        Some(&device.name),
+        platform_version,
+    );
+    let opened = open_webdriver(&endpoint, capabilities, Some(OwnedDriver::Appium(appium))).await?;
+    let backend = if matches!(&opened, Opened::Classic(_)) {
+        "webdriver"
+    } else {
+        "bidi"
+    };
+    match opened {
+        Opened::Classic(session) => {
+            adopt_webdriver_session(state, session, "safari", Some("ios")).await
+        }
+        Opened::Bidi { link, .. } => adopt_provider_bidi(state, link, "safari", "ios").await?,
+    }
 
     Ok(json!({
         "launched": true,
         "provider": "ios",
         "device": device.name,
         "udid": device.udid,
-        "backend": "webdriver",
+        "backend": backend,
     }))
 }
 
@@ -9167,30 +9289,32 @@ async fn launch_local_driver(
             .port()
     };
 
-    let driver = local.launch(actual_port, headless)?;
-    let mut client = super::webdriver::client::WebDriverClient::new(actual_port);
-
-    client
-        .create_session(serde_json::json!({
-            "browserName": local.name(),
-        }))
-        .await?;
-
-    state.webdriver = Some(WebDriverSession::with_driver(
-        client,
-        OwnedDriver::Local(driver),
-    ));
-    state.engine = local.name().to_string();
-    write_engine_file(&state.session_id, &state.engine);
-    write_provider_file(&state.session_id, local.name());
-    write_extensions_file(&state.session_id, &state.settings);
-    state.reset_input_state();
+    let (driver, endpoint) = local.launch(actual_port, headless).await?;
+    let opened = open_webdriver(
+        &endpoint,
+        webdriver_capabilities(Some(local.name())),
+        Some(OwnedDriver::Local(driver)),
+    )
+    .await?;
+    let backend = if matches!(&opened, Opened::Classic(_)) {
+        "webdriver"
+    } else {
+        "bidi"
+    };
+    match opened {
+        Opened::Classic(session) => {
+            adopt_webdriver_session(state, session, local.name(), Some(local.name())).await
+        }
+        Opened::Bidi { link, .. } => {
+            adopt_provider_bidi(state, link, local.name(), local.name()).await?
+        }
+    }
 
     Ok(json!({
         "launched": true,
         "provider": local.name(),
         "port": actual_port,
-        "backend": "webdriver",
+        "backend": backend,
     }))
 }
 
@@ -23957,7 +24081,7 @@ mod tests {
         .await;
         let mut state = DaemonState::new();
         state.webdriver = Some(WebDriverSession::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -24021,7 +24145,7 @@ mod tests {
             let (port, server) = start_webdriver_response_server(responses).await;
             let mut state = DaemonState::new();
             state.webdriver = Some(WebDriverSession::new(
-                crate::native::webdriver::client::WebDriverClient::new_with_session(
+                crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                     port,
                     "test-session".to_string(),
                 ),
@@ -24041,6 +24165,140 @@ mod tests {
             assert!(state.browser.is_none());
             assert_eq!(server.await.unwrap(), if changed_config { 2 } else { 3 });
         }
+    }
+
+    /// Clears the launch environment for a test that drives an HTTP endpoint.
+    fn webdriver_endpoint_env() -> EnvGuard<'static> {
+        const VARS: &[&str] = &[
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+            "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+            "AGENT_BROWSER_HEADED",
+        ];
+        let guard = EnvGuard::new(VARS);
+        for name in VARS {
+            guard.remove(name);
+        }
+        guard
+    }
+
+    /// A WebDriver endpoint that answers a probe and opens one session.
+    async fn webdriver_endpoint(capabilities: Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let capabilities = capabilities.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    let body = if line.starts_with("GET /status ") {
+                        json!({ "value": { "ready": true } })
+                    } else if line.starts_with("POST /session ") {
+                        json!({ "value": { "sessionId": "sid-1", "capabilities": capabilities } })
+                    } else {
+                        json!({ "value": null })
+                    };
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn webdriver_capabilities_only_name_an_explicit_engine() {
+        assert_eq!(webdriver_capabilities(None), json!({}));
+        assert_eq!(
+            webdriver_capabilities(Some("safari")),
+            json!({ "browserName": "safari" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_webdriver_endpoint_launches_a_classic_session() {
+        let _guard = webdriver_endpoint_env();
+        let url = webdriver_endpoint(json!({
+            "browserName": "safari",
+            "browserVersion": "26.0",
+        }))
+        .await;
+        let mut state = DaemonState::new();
+        let response = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(response["backend"], "webdriver", "{response}");
+        assert!(state.webdriver.is_some());
+        assert!(state.bidi.is_none());
+        assert_eq!(state.engine, "webdriver");
+        state.webdriver.take().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_webdriver_endpoint_opens_the_bidi_session_it_negotiates() {
+        let _guard = webdriver_endpoint_env();
+        let (bidi_url, _tx, _calls, _messages) =
+            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
+                Some("browsingContext.getTree") => {
+                    json!({ "contexts": [{ "context": "ctx-active" }] })
+                }
+                Some("browsingContext.create") => json!({ "context": "ctx-active" }),
+                _ => json!({}),
+            })
+            .await;
+        let url = webdriver_endpoint(json!({
+            "browserName": "firefox",
+            "browserVersion": "151.0",
+            "webSocketUrl": bidi_url,
+        }))
+        .await;
+        let mut state = DaemonState::new();
+        let response = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(response["launched"], true, "{response}");
+        assert!(state.bidi.is_some());
+        assert!(state.webdriver.is_none());
+        assert_eq!(state.engine, "firefox");
+        state.bidi.take().unwrap().close().await;
+    }
+
+    #[tokio::test]
+    async fn a_firefox_webdriver_endpoint_without_bidi_is_rejected() {
+        let _guard = webdriver_endpoint_env();
+        let url = webdriver_endpoint(json!({
+            "browserName": "firefox",
+            "browserVersion": "151.0",
+        }))
+        .await;
+        let mut state = DaemonState::new();
+        let error = handle_launch(
+            &json!({ "action": "launch", "cdpUrl": url, "engine": "firefox" }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("No WebDriver BiDi endpoint"), "{error}");
+        assert!(state.webdriver.is_none());
+        assert!(state.bidi.is_none());
     }
 
     fn unique_socket_dir(label: &str) -> PathBuf {
@@ -28965,7 +29223,7 @@ mod tests {
         .await;
         let mut state = DaemonState::new();
         state.webdriver = Some(WebDriverSession::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -28998,7 +29256,7 @@ mod tests {
             *df = Some(DomainFilter::new("example.com"));
         }
         state.webdriver = Some(WebDriverSession::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -29032,7 +29290,7 @@ mod tests {
         .await;
         let mut state = DaemonState::new();
         state.webdriver = Some(WebDriverSession::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
