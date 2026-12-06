@@ -4300,24 +4300,6 @@ fn is_cdp_root_path(parsed: &url::Url) -> bool {
     parsed.path().is_empty() || parsed.path() == "/"
 }
 
-/// Returns `headers` only when discovery stays on the CDP URL's exact origin.
-fn headers_for_discovery<'a>(
-    source: &url::Url,
-    authority: &CdpAuthority,
-    headers: &'a [(String, String)],
-) -> &'a [(String, String)] {
-    let scheme = if authority.secure { "https" } else { "http" };
-    let target = format!("{}://{}:{}/", scheme, authority.host, authority.port);
-    let Ok(target) = url::Url::parse(&target) else {
-        return &[];
-    };
-    if target.origin() == source.origin() {
-        headers
-    } else {
-        &[]
-    }
-}
-
 /// Keeps endpoint headers only when the resolved WebSocket stays on the origin
 /// of `input`, so discovery results cannot redirect credentials elsewhere.
 fn headers_for_resolved_websocket(
@@ -4326,20 +4308,13 @@ fn headers_for_resolved_websocket(
     headers: Option<Vec<(String, String)>>,
 ) -> Option<Vec<(String, String)>> {
     let headers = headers?;
-    let Ok(target) = url::Url::parse(ws_url) else {
-        return None;
-    };
-    let Ok(source) = url::Url::parse(input) else {
-        return Some(headers);
-    };
-    if source.host().is_none() {
-        return Some(headers);
-    }
-    let allowed = crate::native::connect::headers_on_origin(&source, &target, &headers);
-    if allowed.is_empty() && !headers.is_empty() {
-        None
-    } else {
-        Some(headers)
+    let target = url::Url::parse(ws_url).ok()?;
+    match url::Url::parse(input) {
+        Ok(source) if source.host().is_some() => {
+            let allowed = crate::native::connect::headers_on_origin(&source, &target, &headers);
+            (!allowed.is_empty()).then_some(allowed)
+        }
+        _ => Some(headers),
     }
 }
 
@@ -4371,7 +4346,6 @@ async fn resolve_cdp_url(
         }
         let authority = cdp_authority(&parsed)?;
         let query = parsed.query().map(|q| q.to_string());
-        let headers = headers_for_discovery(&parsed, &authority, headers);
         // Preserve the input's encryption: an https:// CDP URL must discover
         // over https/wss so CDP auth headers are never sent in plaintext.
         return if retain_probe {
@@ -4538,12 +4512,6 @@ mod tests {
 
         let explicit = url::Url::parse("https://grid.example:8443/wd/hub").unwrap();
         assert_eq!(cdp_authority(&explicit).unwrap().port, 8443);
-
-        let headers = vec![("Authorization".to_string(), "Bearer secret".to_string())];
-        assert_eq!(
-            headers_for_discovery(&https, &authority, &headers),
-            headers.as_slice()
-        );
     }
 
     #[test]

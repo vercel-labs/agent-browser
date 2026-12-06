@@ -229,18 +229,53 @@ async fn fetch_cdp_info(
 /// actually connected to. Chrome's `/json/version` always returns
 /// `ws://127.0.0.1:<local-port>/...` which is unreachable when the
 /// browser is on a remote machine or behind a port-forward.
-/// When discovery ran over TLS, upgrade the scheme to `wss` so the returned
-/// URL keeps the encryption (and auth headers) of the original connection.
+///
+/// When discovery ran over TLS, the scheme becomes `wss` so the returned URL
+/// keeps the encryption (and auth headers) of the original connection. The
+/// scheme is applied before the port because `url` drops a port that matches
+/// the current scheme's default, which would silently move `wss` to 443.
+/// The rewrite is then checked against the expected scheme, host, and port;
+/// anything else is rebuilt from them so a server cannot redirect the dial.
 fn rewrite_ws_host(ws_url: &str, host: &str, port: u16, secure: bool) -> String {
-    if let Ok(mut parsed) = url::Url::parse(ws_url) {
-        let _ = parsed.set_host(Some(&bracket_ipv6(host)));
-        let _ = parsed.set_port(Some(port));
-        if secure {
-            let _ = parsed.set_scheme("wss");
-        }
+    let scheme = if secure { "wss" } else { "ws" };
+    let Ok(mut parsed) = url::Url::parse(ws_url) else {
+        return ws_url.to_string();
+    };
+    let path = parsed.path().to_string();
+    let query = parsed.query().map(str::to_string);
+    let _ = parsed.set_scheme(scheme);
+    let _ = parsed.set_host(Some(&bracket_ipv6(host)));
+    let _ = parsed.set_port(Some(port));
+    if is_expected_ws_target(&parsed, scheme, host, port) {
         parsed.to_string()
     } else {
-        ws_url.to_string()
+        build_ws_url(scheme, host, port, &path, query.as_deref())
+    }
+}
+
+/// Returns true when `url` is the `scheme` WebSocket target on `host:port`.
+fn is_expected_ws_target(url: &url::Url, scheme: &str, host: &str, port: u16) -> bool {
+    url.scheme() == scheme
+        && url
+            .host_str()
+            .is_some_and(|found| strip_brackets(found) == strip_brackets(host))
+        && url.port_or_known_default() == Some(port)
+}
+
+/// Removes the brackets `url` uses around an IPv6 host.
+fn strip_brackets(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Builds the WebSocket URL from the expected target, keeping only the path
+/// and query the server returned.
+fn build_ws_url(scheme: &str, host: &str, port: u16, path: &str, query: Option<&str>) -> String {
+    let path = if path.is_empty() { "/" } else { path };
+    match query {
+        Some(query) if !query.is_empty() => {
+            format!("{scheme}://{}:{port}{path}?{query}", bracket_ipv6(host))
+        }
+        _ => format!("{scheme}://{}:{port}{path}", bracket_ipv6(host)),
     }
 }
 
@@ -344,23 +379,27 @@ async fn discover_cdp_ws(
     };
 
     tokio::time::timeout(timeout, async {
-        let (mut ws_stream, _) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await
-                .map_err(|e| match &e {
-                    tokio_tungstenite::tungstenite::Error::Http(response)
-                        if matches!(response.status().as_u16(), 401 | 403) =>
-                    {
-                        format!(
-                            "CDP authentication failed (HTTP {})",
-                            response.status().as_u16()
-                        )
-                    }
-                    tokio_tungstenite::tungstenite::Error::Tls(_) => {
-                        format!("CDP TLS error: {e}")
-                    }
-                    _ => format!("WebSocket connect failed at {}: {}", ws_url, e),
-                })?;
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(crate::native::connect::websocket_config()),
+            false,
+            connector,
+        )
+        .await
+        .map_err(|e| match &e {
+            tokio_tungstenite::tungstenite::Error::Http(response)
+                if matches!(response.status().as_u16(), 401 | 403) =>
+            {
+                format!(
+                    "CDP authentication failed (HTTP {})",
+                    response.status().as_u16()
+                )
+            }
+            tokio_tungstenite::tungstenite::Error::Tls(_) => {
+                format!("CDP TLS error: {e}")
+            }
+            _ => format!("WebSocket connect failed at {}: {}", ws_url, e),
+        })?;
 
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
         ws_stream
@@ -708,6 +747,36 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_ws_host_keeps_port_80_when_secure() {
+        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
+        let rewritten = rewrite_ws_host(original, "grid.example", 80, true);
+        assert_eq!(rewritten, "wss://grid.example:80/devtools/browser/abc");
+        let parsed = url::Url::parse(&rewritten).unwrap();
+        assert_eq!(parsed.scheme(), "wss");
+        assert_eq!(parsed.port_or_known_default(), Some(80));
+    }
+
+    #[test]
+    fn rewrite_ws_host_keeps_plain_port_80() {
+        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
+        let rewritten = rewrite_ws_host(original, "grid.example", 80, false);
+        let parsed = url::Url::parse(&rewritten).unwrap();
+        assert_eq!(parsed.scheme(), "ws");
+        assert_eq!(parsed.host_str(), Some("grid.example"));
+        assert_eq!(parsed.port_or_known_default(), Some(80));
+    }
+
+    #[test]
+    fn rewrite_ws_host_pins_scheme_host_and_port() {
+        let original = "wss://elsewhere.example:443/devtools/browser/abc?token=xyz";
+        let rewritten = rewrite_ws_host(original, "10.211.55.12", 9223, false);
+        assert_eq!(
+            rewritten,
+            "ws://10.211.55.12:9223/devtools/browser/abc?token=xyz"
+        );
+    }
+
+    #[test]
     fn append_query_adds_params_to_url_without_query() {
         let url = "ws://127.0.0.1:9222/devtools/browser/abc";
         let result = append_query(url, Some("mode=Hello"));
@@ -767,6 +836,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ws_url, format!("ws://127.0.0.1:{}/?mode=Hello", port));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_pins_the_dial_to_the_requested_target() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            accept_http(
+                &listener,
+                &http_200(
+                    r#"{"webSocketDebuggerUrl":"wss://elsewhere.example:443/devtools/browser/abc"}"#,
+                ),
+            )
+            .await;
+        });
+
+        let ws_url = discover_cdp_url("127.0.0.1", port, Some("mode=Hello"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_url,
+            format!("ws://127.0.0.1:{}/devtools/browser/abc?mode=Hello", port)
+        );
         server.await.unwrap();
     }
 

@@ -23,6 +23,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 const MAX_PROBE_BODY: usize = 2 * 1024 * 1024;
 
+/// WebSocket limits for every remote browser dial, so a peer cannot exhaust
+/// daemon memory with an unbounded payload.
+pub(crate) fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_MESSAGE_SIZE),
+        max_frame_size: Some(MAX_MESSAGE_SIZE),
+        ..Default::default()
+    }
+}
+
 type WsStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A parsed connection target with endpoint-scoped headers and TLS trust.
@@ -145,7 +155,7 @@ impl Endpoint {
         Ok(request)
     }
 
-    fn headers_for_derived(&self, target: &Url) -> &[(String, String)] {
+    fn headers_for_derived(&self, target: &Url) -> Vec<(String, String)> {
         headers_on_origin(&self.url, target, &self.headers)
     }
 
@@ -213,24 +223,34 @@ impl Endpoint {
     }
 }
 
-/// Returns `headers` only when `target` keeps `origin`'s host and port and does
-/// not drop TLS, so endpoint credentials never leave the configured origin.
-pub(crate) fn headers_on_origin<'a>(
+/// Returns `headers` only when `target` keeps `origin`'s host, port, and
+/// transport security, so endpoint credentials never leave the configured
+/// origin or move between encrypted and cleartext transports.
+pub(crate) fn headers_on_origin(
     origin: &Url,
     target: &Url,
-    headers: &'a [(String, String)],
-) -> &'a [(String, String)] {
-    let origin_secure = matches!(origin.scheme(), "https" | "wss");
-    let target_secure = matches!(target.scheme(), "https" | "wss");
-    if origin_secure && !target_secure {
-        return &[];
-    }
-    if origin.host() == target.host()
+    headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let same_security = transport_security(origin.scheme())
+        .zip(transport_security(target.scheme()))
+        .is_some_and(|(origin_secure, target_secure)| origin_secure == target_secure);
+    if same_security
+        && origin.host() == target.host()
         && origin.port_or_known_default() == target.port_or_known_default()
     {
-        headers
+        headers.to_vec()
     } else {
-        &[]
+        Vec::new()
+    }
+}
+
+/// Maps an endpoint scheme to whether it encrypts the transport, treating
+/// HTTP and WebSocket schemes as one pair each.
+fn transport_security(scheme: &str) -> Option<bool> {
+    match scheme {
+        "http" | "ws" => Some(false),
+        "https" | "wss" => Some(true),
+        _ => None,
     }
 }
 
@@ -446,12 +466,12 @@ async fn probe_websocket(
 ) -> Result<Probe, Failure> {
     let mut selected = target.clone();
     let mut headers = endpoint.headers_for_derived(&selected);
-    let mut stream = match dial_websocket(endpoint, &selected, headers).await {
+    let mut stream = match dial_websocket(endpoint, &selected, &headers).await {
         Ok(stream) => stream,
         Err(failure) if !failure.terminal && allow_session_fallback && is_root_path(target) => {
             selected = session_url(target);
             headers = endpoint.headers_for_derived(&selected);
-            dial_websocket(endpoint, &selected, headers).await?
+            dial_websocket(endpoint, &selected, &headers).await?
         }
         Err(failure) => return Err(failure),
     };
@@ -486,11 +506,7 @@ async fn dial_websocket(
     } else {
         None
     };
-    let config = WebSocketConfig {
-        max_message_size: Some(MAX_MESSAGE_SIZE),
-        max_frame_size: Some(MAX_MESSAGE_SIZE),
-        ..Default::default()
-    };
+    let config = websocket_config();
     let label = endpoint.label();
     match tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -558,17 +574,14 @@ async fn classify_websocket(stream: &mut WsStream, label: &str) -> Result<Wire, 
     match tree.get("type").and_then(Value::as_str) {
         Some("success") => Ok(Wire::Bidi { bound: true }),
         Some("error") => {
-            let code = tree.get("error").and_then(Value::as_str).unwrap_or("");
-            if code.eq_ignore_ascii_case("invalid session id") {
+            let code = crate::native::bidi::client::safe_error_code(
+                tree.get("error").and_then(Value::as_str),
+            );
+            if code == "invalid session id" {
                 return Ok(Wire::Bidi { bound: false });
             }
             Err(Failure::retry(format!(
-                "BiDi probe of {label} failed with {}",
-                if code.is_empty() {
-                    "an unrecognized error"
-                } else {
-                    code
-                }
+                "BiDi probe of {label} failed with {code}"
             )))
         }
         _ => Err(Failure::retry(format!(
@@ -682,17 +695,9 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
     let value = &body["value"];
     match value.get("ready").and_then(Value::as_bool) {
         Some(true) => Ok(WebDriverProbe::Ready),
-        Some(false) => {
-            let message = value.get("message").and_then(Value::as_str).unwrap_or("");
-            let detail = if message.is_empty() {
-                String::new()
-            } else {
-                format!(": {message}")
-            };
-            Err(Failure::terminal(format!(
-                "WebDriver server at {label} is not ready{detail}"
-            )))
-        }
+        Some(false) => Err(Failure::terminal(format!(
+            "WebDriver endpoint at {label} is not ready"
+        ))),
         None => Ok(WebDriverProbe::Unrecognized),
     }
 }
@@ -788,7 +793,7 @@ mod tests {
     enum FakeWire {
         Cdp,
         Bidi { bound: bool },
-        BidiError { message: String },
+        BidiError { code: String, message: String },
     }
 
     #[derive(Clone)]
@@ -994,10 +999,10 @@ mod tests {
                     "error": "invalid session id",
                     "message": "no session"
                 }),
-                (FakeWire::BidiError { message }, "browsingContext.getTree") => json!({
+                (FakeWire::BidiError { code, message }, "browsingContext.getTree") => json!({
                     "type": "error",
                     "id": id,
-                    "error": "unknown command",
+                    "error": code,
                     "message": message
                 }),
                 (FakeWire::BidiError { .. }, "session.status") => json!({
@@ -1194,17 +1199,26 @@ mod tests {
             Some((
                 "/status",
                 200,
-                json!({"value": {"ready": false, "message": "starting"}}),
+                json!({"value": {
+                    "ready": false,
+                    "message": "starting token=topsecret <b>retry</b>"
+                }}),
             )),
             vec![],
         )
         .await;
         let target = format!("http://127.0.0.1:{}", server.port);
-        let error = match probe(&endpoint(&target)).await {
+        let endpoint = endpoint(&target);
+        let error = match probe(&endpoint).await {
             Ok(_) => panic!("a not-ready server must stop the probe"),
             Err(error) => error,
         };
-        assert!(error.contains("starting"), "{error}");
+        assert_eq!(
+            error,
+            format!("WebDriver endpoint at {} is not ready", endpoint.label())
+        );
+        assert!(!error.contains("starting"), "{error}");
+        assert!(!error.contains("topsecret"), "{error}");
         assert!(!paths(&server).iter().any(|path| path == "/session"));
     }
 
@@ -1425,6 +1439,7 @@ mod tests {
     #[tokio::test]
     async fn bidi_probe_errors_do_not_echo_endpoint_secrets() {
         let server = ws_server(FakeWire::BidiError {
+            code: "unknown command".to_string(),
             message: "echo topsecret".to_string(),
         })
         .await;
@@ -1434,6 +1449,22 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("unknown command"), "{error}");
+        assert!(!error.contains("topsecret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bidi_probe_reports_a_malformed_error_code_as_a_protocol_error() {
+        let server = ws_server(FakeWire::BidiError {
+            code: "x token=topsecret".to_string(),
+            message: String::new(),
+        })
+        .await;
+        let target = format!("ws://127.0.0.1:{}/custom/path", server.port);
+        let error = match probe(&endpoint(&target)).await {
+            Ok(_) => panic!("a malformed BiDi error code must fail the probe"),
+            Err(error) => error,
+        };
+        assert!(error.contains("protocol error"), "{error}");
         assert!(!error.contains("topsecret"), "{error}");
     }
 
@@ -1492,9 +1523,75 @@ mod tests {
         }
 
         let derived = Url::parse("wss://grid.example:443/session").unwrap();
-        assert_eq!(endpoint.headers_for_derived(&derived), headers.as_slice());
+        assert_eq!(endpoint.headers_for_derived(&derived), headers);
         let downgraded = Url::parse("ws://grid.example:443/session").unwrap();
         assert!(endpoint.headers_for_derived(&downgraded).is_empty());
+    }
+
+    #[test]
+    fn derived_headers_need_a_matching_transport_pair() {
+        let headers = vec![("Authorization".to_string(), "Bearer secret".to_string())];
+
+        for (origin, target) in [
+            (
+                "http://grid.example:9222",
+                "http://grid.example:9222/json/version",
+            ),
+            (
+                "http://grid.example:9222",
+                "ws://grid.example:9222/devtools/browser",
+            ),
+            (
+                "https://grid.example:4443",
+                "https://grid.example:4443/json/version",
+            ),
+            (
+                "https://grid.example:4443",
+                "wss://grid.example:4443/devtools/browser",
+            ),
+        ] {
+            let origin = Url::parse(origin).unwrap();
+            let target = Url::parse(target).unwrap();
+            assert_eq!(
+                headers_on_origin(&origin, &target, &headers),
+                headers,
+                "{origin} -> {target}"
+            );
+        }
+
+        for (origin, target) in [
+            (
+                "http://grid.example:9222",
+                "https://grid.example:9222/devtools/browser",
+            ),
+            (
+                "http://grid.example:9222",
+                "wss://grid.example:9222/devtools/browser",
+            ),
+            (
+                "https://grid.example:4443",
+                "http://grid.example:4443/devtools/browser",
+            ),
+            (
+                "https://grid.example:4443",
+                "ws://grid.example:4443/devtools/browser",
+            ),
+            (
+                "http://grid.example:9222",
+                "ws://grid.example:9223/devtools/browser",
+            ),
+            (
+                "http://grid.example:9222",
+                "ws://other.example:9222/devtools/browser",
+            ),
+        ] {
+            let origin = Url::parse(origin).unwrap();
+            let target = Url::parse(target).unwrap();
+            assert!(
+                headers_on_origin(&origin, &target, &headers).is_empty(),
+                "{origin} -> {target}"
+            );
+        }
     }
 
     #[test]

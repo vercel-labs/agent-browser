@@ -188,7 +188,6 @@ fn media_feature_value(name: &str, value: &str) -> Result<Option<Value>, String>
 /// Builds the `features` payload for `emulation.setMediaFeaturesOverride`.
 fn media_features(media: &EmulatedMedia) -> Result<Value, String> {
     let mut config = Map::new();
-    let mut has_override = false;
 
     if let Some(media_type) = &media.media {
         match media_type.to_ascii_lowercase().as_str() {
@@ -207,21 +206,15 @@ fn media_features(media: &EmulatedMedia) -> Result<Value, String> {
     }
 
     for (name, value) in &media.features {
-        match media_feature_value(name, value)? {
-            Some(value) => {
-                config.insert(name.clone(), value);
-                has_override = true;
-            }
-            None => {
-                config.insert(name.clone(), Value::Null);
-            }
+        if let Some(value) = media_feature_value(name, value)? {
+            config.insert(name.clone(), value);
         }
     }
 
-    if has_override {
-        Ok(Value::Object(config))
-    } else {
+    if config.is_empty() {
         Ok(Value::Null)
+    } else {
+        Ok(Value::Object(config))
     }
 }
 
@@ -680,6 +673,22 @@ mod tests {
         .unwrap();
         assert_eq!(config["prefers-color-scheme"], "dark");
         assert_eq!(config["prefers-reduced-motion"], "reduce");
+    }
+
+    #[test]
+    fn media_features_omit_no_preference_features_from_the_override() {
+        let config = media_features(&EmulatedMedia {
+            media: None,
+            features: vec![
+                ("prefers-color-scheme".to_string(), "dark".to_string()),
+                (
+                    "prefers-reduced-motion".to_string(),
+                    "no-preference".to_string(),
+                ),
+            ],
+        })
+        .unwrap();
+        assert_eq!(config, json!({ "prefers-color-scheme": "dark" }));
     }
 
     #[test]

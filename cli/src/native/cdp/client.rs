@@ -723,11 +723,7 @@ impl CdpClient {
             headers.as_deref().unwrap_or_default(),
         )?;
 
-        let ws_config = WebSocketConfig {
-            max_message_size: None,
-            max_frame_size: None,
-            ..Default::default()
-        };
+        let ws_config = crate::native::connect::websocket_config();
 
         let connector = if url::Url::parse(&normalized_url)
             .is_ok_and(|parsed| parsed.scheme().eq_ignore_ascii_case("wss"))

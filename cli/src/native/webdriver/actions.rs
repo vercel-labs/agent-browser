@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 use url::Url;
 
-use super::backend::{SnapshotBaseline, WebDriverSession};
+use super::backend::{
+    is_stale, pointer_move, whole, ElementHandle, SnapshotBaseline, WebDriverSession,
+};
 use super::client::ELEMENT_KEY;
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::bidi::input;
@@ -211,6 +213,19 @@ fn session(state: &DaemonState) -> Result<&WebDriverSession, String> {
         .ok_or_else(|| "Browser not launched".to_string())
 }
 
+fn finish_after_restore<T>(
+    result: Result<T, String>,
+    restored: Result<(), String>,
+) -> Result<T, String> {
+    match (result, restored) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(restore)) => Err(restore),
+        (Err(error), Err(restore)) => Err(format!(
+            "{error} (also failed to restore browser context: {restore})"
+        )),
+    }
+}
+
 fn selector(cmd: &Value) -> Result<&str, String> {
     cmd.get("selector")
         .and_then(Value::as_str)
@@ -242,8 +257,8 @@ fn pointer_source(kind: &str, actions: Vec<Value>) -> Value {
     }])
 }
 
-fn move_to(x: f64, y: f64) -> Value {
-    json!({ "type": "pointerMove", "x": x, "y": y, "origin": "viewport" })
+fn move_to(x: f64, y: f64) -> Result<Value, String> {
+    pointer_move(x, y, json!("viewport"), 0)
 }
 
 fn mouse_button_number(button: &str) -> u8 {
@@ -787,6 +802,7 @@ fn select_script() -> &'static str {
     if (vals.length > 1 && !el.multiple) return { ok: false, kind: 'not_multiple' };
     const options = Array.from(el.options);
     const labelOf = (o) => (o.label || '').trim();
+    const disabledOf = (o) => o.disabled || !!o.closest('optgroup[disabled]');
     const distinct = (found) => new Set(found.map((o) => o.value)).size;
     const resolve = (value) => {
         const byLabel = by === 'value' ? [] : options.filter((o) => value === labelOf(o));
@@ -812,7 +828,7 @@ fn select_script() -> &'static str {
         return { ok: false, kind: 'not_found_select', n: options.length, options: options.map((o) => ({ value: o.value, label: labelOf(o) })) };
     }
     for (const opt of wanted) {
-        if (opt.disabled) return { ok: false, kind: 'option_disabled' };
+        if (disabledOf(opt)) return { ok: false, kind: 'option_disabled' };
     }
     for (const opt of options) opt.selected = wanted.has(opt);
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -853,6 +869,16 @@ async fn select(cmd: &Value, state: &mut DaemonState, multiple: bool) -> Result<
     }
 }
 
+/// Returns the checked state of a checkable control, or null for any other element.
+fn checked_control_script() -> String {
+    let read = element::ELEMENT_CHECKED_JS;
+    format!(
+        r#"const el = arguments[0];
+        if (!el.matches('input[type=checkbox], input[type=radio], [role=checkbox], [role=radio], [role=switch]')) return null;
+        return ({read}).call(el);"#
+    )
+}
+
 async fn set_checked(cmd: &Value, state: &mut DaemonState, want: bool) -> Result<Value, String> {
     let sel = selector(cmd)?;
     let ref_map = &state.ref_map;
@@ -860,29 +886,26 @@ async fn set_checked(cmd: &Value, state: &mut DaemonState, want: bool) -> Result
         .webdriver
         .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
+    let handle = wb.element_handle(ref_map, sel).await?;
+    let script = checked_control_script();
     let checked = wb
-        .call_on_element(
-            ref_map,
-            sel,
-            &call_fn(element::ELEMENT_CHECKED_JS, 0),
-            vec![],
-        )
+        .check_on_element(&handle, &script, vec![])
         .await?
         .as_bool()
-        .unwrap_or(false);
-    if checked != want {
-        wb.click_count(ref_map, sel, 1).await?;
-        let after = wb
-            .call_on_element(
-                ref_map,
-                sel,
-                &call_fn(element::ELEMENT_CHECKED_JS, 0),
-                vec![],
+        .ok_or_else(|| {
+            forms::form_error(
+                "not_checkable",
+                format!("{sel} is not a checkbox, radio, or switch"),
             )
+        })?;
+    if checked != want {
+        wb.click_handle(&handle, sel, 1).await?;
+        if wb
+            .check_on_element(&handle, &script, vec![])
             .await?
             .as_bool()
-            .unwrap_or(false);
-        if after != want {
+            != Some(want)
+        {
             let (verb, state_name) = if want {
                 ("check", "checked")
             } else {
@@ -945,14 +968,6 @@ async fn scroll_into_view(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "scrolled": sel }))
 }
 
-/// Rounds a coordinate to the integer a W3C action requires, refusing a value that cannot be one.
-fn whole(value: f64) -> Result<i64, String> {
-    if !value.is_finite() || value.abs() > i64::MAX as f64 {
-        return Err(format!("{value} is not a usable integer coordinate"));
-    }
-    Ok(value.round() as i64)
-}
-
 async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let (delta_x, delta_y) = interaction::scroll_delta(cmd);
     let target = cmd
@@ -1006,7 +1021,8 @@ async fn mouse(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let x = cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0);
     let y = cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0);
     let button = cmd.get("button").and_then(Value::as_str).unwrap_or("none");
-    let mut steps = vec![move_to(x, y)];
+    let (x, y) = (whole(x)? as f64, whole(y)? as f64);
+    let mut steps = vec![move_to(x, y)?];
     match event_type {
         "mousePressed" => {
             steps.push(json!({ "type": "pointerDown", "button": mouse_button_number(button) }))
@@ -1027,21 +1043,14 @@ async fn mouse(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
 async fn mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let x = cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0);
     let y = cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+    let (x, y) = (whole(x)? as f64, whole(y)? as f64);
     let options = chrome::PointerMoveOptions::from_cmd(cmd, state);
     let steps =
         chrome::plan_pointer_move((state.mouse_state.x, state.mouse_state.y), (x, y), &options);
     let actions = steps
         .into_iter()
-        .map(|(x, y, duration)| {
-            json!({
-                "type": "pointerMove",
-                "x": x,
-                "y": y,
-                "origin": "viewport",
-                "duration": duration,
-            })
-        })
-        .collect();
+        .map(|(x, y, duration)| pointer_move(x, y, json!("viewport"), duration))
+        .collect::<Result<Vec<_>, String>>()?;
     session(state)?
         .run_actions(pointer_source("mouse", actions))
         .await?;
@@ -1063,7 +1072,7 @@ async fn mouse_button_event(
         json!({ "type": "pointerUp", "button": mouse_button_number(button) })
     };
     session(state)?
-        .run_actions(pointer_source("mouse", vec![move_to(x, y), action]))
+        .run_actions(pointer_source("mouse", vec![move_to(x, y)?, action]))
         .await?;
     let key = if pressed { "pressed" } else { "released" };
     Ok(json!({ key: true }))
@@ -1097,6 +1106,43 @@ async fn wheel(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "scrolled": true, "deltaX": delta_x, "deltaY": delta_y }))
 }
 
+/// The press, ten interpolated moves and the release that carry a drag between two top-level
+/// points.
+fn drag_steps(from: (f64, f64), to: (f64, f64)) -> Result<Vec<Value>, String> {
+    let mut steps = vec![
+        move_to(from.0, from.1)?,
+        json!({ "type": "pointerDown", "button": 0 }),
+    ];
+    for index in 1..=10 {
+        let share = f64::from(index) / 10.0;
+        steps.push(move_to(
+            from.0 + (to.0 - from.0) * share,
+            from.1 + (to.1 - from.1) * share,
+        )?);
+    }
+    steps.push(json!({ "type": "pointerUp", "button": 0 }));
+    Ok(steps)
+}
+
+/// Measures both endpoints without scrolling after both have been brought into view.
+async fn cross_frame_drag_points(
+    wb: &WebDriverSession,
+    source: &ElementHandle,
+    target: &ElementHandle,
+) -> Result<((f64, f64), (f64, f64)), String> {
+    let source_scrolled = wb.top_level_point(source).await?;
+    let target_scrolled = wb.top_level_point(target).await?;
+    let source_now = wb.visible_top_level_point(source).await?;
+    let target_now = wb.visible_top_level_point(target).await?;
+    if source_now != source_scrolled || target_now != target_scrolled {
+        return Err(
+            "The drag source and target moved before a stable viewport could be verified"
+                .to_string(),
+        );
+    }
+    Ok((source_now, target_now))
+}
+
 async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let source = arg(cmd, "source")?;
     let target = arg(cmd, "target")?;
@@ -1109,33 +1155,21 @@ async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let target_handle = wb.element_handle(ref_map, target).await?;
     if source_handle.frames == target_handle.frames {
         let steps = vec![
-            json!({
-                "type": "pointerMove", "duration": 0, "x": 0, "y": 0,
-                "origin": { ELEMENT_KEY: source_handle.id },
-            }),
+            pointer_move(0.0, 0.0, json!({ ELEMENT_KEY: source_handle.id }), 0)?,
             json!({ "type": "pointerDown", "button": 0 }),
-            json!({
-                "type": "pointerMove", "duration": 250, "x": 0, "y": 0,
-                "origin": { ELEMENT_KEY: target_handle.id },
-            }),
+            pointer_move(0.0, 0.0, json!({ ELEMENT_KEY: target_handle.id }), 250)?,
             json!({ "type": "pointerUp", "button": 0 }),
         ];
         wb.run_actions_in(&source_handle.frames, pointer_source("mouse", steps))
             .await?;
     } else {
-        let (sx, sy) = wb.top_level_point(&source_handle).await?;
-        let (tx, ty) = wb.top_level_point(&target_handle).await?;
-        let mut steps = vec![
-            move_to(sx, sy),
-            json!({ "type": "pointerDown", "button": 0 }),
-        ];
-        for index in 1..=10 {
-            let share = f64::from(index) / 10.0;
-            steps.push(move_to(sx + (tx - sx) * share, sy + (ty - sy) * share));
+        let dragged = async {
+            let (from, to) = cross_frame_drag_points(wb, &source_handle, &target_handle).await?;
+            wb.run_actions(pointer_source("mouse", drag_steps(from, to)?))
+                .await
         }
-        steps.push(json!({ "type": "pointerUp", "button": 0 }));
-        wb.run_actions(pointer_source("mouse", steps)).await?;
-        wb.restore_active_frames().await?;
+        .await;
+        finish_after_restore(dragged, wb.restore_active_frames().await)?;
     }
     Ok(json!({ "dragged": true, "source": source, "target": target }))
 }
@@ -1149,10 +1183,7 @@ async fn tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
         .ok_or_else(|| "Browser not launched".to_string())?;
     let handle = wb.element_handle(ref_map, sel).await?;
     let steps = vec![
-        json!({
-            "type": "pointerMove", "duration": 0, "x": 0, "y": 0,
-            "origin": { ELEMENT_KEY: handle.id },
-        }),
+        pointer_move(0.0, 0.0, json!({ ELEMENT_KEY: handle.id }), 0)?,
         json!({ "type": "pointerDown", "button": 0 }),
         json!({ "type": "pointerUp", "button": 0 }),
     ];
@@ -1181,20 +1212,10 @@ async fn swipe(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
             cmd.get("endY").and_then(Value::as_f64).unwrap_or(100.0),
         ),
     };
-    let from_x = whole(start_x)?;
-    let from_y = whole(start_y)?;
-    let to_x = whole(end_x)?;
-    let to_y = whole(end_y)?;
     let steps = vec![
-        json!({
-            "type": "pointerMove", "duration": 0, "origin": "viewport",
-            "x": from_x, "y": from_y,
-        }),
+        move_to(start_x, start_y)?,
         json!({ "type": "pointerDown", "button": 0 }),
-        json!({
-            "type": "pointerMove", "duration": duration, "origin": "viewport",
-            "x": to_x, "y": to_y,
-        }),
+        pointer_move(end_x, end_y, json!("viewport"), duration)?,
         json!({ "type": "pointerUp", "button": 0 }),
     ];
     session(state)?
@@ -1225,7 +1246,7 @@ async fn upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if !wb.is_file_input(&handle).await? {
         return Err(format!("{sel} is not an <input type=\"file\"> element"));
     }
-    wb.send_keys_to(ref_map, sel, &files.join("\n")).await?;
+    wb.send_keys_to_handle(&handle, &files.join("\n")).await?;
     if let Some(warning) = warning {
         state.push_action_warning(&warning);
     }
@@ -1411,10 +1432,18 @@ async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
             wb.client()
                 .call(Method::POST, "/window", Some(&json!({ "handle": target })))
                 .await?;
-            wb.client().call(Method::DELETE, "/window", None).await?;
-            wb.client()
-                .call(Method::POST, "/window", Some(&json!({ "handle": active })))
-                .await?;
+            let deleted = wb.client().call(Method::DELETE, "/window", None).await;
+            let restored = async {
+                wb.client()
+                    .call(Method::POST, "/window", Some(&json!({ "handle": active })))
+                    .await?;
+                if deleted.is_err() && !wb.active_frames.is_empty() {
+                    wb.restore_active_frames().await?;
+                }
+                Ok(())
+            }
+            .await;
+            finish_after_restore(deleted, restored)?;
         }
         (tab_id, target)
     };
@@ -1453,6 +1482,10 @@ async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         wb.client()
             .call(Method::POST, "/window", Some(&json!({ "handle": handle })))
             .await?;
+        state.ref_map.invalidate_all_documents();
+        state.active_frame_id = None;
+        wb.clear_frames();
+        wb.baseline = None;
         if let Some(viewport) = cmd.get("viewport") {
             let width = viewport
                 .get("width")
@@ -1462,13 +1495,7 @@ async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
                 .get("height")
                 .and_then(Value::as_i64)
                 .unwrap_or(720);
-            wb.client()
-                .call(
-                    Method::POST,
-                    "/window/rect",
-                    Some(&json!({ "width": width, "height": height })),
-                )
-                .await?;
+            resize_client_area(wb, width, height).await?;
         }
         let handles = wb.client().get_window_handles().await?;
         let tabs = wb.sync_tabs(&handles);
@@ -1480,12 +1507,6 @@ async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
             .unwrap_or_default();
         (tab_id, total)
     };
-    state.ref_map.invalidate_all_documents();
-    state.active_frame_id = None;
-    if let Some(wb) = state.webdriver.as_mut() {
-        wb.clear_frames();
-        wb.baseline = None;
-    }
     Ok(json!({ "tabId": tab_id, "total": total }))
 }
 
@@ -1563,7 +1584,72 @@ async fn main_frame(state: &mut DaemonState) -> Result<Value, String> {
     Ok(json!({ "frame": "main" }))
 }
 
-async fn viewport(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+/// How long a resized window may take to report its new client area, and how often to ask.
+const VIEWPORT_SETTLE: Duration = Duration::from_secs(1);
+const VIEWPORT_POLL: Duration = Duration::from_millis(25);
+
+/// Computes the outer dimension needed for a client area using the reported browser chrome.
+fn outer_dimension(requested: i64, outer: &Value, inner: &Value) -> Result<i64, String> {
+    let extra = match (outer.as_i64(), inner.as_i64()) {
+        (Some(outer), Some(inner)) if outer > 0 && inner > 0 => outer - inner,
+        _ => 0,
+    };
+    requested
+        .checked_add(extra)
+        .filter(|size| (1..=i64::from(i32::MAX)).contains(size))
+        .ok_or_else(|| {
+            "The requested viewport is outside the driver's valid window size range".to_string()
+        })
+}
+
+/// Resizes the outer window and verifies the resulting top-level client area.
+async fn resize_client_area(wb: &WebDriverSession, width: i64, height: i64) -> Result<(), String> {
+    if width <= 0 || height <= 0 {
+        return Err("Viewport width and height must be positive".to_string());
+    }
+    wb.client().switch_to_frame(None).await?;
+    let size = wb.client().execute_script(
+        "return [window.outerWidth, window.innerWidth, window.outerHeight, window.innerHeight];",
+        vec![],
+    ).await?;
+    let width_with_chrome = outer_dimension(width, &size[0], &size[1])?;
+    let height_with_chrome = outer_dimension(height, &size[2], &size[3])?;
+    wb.client()
+        .call(
+            Method::POST,
+            "/window/rect",
+            Some(&json!({
+                "width": width_with_chrome,
+                "height": height_with_chrome,
+            })),
+        )
+        .await?;
+
+    let deadline = Instant::now() + VIEWPORT_SETTLE;
+    let mut actual = None;
+    while Instant::now() < deadline {
+        let measurement = wb
+            .client()
+            .execute_script("return [window.innerWidth, window.innerHeight];", vec![]);
+        let Ok(measured) = tokio::time::timeout_at(deadline, measurement).await else {
+            break;
+        };
+        let measured = measured?;
+        actual = measured[0].as_i64().zip(measured[1].as_i64());
+        if actual == Some((width, height)) {
+            return Ok(());
+        }
+        tokio::time::sleep_until((Instant::now() + VIEWPORT_POLL).min(deadline)).await;
+    }
+    let measured = actual
+        .map(|(w, h)| format!("; measured {w}x{h}"))
+        .unwrap_or_default();
+    Err(format!(
+        "The driver could not confirm the requested {width}x{height} viewport{measured}"
+    ))
+}
+
+async fn viewport(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if cmd.get("mobile").and_then(Value::as_bool) == Some(true) {
         return Err("Mobile emulation is not supported over WebDriver Classic".to_string());
     }
@@ -1576,22 +1662,12 @@ async fn viewport(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     }
     let width = cmd.get("width").and_then(Value::as_i64).unwrap_or(1280);
     let height = cmd.get("height").and_then(Value::as_i64).unwrap_or(720);
-    let wb = session(state)?;
-    wb.client()
-        .call(
-            Method::POST,
-            "/window/rect",
-            Some(&json!({ "width": width, "height": height })),
-        )
-        .await?;
-    wb.client().switch_to_frame(None).await?;
-    let measured = wb
-        .evaluate("[window.innerWidth, window.innerHeight]")
-        .await?;
-    WebDriverSession::enter(wb.client(), &wb.active_frames).await?;
+    let wb = state.webdriver.as_mut().ok_or("Browser not launched")?;
+    let applied = resize_client_area(wb, width, height).await;
+    finish_after_restore(applied, wb.restore_active_frames().await)?;
     Ok(json!({
-        "width": measured[0].as_i64().unwrap_or(width),
-        "height": measured[1].as_i64().unwrap_or(height),
+        "width": width,
+        "height": height,
         "deviceScaleFactor": 1.0,
         "mobile": false,
     }))
@@ -1672,20 +1748,38 @@ fn cookie_matches_url(cookie: &Value, url: &Url) -> bool {
     true
 }
 
+/// The URLs a `cookies_get` filter asks for, or `None` when the caller gave no `urls` at all. A
+/// present argument is validated as a whole, so a malformed list is refused rather than read as
+/// no filter, and an empty list matches no cookies.
+fn cookie_url_filter(cmd: &Value) -> Result<Option<Vec<Url>>, String> {
+    let Some(value) = cmd.get("urls") else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "'urls' must be an array of URLs".to_string())?;
+    let mut urls = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let raw = entry
+            .as_str()
+            .ok_or_else(|| format!("`urls[{index}]` is not a string"))?;
+        let url = Url::parse(raw)
+            .map_err(|error| format!("`urls[{index}]` is not a valid URL: {error}"))?;
+        if url.host_str().is_none() {
+            return Err(format!(
+                "`urls[{index}]` has no host to match cookies against"
+            ));
+        }
+        urls.push(url);
+    }
+    Ok(Some(urls))
+}
+
 async fn cookies_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let urls = cookie_url_filter(cmd)?;
     let cookies = session(state)?.get_cookies().await?;
-    let urls: Vec<Url> = cmd
-        .get("urls")
-        .and_then(Value::as_array)
-        .map(|urls| {
-            urls.iter()
-                .filter_map(Value::as_str)
-                .filter_map(|url| Url::parse(url).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let filtered = match cookies.as_array() {
-        Some(list) if !urls.is_empty() => Value::Array(
+    let filtered = match (urls, cookies.as_array()) {
+        (Some(urls), Some(list)) => Value::Array(
             list.iter()
                 .filter(|cookie| urls.iter().any(|url| cookie_matches_url(cookie, url)))
                 .cloned()
@@ -1907,13 +2001,13 @@ async fn pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
 /// Whether a WebDriver error says the element or its frame left the page.
 fn element_is_gone(error: &str) -> bool {
-    [
-        "stale element reference",
-        "no such element",
-        "no such frame",
-    ]
-    .iter()
-    .any(|code| error.starts_with(code))
+    is_stale(error) || error.starts_with("Stale ref @")
+}
+
+/// Whether a gone element already satisfies the wait. An element that left the page is both
+/// hidden and detached, so those states match without another poll.
+fn gone_satisfies_wait(state_name: &str) -> bool {
+    matches!(state_name, "hidden" | "detached")
 }
 
 /// Whether a wait poll failed in a way that no further polling can fix.
@@ -1924,24 +2018,38 @@ fn is_permanent_wait_error(error: &str) -> bool {
             .any(|code| error.starts_with(code))
 }
 
+/// Polls `expression` until JavaScript reports it truthy, and returns the value the match was
+/// decided from so the caller does not ask the page a second time.
+async fn wait_for_value(
+    wb: &WebDriverSession,
+    expression: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let probe = format!(
+        "return (async () => {{ const value = await (\n{expression}\n); return {{ matched: !!value, value }}; }})();"
+    );
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {timeout_ms}ms"));
+        }
+        match tokio::time::timeout_at(deadline, wb.client().execute_script(&probe, vec![])).await {
+            Ok(Ok(value)) if value["matched"].as_bool() == Some(true) => {
+                return Ok(value["value"].clone())
+            }
+            Ok(Err(error)) if is_permanent_wait_error(&error) => return Err(error),
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
+        }
+        tokio::time::sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
+    }
+}
+
 async fn wait_for_expression(
     wb: &WebDriverSession,
     expression: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!("Wait timed out after {timeout_ms}ms"));
-        }
-        match tokio::time::timeout(remaining, wb.evaluate(expression)).await {
-            Ok(Ok(value)) if value.as_bool() == Some(true) => return Ok(()),
-            Ok(Err(error)) if is_permanent_wait_error(&error) => return Err(error),
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
-        }
-        sleep(POLL_INTERVAL).await;
-    }
+    wait_for_value(wb, expression, timeout_ms).await.map(|_| ())
 }
 
 /// The expression a load state maps to. `networkidle` has no WebDriver Classic equivalent.
@@ -1955,23 +2063,28 @@ fn ready_state_expression(state: &str) -> Result<&'static str, String> {
     }
 }
 
-async fn wait_for_url(wb: &WebDriverSession, pattern: &str, timeout_ms: u64) -> Result<(), String> {
+/// Polls the session URL and returns the URL that matched `pattern`.
+async fn wait_for_url(
+    wb: &WebDriverSession,
+    pattern: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(format!("Wait timed out after {timeout_ms}ms"));
         }
-        if let Ok(Ok(url)) = tokio::time::timeout(remaining, wb.get_url()).await {
+        if let Ok(Ok(url)) = tokio::time::timeout_at(deadline, wb.get_url()).await {
             if chrome::route_url_matches(pattern, &url) {
-                return Ok(());
+                return Ok(url);
             }
         }
-        sleep(POLL_INTERVAL).await;
+        tokio::time::sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
     }
 }
 
-/// Polls one ref through the session instead of handing `@eN` to a CSS query.
+/// Polls one ref through the session instead of handing `@eN` to a CSS query. An element that
+/// is gone from the page already satisfies a hidden or detached wait.
 async fn ref_state(
     wb: &mut WebDriverSession,
     ref_map: &RefMap,
@@ -1980,7 +2093,9 @@ async fn ref_state(
 ) -> Result<bool, String> {
     let handle = match wb.element_handle(ref_map, selector).await {
         Ok(handle) => handle,
-        Err(error) if state_name == "detached" && element_is_gone(&error) => return Ok(true),
+        Err(error) if gone_satisfies_wait(state_name) && element_is_gone(&error) => {
+            return Ok(true)
+        }
         Err(error) => return Err(error),
     };
     let script = match state_name {
@@ -2001,7 +2116,13 @@ async fn ref_state(
              return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) !== 0;"
         }
     };
-    let value = wb.check_on_element(&handle, script, vec![]).await?;
+    let value = match wb.check_on_element(&handle, script, vec![]).await {
+        Ok(value) => value,
+        Err(error) if gone_satisfies_wait(state_name) && element_is_gone(&error) => {
+            return Ok(true)
+        }
+        Err(error) => return Err(error),
+    };
     Ok(value.as_bool() == Some(true))
 }
 
@@ -2062,7 +2183,7 @@ async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     }
 
     if let Some(function) = cmd.get("function").and_then(Value::as_str) {
-        wait_for_expression(session(state)?, &format!("!!({function})"), timeout_ms).await?;
+        wait_for_expression(session(state)?, &format!("({function})"), timeout_ms).await?;
         return Ok(json!({ "waited": "function" }));
     }
 
@@ -2078,9 +2199,7 @@ async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
 
 async fn wait_for_url_action(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let pattern = arg(cmd, "url")?;
-    let wb = session(state)?;
-    wait_for_url(wb, pattern, state.timeout_ms(cmd)).await?;
-    let url = wb.get_url().await.unwrap_or_default();
+    let url = wait_for_url(session(state)?, pattern, state.timeout_ms(cmd)).await?;
     Ok(json!({ "url": url }))
 }
 
@@ -2093,10 +2212,13 @@ async fn wait_for_load_state(cmd: &Value, state: &DaemonState) -> Result<Value, 
 
 async fn wait_for_function(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let expression = arg(cmd, "expression")?;
-    let wb = session(state)?;
-    wait_for_expression(wb, &format!("!!({expression})"), state.timeout_ms(cmd)).await?;
-    let result = wb.evaluate(&format!("({expression})")).await?;
-    Ok(json!({ "result": result }))
+    let value = wait_for_value(
+        session(state)?,
+        &format!("({expression})"),
+        state.timeout_ms(cmd),
+    )
+    .await?;
+    Ok(json!({ "result": value }))
 }
 
 fn baseline_text(cmd: &Value) -> Result<String, String> {
@@ -2325,16 +2447,12 @@ async fn state_save(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "saved": true, "path": saved }))
 }
 
-async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let path = arg(cmd, "path")?;
-    let json = saved_state::read_state_json(path)?;
-    let storage_state: saved_state::StorageState =
-        serde_json::from_str(&json).map_err(|error| format!("Invalid state file: {error}"))?;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-
+/// Writes a saved state while the session is at the top-level frame, where each origin's URL can
+/// be checked, and reports the origins and cookies the page refused.
+async fn apply_saved_state(
+    wb: &WebDriverSession,
+    storage_state: &saved_state::StorageState,
+) -> Result<(Vec<String>, Vec<Value>), String> {
     let mut skipped_cookies = Vec::new();
     for cookie in &storage_state.cookies {
         let written = wb
@@ -2362,7 +2480,6 @@ async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_default();
     let mut skipped = Vec::new();
-    WebDriverSession::enter(wb.client(), &[]).await?;
     for origin in &storage_state.origins {
         if origin.origin != current_origin {
             skipped.push(origin.origin.clone());
@@ -2396,11 +2513,25 @@ async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
             skipped.push(origin.origin.clone());
         }
     }
-    let frames = wb.active_frames.clone();
-    if let Err(error) = WebDriverSession::enter(wb.client(), &frames).await {
-        wb.clear_frames();
-        return Err(error);
+    Ok((skipped, skipped_cookies))
+}
+
+async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let path = arg(cmd, "path")?;
+    let state_json = saved_state::read_state_json(path)?;
+    let storage_state: saved_state::StorageState = serde_json::from_str(&state_json)
+        .map_err(|error| format!("Invalid state file: {error}"))?;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let applied = async {
+        wb.client().switch_to_frame(None).await?;
+        apply_saved_state(wb, &storage_state).await
     }
+    .await;
+    let (skipped, skipped_cookies) =
+        finish_after_restore(applied, wb.restore_active_frames().await)?;
     Ok(json!({
         "loaded": true,
         "path": path,
@@ -2411,7 +2542,10 @@ async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_matches_url, path_matches, resolve_tab_index, whole};
+    use super::{
+        cookie_matches_url, cookie_url_filter, drag_steps, element_is_gone, gone_satisfies_wait,
+        outer_dimension, path_matches, pointer_move, resolve_tab_index, whole,
+    };
     use serde_json::json;
     use url::Url;
 
@@ -2483,5 +2617,83 @@ mod tests {
     fn action_coordinates_are_whole_numbers() {
         assert_eq!(whole(10.6).unwrap(), 11);
         assert!(whole(f64::NAN).is_err());
+    }
+
+    /// Every pointer move carries whole numbers, so a fractional request cannot reach the wire.
+    #[test]
+    fn pointer_moves_carry_whole_coordinates() {
+        let moved = pointer_move(10.6, -3.2, json!("viewport"), 0).unwrap();
+        assert_eq!(moved["x"].as_i64(), Some(11));
+        assert_eq!(moved["y"].as_i64(), Some(-3));
+        assert_eq!(moved["origin"], json!("viewport"));
+        assert!(pointer_move(f64::NAN, 0.0, json!("viewport"), 0).is_err());
+    }
+
+    /// A cross-frame drag path is a press, ten interpolated moves and a release, all whole.
+    #[test]
+    fn drag_path_is_whole_and_reaches_the_target() {
+        let steps = drag_steps((10.0, 20.0), (110.0, 220.0)).unwrap();
+        assert_eq!(steps.len(), 13);
+        assert_eq!(steps[1], json!({ "type": "pointerDown", "button": 0 }));
+        for step in &steps[2..12] {
+            assert!(step["x"].as_i64().is_some(), "{step}");
+            assert!(step["y"].as_i64().is_some(), "{step}");
+        }
+        assert_eq!(steps[11]["x"].as_i64(), Some(110));
+        assert_eq!(steps[11]["y"].as_i64(), Some(220));
+        assert_eq!(steps[12], json!({ "type": "pointerUp", "button": 0 }));
+    }
+
+    /// The chrome around the client area is added to a window rect request, and a driver that
+    /// reports no usable size gets no compensation.
+    #[test]
+    fn window_chrome_is_measured_from_the_outer_and_inner_size() {
+        assert_eq!(
+            outer_dimension(800, &json!(1000), &json!(980)).unwrap(),
+            820
+        );
+        assert_eq!(
+            outer_dimension(800, &json!(980), &json!(1000)).unwrap(),
+            780
+        );
+        assert_eq!(outer_dimension(800, &json!(0), &json!(800)).unwrap(), 800);
+        assert!(outer_dimension(i64::MAX, &json!(1000), &json!(980)).is_err());
+    }
+
+    /// A `urls` argument that is present but malformed is refused; an empty list matches nothing.
+    #[test]
+    fn cookie_url_filter_refuses_malformed_arguments() {
+        assert!(cookie_url_filter(&json!({})).unwrap().is_none());
+        assert!(cookie_url_filter(&json!({ "urls": null })).is_err());
+        assert_eq!(
+            cookie_url_filter(&json!({ "urls": [] })).unwrap(),
+            Some(Vec::new())
+        );
+        let urls = cookie_url_filter(&json!({ "urls": ["https://app.example.test/auth"] }))
+            .unwrap()
+            .expect("a non-empty list filters");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("app.example.test"));
+        assert!(cookie_url_filter(&json!({ "urls": "https://app.example.test" })).is_err());
+        assert!(cookie_url_filter(&json!({ "urls": [42] })).is_err());
+        assert!(cookie_url_filter(&json!({ "urls": ["not a url"] })).is_err());
+        assert!(cookie_url_filter(&json!({ "urls": ["about:blank"] })).is_err());
+    }
+
+    /// A probe that finds the element gone already satisfies a hidden or detached wait.
+    #[test]
+    fn a_gone_probe_satisfies_hidden_and_detached() {
+        for code in [
+            "stale element reference: gone",
+            "no such element: gone",
+            "no such frame: gone",
+        ] {
+            assert!(element_is_gone(code));
+        }
+        assert!(!element_is_gone("javascript error: boom"));
+        assert!(gone_satisfies_wait("hidden"));
+        assert!(gone_satisfies_wait("detached"));
+        assert!(!gone_satisfies_wait("visible"));
+        assert!(!gone_satisfies_wait("attached"));
     }
 }

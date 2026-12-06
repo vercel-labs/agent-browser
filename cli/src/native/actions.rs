@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -20,7 +20,7 @@ use crate::session_settings::{
 use super::a11y;
 use super::auth;
 use super::bidi;
-use super::bidi::session::BidiLink;
+use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
 use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
@@ -942,7 +942,7 @@ pub struct DaemonState {
     /// The WebDriver capabilities the running session was opened with, keyed
     /// by the endpoint or provider they were opened on. `Value::Null` when none
     /// were given.
-    active_capabilities: Option<(String, Value)>,
+    active_capabilities: Option<(Connection, Value)>,
 }
 
 fn default_idle_shutdown_is_blocked(
@@ -3923,22 +3923,15 @@ async fn attach_probed_provider(
             Ok(ProviderAttach::Session)
         }
         Probe::WebDriver => {
-            let sent = merge_capabilities(conn.capabilities.as_ref(), capabilities.as_ref());
+            let sent = merge_capabilities(conn.capabilities.as_ref(), capabilities.as_ref())?;
             let opened = open_webdriver(
                 &endpoint,
-                webdriver_capabilities(requested_engine.as_deref(), sent.as_ref()),
+                webdriver_capabilities(requested_engine.as_deref(), Some(&sent)),
                 None,
             )
             .await?;
+            adopt_provider_webdriver(state, opened, engine, provider).await?;
             remember_webdriver_capabilities(state, capabilities);
-            match opened {
-                Opened::Bidi { link, .. } => {
-                    adopt_provider_bidi(state, link, engine, provider).await?;
-                }
-                Opened::Classic(session) => {
-                    adopt_webdriver_session(state, session, engine, Some(provider)).await?;
-                }
-            }
             Ok(ProviderAttach::Session)
         }
     }
@@ -4075,7 +4068,7 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
 /// Close every browser backend owned by the daemon.
 ///
 pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
-    let _ = close_current_browser(state).await;
+    let _ = close_all_browser_backends(state).await;
     if let Some(task) = state.fetch_handler_task.take() {
         task.abort();
     }
@@ -4180,7 +4173,6 @@ pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<
 /// because Safari and iOS sessions live outside `state.browser`. A WebDriver
 /// session that already exited is released without error.
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
-    let close_result = close_current_browser(state).await;
     let webdriver_result = match state.webdriver.take() {
         Some(mut webdriver) => {
             let exited = webdriver.has_exited();
@@ -4192,6 +4184,7 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
         }
         None => Ok(()),
     };
+    let close_result = close_current_browser(state).await;
     match (close_result, webdriver_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -4737,6 +4730,7 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 /// Fields the CLI adds to every command to carry session configuration. They
 /// are not part of the action, so stream broadcasts and flow recordings drop them.
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
+    "capabilities",
     "plugins",
     "settings",
     "tls",
@@ -4978,7 +4972,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // The settings the browser will be launched with, when the patch changes them.
     let launch_plan = launch_patch
         .as_ref()
-        .map(|patch| state.settings.plan(patch))
+        .map(|patch| {
+            state
+                .settings
+                .plan_live(patch, state.protocol() == Some(Protocol::Bidi))
+        })
         .filter(|plan| plan.relaunch);
     let skip_launch = skip_launch_action(action);
     let needs_launch = if !skip_launch && !auth_login_no_navigate {
@@ -4989,7 +4987,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             true
         } else {
             match state.protocol() {
-                Some(Protocol::Bidi) => state.bidi.as_mut().is_some_and(|ff| ff.has_exited()),
+                Some(Protocol::Bidi) => {
+                    state.bidi.as_mut().is_some_and(|ff| ff.has_exited())
+                        || webdriver_capabilities_changed(state, cmd)
+                }
                 Some(Protocol::Cdp) => {
                     let mgr = state
                         .browser
@@ -6838,10 +6839,23 @@ async fn auto_launch_with(
         prepared,
     ))
     .await;
-    if result.is_ok() && !resumed {
-        let is_bidi = state.protocol() == Some(Protocol::Bidi) || state.engine == "firefox";
-        let engine = if is_bidi { "firefox" } else { &state.engine };
-        state.attached_target = attached_target_for(&state.settings.connection(), engine);
+    if result.is_ok() {
+        let connection = state.settings.connection();
+        if state
+            .active_capabilities
+            .as_ref()
+            .is_some_and(|(opened_for, _)| *opened_for != connection)
+        {
+            state.active_capabilities = None;
+        }
+        if !resumed {
+            let engine = if state.protocol() == Some(Protocol::Bidi) {
+                "firefox"
+            } else {
+                &state.engine
+            };
+            state.attached_target = attached_target_for(&connection, engine);
+        }
     }
     result
 }
@@ -7038,10 +7052,9 @@ async fn launch_browser_from_settings(
                 None,
             )
             .await?;
-            remember_webdriver_capabilities(state, capabilities);
-            match opened {
+            let result = match opened {
                 Opened::Bidi { link, .. } => {
-                    return Box::pin(launch_bidi_session(
+                    Box::pin(launch_bidi_session(
                         state,
                         options,
                         plugins,
@@ -7050,7 +7063,7 @@ async fn launch_browser_from_settings(
                         strict_state,
                         Some(BidiAttach { link }),
                     ))
-                    .await;
+                    .await
                 }
                 Opened::Classic(session) => {
                     if requested_engine.as_deref() == Some("firefox") {
@@ -7062,9 +7075,11 @@ async fn launch_browser_from_settings(
                     }
                     let engine = requested_engine.unwrap_or_else(|| "webdriver".to_string());
                     adopt_webdriver_session(state, session, &engine, None).await?;
-                    return Ok(json!({ "backend": "webdriver" }));
+                    Ok(json!({ "backend": "webdriver" }))
                 }
-            }
+            }?;
+            remember_webdriver_capabilities(state, capabilities);
+            return Ok(result);
         }
         Some(Probe::Cdp(cdp)) => Some(cdp),
         None => None,
@@ -8428,21 +8443,21 @@ async fn launch_bidi_session(
     let require_firefox = state.settings.engine().as_deref() == Some("firefox");
     let mut session = match attach {
         Some(BidiAttach { link }) => {
-            bidi::session::BidiSession::open(
-                link,
-                None,
-                &options,
-                net,
-                state.auto_dialog,
-                bidi::emulation::Settings::default(),
-                require_firefox,
-            )
-            .await?
-        }
-        None => {
-            bidi::session::BidiSession::launch(&options, net, state.auto_dialog, (&setup).into())
+            match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox)
                 .await?
+            {
+                AttachedWebDriver::Bidi(session) => *session,
+                AttachedWebDriver::Classic(classic) => {
+                    let engine = state
+                        .settings
+                        .engine()
+                        .unwrap_or_else(|| "webdriver".to_string());
+                    adopt_webdriver_session(state, *classic, &engine, None).await?;
+                    return Ok(json!({ "backend": "webdriver" }));
+                }
+            }
         }
+        None => BidiSession::launch(&options, net, state.auto_dialog, (&setup).into()).await?,
     };
     if contained
         || state.proxy_credentials.read().await.is_some()
@@ -8517,10 +8532,9 @@ fn webdriver_capabilities(engine: Option<&str>, explicit: Option<&Value>) -> Val
 
 /// The endpoint a session's connection names, which keys the WebDriver
 /// capabilities the session was opened with.
-fn endpoint_key(connection: &Connection) -> Option<String> {
+fn endpoint_key(connection: Connection) -> Option<Connection> {
     match connection {
-        Connection::Cdp(target) => Some(target.clone()),
-        Connection::Provider(provider) => Some(provider.clone()),
+        Connection::Cdp(_) | Connection::Provider(_) => Some(connection),
         Connection::Local | Connection::AutoConnect => None,
     }
 }
@@ -8537,7 +8551,7 @@ fn requested_capabilities(state: &DaemonState, cmd: &Value) -> Option<Value> {
     if let Some(explicit) = explicit_capabilities(cmd) {
         return Some(explicit.clone());
     }
-    let key = endpoint_key(&state.settings.connection())?;
+    let key = endpoint_key(state.settings.connection())?;
     match &state.active_capabilities {
         Some((opened_for, capabilities)) if *opened_for == key && !capabilities.is_null() => {
             Some(capabilities.clone())
@@ -8554,7 +8568,7 @@ fn webdriver_capabilities_changed(state: &DaemonState, cmd: &Value) -> bool {
     };
     match (
         &state.active_capabilities,
-        endpoint_key(&state.settings.connection()),
+        endpoint_key(state.settings.connection()),
     ) {
         (Some((opened_for, opened)), Some(key)) => *opened_for == key && opened != explicit,
         _ => false,
@@ -8564,36 +8578,97 @@ fn webdriver_capabilities_changed(state: &DaemonState, cmd: &Value) -> bool {
 /// Records the capabilities a WebDriver endpoint was just opened with, for
 /// the endpoint the session's connection names.
 fn remember_webdriver_capabilities(state: &mut DaemonState, capabilities: Option<Value>) {
-    if let Some(key) = endpoint_key(&state.settings.connection()) {
+    if let Some(key) = endpoint_key(state.settings.connection()) {
         state.active_capabilities = Some((key, capabilities.unwrap_or(Value::Null)));
     }
 }
 
-/// Merges a provider's default capabilities under the command's own. Object
-/// keys merge recursively and the command's value wins on every other key.
-fn merge_capabilities(defaults: Option<&Value>, explicit: Option<&Value>) -> Option<Value> {
-    match (defaults, explicit) {
-        (Some(defaults), Some(explicit)) => {
-            Some(merge_capability_values(defaults.clone(), explicit))
+type CapabilityMap = Map<String, Value>;
+
+#[derive(Default)]
+struct Capabilities {
+    always: CapabilityMap,
+    first: Option<Vec<CapabilityMap>>,
+}
+
+impl Capabilities {
+    fn normalize(input: Option<&Value>) -> Result<Self, String> {
+        let Some(input) = input else {
+            return Ok(Self::default());
+        };
+        let mut always = input
+            .as_object()
+            .cloned()
+            .ok_or("Capabilities must be an object")?;
+        let first = match always.remove("firstMatch") {
+            None => None,
+            Some(Value::Array(arms)) => Some(
+                arms.into_iter()
+                    .map(|arm| match arm {
+                        Value::Object(arm) => Ok(arm),
+                        _ => Err("Capabilities firstMatch entries must be objects"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(_) => return Err("Capabilities firstMatch must be an array".to_string()),
+        };
+        match always.remove("alwaysMatch") {
+            None => {}
+            Some(Value::Object(wrapped)) => always.extend(wrapped),
+            Some(_) => return Err("Capabilities alwaysMatch must be an object".to_string()),
         }
-        (Some(value), None) | (None, Some(value)) => Some(value.clone()),
-        (None, None) => None,
+        Ok(Self { always, first })
     }
 }
 
-fn merge_capability_values(base: Value, overlay: &Value) -> Value {
-    match (base, overlay) {
-        (Value::Object(mut base), Value::Object(overlay)) => {
-            for (key, value) in overlay {
-                let merged = match base.remove(key) {
-                    Some(existing) => merge_capability_values(existing, value),
-                    None => value.clone(),
-                };
-                base.insert(key.clone(), merged);
-            }
-            Value::Object(base)
+/// Merges WebDriver capability sets without repeating a key across W3C match sections.
+fn merge_capabilities(defaults: Option<&Value>, explicit: Option<&Value>) -> Result<Value, String> {
+    let defaults = Capabilities::normalize(defaults)?;
+    let explicit = Capabilities::normalize(explicit)?;
+    let mut first = explicit.first.unwrap_or_else(|| {
+        let mut arms = defaults.first.unwrap_or_else(|| vec![Map::new()]);
+        for arm in &mut arms {
+            arm.retain(|key, _| !explicit.always.contains_key(key));
         }
-        (_, overlay) => overlay.clone(),
+        arms
+    });
+    let mut always = merge_capability_maps(defaults.always, explicit.always);
+    let overlapping: Vec<_> = always
+        .keys()
+        .filter(|key| first.iter().any(|arm| arm.contains_key(*key)))
+        .cloned()
+        .collect();
+    for key in overlapping {
+        if let Some(common) = always.remove(&key) {
+            for arm in &mut first {
+                let merged = match arm.remove(&key) {
+                    Some(value) => merge_capability_values(common.clone(), value),
+                    None => common.clone(),
+                };
+                arm.insert(key.clone(), merged);
+            }
+        }
+    }
+    Ok(json!({"alwaysMatch": always, "firstMatch": first}))
+}
+
+fn merge_capability_maps(mut base: CapabilityMap, overlay: CapabilityMap) -> CapabilityMap {
+    for (key, value) in overlay {
+        let merged = match base.remove(&key) {
+            Some(existing) => merge_capability_values(existing, value),
+            None => value,
+        };
+        base.insert(key, merged);
+    }
+    base
+}
+
+fn merge_capability_values(base: Value, overlay: Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            Value::Object(merge_capability_maps(base, overlay))
+        }
+        (_, overlay) => overlay,
     }
 }
 
@@ -8621,6 +8696,42 @@ async fn reject_webdriver_session(session: WebDriverSession, error: &str) -> Str
     }
 }
 
+enum AttachedWebDriver {
+    Bidi(Box<BidiSession>),
+    Classic(Box<WebDriverSession>),
+}
+
+async fn open_attached_bidi(
+    link: BidiLink,
+    options: &LaunchOptions,
+    net: bidi::network::NetContext,
+    auto_dialog: bool,
+    require_firefox: bool,
+) -> Result<AttachedWebDriver, String> {
+    match BidiSession::open_with_fallback(
+        link,
+        options,
+        net,
+        auto_dialog,
+        bidi::emulation::Settings::default(),
+        require_firefox,
+    )
+    .await
+    {
+        Ok(session) => Ok(AttachedWebDriver::Bidi(Box::new(session))),
+        Err(OpenFallbackError::Failed(message)) => Err(message),
+        Err(OpenFallbackError::Fallback { message, classic }) => {
+            let classic = *classic;
+            let session = WebDriverSession::with_driver(classic.client, classic.owned_driver);
+            if require_firefox {
+                Err(reject_webdriver_session(session, &message).await)
+            } else {
+                Ok(AttachedWebDriver::Classic(Box::new(session)))
+            }
+        }
+    }
+}
+
 /// Adopts a classic WebDriver session the backend opened, for an attach or a
 /// driver provider, and records the engine the session reports. A pinned tab
 /// cannot be enforced on it, so the session is closed and the attach refused.
@@ -8632,6 +8743,13 @@ async fn adopt_webdriver_session(
 ) -> Result<(), String> {
     if state.settings.pin_tab() {
         return Err(reject_webdriver_session(session, ATTACH_PIN_TAB_ERROR).await);
+    }
+    if state.domain_filter.read().await.is_some() {
+        return Err(reject_webdriver_session(
+            session,
+            "--allowed-domains is not supported with WebDriver Classic because containment cannot be enforced",
+        )
+        .await);
     }
     state.reset_input_state();
     state.webdriver = Some(session);
@@ -8646,6 +8764,28 @@ async fn adopt_webdriver_session(
     Ok(())
 }
 
+async fn adopt_provider_webdriver(
+    state: &mut DaemonState,
+    opened: Opened,
+    engine: &str,
+    provider: &str,
+) -> Result<&'static str, String> {
+    match opened {
+        Opened::Bidi { link, .. } => adopt_provider_bidi(state, link, engine, provider).await,
+        Opened::Classic(session) => {
+            if state.settings.engine().as_deref() == Some("firefox") {
+                return Err(reject_webdriver_session(
+                    session,
+                    "Provider did not offer WebDriver BiDi for Firefox",
+                )
+                .await);
+            }
+            adopt_webdriver_session(state, session, engine, Some(provider)).await?;
+            Ok("webdriver")
+        }
+    }
+}
+
 /// Adopts the BiDi session a driver provider's endpoint negotiated. A pinned
 /// tab cannot be enforced on it, so the link is closed and the attach refused.
 async fn adopt_provider_bidi(
@@ -8653,7 +8793,7 @@ async fn adopt_provider_bidi(
     link: BidiLink,
     engine: &str,
     provider: &str,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     if state.settings.pin_tab() {
         return Err(reject_bidi_link(link, ATTACH_PIN_TAB_ERROR.to_string()).await);
     }
@@ -8664,16 +8804,15 @@ async fn adopt_provider_bidi(
         .clone()
         .unwrap_or_default();
     let net = bidi::network::NetContext::from_state(state, headers);
-    let mut session = bidi::session::BidiSession::open(
-        link,
-        None,
-        &options,
-        net,
-        state.auto_dialog,
-        bidi::emulation::Settings::default(),
-        false,
-    )
-    .await?;
+    let require_firefox = state.settings.engine().as_deref() == Some("firefox");
+    let mut session =
+        match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox).await? {
+            AttachedWebDriver::Bidi(session) => *session,
+            AttachedWebDriver::Classic(classic) => {
+                adopt_webdriver_session(state, *classic, engine, Some(provider)).await?;
+                return Ok("webdriver");
+            }
+        };
     if state.proxy_credentials.read().await.is_some()
         || !state.routes.read().await.is_empty()
         || !state.origin_headers.read().await.is_empty()
@@ -8691,7 +8830,7 @@ async fn adopt_provider_bidi(
     state.bidi = Some(session);
     state.start_dialog_handler();
     state.update_stream_client().await;
-    Ok(())
+    Ok("bidi")
 }
 
 /// The settings a `launch` command names, as a patch. A client that speaks
@@ -8841,6 +8980,21 @@ struct PendingSettings {
     ca_cert: Option<EffectiveCaCert>,
     attached: Option<AttachedTarget>,
     cdp_headers: Option<(String, Vec<(String, String)>)>,
+    pin: Option<PendingPin>,
+}
+
+struct PendingPin {
+    pinned: bool,
+    binding: Option<tab_binding::TabBinding>,
+}
+
+impl PendingPin {
+    fn restore(self, state: &mut DaemonState) -> Result<(), String> {
+        let running = set_session_pin(state, self.pinned);
+        let disk = restore_pin_binding(&state.session_id, self.binding.as_ref());
+        state.last_persisted_binding = if disk.is_ok() { self.binding } else { None };
+        running.and(disk)
+    }
 }
 
 impl SettingsOutcome {
@@ -8930,14 +9084,18 @@ async fn rollback_launch_settings(
     state.cdp_headers = pending.cdp_headers;
     *state.proxy_credentials.write().await = pending.proxy_credentials;
     outcome.mark_rolled_back(&restored);
-    if rejected {
-        return state
-            .store
-            .save(&state.settings.security())
-            .err()
-            .map(|e| format!("the stored security settings could not be restored: {}", e));
+    let pin_error = pending
+        .pin
+        .and_then(|pin| pin.restore(state).err())
+        .map(|error| format!("the pin-tab setting could not be restored: {error}"));
+    let security_error = rejected
+        .then(|| state.store.save(&state.settings.security()).err())
+        .flatten()
+        .map(|e| format!("the stored security settings could not be restored: {e}"));
+    match (pin_error, security_error) {
+        (Some(pin), Some(security)) => Some(format!("{pin}; {security}")),
+        (error, None) | (None, error) => error,
     }
-    None
 }
 
 /// Settles the settings a plan carried into an attach before the engine was known. An attached
@@ -9067,27 +9225,38 @@ fn adjust_ca_patch(state: &mut DaemonState, patch: &mut Patch) -> Result<(), Str
     Ok(())
 }
 
-/// Writes `pin` into the session's tab binding, when one exists.
-/// Returns whether the binding on disk was changed.
-fn persist_pin_tab(session_id: &str, pin: bool) -> Result<bool, String> {
-    match tab_binding::load(session_id) {
-        Ok(Some(mut binding)) if binding.pinned != pin => {
-            binding.pinned = pin;
-            tab_binding::save(session_id, &binding)
-                .map(|()| true)
-                .map_err(|e| {
-                    format!(
-                        "cannot persist the pin-tab setting: {} — the change was not applied",
-                        e
-                    )
-                })
-        }
-        Ok(_) => Ok(false),
-        Err(e) => Err(format!(
-            "cannot read the session tab binding to update the pin state: {} — delete the \
-             binding file to reset the session",
-            e
-        )),
+/// Persists the pin when a binding exists and returns the previous binding.
+fn persist_pin_tab(session_id: &str, pin: bool) -> Result<Option<tab_binding::TabBinding>, String> {
+    let before = tab_binding::load(session_id).map_err(|error| {
+        format!("cannot read the session tab binding to update the pin state: {error}; delete the binding file to reset the session")
+    })?;
+    if let Some(binding) = before.as_ref().filter(|binding| binding.pinned != pin) {
+        let mut updated = binding.clone();
+        updated.pinned = pin;
+        tab_binding::save(session_id, &updated).map_err(|error| {
+            format!("cannot persist the pin-tab setting: {error}; the change was not applied")
+        })?;
+    }
+    Ok(before)
+}
+
+fn restore_pin_binding(
+    session_id: &str,
+    binding: Option<&tab_binding::TabBinding>,
+) -> Result<(), String> {
+    if tab_binding::load(session_id)
+        .as_ref()
+        .is_ok_and(|current| current.as_ref() == binding)
+    {
+        return Ok(());
+    }
+    match binding {
+        Some(binding) => tab_binding::save(session_id, binding),
+        None => match fs::remove_file(tab_binding::binding_path(session_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        },
     }
 }
 
@@ -9136,22 +9305,28 @@ async fn apply_settings_patch_with_engine(
     if full.is_empty() && full.ignored.is_empty() {
         return Ok(SettingsOutcome::default());
     }
-    let changes_destination = full.changes.iter().any(|change| {
-        matches!(
-            change.key,
-            Key::Cdp | Key::AutoConnect | Key::Provider | Key::Engine
-        )
-    });
+    let changes_destination = full.next.connection() != state.settings.connection()
+        || full.next.engine() != state.settings.engine();
+    let stages_pin = changes_destination
+        && pin_tab_unenforceable(state)
+        && full.changes.iter().any(|change| change.key == Key::PinTab);
     let (plan, deferred) = match pass {
         SettingsPass::Launch => (full, Vec::new()),
         SettingsPass::BeforeGates => {
             let deferred: Vec<Value> = full
                 .changes
                 .iter()
-                .filter(|change| change.effect == Effect::Launch || change.in_place)
+                .filter(|change| {
+                    change.effect == Effect::Launch
+                        || change.in_place
+                        || (stages_pin && change.key == Key::PinTab)
+                })
                 .map(|change| change.to_json(false))
                 .collect();
-            let live_patch = patch.without_launch_settings_for(state.session_name.as_deref());
+            let mut live_patch = patch.without_launch_settings_for(state.session_name.as_deref());
+            if stages_pin {
+                live_patch.remove(Key::PinTab);
+            }
             let live = full.live_only(&state.settings);
             let plan = if live
                 .changes
@@ -9191,14 +9366,20 @@ async fn apply_settings_patch_with_engine(
     // applied, so a failed write leaves the session as it was and a stored
     // setting never lags the running one. The two writes are not atomic: when
     // the second fails, a pin binding this patch changed is put back.
-    let pin_written =
-        changed(Key::PinTab) && persist_pin_tab(&state.session_id, plan.next.pin_tab())?;
+    let pin = if changed(Key::PinTab) {
+        Some(PendingPin {
+            pinned: state.pin_tab,
+            binding: persist_pin_tab(&state.session_id, plan.next.pin_tab())?,
+        })
+    } else {
+        None
+    };
     let next_security = plan.next.security();
     if next_security != state.settings.security() {
         if let Err(e) = state.store.save(&next_security) {
             let mut message = e.to_string();
-            if pin_written {
-                if let Err(undo) = persist_pin_tab(&state.session_id, !plan.next.pin_tab()) {
+            if let Some(pin) = &pin {
+                if let Err(undo) = restore_pin_binding(&state.session_id, pin.binding.as_ref()) {
                     message.push_str(&format!(
                         "; the pin-tab binding could not be restored: {}",
                         undo
@@ -9243,7 +9424,11 @@ async fn apply_settings_patch_with_engine(
         let mut keys: Vec<Key> = plan
             .changes
             .iter()
-            .filter(|change| change.effect == Effect::Launch || change.in_place)
+            .filter(|change| {
+                change.effect == Effect::Launch
+                    || change.in_place
+                    || (stages_pin && change.key == Key::PinTab)
+            })
             .map(|change| change.key)
             .collect();
         if keys.contains(&Key::ClearCaCert) {
@@ -9261,6 +9446,7 @@ async fn apply_settings_patch_with_engine(
                 ca_cert: state.effective_ca_cert.clone(),
                 attached: state.attached_target.clone(),
                 cdp_headers: state.cdp_headers.clone(),
+                pin: pin.filter(|_| stages_pin),
             })
         } else {
             None
@@ -9353,27 +9539,34 @@ async fn apply_settings_patch_with_engine(
     }
     if connection_changed {
         state.attached_target = None;
-        state.active_capabilities = None;
     } else if changed(Key::Engine) {
         if let Some(AttachedTarget::BiDi(target)) = state.attached_target.as_ref() {
             state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
         }
     }
     state.settings = next;
+    let mut outcome = SettingsOutcome {
+        changes,
+        awaiting_engine,
+        forced: launches && patch.forces_relaunch(),
+        relaunched_browser,
+        pending,
+    };
 
     if relaunch && had_browser {
         let _ = auto_save_restore_state(state).await;
         if let Err(e) = close_all_browser_backends(state).await {
             // The old browser may still run under its key: the restore rows
             // keep their old values.
-            if let Some(pending) = pending.as_ref() {
+            if let Some(pending) = outcome.pending.as_ref() {
                 for key in touched.iter().filter(|key| is_restore_key(**key)) {
                     state
                         .settings
                         .put_back(*key, pending.before.get(*key).cloned());
                 }
             }
-            return Err(e);
+            let rollback = rollback_launch_settings(state, &mut outcome, &e).await;
+            return Err(with_rollback_error(&e, rollback));
         }
         state.ref_map.invalidate_all_documents();
     }
@@ -9384,13 +9577,7 @@ async fn apply_settings_patch_with_engine(
         .collect();
     apply_restore_settings(state, &restore_rows);
 
-    Ok(SettingsOutcome {
-        changes,
-        awaiting_engine,
-        forced: launches && patch.forces_relaunch(),
-        relaunched_browser,
-        pending,
-    })
+    Ok(outcome)
 }
 
 /// How a requested CA file compares to the trust in effect.
@@ -9549,23 +9736,16 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     }
 
     let (appium, endpoint) = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
-    let capabilities = AppiumManager::build_ios_capabilities(
+    let defaults = AppiumManager::build_ios_capabilities(
         Some(&device.udid),
         Some(&device.name),
         platform_version,
     );
-    let opened = open_webdriver(&endpoint, capabilities, Some(OwnedDriver::Appium(appium))).await?;
-    let backend = if matches!(&opened, Opened::Classic(_)) {
-        "webdriver"
-    } else {
-        "bidi"
-    };
-    match opened {
-        Opened::Classic(session) => {
-            adopt_webdriver_session(state, session, "safari", Some("ios")).await?
-        }
-        Opened::Bidi { link, .. } => adopt_provider_bidi(state, link, "safari", "ios").await?,
-    }
+    let capabilities = requested_capabilities(state, cmd);
+    let merged = merge_capabilities(Some(&defaults), capabilities.as_ref())?;
+    let opened = open_webdriver(&endpoint, merged, Some(OwnedDriver::Appium(appium))).await?;
+    let backend = adopt_provider_webdriver(state, opened, "safari", "ios").await?;
+    remember_webdriver_capabilities(state, capabilities);
 
     Ok(json!({
         "launched": true,
@@ -9610,20 +9790,8 @@ async fn launch_local_driver(
         Some(OwnedDriver::Local(driver)),
     )
     .await?;
+    let backend = adopt_provider_webdriver(state, opened, local.name(), local.name()).await?;
     remember_webdriver_capabilities(state, capabilities);
-    let backend = if matches!(&opened, Opened::Classic(_)) {
-        "webdriver"
-    } else {
-        "bidi"
-    };
-    match opened {
-        Opened::Classic(session) => {
-            adopt_webdriver_session(state, session, local.name(), Some(local.name())).await?
-        }
-        Opened::Bidi { link, .. } => {
-            adopt_provider_bidi(state, link, local.name(), local.name()).await?
-        }
-    }
 
     Ok(json!({
         "launched": true,
@@ -24499,6 +24667,8 @@ mod tests {
             "AGENT_BROWSER_ALLOWED_DOMAINS",
             "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
             "AGENT_BROWSER_HEADED",
+            "AGENT_BROWSER_PIN_TAB",
+            "AGENT_BROWSER_SOCKET_DIR",
         ];
         let guard = EnvGuard::new(VARS);
         for name in VARS {
@@ -24594,6 +24764,129 @@ mod tests {
         );
     }
 
+    #[test]
+    fn flat_cli_capabilities_override_wrapped_plugin_defaults() {
+        let defaults = json!({
+            "alwaysMatch": { "browserName": "safari", "vendor:options": { "region": "us", "keep": true } },
+            "firstMatch": [{ "browserVersion": "25" }, { "browserVersion": "26" }]
+        });
+        let explicit = json!({ "browserName": "chrome", "vendor:options": { "region": "eu" } });
+        assert_eq!(
+            merge_capabilities(Some(&defaults), Some(&explicit)).unwrap(),
+            json!({
+                "alwaysMatch": { "browserName": "chrome", "vendor:options": { "region": "eu", "keep": true } },
+                "firstMatch": [{ "browserVersion": "25" }, { "browserVersion": "26" }]
+            })
+        );
+    }
+
+    #[test]
+    fn wrapped_cli_capabilities_override_flat_plugin_defaults() {
+        let defaults = json!({ "browserName": "safari", "platformName": "mac", "vendor:options": { "region": "us" } });
+        let explicit = json!({
+            "alwaysMatch": { "vendor:options": { "region": "eu" } },
+            "firstMatch": [{ "browserName": "chrome", "browserVersion": "stable" }, { "browserVersion": "beta" }]
+        });
+        assert_eq!(
+            merge_capabilities(Some(&defaults), Some(&explicit)).unwrap(),
+            json!({
+                "alwaysMatch": { "platformName": "mac", "vendor:options": { "region": "eu" } },
+                "firstMatch": [
+                    { "browserName": "chrome", "browserVersion": "stable" },
+                    { "browserName": "safari", "browserVersion": "beta" }
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_command_events_omit_webdriver_capabilities() {
+        use futures_util::StreamExt;
+
+        let socket_dir = tempfile::tempdir().unwrap();
+        let guard = webdriver_endpoint_env();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        let mut state = DaemonState::new();
+        let (server, _) = StreamServer::start_without_client(
+            0,
+            state.session_id.clone(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", server.port()))
+                .await
+                .unwrap();
+        let server = Arc::new(server);
+        state.stream_server = Some(Arc::clone(&server));
+        let cmd = json!({
+            "id": "private-envelope",
+            "action": "session_info",
+            "marker": "public-input",
+            "capabilities": { "vendor:options": { "deviceToken": "private-input" } }
+        });
+        let response = execute_command(&cmd, &mut state).await;
+        assert_eq!(response["success"], true, "{response}");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(message) = ws.next().await {
+                let message = message.unwrap();
+                if let Ok(text) = message.to_text() {
+                    let event: Value = serde_json::from_str(text).unwrap();
+                    if event["type"] == "command" && event["id"] == "private-envelope" {
+                        return event;
+                    }
+                }
+            }
+            panic!("stream closed before delivering the command event")
+        })
+        .await
+        .unwrap();
+        assert_eq!(event["params"]["marker"], "public-input");
+        assert!(event["params"].get("capabilities").is_none());
+        assert!(!event.to_string().contains("private-input"));
+        drop(ws);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_destination_probe_does_not_pin_the_running_classic_session() {
+        let socket_dir = tempfile::tempdir().unwrap();
+        let guard = webdriver_endpoint_env();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub());
+        let binding = tab_binding::TabBinding {
+            target_id: "previous".into(),
+            url: "https://example.test/".into(),
+            pinned: false,
+        };
+        tab_binding::save(&state.session_id, &binding).unwrap();
+
+        let response = execute_command(
+            &json!({
+                "id": "invalid-destination",
+                "action": "launch",
+                "cdpUrl": "ftp://localhost",
+                "pinTab": true
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(state.webdriver.is_some());
+        assert!(!state.pin_tab);
+        assert!(!state.settings.pin_tab());
+        assert_eq!(tab_binding::load(&state.session_id).unwrap(), Some(binding));
+    }
+
     #[tokio::test]
     async fn a_webdriver_endpoint_launches_a_classic_session() {
         let _guard = webdriver_endpoint_env();
@@ -24642,6 +24935,44 @@ mod tests {
         assert!(state.webdriver.is_none());
         assert_eq!(state.engine, "firefox");
         state.bidi.take().unwrap().close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_bidi_upgrade_keeps_the_webdriver_session() {
+        use crate::native::bidi::session::tests::{fake_bidi_with_replies, FakeReply};
+
+        let _guard = webdriver_endpoint_env();
+        let (bidi_url, _tx, calls, _) = fake_bidi_with_replies(|command| {
+            if command["method"] == "browsingContext.getTree" {
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "cannot initialize contexts",
+                }
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        let url = webdriver_endpoint(json!({
+            "browserName": "chrome",
+            "webSocketUrl": bidi_url,
+        }))
+        .await;
+        let mut state = DaemonState::new();
+        let response = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .unwrap();
+
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "browsingContext.getTree"));
+        assert_eq!(response["backend"], "webdriver", "{response}");
+        assert_eq!(state.protocol(), Some(Protocol::WebDriver));
+        let classic = state.webdriver.take().unwrap();
+        assert_eq!(classic.session_key().unwrap(), "sid-1");
+        classic.close().await.unwrap();
     }
 
     #[tokio::test]

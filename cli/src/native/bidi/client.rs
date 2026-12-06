@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
-const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+const MAX_ERROR_CODE_CHARS: usize = 64;
+const PROTOCOL_ERROR_CODE: &str = "protocol error";
 
 const BUFFERED_EVENT_CAPACITY: usize = 65_536;
 const BUFFERED_EVENT_BYTES: [usize; 2] = [64 << 20, 8 << 20];
@@ -37,12 +37,40 @@ impl From<String> for BidiError {
     }
 }
 
+impl BidiError {
+    /// Renders the error without any server-supplied text: the validated protocol code, or the
+    /// daemon's own transport message.
+    pub(crate) fn redacted(&self) -> String {
+        match &self.code {
+            Some(code) => code.clone(),
+            None => self.message.clone(),
+        }
+    }
+}
+
 impl fmt::Display for BidiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.code {
+            Some(code) if self.message.is_empty() => f.write_str(code),
             Some(code) => write!(f, "{code}: {}", self.message),
             None => f.write_str(&self.message),
         }
+    }
+}
+
+/// Normalizes an untrusted W3C BiDi error code to a short lowercase ASCII token, or
+/// `"protocol error"` when it is missing or malformed.
+pub(crate) fn safe_error_code(raw: Option<&str>) -> String {
+    let code = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    let well_formed = !code.is_empty()
+        && code.len() <= MAX_ERROR_CODE_CHARS
+        && code
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == ' ' || c == '-');
+    if well_formed {
+        code
+    } else {
+        PROTOCOL_ERROR_CODE.to_string()
     }
 }
 
@@ -212,11 +240,7 @@ impl BidiClient {
         headers: &[(String, String)],
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        let config = WebSocketConfig {
-            max_message_size: Some(MAX_MESSAGE_SIZE),
-            max_frame_size: Some(MAX_MESSAGE_SIZE),
-            ..Default::default()
-        };
+        let config = crate::native::connect::websocket_config();
         let request = crate::native::connect::Endpoint::websocket_request(url, headers)?;
         let connector = if url::Url::parse(url).is_ok_and(|url| url.scheme() == "wss") {
             crate::tls::tungstenite_connector(trust)?
@@ -310,16 +334,11 @@ impl BidiClient {
                         let _ = tx.send(if kind == "success" {
                             Ok(v["result"].clone())
                         } else {
-                            let code = v["error"].as_str().map(str::to_string);
-                            let message =
-                                sanitize_error_message(v["message"].as_str().unwrap_or(""));
                             Err(BidiError {
-                                message: if code.is_some() {
-                                    message
-                                } else {
-                                    format!("unknown error: {message}")
-                                },
-                                code,
+                                code: Some(safe_error_code(v["error"].as_str())),
+                                message: sanitize_error_message(
+                                    v["message"].as_str().unwrap_or(""),
+                                ),
                             })
                         });
                     }
@@ -796,6 +815,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redacted_errors_keep_only_the_validated_code() {
+        let (url, listener) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let replies = [
+                ("Bad Code!", "user=admin password=hunter2"),
+                ("session not created", "user=admin password=hunter2"),
+                ("session not created", ""),
+            ];
+            for (code, message) in replies {
+                let request: Value = serde_json::from_str(
+                    &websocket
+                        .next()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_text()
+                        .unwrap(),
+                )
+                .unwrap();
+                let reply =
+                    json!({"type":"error","id":request["id"],"error":code,"message":message});
+                websocket
+                    .send(Message::Text(reply.to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = BidiClient::connect(&url).await.unwrap();
+        let invalid = client.send_raw("session.new", json!({})).await.unwrap_err();
+        assert_eq!(invalid.code.as_deref(), Some("protocol error"));
+        assert_eq!(invalid.redacted(), "protocol error");
+        let valid = client.send_raw("session.new", json!({})).await.unwrap_err();
+        assert_eq!(valid.redacted(), "session not created");
+        let bare = client.send_raw("session.new", json!({})).await.unwrap_err();
+        assert_eq!(bare.to_string(), "session not created");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn event_reaches_subscribers_and_does_not_resolve_command() {
         let (url, l) = mock().await;
         let server = tokio::spawn(async move {
@@ -924,8 +984,11 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let limit = crate::native::connect::websocket_config()
+                .max_message_size
+                .unwrap() as u64;
             let mut frame = vec![0x81, 0x7f];
-            frame.extend_from_slice(&(MAX_MESSAGE_SIZE as u64 + 1).to_be_bytes());
+            frame.extend_from_slice(&(limit + 1).to_be_bytes());
             websocket.get_mut().write_all(&frame).await.unwrap();
             std::future::pending::<()>().await;
             drop(websocket);
@@ -1068,6 +1131,35 @@ mod tests {
         let message = sanitize_error_message(&"x".repeat(4000));
         assert_eq!(message.chars().count(), MAX_ERROR_MESSAGE_CHARS);
         assert!(message.ends_with("..."));
+    }
+
+    #[test]
+    fn untrusted_error_codes_become_short_ascii_tokens() {
+        for code in [
+            "no such frame",
+            "invalid session id",
+            "unknown command",
+            "no such request",
+            "session not created",
+        ] {
+            assert_eq!(safe_error_code(Some(code)), code);
+        }
+        assert_eq!(safe_error_code(Some("  No Such Frame ")), "no such frame");
+        assert_eq!(safe_error_code(None), "protocol error");
+        assert_eq!(safe_error_code(Some("")), "protocol error");
+        let boundary = "a".repeat(MAX_ERROR_CODE_CHARS);
+        assert_eq!(safe_error_code(Some(&boundary)), boundary);
+        let oversized = "a".repeat(MAX_ERROR_CODE_CHARS + 1);
+        for malformed in [
+            oversized.as_str(),
+            "token=abc",
+            "<b>",
+            "no\nsuch frame",
+            "no such främe",
+            "no_such_frame",
+        ] {
+            assert_eq!(safe_error_code(Some(malformed)), "protocol error");
+        }
     }
 
     #[test]
