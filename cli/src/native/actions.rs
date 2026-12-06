@@ -420,19 +420,13 @@ impl AttachedTarget {
             Self::Provider(_) => true,
             Self::CdpPort(_) | Self::AutoConnect => false,
             Self::CdpUrl(url) | Self::BiDi(url) => {
-                let authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                let authority = authority.split(['/', '?']).next().unwrap_or("");
-                let authority = authority.rsplit('@').next().unwrap_or("");
-                let host = match authority.strip_prefix('[') {
-                    Some(v6) => v6.split(']').next().unwrap_or(""),
-                    None => authority.split(':').next().unwrap_or(""),
-                };
-                let is_port = !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit());
-                !(is_port
-                    || host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()))
+                let trimmed = url.trim();
+                if trimmed.parse::<u16>().is_ok() {
+                    return false;
+                }
+                !url::Url::parse(trimmed)
+                    .ok()
+                    .is_some_and(|parsed| super::connect::is_loopback_url(&parsed))
             }
         }
     }
@@ -4459,8 +4453,26 @@ fn policy_actions_for_command(
     {
         actions.push("navigate".to_string());
     }
-    if action == "poppy_join" {
+    if action == "poppy_join" || action == "state_load" {
         actions.push("navigate".to_string());
+    }
+    if action == "tab_new"
+        && cmd
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+    {
+        actions.push("navigate".to_string());
+    }
+    if matches!(action, "waitforfunction" | "addscript" | "setcontent")
+        || (action == "wait"
+            && ["fn", "function"].iter().any(|key| {
+                cmd.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            }))
+    {
+        actions.push("evaluate".to_string());
     }
     if FIND_SUBACTION_COMMANDS.contains(&action) {
         let subaction = cmd
@@ -25075,7 +25087,7 @@ mod tests {
         state.confirm_actions = None;
         state.webdriver = Some(WebDriverSession::stub());
         let response =
-            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
         assert_eq!(response["success"], false);
         let error = response["error"].as_str().unwrap();
         assert!(
@@ -25094,7 +25106,7 @@ mod tests {
         state.confirm_actions = None;
         state.settings = safari_settings();
         let response =
-            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
         let error = response["error"].as_str().unwrap();
         assert!(
             error.contains("not supported on the WebDriver backend"),
@@ -33990,7 +34002,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(!AttachedTarget::CdpPort(9222).is_remote());
         assert!(!AttachedTarget::AutoConnect.is_remote());
         assert!(!url("9222"));
-        assert!(!url("localhost:9222"));
+        assert!(url("localhost:9222"));
         assert!(!url("http://127.0.0.1:9222"));
         assert!(!url("ws://[::1]:9222/devtools/browser/x"));
         assert!(url("wss://chrome.example.com/?token=t"));

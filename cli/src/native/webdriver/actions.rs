@@ -1,11 +1,34 @@
+//! Core agent actions on a W3C WebDriver Classic session.
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use base64::Engine;
+use reqwest::Method;
 use serde_json::{json, Value};
-use tokio::time::Duration;
+use tokio::time::{sleep, Instant};
+use url::Url;
 
+use super::appium::AppiumManager;
+use super::backend::{
+    is_stale, pointer_move, whole, ClassicPinState, ElementHandle, WebDriverSession,
+};
+use super::client::ELEMENT_KEY;
 use crate::native::actions::{self as chrome, DaemonState};
-use crate::native::pointer::ClickPlan;
+use crate::native::bidi::input;
+use crate::native::browser::{format_tab_id, TabRef};
+use crate::native::cookies::Cookie;
+use crate::native::diff;
+use crate::native::element::{self, parse_ref, RefMap};
+use crate::native::forms;
+use crate::native::interaction;
+use crate::native::pointer::{ClickPlan, MouseButton};
 use crate::native::screenshot::{self, screenshot_options};
-use crate::native::webdriver::appium::AppiumManager;
+use crate::native::state as saved_state;
 
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Actions this backend answers.
 pub fn handles(action: &str) -> bool {
     matches!(
         action,
@@ -17,18 +40,108 @@ pub fn handles(action: &str) -> bool {
             | "snapshot"
             | "screenshot"
             | "click"
+            | "dblclick"
             | "fill"
             | "hover"
             | "back"
             | "forward"
             | "reload"
             | "cookies_get"
+            | "cookies_set"
+            | "cookies_clear"
+            | "gettext"
+            | "innertext"
+            | "innerhtml"
+            | "getattribute"
+            | "inputvalue"
+            | "isvisible"
+            | "isenabled"
+            | "ischecked"
+            | "boundingbox"
+            | "count"
+            | "styles"
+            | "type"
+            | "press"
+            | "keydown"
+            | "keyup"
+            | "keyboard"
+            | "inserttext"
+            | "clear"
+            | "selectall"
+            | "setvalue"
+            | "select"
+            | "multiselect"
+            | "check"
+            | "uncheck"
+            | "focus"
+            | "dispatch"
+            | "highlight"
+            | "scrollintoview"
+            | "scroll"
+            | "mouse"
+            | "mousemove"
+            | "mousedown"
+            | "mouseup"
+            | "wheel"
+            | "drag"
             | "tap"
             | "swipe"
+            | "upload"
+            | "tab_list"
+            | "tab_new"
+            | "tab_switch"
+            | "tab_close"
+            | "window_new"
+            | "bringtofront"
+            | "frame"
+            | "mainframe"
+            | "viewport"
+            | "dialog"
+            | "storage_get"
+            | "storage_set"
+            | "storage_clear"
+            | "setcontent"
+            | "addscript"
+            | "addstyle"
+            | "pdf"
+            | "wait"
+            | "waitforurl"
+            | "waitforloadstate"
+            | "waitforfunction"
+            | "diff_snapshot"
+            | "diff_url"
+            | "diff_screenshot"
+            | "state_save"
+            | "state_load"
     )
 }
 
+/// Runs one action against the WebDriver session in `state`.
+const TAB_GONE: &str =
+    "tab_gone: the pinned tab was closed; run tab_new or tab_switch to select another tab";
+
 pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let pinned = state.pin_tab || state.settings.pin_tab();
+    if !pinned {
+        if let Some(wb) = state.webdriver.as_mut() {
+            wb.set_pin_off();
+        }
+    } else if !matches!(
+        action,
+        "tab_list" | "tab_new" | "tab_switch" | "window_new" | "close"
+    ) {
+        if let Some(wb) = state.webdriver.as_mut() {
+            enforce_pin(wb).await?;
+        }
+    }
+    if !matches!(
+        action,
+        "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new" | "dialog" | "close"
+    ) {
+        if let Some(wb) = state.webdriver.as_mut() {
+            wb.ensure_active_frames().await?;
+        }
+    }
     match action {
         "navigate" => navigate(cmd, state).await,
         "url" => url(state).await,
@@ -38,14 +151,79 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
         "snapshot" => snapshot(cmd, state).await,
         "screenshot" => screenshot(cmd, state).await,
         "click" => click(cmd, state, 1).await,
+        "dblclick" => click(cmd, state, 2).await,
         "fill" => fill(cmd, state).await,
         "hover" => hover(cmd, state).await,
         "back" => history(state, -1).await,
         "forward" => history(state, 1).await,
         "reload" => reload(state).await,
-        "cookies_get" => cookies_get(state).await,
+        "cookies_get" => cookies_get(cmd, state).await,
+        "cookies_set" => cookies_set(cmd, state).await,
+        "cookies_clear" => cookies_clear(state).await,
+        "gettext" => gettext(cmd, state).await,
+        "innertext" => read_text(cmd, state, element::ELEMENT_INNER_TEXT_JS, "text").await,
+        "innerhtml" => read_text(cmd, state, element::ELEMENT_INNER_HTML_JS, "html").await,
+        "getattribute" => getattribute(cmd, state).await,
+        "inputvalue" => read_text(cmd, state, element::ELEMENT_INPUT_VALUE_JS, "value").await,
+        "isvisible" => read_flag(cmd, state, element::ELEMENT_VISIBLE_JS, "visible", false).await,
+        "isenabled" => read_flag(cmd, state, element::ELEMENT_ENABLED_JS, "enabled", true).await,
+        "ischecked" => read_flag(cmd, state, element::ELEMENT_CHECKED_JS, "checked", false).await,
+        "boundingbox" => boundingbox(cmd, state).await,
+        "count" => count(cmd, state).await,
+        "styles" => styles(cmd, state).await,
+        "type" => type_text(cmd, state).await,
+        "press" => press(cmd, state).await,
+        "keydown" => key_event(cmd, state, "keyDown").await,
+        "keyup" => key_event(cmd, state, "keyUp").await,
+        "keyboard" => keyboard(cmd, state).await,
+        "inserttext" => insert_text(cmd, state).await,
+        "clear" => run_element(cmd, state, interaction::CLEAR_VALUE_JS, "cleared").await,
+        "selectall" => run_element(cmd, state, interaction::SELECT_ALL_JS, "selected").await,
+        "setvalue" => setvalue(cmd, state).await,
+        "select" => select(cmd, state, false).await,
+        "multiselect" => select(cmd, state, true).await,
+        "check" => set_checked(cmd, state, true).await,
+        "uncheck" => set_checked(cmd, state, false).await,
+        "focus" => focus(cmd, state).await,
+        "dispatch" => dispatch(cmd, state).await,
+        "highlight" => run_element(cmd, state, interaction::HIGHLIGHT_JS, "highlighted").await,
+        "scrollintoview" => scroll_into_view(cmd, state).await,
+        "scroll" => scroll(cmd, state).await,
+        "mouse" => mouse(cmd, state).await,
+        "mousemove" => mousemove(cmd, state).await,
+        "mousedown" => mouse_button_event(cmd, state, true).await,
+        "mouseup" => mouse_button_event(cmd, state, false).await,
+        "wheel" => wheel(cmd, state).await,
+        "drag" => drag(cmd, state).await,
         "tap" => tap(cmd, state).await,
         "swipe" => swipe(cmd, state).await,
+        "upload" => upload(cmd, state).await,
+        "tab_list" => tab_list(state).await,
+        "tab_new" => tab_new(cmd, state).await,
+        "tab_switch" => tab_switch(cmd, state).await,
+        "tab_close" => tab_close(cmd, state).await,
+        "window_new" => window_new(cmd, state).await,
+        "bringtofront" => bring_to_front(state).await,
+        "frame" => frame(cmd, state).await,
+        "mainframe" => main_frame(state).await,
+        "viewport" => viewport(cmd, state).await,
+        "dialog" => dialog(cmd, state).await,
+        "storage_get" => storage_get(cmd, state).await,
+        "storage_set" => storage_set(cmd, state).await,
+        "storage_clear" => storage_clear(cmd, state).await,
+        "setcontent" => set_content(cmd, state).await,
+        "addscript" => add_asset(cmd, state, "script").await,
+        "addstyle" => add_asset(cmd, state, "style").await,
+        "pdf" => pdf(cmd, state).await,
+        "wait" => wait(cmd, state).await,
+        "waitforurl" => wait_for_url_action(cmd, state).await,
+        "waitforloadstate" => wait_for_load_state(cmd, state).await,
+        "waitforfunction" => wait_for_function(cmd, state).await,
+        "diff_snapshot" => diff_snapshot(cmd, state).await,
+        "diff_url" => diff_url(cmd, state).await,
+        "diff_screenshot" => diff_screenshot(cmd, state).await,
+        "state_save" => state_save(cmd, state).await,
+        "state_load" => state_load(cmd, state).await,
         _ => Err(format!(
             "`{}` is not supported on the WebDriver backend",
             action
@@ -53,67 +231,120 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
     }
 }
 
+fn session(state: &DaemonState) -> Result<&WebDriverSession, String> {
+    state
+        .webdriver
+        .as_ref()
+        .ok_or_else(|| "Browser not launched".to_string())
+}
+
+fn finish_after_restore<T>(
+    result: Result<T, String>,
+    restored: Result<(), String>,
+) -> Result<T, String> {
+    match (result, restored) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(restore)) => Err(restore),
+        (Err(error), Err(restore)) => Err(format!(
+            "{error} (also failed to restore browser context: {restore})"
+        )),
+    }
+}
+
+fn selector(cmd: &Value) -> Result<&str, String> {
+    cmd.get("selector")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing 'selector' parameter".to_string())
+}
+
+fn arg<'a>(cmd: &'a Value, key: &str) -> Result<&'a str, String> {
+    cmd.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Missing '{key}' parameter"))
+}
+
+/// Wraps a `function() {}` source so it runs with the element as `this` and `arguments[0]`.
+fn call_fn(source: &str, extra_args: usize) -> String {
+    let mut script = format!("return ({source}).call(arguments[0]");
+    for index in 1..=extra_args {
+        script.push_str(&format!(", arguments[{index}]"));
+    }
+    script.push_str(");");
+    script
+}
+
+fn pointer_source(kind: &str, actions: Vec<Value>) -> Value {
+    json!([{
+        "type": "pointer",
+        "id": kind,
+        "parameters": { "pointerType": kind },
+        "actions": actions,
+    }])
+}
+
+fn move_to(x: f64, y: f64) -> Result<Value, String> {
+    pointer_move(x, y, json!("viewport"), 0)
+}
+
+fn mouse_button_number(button: &str) -> u8 {
+    match button {
+        "right" => 2,
+        "middle" => 1,
+        "back" => 3,
+        "forward" => 4,
+        _ => 0,
+    }
+}
+
 async fn navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let url = cmd
-        .get("url")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'url' parameter")?;
+    let url = arg(cmd, "url")?;
 
     state.ensure_navigation_allowed(url).await?;
 
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
     state.webmcp.clear_invocations();
     state.ref_map.invalidate_all_documents();
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    capture_current_document_bounded(wb).await;
     wb.navigate(url).await?;
+    wb.clear_frames();
     let new_url = wb.get_url().await.unwrap_or_else(|_| url.to_string());
     let title = wb.get_title().await.unwrap_or_default();
+    state.active_frame_id = None;
     Ok(json!({ "url": new_url, "title": title }))
 }
 
 async fn url(state: &DaemonState) -> Result<Value, String> {
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let url = wb.get_url().await?;
+    let url = session(state)?.get_url().await?;
     Ok(json!({ "url": url }))
 }
 
 async fn title(state: &DaemonState) -> Result<Value, String> {
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let title = wb.get_title().await?;
+    let title = session(state)?.get_title().await?;
     Ok(json!({ "title": title }))
 }
 
 async fn content(state: &DaemonState) -> Result<Value, String> {
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
+    let wb = session(state)?;
     let html = wb.get_content().await?;
     let url = wb.get_url().await.unwrap_or_default();
     Ok(json!({ "html": html, "origin": url }))
 }
 
 async fn evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let script = cmd
-        .get("script")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'script' parameter")?;
-
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
+    let script = arg(cmd, "script")?;
+    let wb = session(state)?;
     let result = wb.evaluate(script).await?;
     let url = wb.get_url().await.unwrap_or_default();
     Ok(json!({ "result": result, "origin": url }))
+}
+
+async fn snapshot_tab_key(wb: &WebDriverSession) -> Result<String, String> {
+    let sid = wb.session_key()?;
+    let handle = active_handle(wb).await?;
+    Ok(format!("{sid}:{handle}"))
 }
 
 async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -126,7 +357,7 @@ async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
             .as_mut()
             .ok_or_else(|| "Browser not launched".to_string())?;
         let (output, url) = wb.snapshot(&options, &mut staged).await?;
-        let session_id = wb.session_key()?;
+        let session_id = snapshot_tab_key(wb).await?;
         (output, url, session_id)
     };
     state.ref_map = staged;
@@ -154,15 +385,14 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 
     let mut options = screenshot_options(cmd)?;
     let format_warning = options.format_warning.take();
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
 
     if annotate {
         return Err(
             "Annotated screenshots are not yet implemented on the WebDriver backend".to_string(),
         );
+    }
+    if options.full_page {
+        return Err("Full-page screenshots are not supported over WebDriver Classic".to_string());
     }
 
     options.path.get_or_insert_with(|| {
@@ -181,7 +411,16 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         )
     });
 
-    let mut base64 = wb.screenshot().await?;
+    let mut base64 = match options.selector.as_deref() {
+        Some(selector) => {
+            let wb = state
+                .webdriver
+                .as_mut()
+                .ok_or_else(|| "Browser not launched".to_string())?;
+            wb.element_screenshot(&state.ref_map, selector).await?
+        }
+        None => session(state)?.screenshot().await?,
+    };
     if options.format == "jpeg" {
         base64 = screenshot::png_screenshot_base64_to_jpeg(&base64, options.quality)?;
     }
@@ -215,19 +454,16 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 
 async fn click(cmd: &Value, state: &mut DaemonState, default_count: u8) -> Result<Value, String> {
     let plan = ClickPlan::from_command(cmd, default_count)?;
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
     let wb = state
         .webdriver
         .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
     match plan {
-        ClickPlan::Pointer(spec) if spec.is_plain() => {
-            wb.click(&state.ref_map, selector).await?;
-            Ok(json!({ "clicked": selector }))
+        ClickPlan::Pointer(spec) if spec.button == MouseButton::Left && spec.modifiers.mask() == 0 => {
+            wb.click_count(ref_map, sel, spec.count).await?;
+            Ok(json!({ "clicked": sel }))
         }
         ClickPlan::Pointer(_) => Err(
             "The Safari and iOS backends only support a plain left click; --button and --modifiers need a Chrome session"
@@ -241,111 +477,756 @@ async fn click(cmd: &Value, state: &mut DaemonState, default_count: u8) -> Resul
 }
 
 async fn fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-
-    let wb = state
+    let sel = selector(cmd)?;
+    let value = arg(cmd, "value")?;
+    let ref_map = &state.ref_map;
+    state
         .webdriver
         .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    wb.fill(&state.ref_map, selector, value).await?;
-    Ok(json!({ "filled": selector }))
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .fill(ref_map, sel, value)
+        .await?;
+    Ok(json!({ "filled": sel }))
 }
 
 async fn hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let wb = state
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    state
         .webdriver
         .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    wb.hover(&state.ref_map, selector).await?;
-    Ok(json!({ "hovered": selector }))
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .hover(ref_map, sel)
+        .await?;
+    Ok(json!({ "hovered": sel }))
 }
 
 async fn history(state: &mut DaemonState, delta: i64) -> Result<Value, String> {
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    if delta < 0 {
-        wb.back().await?;
-    } else {
-        wb.forward().await?;
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let url = wb.get_url().await.unwrap_or_default();
+    let url = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        capture_current_document_bounded(wb).await;
+        if delta < 0 {
+            wb.back().await?;
+        } else {
+            wb.forward().await?;
+        }
+        sleep(Duration::from_millis(500)).await;
+        let url = wb.get_url().await.unwrap_or_default();
+        wb.clear_frames();
+        url
+    };
     state.ref_map.invalidate_all_documents();
+    state.active_frame_id = None;
     Ok(json!({ "url": url, "refsValid": false }))
 }
 
 async fn reload(state: &mut DaemonState) -> Result<Value, String> {
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    wb.reload().await?;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let url = wb.get_url().await.unwrap_or_default();
+    let url = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        capture_current_document_bounded(wb).await;
+        wb.reload().await?;
+        sleep(Duration::from_millis(1000)).await;
+        let url = wb.get_url().await.unwrap_or_default();
+        wb.clear_frames();
+        url
+    };
     state.ref_map.invalidate_all_documents();
+    state.active_frame_id = None;
     Ok(json!({ "url": url }))
 }
 
-async fn cookies_get(state: &DaemonState) -> Result<Value, String> {
+async fn gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
     let wb = state
         .webdriver
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
-    let cookies_list = wb.get_cookies().await?;
-    Ok(json!({ "cookies": cookies_list }))
+    let text = wb
+        .call_on_element(ref_map, sel, &call_fn(element::ELEMENT_TEXT_JS, 0), vec![])
+        .await?;
+    let url = wb.get_url().await.unwrap_or_default();
+    Ok(json!({ "text": text.as_str().unwrap_or(""), "origin": url }))
+}
+
+async fn read_text(
+    cmd: &Value,
+    state: &mut DaemonState,
+    js: &str,
+    key: &str,
+) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let value = wb
+        .call_on_element(ref_map, sel, &call_fn(js, 0), vec![])
+        .await?;
+    Ok(json!({ key: value.as_str().unwrap_or("") }))
+}
+
+async fn getattribute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let attribute = arg(cmd, "attribute")?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let value = wb
+        .call_on_element(
+            ref_map,
+            sel,
+            "return arguments[0].getAttribute(arguments[1]);",
+            vec![json!(attribute)],
+        )
+        .await?;
+    let url = wb.get_url().await.unwrap_or_default();
+    Ok(json!({ "value": value, "origin": url }))
+}
+
+async fn read_flag(
+    cmd: &Value,
+    state: &mut DaemonState,
+    js: &str,
+    key: &str,
+    default: bool,
+) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let value = wb
+        .call_on_element(ref_map, sel, &call_fn(js, 0), vec![])
+        .await?;
+    let url = wb.get_url().await.unwrap_or_default();
+    Ok(json!({ key: value.as_bool().unwrap_or(default), "origin": url }))
+}
+
+async fn boundingbox(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let value = wb
+        .call_on_element(
+            ref_map,
+            sel,
+            &call_fn(element::ELEMENT_BOUNDING_BOX_JS, 0),
+            vec![],
+        )
+        .await?;
+    if value.is_null() {
+        return Err(format!("Could not get bounding box for: {sel}"));
+    }
+    Ok(value)
+}
+
+async fn count(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let value = session(state)?
+        .evaluate(&element::build_count_elements_js(sel))
+        .await?;
+    Ok(json!({ "count": value.as_i64().unwrap_or(0), "selector": sel }))
+}
+
+async fn styles(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let properties = cmd.get("properties").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect::<Vec<_>>()
+    });
+    let js = match &properties {
+        Some(props) => element::styles_js(props),
+        None => element::ELEMENT_STYLES_ALL_JS.to_string(),
+    };
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let value = wb
+        .call_on_element(ref_map, sel, &call_fn(&js, 0), vec![])
+        .await?;
+    Ok(json!({ "styles": value }))
+}
+
+async fn type_text(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let text = arg(cmd, "text")?;
+    let clear = cmd.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let delay = cmd.get("delay").and_then(Value::as_u64);
+    {
+        let ref_map = &state.ref_map;
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        wb.type_to(ref_map, sel, text, delay, clear).await?;
+    }
+    Ok(json!({ "typed": text }))
+}
+
+async fn press(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let key = arg(cmd, "key")?;
+    session(state)?
+        .run_actions(input::key_chord_actions(key))
+        .await?;
+    Ok(json!({ "pressed": key }))
+}
+
+async fn key_event(cmd: &Value, state: &DaemonState, event_type: &str) -> Result<Value, String> {
+    let key = arg(cmd, "key")?;
+    session(state)?
+        .run_actions(input::key_event_actions(event_type, key))
+        .await?;
+    let key_name = if event_type == "keyUp" {
+        "keyup"
+    } else {
+        "keydown"
+    };
+    Ok(json!({ key_name: key }))
+}
+
+async fn keyboard(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    match cmd.get("subaction").and_then(Value::as_str) {
+        Some("type") => {
+            let text = arg(cmd, "text")?;
+            session(state)?
+                .run_actions(input::key_text_actions(text))
+                .await?;
+            Ok(json!({ "typed": text }))
+        }
+        Some("insertText") => insert_text(cmd, state).await,
+        _ => {
+            let event_type = cmd
+                .get("eventType")
+                .and_then(Value::as_str)
+                .unwrap_or("keyDown");
+            let key = input::key_from_raw(&chrome::raw_key(cmd))?;
+            session(state)?
+                .run_actions(input::key_event_actions(event_type, &key))
+                .await?;
+            Ok(json!({ "dispatched": event_type }))
+        }
+    }
+}
+
+async fn insert_text(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let text = arg(cmd, "text")?;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let result = wb.insert_text(text).await?;
+    if let Some(error) = result["error"].as_str() {
+        return Err(error.to_string());
+    }
+    Ok(json!({ "inserted": true }))
+}
+
+async fn run_element(
+    cmd: &Value,
+    state: &mut DaemonState,
+    js: &str,
+    key: &str,
+) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .call_on_element(ref_map, sel, &call_fn(js, 0), vec![])
+        .await?;
+    Ok(json!({ key: sel }))
+}
+
+async fn setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let value = arg(cmd, "value")?;
+    let script = "arguments[0].value = arguments[1]; \
+                  arguments[0].dispatchEvent(new Event('input', { bubbles: true })); \
+                  arguments[0].dispatchEvent(new Event('change', { bubbles: true }));";
+    let ref_map = &state.ref_map;
+    state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .call_on_element(ref_map, sel, script, vec![json!(value)])
+        .await?;
+    Ok(json!({ "set": sel, "value": value }))
+}
+
+/// Selects values in a native select, reporting the same failure kinds as the shared form code.
+fn select_script() -> &'static str {
+    r#"return (() => {
+    const el = arguments[0];
+    const vals = arguments[1] || [];
+    const by = arguments[2];
+    if (!(el && el.options)) return { ok: false, kind: 'not_select' };
+    if (el.matches(':disabled')) return { ok: false, kind: 'select_disabled' };
+    if (vals.length > 1 && !el.multiple) return { ok: false, kind: 'not_multiple' };
+    const options = Array.from(el.options);
+    const normalize = (value) => String(value ?? '')
+        .replace(/[\u200B\u200C\u200D\u2060\uFEFF]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const labelOf = (o) => (o.label || '').trim();
+    const disabledOf = (o) => o.disabled || !!o.closest('optgroup[disabled]');
+    const distinct = (found) => new Set(found.map((o) => o.value)).size;
+    const resolve = (value) => {
+        const byLabel = by === 'value' ? [] : options.filter((o) => value === labelOf(o));
+        const byValue = by === 'label' ? [] : options.filter((o) => value === o.value);
+        const all = byLabel.concat(byValue.filter((o) => !byLabel.includes(o)));
+        if (all.length) return distinct(all) === 1 ? { found: all } : { found: all, ambiguous: true };
+        if (by === 'value') return { found: [] };
+        const wanted = normalize(value);
+        const byNorm = options.filter((o) => normalize(o.label) === wanted);
+        if (byNorm.length) return distinct(byNorm) === 1 ? { found: byNorm } : { found: byNorm, ambiguous: true };
+        return { found: [] };
+    };
+    const wanted = new Set();
+    for (const value of vals) {
+        const r = resolve(value);
+        if (r.found.length === 0) {
+            return { ok: false, kind: 'not_found_select', n: options.length, options: options.map((o) => ({ value: o.value, label: normalize(o.label) })) };
+        }
+        if (r.ambiguous) {
+            const seen = new Set();
+            const candidates = r.found.filter((o) => !seen.has(o.value) && seen.add(o.value));
+            return { ok: false, kind: 'ambiguous_select', n: candidates.length, value: vals.indexOf(value) };
+        }
+        for (const opt of r.found) wanted.add(opt);
+    }
+    if (wanted.size === 0) {
+        return { ok: false, kind: 'not_found_select', n: options.length, options: options.map((o) => ({ value: o.value, label: normalize(o.label) })) };
+    }
+    for (const opt of wanted) {
+        if (disabledOf(opt)) return { ok: false, kind: 'option_disabled' };
+    }
+    for (const opt of options) opt.selected = wanted.has(opt);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true, matched: wanted.size, selected: Array.from(el.selectedOptions).map((o) => o.value) };
+})();"#
+}
+
+async fn select(cmd: &Value, state: &mut DaemonState, multiple: bool) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let values = chrome::select_values(cmd);
+    let by = chrome::select_by(cmd)?;
+    let ref_map = &state.ref_map;
+    let value = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .call_on_element(
+            ref_map,
+            sel,
+            select_script(),
+            vec![json!(&values), json!(by)],
+        )
+        .await?;
+    if let Some((code, message)) = forms::select_failure(&value, &values, by) {
+        let message = match code {
+            Some(code) => forms::form_error(code, message),
+            None => message,
+        };
+        return chrome::select_response(
+            state,
+            Vec::new(),
+            Err(forms::SelectError {
+                message,
+                options: forms::available_options(&value),
+            }),
+        );
+    }
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("The select did not apply the requested values".to_string());
+    }
+    if multiple {
+        Ok(json!({ "selected": value.get("selected").cloned().unwrap_or_else(|| json!([])) }))
+    } else {
+        Ok(json!({ "selected": values }))
+    }
+}
+
+/// Returns the checked state of a checkable control, or null for any other element.
+fn checked_control_script() -> String {
+    let read = element::ELEMENT_CHECKED_JS;
+    format!(
+        r#"const el = arguments[0];
+        if (!el.matches('input[type=checkbox], input[type=radio], [role=checkbox], [role=radio], [role=switch]')) return null;
+        return ({read}).call(el);"#
+    )
+}
+
+async fn set_checked(cmd: &Value, state: &mut DaemonState, want: bool) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let handle = wb.element_handle(ref_map, sel).await?;
+    let script = checked_control_script();
+    let checked = wb
+        .check_on_element(&handle, &script, vec![])
+        .await?
+        .as_bool()
+        .ok_or_else(|| {
+            forms::form_error(
+                "not_checkable",
+                format!("{sel} is not a checkbox, radio, or switch"),
+            )
+        })?;
+    if checked != want {
+        wb.click_handle(&handle, sel, 1).await?;
+        if wb
+            .check_on_element(&handle, &script, vec![])
+            .await?
+            .as_bool()
+            != Some(want)
+        {
+            let (verb, state_name) = if want {
+                ("check", "checked")
+            } else {
+                ("uncheck", "unchecked")
+            };
+            return Err(format!(
+                "Could not {verb} {sel}: the element does not report a {state_name} state after clicking"
+            ));
+        }
+    }
+    let key = if want { "checked" } else { "unchecked" };
+    Ok(json!({ key: sel }))
+}
+
+async fn focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let ref_map = &state.ref_map;
+    state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .call_on_element(ref_map, sel, "arguments[0].focus();", vec![])
+        .await?;
+    Ok(json!({ "focused": sel }))
+}
+
+async fn dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let event_type = cmd
+        .get("event")
+        .or_else(|| cmd.get("eventType"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing 'event' parameter".to_string())?;
+    let js = interaction::dispatch_event_js(event_type, cmd.get("eventInit"));
+    let ref_map = &state.ref_map;
+    state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .call_on_element(ref_map, sel, &call_fn(&js, 0), vec![])
+        .await?;
+    Ok(json!({ "dispatched": event_type, "selector": sel }))
+}
+
+async fn scroll_into_view(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let smooth = state.settings.smooth_scrolling();
+    let ref_map = &state.ref_map;
+    state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?
+        .call_on_element(
+            ref_map,
+            sel,
+            &call_fn(interaction::SCROLL_INTO_VIEW_JS, 1),
+            vec![json!(smooth)],
+        )
+        .await?;
+    Ok(json!({ "scrolled": sel }))
+}
+
+async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let (delta_x, delta_y) = interaction::scroll_delta(cmd);
+    let smooth = state.settings.smooth_scrolling();
+    let target = cmd
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let outcome = if let Some(sel) = target.as_deref() {
+        let handle = wb.element_handle(ref_map, sel).await?;
+        let script = format!(
+            "try {{ return ({}).apply(arguments[0], Array.prototype.slice.call(arguments, 1)); }} \
+             catch (e) {{ return {{ scrolled: false, x: 0, y: 0 }}; }}",
+            interaction::SCROLL_BY_JS
+        );
+        let value = wb
+            .check_on_element(
+                &handle,
+                &script,
+                vec![json!(delta_x), json!(delta_y), json!(smooth)],
+            )
+            .await?;
+        interaction::ScrollOutcome::from_page_value(&value)
+    } else {
+        let script = format!(
+            "try {{ return {}; }} catch (e) {{ return {{ scrolled: false, x: 0, y: 0 }}; }}",
+            interaction::page_scroll_js(delta_x, delta_y, smooth)
+        );
+        let value = wb.client().execute_script(&script, vec![]).await?;
+        interaction::ScrollOutcome::from_page_value(&value)
+    };
+    Ok(json!({
+        "scrolled": outcome.scrolled,
+        "x": outcome.x,
+        "y": outcome.y,
+    }))
+}
+
+async fn mouse(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let event_type = cmd
+        .get("eventType")
+        .and_then(Value::as_str)
+        .unwrap_or("mouseMoved");
+    let x = cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+    let button = cmd.get("button").and_then(Value::as_str).unwrap_or("none");
+    let (x, y) = (whole(x)? as f64, whole(y)? as f64);
+    let mut steps = vec![move_to(x, y)?];
+    match event_type {
+        "mousePressed" => {
+            steps.push(json!({ "type": "pointerDown", "button": mouse_button_number(button) }))
+        }
+        "mouseReleased" => {
+            steps.push(json!({ "type": "pointerUp", "button": mouse_button_number(button) }))
+        }
+        _ => {}
+    }
+    session(state)?
+        .run_actions(pointer_source("mouse", steps))
+        .await?;
+    state.mouse_state.x = x;
+    state.mouse_state.y = y;
+    Ok(json!({ "dispatched": event_type }))
+}
+
+async fn mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let x = cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+    let (x, y) = (whole(x)? as f64, whole(y)? as f64);
+    let options = chrome::PointerMoveOptions::from_cmd(cmd, state);
+    let steps =
+        chrome::plan_pointer_move((state.mouse_state.x, state.mouse_state.y), (x, y), &options);
+    let actions = steps
+        .into_iter()
+        .map(|(x, y, duration)| pointer_move(x, y, json!("viewport"), duration))
+        .collect::<Result<Vec<_>, String>>()?;
+    session(state)?
+        .run_actions(pointer_source("mouse", actions))
+        .await?;
+    state.mouse_state.x = x;
+    state.mouse_state.y = y;
+    Ok(json!({ "moved": true, "x": x, "y": y }))
+}
+
+async fn mouse_button_event(
+    cmd: &Value,
+    state: &mut DaemonState,
+    pressed: bool,
+) -> Result<Value, String> {
+    let button = cmd.get("button").and_then(Value::as_str).unwrap_or("left");
+    let (x, y) = (state.mouse_state.x, state.mouse_state.y);
+    let action = if pressed {
+        json!({ "type": "pointerDown", "button": mouse_button_number(button) })
+    } else {
+        json!({ "type": "pointerUp", "button": mouse_button_number(button) })
+    };
+    session(state)?
+        .run_actions(pointer_source("mouse", vec![move_to(x, y)?, action]))
+        .await?;
+    let key = if pressed { "pressed" } else { "released" };
+    Ok(json!({ key: true }))
+}
+
+async fn wheel(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    if session(state)?.is_ios_appium() {
+        return Err(
+            "`wheel` is not supported on iOS Appium sessions; use `scroll` or `swipe`".to_string(),
+        );
+    }
+    let delta_x = cmd.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
+    let delta_y = cmd.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
+    let x = cmd
+        .get("x")
+        .and_then(Value::as_f64)
+        .unwrap_or(state.mouse_state.x);
+    let y = cmd
+        .get("y")
+        .and_then(Value::as_f64)
+        .unwrap_or(state.mouse_state.y);
+    let wheel_x = whole(x)?;
+    let wheel_y = whole(y)?;
+    let scroll_by_x = whole(delta_x)?;
+    let scroll_by_y = whole(delta_y)?;
+    let step = json!({
+        "type": "scroll",
+        "x": wheel_x,
+        "y": wheel_y,
+        "deltaX": scroll_by_x,
+        "deltaY": scroll_by_y,
+        "origin": "viewport",
+    });
+    let actions = json!([{ "type": "wheel", "id": "wheel", "actions": [step] }]);
+    session(state)?.run_actions(actions).await?;
+    Ok(json!({ "scrolled": true, "deltaX": delta_x, "deltaY": delta_y }))
+}
+
+/// The press, ten interpolated moves and the release that carry a drag between two top-level
+/// points.
+fn drag_steps(from: (f64, f64), to: (f64, f64)) -> Result<Vec<Value>, String> {
+    let mut steps = vec![
+        move_to(from.0, from.1)?,
+        json!({ "type": "pointerDown", "button": 0 }),
+    ];
+    for index in 1..=10 {
+        let share = f64::from(index) / 10.0;
+        steps.push(move_to(
+            from.0 + (to.0 - from.0) * share,
+            from.1 + (to.1 - from.1) * share,
+        )?);
+    }
+    steps.push(json!({ "type": "pointerUp", "button": 0 }));
+    Ok(steps)
+}
+
+/// Measures both endpoints without scrolling after both have been brought into view.
+async fn cross_frame_drag_points(
+    wb: &WebDriverSession,
+    source: &ElementHandle,
+    target: &ElementHandle,
+) -> Result<((f64, f64), (f64, f64)), String> {
+    let source_scrolled = wb.top_level_point(source).await?;
+    let target_scrolled = wb.top_level_point(target).await?;
+    let source_now = wb.visible_top_level_point(source).await?;
+    let target_now = wb.visible_top_level_point(target).await?;
+    if source_now != source_scrolled || target_now != target_scrolled {
+        return Err(
+            "The drag source and target moved before a stable viewport could be verified"
+                .to_string(),
+        );
+    }
+    Ok((source_now, target_now))
+}
+
+async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let source = arg(cmd, "source")?;
+    let target = arg(cmd, "target")?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let source_handle = wb.element_handle(ref_map, source).await?;
+    let target_handle = wb.element_handle(ref_map, target).await?;
+    if source_handle.frames == target_handle.frames {
+        let steps = vec![
+            pointer_move(0.0, 0.0, json!({ ELEMENT_KEY: source_handle.id }), 0)?,
+            json!({ "type": "pointerDown", "button": 0 }),
+            pointer_move(0.0, 0.0, json!({ ELEMENT_KEY: target_handle.id }), 250)?,
+            json!({ "type": "pointerUp", "button": 0 }),
+        ];
+        wb.run_actions_in(&source_handle.frames, pointer_source("mouse", steps))
+            .await?;
+    } else {
+        let dragged = async {
+            let (from, to) = cross_frame_drag_points(wb, &source_handle, &target_handle).await?;
+            wb.run_actions(pointer_source("mouse", drag_steps(from, to)?))
+                .await
+        }
+        .await;
+        finish_after_restore(dragged, wb.restore_active_frames().await)?;
+    }
+    Ok(json!({ "dragged": true, "source": source, "target": target }))
 }
 
 async fn tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let has_coords = cmd.get("x").is_some() || cmd.get("y").is_some();
-    if !has_coords {
-        if let Some(sel) = cmd.get("selector").and_then(Value::as_str) {
-            let ref_map = &state.ref_map;
-            let wb = state
-                .webdriver
-                .as_mut()
-                .ok_or_else(|| "Browser not launched".to_string())?;
-            wb.click(ref_map, sel).await?;
-            return Ok(json!({ "tapped": sel }));
+    let coordinates = cmd.get("x").is_some() || cmd.get("y").is_some();
+    let target = cmd
+        .get("selector")
+        .and_then(Value::as_str)
+        .filter(|_| !coordinates);
+    if let Some(sel) = target {
+        let ref_map = &state.ref_map;
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        let handle = wb.element_handle(ref_map, sel).await?;
+        wb.check_on_element(
+            &handle,
+            "arguments[0].scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });",
+            vec![],
+        )
+        .await?;
+        if wb.is_ios_appium() {
+            let tapped = async {
+                WebDriverSession::enter(wb.client(), &handle.frames).await?;
+                wb.client().click_element(&handle.id).await
+            }
+            .await;
+            finish_after_restore(tapped, wb.restore_active_frames().await)?;
+        } else {
+            let steps = vec![
+                pointer_move(0.0, 0.0, json!({ ELEMENT_KEY: handle.id }), 0)?,
+                json!({ "type": "pointerDown", "button": 0 }),
+                json!({ "type": "pointerUp", "button": 0 }),
+            ];
+            wb.run_actions_in(&handle.frames, pointer_source("touch", steps))
+                .await?;
         }
+        return Ok(json!({ "tapped": sel }));
     }
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
     let x = cmd.get("x").and_then(Value::as_f64).unwrap_or(200.0);
     let y = cmd.get("y").and_then(Value::as_f64).unwrap_or(200.0);
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
     AppiumManager::tap(wb.client(), x, y).await?;
     Ok(json!({ "tapped": true, "x": x, "y": y }))
 }
 
 async fn swipe(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let wb = state
-        .webdriver
-        .as_ref()
-        .ok_or_else(|| "Browser not launched".to_string())?;
     let start_x = cmd.get("startX").and_then(Value::as_f64).unwrap_or(200.0);
     let start_y = cmd.get("startY").and_then(Value::as_f64).unwrap_or(400.0);
-    let end_x = cmd.get("endX").and_then(Value::as_f64).unwrap_or(200.0);
-    let end_y = cmd.get("endY").and_then(Value::as_f64).unwrap_or(100.0);
     let duration = cmd.get("duration").and_then(Value::as_u64).unwrap_or(800);
+    let wb = session(state)?;
     if let Some(direction) = cmd.get("direction").and_then(Value::as_str) {
         let distance = cmd.get("distance").and_then(Value::as_f64).unwrap_or(300.0);
         let (dx, dy) = match direction {
-            "up" => (0.0, -distance),
             "down" => (0.0, distance),
             "left" => (-distance, 0.0),
             "right" => (distance, 0.0),
@@ -362,6 +1243,3135 @@ async fn swipe(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
         .await?;
         return Ok(json!({ "swiped": direction }));
     }
+    let end_x = cmd.get("endX").and_then(Value::as_f64).unwrap_or(200.0);
+    let end_y = cmd.get("endY").and_then(Value::as_f64).unwrap_or(100.0);
     AppiumManager::swipe(wb.client(), start_x, start_y, end_x, end_y, duration).await?;
     Ok(json!({ "swiped": true, "from": [start_x, start_y], "to": [end_x, end_y] }))
+}
+
+async fn upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let sel = selector(cmd)?;
+    let files = chrome::upload_files(cmd);
+    if chrome::upload_browser_is_remote(state) {
+        return Err(
+            "Uploads are not supported on a remote WebDriver endpoint: the browser reads file paths on its own host"
+                .to_string(),
+        );
+    }
+    if files.iter().any(|path| path.contains(['\n', '\r'])) {
+        return Err("Upload path cannot contain newline characters".to_string());
+    }
+    let warning = chrome::check_upload_files(&files, false)?;
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let handle = wb.element_handle(ref_map, sel).await?;
+    if !wb.is_file_input(&handle).await? {
+        return Err(format!("{sel} is not an <input type=\"file\"> element"));
+    }
+    wb.send_keys_to_handle(&handle, &files.join("\n")).await?;
+    if let Some(warning) = warning {
+        state.push_action_warning(&warning);
+    }
+    Ok(json!({ "uploaded": files.len(), "selector": sel }))
+}
+
+async fn active_handle(wb: &WebDriverSession) -> Result<String, String> {
+    let response = wb.client().call(Method::GET, "/window", None).await?;
+    response["value"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| "The driver did not return the current window handle".to_string())
+}
+
+/// Maps a caller's tab reference to a position in the stable `(tabId, handle)` list. An id that
+/// is not open is an error, so a closed tab never resolves to whichever tab took its place.
+/// Keeps the driver on the pinned window, latching it on first use and switching back after drift.
+/// Fails with `tab_gone` once the pinned window is closed.
+async fn enforce_pin(wb: &mut WebDriverSession) -> Result<(), String> {
+    let pinned = match wb.pin_state() {
+        ClassicPinState::Gone => return Err(TAB_GONE.to_string()),
+        ClassicPinState::Off => {
+            let active = active_handle(wb).await?;
+            wb.bind_pin(active);
+            return Ok(());
+        }
+        ClassicPinState::Bound(handle) => handle.clone(),
+    };
+    if active_handle(wb).await.ok().as_deref() == Some(pinned.as_str()) {
+        return Ok(());
+    }
+    if !wb.client().get_window_handles().await?.contains(&pinned) {
+        wb.mark_pinned_tab_gone();
+        return Err(TAB_GONE.to_string());
+    }
+    wb.client().set_frames_dirty(true);
+    wb.client()
+        .call(Method::POST, "/window", Some(&json!({ "handle": pinned })))
+        .await?;
+    Ok(())
+}
+
+/// Maps a caller's tab reference to a position in the stable `(tabId, handle)` list. An id that
+/// is not open is an error, so a closed tab never resolves to whichever tab took its place.
+fn resolve_tab_index(tabs: &[(String, String)], input: &str) -> Result<usize, String> {
+    if let Some(index) = tabs.iter().position(|(_, handle)| handle == input) {
+        return Ok(index);
+    }
+    if let Some(index) = tabs.iter().position(|(id, _)| id == input) {
+        return Ok(index);
+    }
+    if let Ok(TabRef::Id(id)) = TabRef::parse(input) {
+        let stable = format_tab_id(id);
+        if let Some(index) = tabs.iter().position(|(tab, _)| tab == &stable) {
+            return Ok(index);
+        }
+    }
+    Err(format!("No tab `{input}`; run `tab` to list open tabs"))
+}
+
+/// Lists open windows as the shared `{tabs: [...]}` shape. Only the active tab reports its URL
+/// and title, because switching is the one way a WebDriver session can read another tab.
+async fn tab_list(state: &mut DaemonState) -> Result<Value, String> {
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let handles = wb.client().get_window_handles().await?;
+    let active = if wb.is_pinned_tab_gone() {
+        String::new()
+    } else {
+        active_handle(wb).await.unwrap_or_default()
+    };
+    let tabs = wb.sync_tabs(&handles);
+    let mut listed = Vec::with_capacity(tabs.len());
+    for (tab_id, handle) in &tabs {
+        let is_active = handle == &active;
+        let (title, url) = if is_active {
+            (
+                json!(wb.get_title().await.unwrap_or_default()),
+                json!(wb.get_url().await.unwrap_or_default()),
+            )
+        } else {
+            (Value::Null, Value::Null)
+        };
+        listed.push(json!({
+            "tabId": tab_id,
+            "targetId": handle,
+            "label": Value::Null,
+            "title": title,
+            "url": url,
+            "type": "page",
+            "active": is_active,
+        }));
+    }
+    Ok(json!({ "tabs": listed }))
+}
+
+/// Latches the original window handle before a window-creating or switching command runs on a
+/// newly pinned session so a timed-out switch cannot silently adopt the replacement window.
+async fn bind_initial_pin_if_needed(wb: &mut WebDriverSession, pinned: bool) -> Result<(), String> {
+    if pinned && matches!(wb.pin_state(), ClassicPinState::Off) {
+        let original = active_handle(wb).await?;
+        wb.bind_pin(original);
+    }
+    Ok(())
+}
+
+/// W3C WebDriver requires an open current browsing context before `POST /window/new`.
+/// When the pinned tab was closed, transiently select a remaining handle so the driver can
+/// spawn the replacement window while the `Gone` pin state stays armed until selection succeeds.
+async fn select_handle_for_window_new(
+    wb: &mut WebDriverSession,
+    pinned: bool,
+) -> Result<(), String> {
+    bind_initial_pin_if_needed(wb, pinned).await?;
+    if !wb.is_pinned_tab_gone() {
+        return Ok(());
+    }
+    let handles = wb.client().get_window_handles().await?;
+    if let Some(handle) = handles.first() {
+        wb.client()
+            .call(Method::POST, "/window", Some(&json!({ "handle": handle })))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let url = cmd.get("url").and_then(Value::as_str);
+    if let Some(url) = url {
+        state.ensure_navigation_allowed(url).await?;
+    }
+    let pinned = state.pin_tab || state.settings.pin_tab();
+    let (tab_id, handle, total, current) = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        if !pinned || enforce_pin(wb).await.is_ok() {
+            capture_current_document_bounded(wb).await;
+        }
+        select_handle_for_window_new(wb, pinned).await?;
+        let created = wb
+            .client()
+            .call(Method::POST, "/window/new", Some(&json!({ "type": "tab" })))
+            .await?;
+        let handle = created["value"]["handle"]
+            .as_str()
+            .ok_or_else(|| "The driver did not return a window handle".to_string())?
+            .to_string();
+        wb.client()
+            .call(Method::POST, "/window", Some(&json!({ "handle": handle })))
+            .await?;
+        if pinned {
+            wb.bind_pin(handle.clone());
+        }
+        if let Some(url) = url {
+            wb.navigate(url).await?;
+        }
+        let handles = wb.client().get_window_handles().await?;
+        let tabs = wb.sync_tabs(&handles);
+        let total = tabs.len();
+        let tab_id = tabs
+            .iter()
+            .find(|(_, existing)| existing == &handle)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default();
+        let current = wb
+            .get_url()
+            .await
+            .unwrap_or_else(|_| url.unwrap_or("about:blank").to_string());
+        (tab_id, handle, total, current)
+    };
+    reset_active_tab(state);
+    Ok(json!({
+        "tabId": tab_id,
+        "targetId": handle,
+        "label": Value::Null,
+        "url": current,
+        "total": total,
+    }))
+}
+
+async fn tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let requested = arg(cmd, "tabId")?;
+    let pinned = state.pin_tab || state.settings.pin_tab();
+    let (tab_id, handle, url, title) = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        bind_initial_pin_if_needed(wb, pinned).await?;
+        let handles = wb.client().get_window_handles().await?;
+        let tabs = wb.sync_tabs(&handles);
+        let index = resolve_tab_index(&tabs, requested)?;
+        let (tab_id, handle) = tabs[index].clone();
+        if !pinned || enforce_pin(wb).await.is_ok() {
+            capture_current_document_bounded(wb).await;
+        }
+        wb.client()
+            .call(Method::POST, "/window", Some(&json!({ "handle": handle })))
+            .await?;
+        if pinned {
+            wb.bind_pin(handle.clone());
+        }
+        let url = wb.get_url().await.unwrap_or_default();
+        let title = wb.get_title().await.unwrap_or_default();
+        (tab_id, handle, url, title)
+    };
+    reset_active_tab(state);
+    Ok(json!({
+        "tabId": tab_id,
+        "targetId": handle,
+        "label": Value::Null,
+        "url": url,
+        "title": title,
+    }))
+}
+
+async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let pinned = state.pin_tab || state.settings.pin_tab();
+    let (tab_id, closed, tab_gone, closing_active) = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        let handles = wb.client().get_window_handles().await?;
+        if handles.len() <= 1 {
+            return Err("Cannot close the last tab".to_string());
+        }
+        let tabs = wb.sync_tabs(&handles);
+        let active = active_handle(wb).await?;
+        let index = match cmd.get("tabId").and_then(Value::as_str) {
+            Some(requested) => resolve_tab_index(&tabs, requested)?,
+            None => tabs
+                .iter()
+                .position(|(_, handle)| handle == &active)
+                .ok_or_else(|| "No active tab".to_string())?,
+        };
+        let (tab_id, target) = tabs[index].clone();
+        let closing_active = target == active;
+        let mut tab_gone = false;
+        if closing_active {
+            wb.client().call(Method::DELETE, "/window", None).await?;
+            if pinned {
+                wb.mark_pinned_tab_gone();
+                tab_gone = true;
+            } else {
+                let remaining = wb.client().get_window_handles().await?;
+                if let Some(successor) = remaining.get(index).or_else(|| remaining.last()) {
+                    wb.client()
+                        .call(
+                            Method::POST,
+                            "/window",
+                            Some(&json!({ "handle": successor })),
+                        )
+                        .await?;
+                }
+            }
+        } else {
+            wb.client()
+                .call(Method::POST, "/window", Some(&json!({ "handle": target })))
+                .await?;
+            let deleted = wb.client().call(Method::DELETE, "/window", None).await;
+            let restored = async {
+                wb.client().set_frames_dirty(true);
+                wb.client()
+                    .call(Method::POST, "/window", Some(&json!({ "handle": active })))
+                    .await?;
+                if !wb.active_frames.is_empty() {
+                    if let Err(err) = wb.restore_active_frames().await {
+                        if deleted.is_err() {
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            finish_after_restore(deleted, restored)?;
+        }
+        (tab_id, target, tab_gone, closing_active)
+    };
+    if closing_active {
+        reset_active_tab(state);
+    }
+    Ok(json!({
+        "tabId": tab_id,
+        "targetId": closed,
+        "label": Value::Null,
+        "closed": true,
+        "tabGone": tab_gone,
+    }))
+}
+
+async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let pinned = state.pin_tab || state.settings.pin_tab();
+    let (tab_id, total) = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        if !pinned || enforce_pin(wb).await.is_ok() {
+            capture_current_document_bounded(wb).await;
+        }
+        select_handle_for_window_new(wb, pinned).await?;
+        let created = wb
+            .client()
+            .call(
+                Method::POST,
+                "/window/new",
+                Some(&json!({ "type": "window" })),
+            )
+            .await?;
+        let handle = created["value"]["handle"]
+            .as_str()
+            .ok_or_else(|| "The driver did not return a window handle".to_string())?
+            .to_string();
+        wb.client()
+            .call(Method::POST, "/window", Some(&json!({ "handle": handle })))
+            .await?;
+        if pinned {
+            wb.bind_pin(handle.clone());
+        }
+        state.ref_map.invalidate_all_documents();
+        state.active_frame_id = None;
+        wb.clear_frames();
+        if let Some(viewport) = cmd.get("viewport") {
+            let width = viewport
+                .get("width")
+                .and_then(Value::as_i64)
+                .unwrap_or(1280);
+            let height = viewport
+                .get("height")
+                .and_then(Value::as_i64)
+                .unwrap_or(720);
+            resize_client_area(wb, width, height).await?;
+        }
+        let handles = wb.client().get_window_handles().await?;
+        let tabs = wb.sync_tabs(&handles);
+        let total = tabs.len();
+        let tab_id = tabs
+            .iter()
+            .find(|(_, existing)| existing == &handle)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default();
+        (tab_id, total)
+    };
+
+    Ok(json!({ "tabId": tab_id, "total": total }))
+}
+
+/// Drops refs, the frame selection and the `diff snapshot` baseline once the active tab changed.
+fn reset_active_tab(state: &mut DaemonState) {
+    state.ref_map.invalidate_all_documents();
+    state.active_frame_id = None;
+    if let Some(wb) = state.webdriver.as_mut() {
+        wb.clear_frames();
+    }
+}
+
+async fn bring_to_front(state: &mut DaemonState) -> Result<Value, String> {
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let handle = active_handle(wb).await?;
+    wb.client().set_frames_dirty(true);
+    wb.client()
+        .call(Method::POST, "/window", Some(&json!({ "handle": handle })))
+        .await?;
+    wb.restore_active_frames().await?;
+    Ok(json!({ "broughtToFront": true }))
+}
+
+fn frame_selector(name: Option<&str>, url: Option<&str>) -> Option<String> {
+    let name =
+        name.map(|name| format!("iframe[name={}], frame[name={}]", json!(name), json!(name)));
+    let url = url.map(|url| format!("iframe[src*={}], frame[src*={}]", json!(url), json!(url)));
+    match (name, url) {
+        (Some(name), Some(url)) => Some(format!("{name}, {url}")),
+        (name, url) => name.or(url),
+    }
+}
+
+async fn frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let selector = cmd.get("selector").and_then(Value::as_str);
+    let name = cmd.get("name").and_then(Value::as_str);
+    let url = cmd.get("url").and_then(Value::as_str);
+    if selector.is_none() && name.is_none() && url.is_none() {
+        return Err("At least one of 'selector', 'name', or 'url' is required".to_string());
+    }
+
+    let ref_map = &state.ref_map;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    if !wb.active_frames.is_empty() {
+        WebDriverSession::enter(wb.client(), &wb.active_frames).await?;
+    }
+    let (frame_id, label, chain) = match (selector, frame_selector(name, url)) {
+        (Some(sel), _) if parse_ref(sel).is_some() => {
+            let handle = wb.element_handle(ref_map, sel).await?;
+            let mut chain = handle.frames.clone();
+            chain.push(handle.id.clone());
+            (handle.id, sel.to_string(), chain)
+        }
+        (Some(sel), _) => {
+            let id = wb.client().find_element("css selector", sel).await?;
+            let mut chain = wb.active_frames.clone();
+            chain.push(id.clone());
+            (id, sel.to_string(), chain)
+        }
+        (None, Some(css)) => {
+            let id = wb.client().find_element("css selector", &css).await?;
+            let mut chain = wb.active_frames.clone();
+            chain.push(id.clone());
+            let label = name.or(url).unwrap_or(css.as_str()).to_string();
+            (id, label, chain)
+        }
+        (None, None) => unreachable!("one of selector, name, or url is present"),
+    };
+    WebDriverSession::enter(wb.client(), &chain).await?;
+    wb.active_frames = chain;
+    state.active_frame_id = Some(frame_id);
+    Ok(json!({ "frame": label }))
+}
+
+async fn main_frame(state: &mut DaemonState) -> Result<Value, String> {
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    wb.client().switch_to_frame(None).await?;
+    wb.clear_frames();
+    state.active_frame_id = None;
+    Ok(json!({ "frame": "main" }))
+}
+
+/// How long a resized window may take to report its new client area, and how often to ask.
+const VIEWPORT_SETTLE: Duration = Duration::from_secs(1);
+const VIEWPORT_POLL: Duration = Duration::from_millis(25);
+
+/// Computes the outer dimension needed for a client area using the reported browser chrome.
+fn outer_dimension(requested: i64, outer: &Value, inner: &Value) -> Result<i64, String> {
+    let extra = match (outer.as_i64(), inner.as_i64()) {
+        (Some(outer), Some(inner)) if outer > 0 && inner > 0 => outer - inner,
+        _ => 0,
+    };
+    requested
+        .checked_add(extra)
+        .filter(|size| (1..=i64::from(i32::MAX)).contains(size))
+        .ok_or_else(|| {
+            "The requested viewport is outside the driver's valid window size range".to_string()
+        })
+}
+
+/// Resizes the outer window and verifies the resulting top-level client area.
+async fn resize_client_area(wb: &WebDriverSession, width: i64, height: i64) -> Result<(), String> {
+    if width <= 0 || height <= 0 {
+        return Err("Viewport width and height must be positive".to_string());
+    }
+    wb.client().switch_to_frame(None).await?;
+    let size = wb.client().execute_script(
+        "return [window.outerWidth, window.innerWidth, window.outerHeight, window.innerHeight];",
+        vec![],
+    ).await?;
+    let width_with_chrome = outer_dimension(width, &size[0], &size[1])?;
+    let height_with_chrome = outer_dimension(height, &size[2], &size[3])?;
+    wb.client()
+        .call(
+            Method::POST,
+            "/window/rect",
+            Some(&json!({
+                "width": width_with_chrome,
+                "height": height_with_chrome,
+            })),
+        )
+        .await?;
+
+    let deadline = Instant::now() + VIEWPORT_SETTLE;
+    let mut actual = None;
+    while Instant::now() < deadline {
+        let measurement = wb
+            .client()
+            .execute_script("return [window.innerWidth, window.innerHeight];", vec![]);
+        let Ok(measured) = tokio::time::timeout_at(deadline, measurement).await else {
+            break;
+        };
+        let measured = measured?;
+        actual = measured[0].as_i64().zip(measured[1].as_i64());
+        if actual == Some((width, height)) {
+            return Ok(());
+        }
+        tokio::time::sleep_until((Instant::now() + VIEWPORT_POLL).min(deadline)).await;
+    }
+    let measured = actual
+        .map(|(w, h)| format!("; measured {w}x{h}"))
+        .unwrap_or_default();
+    Err(format!(
+        "The driver could not confirm the requested {width}x{height} viewport{measured}"
+    ))
+}
+
+async fn viewport(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if cmd.get("mobile").and_then(Value::as_bool) == Some(true) {
+        return Err("Mobile emulation is not supported over WebDriver Classic".to_string());
+    }
+    let scale = cmd
+        .get("deviceScaleFactor")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    if (scale - 1.0).abs() > f64::EPSILON {
+        return Err("deviceScaleFactor is not supported over WebDriver Classic".to_string());
+    }
+    let width = cmd.get("width").and_then(Value::as_i64).unwrap_or(1280);
+    let height = cmd.get("height").and_then(Value::as_i64).unwrap_or(720);
+    let wb = state.webdriver.as_mut().ok_or("Browser not launched")?;
+    let applied = resize_client_area(wb, width, height).await;
+    finish_after_restore(applied, wb.restore_active_frames().await)?;
+    Ok(json!({
+        "width": width,
+        "height": height,
+        "deviceScaleFactor": 1.0,
+        "mobile": false,
+    }))
+}
+
+async fn dialog(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let response = cmd.get("response").and_then(Value::as_str);
+    let wb = session(state)?;
+
+    if response == Some("status") {
+        return Ok(
+            match wb.client().call(Method::GET, "/alert/text", None).await {
+                Ok(value) => json!({
+                    "hasDialog": true,
+                    "type": "alert",
+                    "message": value["value"],
+                }),
+                Err(_) => json!({ "hasDialog": false }),
+            },
+        );
+    }
+
+    let accept = response
+        .map(|response| response == "accept")
+        .or_else(|| cmd.get("accept").and_then(Value::as_bool))
+        .unwrap_or(true);
+    if let Some(text) = cmd.get("promptText").and_then(Value::as_str) {
+        wb.client()
+            .call(Method::POST, "/alert/text", Some(&json!({ "text": text })))
+            .await?;
+    }
+    let path = if accept {
+        "/alert/accept"
+    } else {
+        "/alert/dismiss"
+    };
+    wb.client()
+        .call(Method::POST, path, Some(&json!({})))
+        .await?;
+    Ok(json!({ "handled": true, "accepted": accept }))
+}
+
+/// Whether a cookie's domain covers `host`: host-only domains require an exact match,
+/// while a leading-dot domain also matches subdomains (RFC 6265 §5.1.3).
+fn domain_matches(host: &str, domain: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    let bare = domain.strip_prefix('.').unwrap_or(&domain);
+    if bare.is_empty() {
+        return false;
+    }
+    host == bare || (domain.starts_with('.') && host.ends_with(&domain))
+}
+
+/// Whether a cookie's path is a prefix of the request path on a path boundary.
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || request_path == cookie_path {
+        return true;
+    }
+    request_path
+        .strip_prefix(cookie_path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || cookie_path.ends_with('/'))
+}
+
+/// Whether `url` is a potentially trustworthy loopback HTTP origin where browsers expose
+/// `Secure` cookies (W3C Secure Contexts §3.2: `localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).
+fn is_potentially_trustworthy_http(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "ws") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            let trimmed = lower.trim_end_matches('.');
+            trimmed == "localhost" || trimmed.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Whether a cookie would be sent to `url`, which is what a `urls` filter asks for.
+fn cookie_matches_url(cookie: &Value, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let domain = cookie["domain"].as_str().unwrap_or_default();
+    if !domain.is_empty() && !domain_matches(host, domain) {
+        return false;
+    }
+    if !path_matches(url.path(), cookie["path"].as_str().unwrap_or("/")) {
+        return false;
+    }
+    if cookie["secure"].as_bool() == Some(true)
+        && !matches!(url.scheme(), "https" | "wss")
+        && !is_potentially_trustworthy_http(url)
+    {
+        return false;
+    }
+    true
+}
+
+/// The URLs a `cookies_get` filter asks for, or `None` when the caller gave no `urls` at all. A
+/// present argument is validated as a whole, so a malformed list is refused rather than read as
+/// no filter, and an empty list matches no cookies.
+fn cookie_url_filter(cmd: &Value) -> Result<Option<Vec<Url>>, String> {
+    let Some(value) = cmd.get("urls") else {
+        return Ok(None);
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "'urls' must be an array of URLs".to_string())?;
+    let mut urls = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let raw = entry
+            .as_str()
+            .ok_or_else(|| format!("`urls[{index}]` is not a string"))?;
+        let url = Url::parse(raw)
+            .map_err(|error| format!("`urls[{index}]` is not a valid URL: {error}"))?;
+        if url.host_str().is_none() {
+            return Err(format!(
+                "`urls[{index}]` has no host to match cookies against"
+            ));
+        }
+        urls.push(url);
+    }
+    Ok(Some(urls))
+}
+
+fn cookie_struct_matches_url(cookie: &Cookie, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !cookie.domain.is_empty() && !domain_matches(host, &cookie.domain) {
+        return false;
+    }
+    let path = if cookie.path.is_empty() {
+        "/"
+    } else {
+        cookie.path.as_str()
+    };
+    if !path_matches(url.path(), path) {
+        return false;
+    }
+    if cookie.secure
+        && !matches!(url.scheme(), "https" | "wss")
+        && !is_potentially_trustworthy_http(url)
+    {
+        return false;
+    }
+    true
+}
+
+fn now_unix_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn encode_cookie_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The URL of the currently selected document (`window.location.href` inside an iframe,
+/// or `GET /url` at top level), matching the document scope of W3C `/cookie` endpoints.
+async fn active_document_url(wb: &WebDriverSession) -> Option<Url> {
+    let raw = if wb.active_frames.is_empty() {
+        wb.get_url().await.ok()?
+    } else {
+        wb.evaluate("'' + window.location.href")
+            .await
+            .ok()?
+            .as_str()
+            .map(String::from)?
+    };
+    Url::parse(&raw).ok()
+}
+
+/// Independently verifies the currently selected iframe's `http`/`https` origin using two
+/// `[LegacyUnforgeable]` primitive string reads (immune to `Object.prototype.then` assimilation).
+async fn verified_frame_origin(wb: &WebDriverSession, frame_url: Option<&Url>) -> Option<String> {
+    let url = frame_url.filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let expected = url.origin().ascii_serialization();
+    if expected == "null" {
+        return None;
+    }
+    let raw_origin = wb.evaluate("'' + window.location.origin").await.ok()?;
+    let reported = raw_origin.as_str()?;
+    (reported == expected).then_some(expected)
+}
+
+/// Reads `ORIGIN_STORAGE_JS` and rejects any payload whose claimed `origin` does not match
+/// `expected_origin`, preventing page-world thenable hooks from poisoning other origins.
+async fn read_verified_origin_storage(
+    wb: &WebDriverSession,
+    expected_origin: &str,
+) -> Result<Option<saved_state::OriginStorage>, String> {
+    let storage = wb
+        .evaluate(&format!("({})()", saved_state::ORIGIN_STORAGE_JS))
+        .await?;
+    Ok(saved_state::parse_origin_storage(&storage).filter(|o| o.origin == expected_origin))
+}
+
+async fn cookies_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let urls = cookie_url_filter(cmd)?;
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let current_url = active_document_url(wb).await;
+    let cookies = wb.get_cookies().await?;
+    if let Some(list) = cookies.as_array() {
+        let live: Vec<Cookie> = list.iter().map(cookie_from_w3c).collect();
+        wb.reconcile_cookies(current_url.as_ref(), &live, cookie_struct_matches_url);
+    }
+    let filtered = match (urls, cookies.as_array()) {
+        (Some(urls), Some(list)) => Value::Array(
+            list.iter()
+                .filter(|cookie| urls.iter().any(|url| cookie_matches_url(cookie, url)))
+                .cloned()
+                .collect(),
+        ),
+        _ => cookies,
+    };
+    Ok(json!({ "cookies": filtered }))
+}
+
+fn cookie_payload(cookie: &Value, current_url: Option<&Url>) -> Value {
+    let mut payload = serde_json::Map::new();
+    for key in [
+        "name", "value", "domain", "path", "secure", "httpOnly", "sameSite",
+    ] {
+        if let Some(value) = cookie.get(key) {
+            if !value.is_null() {
+                payload.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    let expiry = cookie
+        .get("expiry")
+        .and_then(Value::as_f64)
+        .or_else(|| cookie.get("expires").and_then(Value::as_f64))
+        .filter(|e| e.is_finite());
+    if let Some(expiry) = expiry {
+        let clamped = expiry.clamp(0.0, 9_007_199_254_740_991.0) as u64;
+        payload.insert("expiry".to_string(), json!(clamped));
+    }
+    let explicit_url = cookie
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|url| Url::parse(url).ok());
+    if !payload.contains_key("domain") {
+        if let Some(ref url) = explicit_url {
+            let same_host = current_url
+                .and_then(Url::host_str)
+                .zip(url.host_str())
+                .is_some_and(|(cur, target)| cur.eq_ignore_ascii_case(target));
+            if !same_host {
+                if let Some(host) = url.host_str() {
+                    payload.insert("domain".to_string(), json!(host));
+                }
+            }
+        }
+    }
+    if let Some(url) = explicit_url.or_else(|| current_url.cloned()) {
+        if !payload.contains_key("path") {
+            let default_path = url
+                .path()
+                .rsplit_once('/')
+                .map(|(prefix, _)| prefix)
+                .filter(|prefix| !prefix.is_empty())
+                .unwrap_or("/");
+            payload.insert("path".to_string(), json!(default_path));
+        }
+    }
+    Value::Object(payload)
+}
+
+fn observed_cookie_from_set(cookie: &Value, payload: &Value, current_url: Option<&Url>) -> Cookie {
+    let mut stored = cookie_from_w3c(payload);
+    let explicit_domain = cookie
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty());
+    if let Some(domain) = explicit_domain {
+        let lower = domain.to_ascii_lowercase();
+        let bare = lower.trim_start_matches('.');
+        if !lower.starts_with('.') && bare.parse::<std::net::IpAddr>().is_err() && !bare.is_empty()
+        {
+            stored.domain = format!(".{bare}");
+        } else {
+            stored.domain = lower;
+        }
+    } else if stored.domain.is_empty() {
+        let fallback_host = cookie
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|raw| Url::parse(raw).ok())
+            .and_then(|u| u.host_str().map(String::from))
+            .or_else(|| current_url.and_then(|u| u.host_str().map(String::from)));
+        if let Some(host) = fallback_host {
+            stored.domain = host;
+        }
+    }
+    stored
+}
+
+fn cookie_identity_matches(a: &Cookie, b: &Cookie) -> bool {
+    let path_a = if a.path.is_empty() {
+        "/"
+    } else {
+        a.path.as_str()
+    };
+    let path_b = if b.path.is_empty() {
+        "/"
+    } else {
+        b.path.as_str()
+    };
+    a.name == b.name && a.domain.eq_ignore_ascii_case(&b.domain) && path_a == path_b
+}
+
+/// Returns whether Appium's name-only `DELETE /cookie/{name}` can safely delete `target`
+/// without hitting a dot-segment path (`"."`/`".."`) or an unrelated cookie sharing the same name.
+fn appium_name_delete_targets_cookie(live_cookies: &[Cookie], target: &Cookie) -> bool {
+    if target.name.is_empty() || target.name == "." || target.name == ".." {
+        return false;
+    }
+    live_cookies
+        .iter()
+        .find(|c| c.name == target.name)
+        .is_some_and(|first| cookie_identity_matches(first, target))
+}
+
+async fn cookies_set(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let current_url = active_document_url(wb).await;
+    let cookies = match cmd.get("cookies").and_then(Value::as_array) {
+        Some(cookies) => cookies.clone(),
+        None => {
+            let mut cookie = serde_json::Map::new();
+            for key in [
+                "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite",
+                "url",
+            ] {
+                if let Some(value) = cmd.get(key) {
+                    if !value.is_null() {
+                        cookie.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            vec![Value::Object(cookie)]
+        }
+    };
+    let now = now_unix_secs();
+    for cookie in &cookies {
+        let payload = cookie_payload(cookie, current_url.as_ref());
+        let explicit_expiry = cookie
+            .get("expiry")
+            .and_then(Value::as_f64)
+            .or_else(|| cookie.get("expires").and_then(Value::as_f64))
+            .filter(|e| e.is_finite());
+        let deleting = explicit_expiry.is_some_and(|e| e <= now);
+        wb.client()
+            .call(Method::POST, "/cookie", Some(&json!({ "cookie": payload })))
+            .await?;
+        let recorded = observed_cookie_from_set(cookie, &payload, current_url.as_ref());
+        if deleting
+            && wb.is_ios_appium()
+            && current_url
+                .as_ref()
+                .is_some_and(|url| cookie_struct_matches_url(&recorded, url))
+        {
+            if let Ok(raw) = wb.get_cookies().await {
+                let live: Vec<Cookie> = raw
+                    .as_array()
+                    .map(|list| list.iter().map(cookie_from_w3c).collect())
+                    .unwrap_or_default();
+                let still_present = live.iter().any(|c| cookie_identity_matches(c, &recorded));
+                if still_present {
+                    if appium_name_delete_targets_cookie(&live, &recorded) {
+                        let encoded = encode_cookie_name(&recorded.name);
+                        wb.client()
+                            .call(Method::DELETE, &format!("/cookie/{encoded}"), None)
+                            .await?;
+                    } else {
+                        return Err(format!(
+                            "Could not delete HttpOnly cookie '{}' on iOS Appium without affecting another cookie or the session",
+                            recorded.name
+                        ));
+                    }
+                }
+            }
+        }
+        wb.record_set_cookie(recorded, deleting);
+    }
+    Ok(json!({ "set": true }))
+}
+
+async fn cookies_clear(state: &mut DaemonState) -> Result<Value, String> {
+    let wb = state
+        .webdriver
+        .as_mut()
+        .ok_or_else(|| "Browser not launched".to_string())?;
+    let current_url = active_document_url(wb).await;
+    wb.client().call(Method::DELETE, "/cookie", None).await?;
+    if let Some(ref url) = current_url {
+        if let Some(host) = url.host_str() {
+            let same_host_cookies: Vec<Cookie> = wb
+                .observed_cookies
+                .values()
+                .filter(|cookie| !cookie.domain.is_empty() && domain_matches(host, &cookie.domain))
+                .cloned()
+                .collect();
+            for cookie in &same_host_cookies {
+                if !cookie_struct_matches_url(cookie, url) {
+                    if wb.is_ios_appium() && cookie.http_only {
+                        continue;
+                    }
+                    let mut expiry_payload = json!({
+                        "name": cookie.name,
+                        "value": "",
+                        "path": if cookie.path.is_empty() { "/" } else { cookie.path.as_str() },
+                        "secure": cookie.secure,
+                        "httpOnly": cookie.http_only,
+                        "expiry": 0,
+                    });
+                    if cookie.domain.starts_with('.') || !cookie.domain.eq_ignore_ascii_case(host) {
+                        expiry_payload["domain"] = json!(cookie.domain);
+                    }
+                    if let Some(ref same_site) = cookie.same_site {
+                        expiry_payload["sameSite"] = json!(same_site);
+                    }
+                    if wb
+                        .client()
+                        .call(
+                            Method::POST,
+                            "/cookie",
+                            Some(&json!({ "cookie": expiry_payload })),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                wb.record_set_cookie(cookie.clone(), true);
+            }
+        }
+    }
+    if let Some(ref url) = current_url {
+        wb.clear_observed_cookies(Some(url), cookie_struct_matches_url);
+    }
+    let now = now_unix_secs();
+    wb.observed_cookies
+        .retain(|_, cookie| cookie.session || cookie.expires <= 0.0 || cookie.expires > now);
+    if !wb.observed_cookies.is_empty() {
+        let mut domains: Vec<&str> = wb
+            .observed_cookies
+            .values()
+            .map(|cookie| cookie.domain.as_str())
+            .collect();
+        domains.sort_unstable();
+        domains.dedup();
+        return Err(format!(
+            "WebDriver Classic can only clear cookies for the active origin; cookies remain on {}",
+            domains.join(", ")
+        ));
+    }
+    Ok(json!({ "cleared": true }))
+}
+
+fn storage_name(cmd: &Value) -> &'static str {
+    if cmd.get("type").and_then(Value::as_str) == Some("session") {
+        "sessionStorage"
+    } else {
+        "localStorage"
+    }
+}
+
+async fn storage_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let wb = session(state)?;
+    let store = storage_name(cmd);
+    match cmd.get("key").and_then(Value::as_str) {
+        Some(key) => {
+            let value = wb
+                .evaluate(&format!("{store}.getItem({})", json!(key)))
+                .await?;
+            Ok(json!({ "key": key, "value": value }))
+        }
+        None => {
+            let entries = wb
+                .evaluate(&format!(
+                    "(() => {{ const s = {store}; const out = []; \
+                     for (let i = 0; i < s.length; i++) {{ const key = s.key(i); out.push([key, s.getItem(key)]); }} \
+                     return out; }})()"
+                ))
+                .await?;
+            let mut map = serde_json::Map::new();
+            if let Some(list) = entries.as_array() {
+                for pair in list {
+                    if let (Some(key), Some(val)) = (
+                        pair.get(0).and_then(Value::as_str),
+                        pair.get(1).and_then(Value::as_str),
+                    ) {
+                        map.insert(key.to_string(), json!(val));
+                    }
+                }
+            }
+            Ok(json!({ "data": Value::Object(map) }))
+        }
+    }
+}
+
+async fn storage_set(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let key = arg(cmd, "key")?;
+    let value = arg(cmd, "value")?;
+    let store = storage_name(cmd);
+    session(state)?
+        .evaluate(&format!(
+            "{store}.setItem({}, {})",
+            json!(key),
+            json!(value)
+        ))
+        .await?;
+    Ok(json!({ "set": true }))
+}
+
+async fn storage_clear(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let store = storage_name(cmd);
+    session(state)?
+        .evaluate(&format!("{store}.clear()"))
+        .await?;
+    Ok(json!({ "cleared": true }))
+}
+
+async fn set_content(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let html = arg(cmd, "html")?;
+    session(state)?
+        .client()
+        .execute_script(
+            "document.open(); document.write(arguments[0]); document.close();",
+            vec![json!(html)],
+        )
+        .await?;
+    sleep(Duration::from_millis(100)).await;
+    Ok(json!({ "set": true }))
+}
+
+fn asset_script(kind: &str, by_url: bool) -> &'static str {
+    match (kind, by_url) {
+        ("style", true) => {
+            "const done = arguments[arguments.length - 1]; const href = arguments[0]; \
+             const el = document.createElement('link'); el.rel = 'stylesheet'; \
+             el.onload = function () { done({ ok: true }); }; \
+             el.onerror = function () { done({ ok: false, error: 'the stylesheet did not load' }); }; \
+             el.href = href; document.head.appendChild(el);"
+        }
+        ("style", false) => {
+            "const el = document.createElement('style'); \
+             el.textContent = arguments[0]; document.head.appendChild(el); return true;"
+        }
+        (_, true) => {
+            "const done = arguments[arguments.length - 1]; const src = arguments[0]; \
+             const el = document.createElement('script'); \
+             el.onload = function () { done({ ok: true }); }; \
+             el.onerror = function () { done({ ok: false, error: 'the script did not load' }); }; \
+             el.src = src; document.head.appendChild(el);"
+        }
+        (_, false) => {
+            "const el = document.createElement('script'); \
+             el.textContent = arguments[0]; document.head.appendChild(el); return true;"
+        }
+    }
+}
+
+async fn add_asset(cmd: &Value, state: &DaemonState, kind: &str) -> Result<Value, String> {
+    let content = cmd
+        .get("content")
+        .or_else(|| cmd.get("source"))
+        .or_else(|| cmd.get("script"))
+        .or_else(|| cmd.get("css"))
+        .and_then(Value::as_str);
+    let url = cmd.get("url").and_then(Value::as_str);
+    if content.is_none() && url.is_none() {
+        return Err("At least one of 'content' or 'url' is required".to_string());
+    }
+    let client = session(state)?.client();
+    match url {
+        Some(url) => {
+            let result = client
+                .execute_async_script(asset_script(kind, true), vec![json!(url)])
+                .await?;
+            if result.get("ok").and_then(Value::as_bool) != Some(true) {
+                let reason = result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("the asset did not load");
+                return Err(format!("Failed to load {url}: {reason}"));
+            }
+        }
+        None => {
+            client
+                .execute_script(
+                    asset_script(kind, false),
+                    vec![json!(content.unwrap_or_default())],
+                )
+                .await?;
+        }
+    }
+    Ok(json!({ "added": true }))
+}
+
+async fn pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let parameters = json!({
+        "background": cmd.get("printBackground").and_then(Value::as_bool).unwrap_or(true),
+        "orientation": if cmd.get("landscape").and_then(Value::as_bool).unwrap_or(false) {
+            "landscape"
+        } else {
+            "portrait"
+        },
+    });
+    let response = session(state)?
+        .client()
+        .call(Method::POST, "/print", Some(&parameters))
+        .await?;
+    let data = response["value"]
+        .as_str()
+        .ok_or_else(|| "No PDF data returned".to_string())?;
+    let path = chrome::pdf_save_path(cmd);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| format!("Failed to decode PDF: {error}"))?;
+    std::fs::write(&path, &bytes).map_err(|error| format!("Failed to save PDF: {error}"))?;
+    Ok(json!({ "path": path }))
+}
+
+/// Whether a WebDriver error says the element or its frame left the page.
+fn element_is_gone(error: &str) -> bool {
+    is_stale(error) || error.starts_with("Stale ref @")
+}
+
+/// Whether a gone element already satisfies the wait. An element that left the page is both
+/// hidden and detached, so those states match without another poll.
+fn gone_satisfies_wait(state_name: &str) -> bool {
+    matches!(state_name, "hidden" | "detached")
+}
+
+/// Whether a wait poll failed in a way that no further polling can fix.
+fn is_permanent_wait_error(error: &str) -> bool {
+    element_is_gone(error)
+        || ["invalid selector", "invalid argument"]
+            .iter()
+            .any(|code| error.starts_with(code))
+        || (error.starts_with("javascript error") && error.contains("SyntaxError"))
+}
+
+/// Polls `probe` until it returns `{ matched: true }`, returning `value` (or `null` when
+/// `probe` only checks truthiness). A runtime throw counts as not matched yet.
+async fn poll_script_probe(
+    wb: &WebDriverSession,
+    probe: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {timeout_ms}ms"));
+        }
+        match tokio::time::timeout_at(deadline, wb.client().execute_script(probe, vec![])).await {
+            Ok(Ok(value)) => {
+                if let Some(invalid) = value
+                    .get(chrome::INVALID_SELECTOR_KEY)
+                    .or_else(|| {
+                        value
+                            .get("value")
+                            .and_then(|v| v.get(chrome::INVALID_SELECTOR_KEY))
+                    })
+                    .and_then(Value::as_str)
+                {
+                    return Err(invalid.to_string());
+                }
+                if value["matched"].as_bool() == Some(true) {
+                    return Ok(value.get("value").cloned().unwrap_or(Value::Null));
+                }
+            }
+            Ok(Err(error)) if is_permanent_wait_error(&error) => return Err(error),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        tokio::time::sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
+    }
+}
+
+/// Polls `expression` until JavaScript reports it truthy and returns its JSON-serializable value
+/// (falling back to `null` for cyclic or otherwise non-JSON objects).
+async fn wait_for_value(
+    wb: &WebDriverSession,
+    expression: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let probe = format!(
+        "return (async () => {{ try {{ const value = await (\n{expression}\n); if (!value) return {{ matched: false }}; if (typeof value !== 'boolean' && typeof value !== 'number' && typeof value !== 'string') {{ try {{ const cloned = JSON.parse(JSON.stringify(value)); return {{ matched: true, value: cloned }}; }} catch (_) {{ return {{ matched: true, value: null }}; }} }} return {{ matched: true, value }}; }} catch (e) {{ return {{ matched: false }}; }} }})();"
+    );
+    poll_script_probe(wb, &probe, timeout_ms).await
+}
+
+/// Polls `expression` until JavaScript reports it truthy without serializing the result value,
+/// so cyclic objects such as `window` or `window.app` resolve cleanly.
+async fn wait_for_expression(
+    wb: &WebDriverSession,
+    expression: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let probe = format!(
+        "return (async () => {{ try {{ const value = await (\n{expression}\n); if (value && typeof value === 'object' && value.{key}) return {{ {key}: value.{key} }}; return {{ matched: !!value }}; }} catch (e) {{ return {{ matched: false }}; }} }})();",
+        key = chrome::INVALID_SELECTOR_KEY
+    );
+    poll_script_probe(wb, &probe, timeout_ms).await.map(|_| ())
+}
+
+/// The expression a load state maps to. `networkidle` has no WebDriver Classic equivalent.
+fn ready_state_expression(state: &str) -> Result<&'static str, String> {
+    match state {
+        "domcontentloaded" => Ok("document.readyState !== 'loading'"),
+        "networkidle" => {
+            Err("wait --load networkidle is not supported over WebDriver Classic".to_string())
+        }
+        _ => Ok("document.readyState === 'complete'"),
+    }
+}
+
+/// Polls the session URL and returns the URL that matched `pattern`.
+async fn wait_for_url(
+    wb: &WebDriverSession,
+    pattern: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {timeout_ms}ms"));
+        }
+        if let Ok(Ok(url)) = tokio::time::timeout_at(deadline, wb.get_url()).await {
+            if chrome::route_url_matches(pattern, &url) {
+                return Ok(url);
+            }
+        }
+        tokio::time::sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
+    }
+}
+
+/// Polls one ref through the session instead of handing `@eN` to a CSS query. An element that
+/// is gone from the page already satisfies a hidden or detached wait.
+async fn ref_state(
+    wb: &mut WebDriverSession,
+    ref_map: &RefMap,
+    selector: &str,
+    state_name: &str,
+) -> Result<bool, String> {
+    let handle = match wb.element_handle(ref_map, selector).await {
+        Ok(handle) => handle,
+        Err(error) if gone_satisfies_wait(state_name) && element_is_gone(&error) => {
+            return Ok(true)
+        }
+        Err(error) => return Err(error),
+    };
+    let script = match state_name {
+        "attached" => "return !!arguments[0].isConnected;".to_string(),
+        "detached" => "return !arguments[0].isConnected;".to_string(),
+        "hidden" => format!(
+            "if (!arguments[0] || !arguments[0].isConnected) return true; return ({}).call(arguments[0]);",
+            chrome::ref_state_function("hidden")
+        ),
+        _ => format!(
+            "if (!arguments[0] || !arguments[0].isConnected) return false; return ({}).call(arguments[0]);",
+            chrome::ref_state_function(state_name)
+        ),
+    };
+    let value = match wb.check_on_element(&handle, &script, vec![]).await {
+        Ok(value) => value,
+        Err(error) if gone_satisfies_wait(state_name) && element_is_gone(&error) => {
+            return Ok(true)
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(value.as_bool() == Some(true))
+}
+
+async fn wait_for_ref(
+    wb: &mut WebDriverSession,
+    ref_map: &RefMap,
+    selector: &str,
+    state_name: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("Wait timed out after {timeout_ms}ms"));
+        }
+        match tokio::time::timeout(remaining, ref_state(wb, ref_map, selector, state_name)).await {
+            Ok(Ok(true)) => return Ok(()),
+            Ok(Err(error)) if is_permanent_wait_error(&error) => return Err(error),
+            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {}
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let timeout_ms = state.timeout_ms(cmd);
+
+    if let Some(text) = cmd.get("text").and_then(Value::as_str) {
+        let expression = format!("(document.body.innerText || '').includes({})", json!(text));
+        wait_for_expression(session(state)?, &expression, timeout_ms).await?;
+        return Ok(json!({ "waited": "text", "text": text }));
+    }
+
+    if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
+        let state_name = cmd
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("visible")
+            .to_string();
+        if parse_ref(selector).is_some() {
+            let ref_map = &state.ref_map;
+            let wb = state
+                .webdriver
+                .as_mut()
+                .ok_or_else(|| "Browser not launched".to_string())?;
+            wait_for_ref(wb, ref_map, selector, &state_name, timeout_ms).await?;
+        } else {
+            let probe = chrome::selector_probe_expression(selector, &state_name);
+            let sel_json = serde_json::to_string(selector).unwrap_or_default();
+            let expression = format!(
+                "(() => {{ const r = {probe}; if (r && r.{key}) return {{ {key}: 'Invalid selector ' + {sel_json} + ': ' + r.{key} }}; return !!r.matched; }})()",
+                key = chrome::INVALID_SELECTOR_KEY
+            );
+            wait_for_expression(session(state)?, &expression, timeout_ms).await?;
+        }
+        return Ok(json!({ "waited": "selector", "selector": selector }));
+    }
+
+    if let Some(pattern) = cmd.get("url").and_then(Value::as_str) {
+        wait_for_url(session(state)?, pattern, timeout_ms).await?;
+        return Ok(json!({ "waited": "url", "url": pattern }));
+    }
+
+    if let Some(function) = cmd.get("function").and_then(Value::as_str) {
+        wait_for_expression(session(state)?, &format!("({function})"), timeout_ms).await?;
+        return Ok(json!({ "waited": "function" }));
+    }
+
+    if let Some(load_state) = cmd.get("loadState").and_then(Value::as_str) {
+        let expression = ready_state_expression(load_state)?;
+        wait_for_expression(session(state)?, expression, timeout_ms).await?;
+        return Ok(json!({ "waited": "load", "state": load_state }));
+    }
+
+    sleep(Duration::from_millis(timeout_ms)).await;
+    Ok(json!({ "waited": "timeout", "ms": timeout_ms }))
+}
+
+async fn wait_for_url_action(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let pattern = arg(cmd, "url")?;
+    let url = wait_for_url(session(state)?, pattern, state.timeout_ms(cmd)).await?;
+    Ok(json!({ "url": url }))
+}
+
+async fn wait_for_load_state(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let load_state = cmd.get("state").and_then(Value::as_str).unwrap_or("load");
+    let expression = ready_state_expression(load_state)?;
+    wait_for_expression(session(state)?, expression, state.timeout_ms(cmd)).await?;
+    Ok(json!({ "state": load_state }))
+}
+
+async fn wait_for_function(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let expression = arg(cmd, "expression")?;
+    let value = wait_for_value(
+        session(state)?,
+        &format!("({expression})"),
+        state.timeout_ms(cmd),
+    )
+    .await?;
+    Ok(json!({ "result": value }))
+}
+
+fn baseline_text(cmd: &Value) -> Result<String, String> {
+    let path = arg(cmd, "baseline")?;
+    if !std::path::Path::new(path).exists() {
+        return Err(format!("file_not_found: baseline {path} does not exist"));
+    }
+    let mut contents = std::fs::read_to_string(path)
+        .map_err(|error| format!("Failed to read baseline: {error}"))?;
+    if contents.ends_with('\n') {
+        contents.pop();
+        if contents.ends_with('\r') {
+            contents.pop();
+        }
+    }
+    Ok(contents)
+}
+
+async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let session_id = snapshot_tab_key(session(state)?).await?;
+    let scope = chrome::diff_snapshot_scope(cmd, state, &session_id)?;
+    let options = scope.options();
+    let mut staged = state.ref_map.for_snapshot();
+    let output = {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        wb.snapshot(&options, &mut staged).await?.0
+    };
+    chrome::diff_snapshot_response(cmd, state, session_id, scope, output, staged)
+}
+
+async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let url1 = arg(cmd, "url1")?;
+    let url2 = arg(cmd, "url2")?;
+    if cmd.get("screenshot").and_then(Value::as_bool) == Some(true) {
+        return Err(
+            "`diff url --screenshot` is not supported over WebDriver Classic; compare snapshots"
+                .to_string(),
+        );
+    }
+    let load_state = cmd
+        .get("waitUntil")
+        .and_then(Value::as_str)
+        .unwrap_or("load")
+        .to_string();
+    let expression = ready_state_expression(&load_state)?;
+    let timeout_ms = state.timeout_ms(cmd);
+    let mut snapshot_cmd = cmd.clone();
+    if let Some(object) = snapshot_cmd.as_object_mut() {
+        object.remove("delta");
+        object.remove("baseline");
+        object.remove("screenshot");
+        object.remove("waitUntil");
+    }
+
+    let options = chrome::snapshot_options(&snapshot_cmd);
+
+    navigate(&json!({ "url": url1 }), state).await?;
+    wait_for_expression(session(state)?, expression, timeout_ms).await?;
+    let first = {
+        let mut staged = state.ref_map.for_snapshot();
+        let tree = {
+            let wb = state
+                .webdriver
+                .as_mut()
+                .ok_or_else(|| "Browser not launched".to_string())?;
+            wb.snapshot(&options, &mut staged).await?.0.tree
+        };
+        state.ref_map = staged;
+        tree
+    };
+    navigate(&json!({ "url": url2 }), state).await?;
+    wait_for_expression(session(state)?, expression, timeout_ms).await?;
+    let second = {
+        let mut staged = state.ref_map.for_snapshot();
+        let tree = {
+            let wb = state
+                .webdriver
+                .as_mut()
+                .ok_or_else(|| "Browser not launched".to_string())?;
+            wb.snapshot(&options, &mut staged).await?.0.tree
+        };
+        state.ref_map = staged;
+        tree
+    };
+
+    let before = diff::snapshot_comparison_text(&first);
+    let after = diff::snapshot_comparison_text(&second);
+    let snapshot_diff = diff::diff_snapshots(&before, &after);
+    Ok(json!({
+        "diff": diff::diff_text(&before, &after),
+        "snapshot": {
+            "diff": snapshot_diff.diff,
+            "additions": snapshot_diff.additions,
+            "removals": snapshot_diff.removals,
+            "unchanged": snapshot_diff.unchanged,
+            "changed": snapshot_diff.changed,
+        },
+        "url1": url1,
+        "url2": url2,
+        "snapshot1": first,
+        "snapshot2": second,
+    }))
+}
+
+async fn diff_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let baseline_path = arg(cmd, "baseline")?;
+    let threshold = cmd.get("threshold").and_then(Value::as_f64).unwrap_or(0.1);
+    if cmd.get("fullPage").and_then(Value::as_bool) == Some(true) {
+        return Err("Full-page screenshots are not supported over WebDriver Classic".to_string());
+    }
+    let selector = cmd
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let current = {
+        let ref_map = &state.ref_map;
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        match selector.as_deref() {
+            Some(selector) => wb.element_screenshot(ref_map, selector).await?,
+            None => wb.screenshot().await?,
+        }
+    };
+    let current_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&current)
+        .map_err(|error| format!("Failed to decode screenshot: {error}"))?;
+    let baseline_bytes = std::fs::read(baseline_path)
+        .map_err(|error| format!("Failed to read baseline: {error}"))?;
+    let result = diff::diff_screenshot(&baseline_bytes, &current_bytes, threshold)?;
+    let output_path = cmd.get("output").and_then(Value::as_str);
+    if let (Some(path), Some(image)) = (output_path, result.diff_image.as_ref()) {
+        std::fs::write(path, image)
+            .map_err(|error| format!("Failed to write diff image: {error}"))?;
+    }
+    Ok(json!({
+        "match": result.matched,
+        "mismatchPercentage": result.mismatch_percentage,
+        "totalPixels": result.total_pixels,
+        "differentPixels": result.different_pixels,
+        "diffPath": output_path,
+        "dimensionMismatch": result.dimension_mismatch,
+    }))
+}
+
+fn cookie_from_w3c(value: &Value) -> Cookie {
+    Cookie {
+        name: value["name"].as_str().unwrap_or_default().to_string(),
+        value: value["value"].as_str().unwrap_or_default().to_string(),
+        domain: value["domain"].as_str().unwrap_or_default().to_string(),
+        path: value["path"].as_str().unwrap_or_default().to_string(),
+        expires: value["expiry"].as_f64().unwrap_or(0.0),
+        size: value["value"]
+            .as_str()
+            .map_or(0, |value| value.len() as i64),
+        http_only: value["httpOnly"].as_bool().unwrap_or(false),
+        secure: value["secure"].as_bool().unwrap_or(false),
+        session: value.get("expiry").is_none(),
+        same_site: value["sameSite"].as_str().map(String::from),
+    }
+}
+
+fn state_cookie_payload(cookie: &Cookie) -> Value {
+    let mut payload = json!({
+        "name": cookie.name,
+        "value": cookie.value,
+        "domain": cookie.domain,
+        "path": cookie.path,
+        "secure": cookie.secure,
+        "httpOnly": cookie.http_only,
+    });
+    if !cookie.session && cookie.expires > 0.0 && cookie.expires.is_finite() {
+        payload["expiry"] = json!(cookie.expires.min(9_007_199_254_740_991.0) as u64);
+    }
+    if let Some(same_site) = &cookie.same_site {
+        payload["sameSite"] = json!(same_site);
+    }
+    payload
+}
+
+/// Maximum time a pre-departure state snapshot may spend so a hung page cannot stall
+/// navigation, reload, tab switching, or tab close.
+const CAPTURE_BEFORE_DEPARTURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Snapshots the currently loaded document's live cookies and `localStorage` before departing
+/// (bounded to `CAPTURE_BEFORE_DEPARTURE_TIMEOUT`) so `state save` retains prior origins and
+/// non-current paths without sending network requests or stalling recovery commands.
+async fn capture_current_document_bounded(wb: &mut WebDriverSession) {
+    let _ = tokio::time::timeout(CAPTURE_BEFORE_DEPARTURE_TIMEOUT, async {
+        let had_frames = !wb.active_frames.is_empty();
+        if had_frames {
+            let frame_url = active_document_url(wb).await;
+            if let Ok(raw_frame_cookies) = wb.get_cookies().await {
+                if let Some(list) = raw_frame_cookies.as_array() {
+                    let live: Vec<Cookie> = list.iter().map(cookie_from_w3c).collect();
+                    wb.reconcile_cookies(frame_url.as_ref(), &live, cookie_struct_matches_url);
+                }
+            }
+            if let Some(expected_frame_origin) = verified_frame_origin(wb, frame_url.as_ref()).await
+            {
+                if wb.observed_origins.contains_key(&expected_frame_origin) {
+                    if let Ok(Some(origin)) =
+                        read_verified_origin_storage(wb, &expected_frame_origin).await
+                    {
+                        wb.record_origin_local_storage(origin.origin, origin.local_storage);
+                    }
+                }
+            }
+            if wb.client().switch_to_frame(None).await.is_err() {
+                return;
+            }
+        }
+        let current_url = wb
+            .get_url()
+            .await
+            .ok()
+            .and_then(|raw| Url::parse(&raw).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"));
+        let Some(ref url) = current_url else {
+            return;
+        };
+        if let Ok(raw_cookies) = wb.get_cookies().await {
+            if let Some(list) = raw_cookies.as_array() {
+                let live: Vec<Cookie> = list.iter().map(cookie_from_w3c).collect();
+                wb.reconcile_cookies(Some(url), &live, cookie_struct_matches_url);
+            }
+        }
+        let expected_origin = url.origin().ascii_serialization();
+        if let Ok(Some(origin)) = read_verified_origin_storage(wb, &expected_origin).await {
+            wb.record_origin_local_storage(origin.origin, origin.local_storage);
+        }
+    })
+    .await;
+}
+
+fn append_unique_cookies(
+    target: &mut Vec<Cookie>,
+    seen: &mut HashSet<(String, String, String)>,
+    incoming: impl IntoIterator<Item = Cookie>,
+) {
+    for cookie in incoming {
+        let key = (
+            cookie.name.clone(),
+            cookie.domain.to_ascii_lowercase(),
+            cookie.path.clone(),
+        );
+        if seen.insert(key) {
+            target.push(cookie);
+        }
+    }
+}
+
+async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let had_frames = !session(state)?.active_frames.is_empty();
+    let mut cookies: Vec<Cookie> = Vec::new();
+    let mut seen_cookies: HashSet<(String, String, String)> = HashSet::new();
+    let mut origins: Vec<saved_state::OriginStorage> = Vec::new();
+    let mut seen_origins: HashSet<String> = HashSet::new();
+
+    {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        if had_frames {
+            let frame_url = active_document_url(wb).await;
+            if let Ok(raw_frame_cookies) = wb.get_cookies().await {
+                let frame_cookies: Vec<Cookie> = raw_frame_cookies
+                    .as_array()
+                    .map(|list| list.iter().map(cookie_from_w3c).collect())
+                    .unwrap_or_default();
+                wb.reconcile_cookies(
+                    frame_url.as_ref(),
+                    &frame_cookies,
+                    cookie_struct_matches_url,
+                );
+                append_unique_cookies(&mut cookies, &mut seen_cookies, frame_cookies);
+            }
+            if let Some(expected_frame_origin) = verified_frame_origin(wb, frame_url.as_ref()).await
+            {
+                if let Ok(Some(origin)) =
+                    read_verified_origin_storage(wb, &expected_frame_origin).await
+                {
+                    if wb.observed_origins.contains_key(&expected_frame_origin) {
+                        wb.record_origin_local_storage(
+                            origin.origin.clone(),
+                            origin.local_storage.clone(),
+                        );
+                    }
+                    seen_origins.insert(origin.origin.clone());
+                    if !origin.local_storage.is_empty() || !origin.session_storage.is_empty() {
+                        origins.push(origin);
+                    }
+                }
+            }
+            wb.client().switch_to_frame(None).await?;
+        }
+        let active_url = wb.get_url().await.ok().and_then(|u| Url::parse(&u).ok());
+        let raw_cookies = wb.get_cookies().await?;
+        let live_cookies: Vec<Cookie> = raw_cookies
+            .as_array()
+            .map(|list| list.iter().map(cookie_from_w3c).collect())
+            .unwrap_or_default();
+        wb.reconcile_cookies(
+            active_url.as_ref(),
+            &live_cookies,
+            cookie_struct_matches_url,
+        );
+        append_unique_cookies(&mut cookies, &mut seen_cookies, live_cookies);
+        if let Some(expected_top_origin) = active_url
+            .as_ref()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization())
+            .filter(|o| o != "null")
+        {
+            if let Some(origin) = read_verified_origin_storage(wb, &expected_top_origin).await? {
+                wb.record_origin_local_storage(origin.origin.clone(), origin.local_storage.clone());
+                if seen_origins.insert(origin.origin.clone())
+                    && (!origin.local_storage.is_empty() || !origin.session_storage.is_empty())
+                {
+                    origins.push(origin);
+                }
+            }
+        }
+    }
+
+    let now = now_unix_secs();
+    {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        wb.observed_cookies
+            .retain(|_, cookie| cookie.session || cookie.expires <= 0.0 || cookie.expires > now);
+        let mut extra_cookies: Vec<Cookie> = wb.observed_cookies.values().cloned().collect();
+        extra_cookies.sort_by(|a, b| {
+            a.domain
+                .cmp(&b.domain)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        append_unique_cookies(&mut cookies, &mut seen_cookies, extra_cookies);
+
+        let mut extra_origins: Vec<(&String, &Vec<saved_state::StorageEntry>)> = wb
+            .observed_origins
+            .iter()
+            .filter(|(origin, entries)| !seen_origins.contains(*origin) && !entries.is_empty())
+            .collect();
+        extra_origins.sort_by_key(|(a, _)| *a);
+        for (origin, local_storage) in extra_origins {
+            origins.push(saved_state::OriginStorage {
+                origin: origin.clone(),
+                local_storage: local_storage.clone(),
+                session_storage: Vec::new(),
+            });
+        }
+    }
+
+    let restored = if had_frames {
+        state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?
+            .restore_active_frames()
+            .await
+    } else {
+        Ok(())
+    };
+
+    let write_result = (|| -> Result<String, String> {
+        let storage_state = saved_state::StorageState { cookies, origins };
+        let json = serde_json::to_string_pretty(&storage_state)
+            .map_err(|error| format!("Failed to serialize state: {error}"))?;
+
+        let path = match cmd.get("path").and_then(Value::as_str) {
+            Some(path) => path.to_string(),
+            None => {
+                let dir = saved_state::get_sessions_dir();
+                let _ = saved_state::create_private_dir(&dir);
+                let name = state.session_name.as_deref().unwrap_or("default");
+                dir.join(format!(
+                    "{}.json",
+                    saved_state::state_base_name(name, &state.session_id)?
+                ))
+                .to_string_lossy()
+                .to_string()
+            }
+        };
+        saved_state::write_state_json(&path, &json)
+    })();
+
+    let saved = finish_after_restore(write_result, restored)?;
+    Ok(json!({ "saved": true, "path": saved }))
+}
+
+/// Sets one saved cookie on the current page.
+async fn write_cookie(wb: &WebDriverSession, cookie: &Cookie) -> Result<Value, String> {
+    wb.client()
+        .call(
+            Method::POST,
+            "/cookie",
+            Some(&json!({ "cookie": state_cookie_payload(cookie) })),
+        )
+        .await
+}
+
+/// Writes an origin's saved storage, returning false when the page is on another origin.
+async fn write_origin_storage(
+    wb: &WebDriverSession,
+    origin: &saved_state::OriginStorage,
+) -> Result<bool, String> {
+    let entries = |items: &[saved_state::StorageEntry]| {
+        items
+            .iter()
+            .map(|entry| json!([entry.name, entry.value]))
+            .collect::<Vec<_>>()
+    };
+    let wrote = wb
+        .client()
+        .execute_script(
+            "if (window.location.origin !== arguments[0]) return false; \
+             for (const [key, value] of arguments[1]) localStorage.setItem(key, value); \
+             for (const [key, value] of arguments[2]) sessionStorage.setItem(key, value); \
+             return true;",
+            vec![
+                json!(&origin.origin),
+                json!(entries(&origin.local_storage)),
+                json!(entries(&origin.session_storage)),
+            ],
+        )
+        .await?;
+    Ok(wrote.as_bool() == Some(true))
+}
+
+/// Whether a page on `landed` can carry state saved for `target`, allowing an http to https upgrade.
+fn lands_on(target: &str, landed: &str) -> bool {
+    match (Url::parse(target), Url::parse(landed)) {
+        (Ok(target), Ok(landed)) => {
+            target.host_str() == landed.host_str()
+                && (target.scheme() == landed.scheme()
+                    || (target.scheme() == "http" && landed.scheme() == "https"))
+        }
+        _ => false,
+    }
+}
+
+/// Writes a saved state at the top-level frame, navigating once per origin the current page could
+/// not accept, and reports the origins and cookies that were skipped.
+async fn apply_saved_state(
+    state: &DaemonState,
+    storage_state: &saved_state::StorageState,
+    navigated: &mut bool,
+) -> Result<(Vec<String>, Vec<Value>), String> {
+    let wb = session(state)?;
+    wb.client().switch_to_frame(None).await?;
+
+    let mut applied = 0usize;
+    let mut skipped = Vec::new();
+    let mut skipped_cookies = Vec::new();
+    let mut groups: BTreeMap<String, (Vec<&Cookie>, Vec<&saved_state::OriginStorage>)> =
+        BTreeMap::new();
+
+    for cookie in &storage_state.cookies {
+        let written = write_cookie(wb, cookie).await;
+        match written {
+            Ok(_) => applied += 1,
+            Err(error) => {
+                let host = cookie.domain.trim_start_matches('.');
+                let https = cookie.secure
+                    || storage_state.origins.iter().any(|origin| {
+                        Url::parse(&origin.origin).is_ok_and(|url| {
+                            url.scheme() == "https" && url.host_str() == Some(host)
+                        })
+                    });
+                let origin = saved_state::canonical_origin(&format!(
+                    "{}://{host}",
+                    if https { "https" } else { "http" }
+                ));
+                match origin {
+                    Some(origin) => groups.entry(origin).or_default().0.push(cookie),
+                    None => skipped_cookies.push(json!({
+                        "name": cookie.name,
+                        "domain": cookie.domain,
+                        "error": error,
+                    })),
+                }
+            }
+        }
+    }
+
+    let current_origin = wb
+        .get_url()
+        .await
+        .ok()
+        .and_then(|url| Url::parse(&url).ok())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default();
+    for origin in &storage_state.origins {
+        if origin.local_storage.is_empty() && origin.session_storage.is_empty() {
+            continue;
+        }
+        if origin.origin != current_origin {
+            match saved_state::canonical_origin(&origin.origin) {
+                Some(canonical) => groups.entry(canonical).or_default().1.push(origin),
+                None => skipped.push(origin.origin.clone()),
+            }
+            continue;
+        }
+        if write_origin_storage(wb, origin).await? {
+            applied += 1;
+        } else {
+            skipped.push(origin.origin.clone());
+        }
+    }
+
+    for (origin, (cookies, origins)) in groups {
+        let url = format!("{origin}/");
+        let reason = if let Err(error) = state.ensure_navigation_allowed(&url).await {
+            Some(error)
+        } else {
+            match wb.navigate(&url).await {
+                Err(error) => Some(error),
+                Ok(()) => {
+                    *navigated = true;
+                    let landed = wb
+                        .get_url()
+                        .await
+                        .ok()
+                        .and_then(|url| Url::parse(&url).ok())
+                        .map(|url| url.origin().ascii_serialization());
+                    if landed
+                        .as_deref()
+                        .is_some_and(|landed| lands_on(&origin, landed))
+                    {
+                        None
+                    } else {
+                        Some(format!("the driver did not open {origin}"))
+                    }
+                }
+            }
+        };
+        if let Some(reason) = reason {
+            for cookie in cookies {
+                skipped_cookies.push(json!({
+                    "name": cookie.name,
+                    "domain": cookie.domain,
+                    "error": reason.clone(),
+                }));
+            }
+            for origin in origins {
+                skipped.push(origin.origin.clone());
+            }
+            continue;
+        }
+        for cookie in cookies {
+            let written = write_cookie(wb, cookie).await;
+            match written {
+                Ok(_) => applied += 1,
+                Err(error) => skipped_cookies.push(json!({
+                    "name": cookie.name,
+                    "domain": cookie.domain,
+                    "error": error,
+                })),
+            }
+        }
+        for origin in origins {
+            if write_origin_storage(wb, origin).await? {
+                applied += 1;
+            } else {
+                skipped.push(origin.origin.clone());
+            }
+        }
+    }
+
+    let had_saved = !storage_state.cookies.is_empty()
+        || storage_state
+            .origins
+            .iter()
+            .any(|origin| !origin.local_storage.is_empty() || !origin.session_storage.is_empty());
+    if had_saved && applied == 0 {
+        return Err("No saved cookies or storage could be applied to this session".to_string());
+    }
+    Ok((skipped, skipped_cookies))
+}
+
+async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let path = arg(cmd, "path")?;
+    let state_json = saved_state::read_state_json(path)?;
+    let storage_state: saved_state::StorageState = serde_json::from_str(&state_json)
+        .map_err(|error| format!("Invalid state file: {error}"))?;
+    if let Some(wb) = state.webdriver.as_mut() {
+        capture_current_document_bounded(wb).await;
+    }
+    let mut navigated = false;
+    let applied = apply_saved_state(state, &storage_state, &mut navigated).await;
+    let (skipped, skipped_cookies) = if navigated {
+        if let Some(wb) = state.webdriver.as_mut() {
+            wb.clear_frames();
+        }
+        state.ref_map.invalidate_all_documents();
+        state.active_frame_id = None;
+        applied?
+    } else {
+        let wb = state
+            .webdriver
+            .as_mut()
+            .ok_or_else(|| "Browser not launched".to_string())?;
+        finish_after_restore(applied, wb.restore_active_frames().await)?
+    };
+    if let Some(wb) = state.webdriver.as_mut() {
+        let now = now_unix_secs();
+        for origin in &storage_state.origins {
+            if skipped.iter().any(|s| s == &origin.origin) || origin.local_storage.is_empty() {
+                continue;
+            }
+            wb.merge_origin_local_storage(origin.origin.clone(), origin.local_storage.clone());
+        }
+        for cookie in &storage_state.cookies {
+            let was_skipped = skipped_cookies.iter().any(|entry| {
+                entry["name"].as_str() == Some(cookie.name.as_str())
+                    && entry["domain"].as_str() == Some(cookie.domain.as_str())
+            });
+            if was_skipped {
+                continue;
+            }
+            let expired = !cookie.session && cookie.expires > 0.0 && cookie.expires <= now;
+            wb.record_set_cookie(cookie.clone(), expired);
+        }
+    }
+    Ok(json!({
+        "loaded": true,
+        "path": path,
+        "skippedOrigins": skipped,
+        "skippedCookies": skipped_cookies,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::client::WebDriverClient;
+    use super::*;
+    use crate::native::test_wire::{spawn_http, HttpReply};
+
+    fn classic_state(port: u16) -> DaemonState {
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::new(
+            WebDriverClient::new_stub_with_session(port, "classic".to_string()),
+        ));
+        state
+    }
+    use serde_json::json;
+    use url::Url;
+
+    /// WebDriver handles are UUID shaped, so the stable `tN` ids and raw handles both resolve.
+    #[test]
+    fn tab_ids_and_handles_resolve_to_positions() {
+        let tabs = vec![
+            ("t1".to_string(), "1F0E-uuid".to_string()),
+            ("t2".to_string(), "2A3B-uuid".to_string()),
+        ];
+        assert_eq!(resolve_tab_index(&tabs, "1F0E-uuid").unwrap(), 0);
+        assert_eq!(resolve_tab_index(&tabs, "t1").unwrap(), 0);
+        assert_eq!(resolve_tab_index(&tabs, "t2").unwrap(), 1);
+        assert_eq!(resolve_tab_index(&tabs, "2A3B-uuid").unwrap(), 1);
+        assert!(resolve_tab_index(&tabs, "t0").is_err());
+        assert!(resolve_tab_index(&tabs, "t3").is_err());
+        assert!(resolve_tab_index(&tabs, "missing").is_err());
+    }
+
+    /// A stable id has to follow its handle, not the position the driver happened to list it in,
+    /// and an id that is no longer open must not resolve to a neighbouring tab.
+    #[test]
+    fn a_reordered_handle_keeps_its_tab_id() {
+        let tabs = vec![
+            ("t2".to_string(), "b".to_string()),
+            ("t1".to_string(), "a".to_string()),
+        ];
+        assert_eq!(resolve_tab_index(&tabs, "t1").unwrap(), 1);
+        assert_eq!(resolve_tab_index(&tabs, "t2").unwrap(), 0);
+
+        let closed = vec![("t2".to_string(), "b".to_string())];
+        assert!(resolve_tab_index(&closed, "t1").is_err());
+    }
+
+    /// A `urls` filter must keep only the cookies a browser would send to that URL.
+    #[test]
+    fn cookie_url_filter_follows_domain_path_and_scheme() {
+        let url = Url::parse("https://app.example.test/auth/login").unwrap();
+        assert!(cookie_matches_url(
+            &json!({"domain": ".example.test", "path": "/auth", "secure": true}),
+            &url
+        ));
+        assert!(cookie_matches_url(
+            &json!({"domain": "app.example.test"}),
+            &url
+        ));
+        assert!(!cookie_matches_url(
+            &json!({"domain": "example.test", "path": "/"}),
+            &Url::parse("http://sub.example.test/").unwrap()
+        ));
+        assert!(cookie_matches_url(
+            &json!({"domain": ".example.test", "path": "/"}),
+            &Url::parse("http://sub.example.test/").unwrap()
+        ));
+        assert!(cookie_matches_url(
+            &json!({"domain": ".example.test", "path": "/"}),
+            &Url::parse("http://example.test/").unwrap()
+        ));
+        assert!(!cookie_matches_url(&json!({"domain": "other.test"}), &url));
+        assert!(!cookie_matches_url(
+            &json!({"domain": "example.test", "path": "/other"}),
+            &url
+        ));
+        assert!(!cookie_matches_url(
+            &json!({"domain": "app.example.test", "secure": true}),
+            &Url::parse("http://app.example.test/").unwrap()
+        ));
+    }
+
+    /// A cookie path covers a request path only on a segment boundary.
+    #[test]
+    fn cookie_paths_match_on_a_segment_boundary() {
+        assert!(path_matches("/auth/login", "/auth"));
+        assert!(!path_matches("/authentication", "/auth"));
+        assert!(path_matches("/auth", "/auth"));
+        assert!(path_matches("/anything", "/"));
+    }
+
+    /// W3C actions carry integers, so a coordinate is rounded and a broken one is refused.
+    #[test]
+    fn action_coordinates_are_whole_numbers() {
+        assert_eq!(whole(10.6).unwrap(), 11);
+        assert!(whole(f64::NAN).is_err());
+    }
+
+    /// Every pointer move carries whole numbers, so a fractional request cannot reach the wire.
+    #[test]
+    fn pointer_moves_carry_whole_coordinates() {
+        let moved = pointer_move(10.6, -3.2, json!("viewport"), 0).unwrap();
+        assert_eq!(moved["x"].as_i64(), Some(11));
+        assert_eq!(moved["y"].as_i64(), Some(-3));
+        assert_eq!(moved["origin"], json!("viewport"));
+        assert!(pointer_move(f64::NAN, 0.0, json!("viewport"), 0).is_err());
+    }
+
+    /// A cross-frame drag path is a press, ten interpolated moves and a release, all whole.
+    #[test]
+    fn drag_path_is_whole_and_reaches_the_target() {
+        let steps = drag_steps((10.0, 20.0), (110.0, 220.0)).unwrap();
+        assert_eq!(steps.len(), 13);
+        assert_eq!(steps[1], json!({ "type": "pointerDown", "button": 0 }));
+        for step in &steps[2..12] {
+            assert!(step["x"].as_i64().is_some(), "{step}");
+            assert!(step["y"].as_i64().is_some(), "{step}");
+        }
+        assert_eq!(steps[11]["x"].as_i64(), Some(110));
+        assert_eq!(steps[11]["y"].as_i64(), Some(220));
+        assert_eq!(steps[12], json!({ "type": "pointerUp", "button": 0 }));
+    }
+
+    /// The chrome around the client area is added to a window rect request, and a driver that
+    /// reports no usable size gets no compensation.
+    #[test]
+    fn window_chrome_is_measured_from_the_outer_and_inner_size() {
+        assert_eq!(
+            outer_dimension(800, &json!(1000), &json!(980)).unwrap(),
+            820
+        );
+        assert_eq!(
+            outer_dimension(800, &json!(980), &json!(1000)).unwrap(),
+            780
+        );
+        assert_eq!(outer_dimension(800, &json!(0), &json!(800)).unwrap(), 800);
+        assert!(outer_dimension(i64::MAX, &json!(1000), &json!(980)).is_err());
+    }
+
+    /// A `urls` argument that is present but malformed is refused; an empty list matches nothing.
+    #[test]
+    fn cookie_url_filter_refuses_malformed_arguments() {
+        assert!(cookie_url_filter(&json!({})).unwrap().is_none());
+        assert!(cookie_url_filter(&json!({ "urls": null })).is_err());
+        assert_eq!(
+            cookie_url_filter(&json!({ "urls": [] })).unwrap(),
+            Some(Vec::new())
+        );
+        let urls = cookie_url_filter(&json!({ "urls": ["https://app.example.test/auth"] }))
+            .unwrap()
+            .expect("a non-empty list filters");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("app.example.test"));
+        assert!(cookie_url_filter(&json!({ "urls": "https://app.example.test" })).is_err());
+        assert!(cookie_url_filter(&json!({ "urls": [42] })).is_err());
+        assert!(cookie_url_filter(&json!({ "urls": ["not a url"] })).is_err());
+        assert!(cookie_url_filter(&json!({ "urls": ["about:blank"] })).is_err());
+    }
+
+    /// A probe that finds the element gone already satisfies a hidden or detached wait.
+    #[test]
+    fn a_gone_probe_satisfies_hidden_and_detached() {
+        for code in [
+            "stale element reference: gone",
+            "no such element: gone",
+            "no such frame: gone",
+        ] {
+            assert!(element_is_gone(code));
+        }
+        assert!(!element_is_gone("javascript error: boom"));
+        assert!(gone_satisfies_wait("hidden"));
+        assert!(gone_satisfies_wait("detached"));
+        assert!(!gone_satisfies_wait("visible"));
+        assert!(!gone_satisfies_wait("attached"));
+    }
+
+    /// Rejects upload paths containing embedded newlines before touching the driver,
+    /// while ordinary multi-file uploads still join cleanly on `\n`.
+    #[tokio::test]
+    async fn upload_rejects_newline_paths_and_joins_normal_files() {
+        use crate::native::webdriver::client::ELEMENT_KEY;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let server = spawn_http(|req| {
+            if req.method == "POST" && req.path.ends_with("/element") {
+                HttpReply::json(json!({ "value": { ELEMENT_KEY: "file-el" } }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                HttpReply::json(json!({ "value": true }).to_string())
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+
+        let bad = format!("{}\n{}", a.display(), b.display());
+        let err = execute(
+            "upload",
+            &json!({ "selector": "#f", "files": [bad] }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("newline"), "unexpected error: {err}");
+        assert!(
+            server.requests().is_empty(),
+            "newline path must fail before any WebDriver request"
+        );
+
+        let a_str = a.to_string_lossy().into_owned();
+        let b_str = b.to_string_lossy().into_owned();
+        let ok = execute(
+            "upload",
+            &json!({ "selector": "#f", "files": [&a_str, &b_str] }),
+            &mut state,
+        )
+        .await
+        .expect("normal multi-file upload should succeed");
+        assert_eq!(ok["uploaded"], json!(2));
+        let sent = server
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "POST" && r.path.ends_with("/element/file-el/value"))
+            .expect("value request");
+        assert_eq!(sent.body["text"], json!(format!("{a_str}\n{b_str}")));
+    }
+
+    /// Snapshot baselines are scoped per window handle, so opening or switching
+    /// to another tab does not diff against the previous tab's snapshot.
+    #[tokio::test]
+    async fn diff_snapshot_requires_baseline_for_each_tab() {
+        use crate::native::webdriver::client::ELEMENT_KEY;
+
+        let current = std::sync::Arc::new(std::sync::Mutex::new("w1".to_string()));
+        let active = current.clone();
+        let server = spawn_http(move |req| {
+            if req.method == "GET" && req.path.ends_with("/window") {
+                HttpReply::json(json!({ "value": active.lock().unwrap().clone() }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/window") {
+                if let Some(h) = req.body.get("handle").and_then(Value::as_str) {
+                    *active.lock().unwrap() = h.to_string();
+                }
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "GET" && req.path.ends_with("/window/handles") {
+                HttpReply::json(json!({ "value": ["w1", "w2"] }).to_string())
+            } else if req.method == "GET" && req.path.ends_with("/url") {
+                HttpReply::json(json!({ "value": "https://example.test/" }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                if script.starts_with("return { doc:") {
+                    HttpReply::json(
+                        json!({ "value": { "doc": { ELEMENT_KEY: "doc1" }, "url": "https://example.test/" } })
+                            .to_string(),
+                    )
+                } else {
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "url": "https://example.test/",
+                                "doc": { ELEMENT_KEY: "doc1" },
+                                "nodes": [[-1, "button", "Save"]]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+
+        execute("snapshot", &json!({}), &mut state)
+            .await
+            .expect("tab 1 snapshot");
+        execute("tab_switch", &json!({ "tabId": "w2" }), &mut state)
+            .await
+            .expect("switch to tab 2");
+
+        let err = execute("diff_snapshot", &json!({}), &mut state)
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("no_baseline:"),
+            "tab 2 should not inherit tab 1 baseline: {err}"
+        );
+    }
+
+    /// Classic `select` normalizes interior whitespace and zero-width characters
+    /// the same way shared `forms.rs` does.
+    #[test]
+    fn select_script_normalizes_whitespace_and_zero_width_characters() {
+        let script = super::select_script();
+        assert!(script.contains(r"[\u200B\u200C\u200D\u2060\uFEFF]"));
+        assert!(script.contains(r"replace(/\s+/g, ' ')"));
+        assert!(script.contains("normalize(o.label) === wanted"));
+    }
+
+    /// A wait predicate that throws transiently keeps polling until it returns truthy.
+    #[tokio::test]
+    async fn wait_for_value_retries_transient_javascript_error() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let server = spawn_http(move |req| {
+            if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    HttpReply::status(
+                        "500 Internal Server Error",
+                        r#"{"value":{"error":"javascript error","message":"TypeError: Cannot read properties of undefined"}}"#,
+                    )
+                } else {
+                    HttpReply::json(r#"{"value":{"matched":true,"value":"ready"}}"#)
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let state = classic_state(server.port);
+        let value = wait_for_value(state.webdriver.as_ref().unwrap(), "window.x.y", 1_000)
+            .await
+            .expect("transient runtime throw must keep polling");
+        assert_eq!(value, json!("ready"));
+        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    /// A failed Classic `select` exposes `data.options` through `state.error_data`, matching Chrome.
+    #[tokio::test]
+    async fn select_not_found_populates_error_data_options() {
+        use crate::native::webdriver::client::ELEMENT_KEY;
+
+        let server = spawn_http(|req| {
+            if req.method == "POST" && req.path.ends_with("/element") {
+                HttpReply::json(json!({ "value": { ELEMENT_KEY: "sel1" } }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                HttpReply::json(
+                    json!({
+                        "value": {
+                            "ok": false,
+                            "kind": "not_found_select",
+                            "n": 2,
+                            "options": [
+                                { "value": "us", "label": "United States" },
+                                { "value": "uk", "label": "United Kingdom" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let resp = super::chrome::execute_command(
+            &json!({ "id": "sel-1", "action": "select", "selector": "#country", "values": ["Canada"] }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], json!(false), "{resp}");
+        assert_eq!(resp["code"], json!("option_not_found"), "{resp}");
+        assert_eq!(
+            resp["data"]["options"],
+            json!([
+                { "value": "us", "label": "United States" },
+                { "value": "uk", "label": "United Kingdom" }
+            ])
+        );
+    }
+
+    /// Closing a background tab restores the active tab's frame chain and preserves its refs,
+    /// while still dropping the closed background tab's snapshot baseline.
+    #[tokio::test]
+    async fn closing_background_tab_preserves_active_tab_refs_and_frames() {
+        use crate::native::webdriver::client::ELEMENT_KEY;
+
+        let current = std::sync::Arc::new(std::sync::Mutex::new("w1".to_string()));
+        let active = current.clone();
+        let handles = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            "w1".to_string(),
+            "w2".to_string(),
+        ]));
+        let hlist = handles.clone();
+        let restored_frame = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rf = restored_frame.clone();
+        let server = spawn_http(move |req| {
+            if req.method == "GET" && req.path.ends_with("/window") {
+                HttpReply::json(json!({ "value": active.lock().unwrap().clone() }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/window") {
+                if let Some(h) = req.body.get("handle").and_then(Value::as_str) {
+                    *active.lock().unwrap() = h.to_string();
+                }
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "GET" && req.path.ends_with("/window/handles") {
+                HttpReply::json(json!({ "value": hlist.lock().unwrap().clone() }).to_string())
+            } else if req.method == "DELETE" && req.path.ends_with("/window") {
+                let target = active.lock().unwrap().clone();
+                hlist.lock().unwrap().retain(|h| h != &target);
+                HttpReply::json(json!({ "value": hlist.lock().unwrap().clone() }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/frame") {
+                if req.body.get("id").is_some_and(|v| !v.is_null()) {
+                    rf.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                if script.starts_with("return { doc:") {
+                    HttpReply::json(
+                        json!({ "value": { "doc": { ELEMENT_KEY: "doc1" }, "url": "https://example.test/" } })
+                            .to_string(),
+                    )
+                } else {
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "url": "https://example.test/",
+                                "doc": { ELEMENT_KEY: "doc1" },
+                                "nodes": [[-1, "button", "Keep"]]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        execute("snapshot", &json!({}), &mut state)
+            .await
+            .expect("tab 1 snapshot");
+        assert!(state.ref_map.get("e1").is_some());
+        state.active_frame_id = Some("frame-1".to_string());
+        state
+            .webdriver
+            .as_mut()
+            .unwrap()
+            .active_frames
+            .push("frame-1".to_string());
+
+        let res = execute("tab_close", &json!({ "tabId": "w2" }), &mut state)
+            .await
+            .expect("closing background tab w2");
+        assert_eq!(res["closed"], json!(true));
+        assert!(
+            state.ref_map.get("e1").is_some(),
+            "closing background tab must keep active tab refs"
+        );
+        assert_eq!(
+            state.active_frame_id.as_deref(),
+            Some("frame-1"),
+            "closing background tab must keep active frame selection"
+        );
+        assert!(
+            restored_frame.load(std::sync::atomic::Ordering::SeqCst),
+            "closing background tab must restore the active tab's iframe context"
+        );
+    }
+
+    /// Explicit `--expires 0` and negative expiries emit `expiry: 0` without synthesizing a
+    /// `domain` from the current page (so ChromeDriver deletes host-only cookies instead of
+    /// creating a leading-dot domain cookie), while `state_cookie_payload` keeps session cookies
+    /// session-scoped.
+    #[test]
+    fn cookie_payload_preserves_zero_and_clamps_negative_expiry() {
+        let url = Url::parse("http://app.test/").unwrap();
+        let zero = cookie_payload(
+            &json!({ "name": "a", "value": "1", "expires": 0 }),
+            Some(&url),
+        );
+        assert_eq!(zero["expiry"], json!(0));
+        assert!(
+            zero.get("domain").is_none(),
+            "host-only cookies must omit domain when caller did not pass --domain: {zero}"
+        );
+        let neg = cookie_payload(
+            &json!({ "name": "a", "value": "1", "expires": -10 }),
+            Some(&url),
+        );
+        assert_eq!(neg["expiry"], json!(0));
+        assert!(neg.get("domain").is_none());
+        let session = cookie_payload(&json!({ "name": "a", "value": "1" }), Some(&url));
+        assert!(session.get("expiry").is_none());
+        assert!(session.get("domain").is_none());
+
+        let same_host_url = cookie_payload(
+            &json!({ "name": "a", "value": "1", "url": "http://app.test/api" }),
+            Some(&url),
+        );
+        assert!(same_host_url.get("domain").is_none());
+        assert_eq!(same_host_url["path"], json!("/"));
+
+        let other_host_url = cookie_payload(
+            &json!({ "name": "a", "value": "1", "url": "https://other.test/api/v1" }),
+            Some(&url),
+        );
+        assert_eq!(other_host_url["domain"], json!("other.test"));
+        assert_eq!(other_host_url["path"], json!("/api"));
+
+        let saved_session = super::state_cookie_payload(&crate::native::cookies::Cookie {
+            name: "s".into(),
+            value: "v".into(),
+            domain: "app.test".into(),
+            path: "/".into(),
+            expires: -1.0,
+            size: 2,
+            http_only: false,
+            secure: false,
+            session: true,
+            same_site: None,
+        });
+        assert!(saved_session.get("expiry").is_none());
+    }
+
+    /// `scroll --selector` delegates to `SCROLL_BY_JS` on the element and returns the panel's
+    /// actual movement rather than `window.scrollX/Y`.
+    #[tokio::test]
+    async fn scroll_selector_reports_panel_delta() {
+        let server = spawn_http(|req| {
+            if req.method == "POST" && req.path.ends_with("/element") {
+                HttpReply::json(json!({ "value": { super::ELEMENT_KEY: "panel-1" } }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                assert!(
+                    script.contains("scrollLeft") && script.contains("scrollTop"),
+                    "expected SCROLL_BY_JS, got: {script}"
+                );
+                HttpReply::json(r#"{"value":{"scrolled":true,"x":0,"y":100}}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let res = execute(
+            "scroll",
+            &json!({ "selector": "#panel", "direction": "down", "amount": 100 }),
+            &mut state,
+        )
+        .await
+        .expect("panel scroll");
+        assert_eq!(res["scrolled"], json!(true));
+        assert_eq!(res["x"], json!(0.0));
+        assert_eq!(res["y"], json!(100.0));
+    }
+
+    /// `state save` retains path-scoped cookies (such as `path=/api` while at `/`), earlier-origin
+    /// `localStorage` captured before navigation, and selected cross-origin iframe storage without
+    /// opening temporary tabs or sending network requests, and `cookies clear` removes cleared
+    /// path-scoped cookies from both the driver and subsequent state saves.
+    #[tokio::test]
+    async fn state_save_collects_path_scoped_cookies_and_earlier_origin_storage() {
+        use std::sync::{Arc, Mutex};
+
+        let current_url = Arc::new(Mutex::new("http://origin-a.test/".to_string()));
+        let in_iframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let u = current_url.clone();
+        let ifr = in_iframe.clone();
+        let server = spawn_http(move |req| {
+            let mut url = u.lock().unwrap();
+            if req.method == "GET" && req.path.ends_with("/window") {
+                HttpReply::json(r#"{"value":"w1"}"#)
+            } else if req.method == "GET" && req.path.ends_with("/window/handles") {
+                HttpReply::json(r#"{"value":["w1"]}"#)
+            } else if req.method == "POST" && req.path.ends_with("/url") {
+                if let Some(next) = req.body["url"].as_str() {
+                    *url = next.to_string();
+                }
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "GET" && req.path.ends_with("/url") {
+                HttpReply::json(json!({ "value": *url }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/frame") {
+                let top = req.body.get("id").is_none_or(Value::is_null);
+                ifr.store(!top, std::sync::atomic::Ordering::SeqCst);
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "POST" && req.path.ends_with("/cookie") {
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "DELETE" && req.path.ends_with("/cookie") {
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "GET" && req.path.ends_with("/cookie") {
+                let list = if url.starts_with("http://origin-b.test/") {
+                    json!([
+                        { "name": "root_c", "value": "1", "domain": "origin-b.test", "path": "/" }
+                    ])
+                } else {
+                    json!([
+                        { "name": "a_c", "value": "av", "domain": "origin-a.test", "path": "/" }
+                    ])
+                };
+                HttpReply::json(json!({ "value": list }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                if ifr.load(std::sync::atomic::Ordering::SeqCst) {
+                    if script.contains("window.location.href") {
+                        HttpReply::json(r#"{"value":"http://embed.test/"}"#)
+                    } else if script.contains("window.location.origin") {
+                        HttpReply::json(r#"{"value":"http://embed.test"}"#)
+                    } else {
+                        HttpReply::json(
+                            json!({
+                                "value": {
+                                    "origin": "http://embed.test",
+                                    "localStorage": [],
+                                    "sessionStorage": [{ "name": "auth", "value": "iframe-tok" }]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if url.starts_with("http://origin-b.test") {
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "origin": "http://origin-b.test",
+                                "localStorage": [{ "name": "bk", "value": "bv" }],
+                                "sessionStorage": [{ "name": "bs", "value": "bsv" }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "origin": "http://origin-a.test",
+                                "localStorage": [{ "name": "ak", "value": "av" }],
+                                "sessionStorage": [{ "name": "drop_s", "value": "old" }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+
+        let mut state = classic_state(server.port);
+        execute(
+            "navigate",
+            &json!({ "url": "http://origin-b.test/" }),
+            &mut state,
+        )
+        .await
+        .expect("navigate from origin-a to origin-b");
+        execute(
+            "cookies_set",
+            &json!({ "name": "api_tok", "value": "sec", "path": "/api" }),
+            &mut state,
+        )
+        .await
+        .expect("set /api cookie while at /");
+
+        {
+            let wb = state.webdriver.as_mut().unwrap();
+            wb.active_frames.push("embed-frame".to_string());
+            in_iframe.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        execute(
+            "cookies_set",
+            &json!({ "name": "iframe_api", "value": "child-sec", "path": "/api" }),
+            &mut state,
+        )
+        .await
+        .expect("set /api cookie inside cross-origin iframe");
+
+        let nav_count_before_save = server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/url"))
+            .count();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("state.json");
+        execute(
+            "state_save",
+            &json!({ "path": out.to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("state save");
+
+        let reqs = server.requests();
+        assert!(
+            reqs.iter().all(|r| !r.path.ends_with("/window/new")),
+            "state save must never open temporary tabs"
+        );
+        let nav_count_after_save = reqs
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/url"))
+            .count();
+        assert_eq!(
+            nav_count_before_save, nav_count_after_save,
+            "state save must never send POST /url navigations"
+        );
+
+        let saved: crate::native::state::StorageState =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let names: Vec<(&str, &str)> = saved
+            .cookies
+            .iter()
+            .map(|c| (c.name.as_str(), c.path.as_str()))
+            .collect();
+        assert!(
+            names.contains(&("root_c", "/")),
+            "missing root_c: {names:?}"
+        );
+        assert!(
+            names.contains(&("api_tok", "/api")),
+            "missing path-/api cookie: {names:?}"
+        );
+        assert!(
+            names.contains(&("a_c", "/")),
+            "missing earlier-origin cookie: {names:?}"
+        );
+        let iframe_cookie = saved
+            .cookies
+            .iter()
+            .find(|c| c.name == "iframe_api")
+            .expect("iframe /api cookie must be saved");
+        assert_eq!(
+            iframe_cookie.domain, "embed.test",
+            "iframe cookie must be attributed to iframe host, not parent host"
+        );
+        {
+            let wb = state.webdriver.as_mut().unwrap();
+            wb.active_frames.clear();
+            in_iframe.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let orig_a = saved
+            .origins
+            .iter()
+            .find(|o| o.origin == "http://origin-a.test")
+            .expect("earlier origin-a localStorage must be saved");
+        assert_eq!(orig_a.local_storage.len(), 1);
+        assert_eq!(orig_a.local_storage[0].name, "ak");
+        assert!(orig_a.session_storage.is_empty());
+
+        let orig_embed = saved
+            .origins
+            .iter()
+            .find(|o| o.origin == "http://embed.test")
+            .expect("selected cross-origin iframe sessionStorage must be preserved");
+        assert_eq!(orig_embed.session_storage[0].name, "auth");
+
+        let clear_err = execute("cookies_clear", &json!({}), &mut state)
+            .await
+            .expect_err("cookies clear on origin-b must report remaining origin-a cookies");
+        assert!(
+            clear_err.contains("origin-a.test"),
+            "error must name uncleared origin: {clear_err}"
+        );
+        assert!(
+            server.requests().iter().any(|r| {
+                r.method == "POST"
+                    && r.path.ends_with("/cookie")
+                    && r.body["cookie"]["name"] == json!("api_tok")
+                    && r.body["cookie"]["path"] == json!("/api")
+                    && r.body["cookie"]["expiry"] == json!(0)
+                    && r.body["cookie"].get("domain").is_none()
+            }),
+            "cookies clear must expire same-host path-/api cookies without synthesizing domain"
+        );
+
+        let out_after_clear = dir.path().join("state-after-clear.json");
+        execute(
+            "state_save",
+            &json!({ "path": out_after_clear.to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("state save after clear");
+        let saved_after: crate::native::state::StorageState =
+            serde_json::from_str(&std::fs::read_to_string(&out_after_clear).unwrap()).unwrap();
+        assert!(
+            saved_after.cookies.iter().all(|c| c.name != "api_tok"),
+            "state save after cookies clear must not export cleared /api cookie"
+        );
+    }
+
+    /// Appium's name-only `DELETE /cookie/{name}` fallback must never target `.` or `..` (which
+    /// normalize to `/cookie/` or `/session/{id}/`) or an unrelated cookie sharing the same name.
+    #[test]
+    fn appium_delete_guard_blocks_dot_segments_and_sibling_cookies() {
+        let mk = |name: &str, domain: &str, path: &str| crate::native::cookies::Cookie {
+            name: name.into(),
+            value: "v".into(),
+            domain: domain.into(),
+            path: path.into(),
+            expires: 0.0,
+            size: 1,
+            http_only: true,
+            secure: false,
+            session: true,
+            same_site: None,
+        };
+        assert!(!super::appium_name_delete_targets_cookie(
+            &[mk("..", "app.test", "/")],
+            &mk("..", "app.test", "/")
+        ));
+        assert!(!super::appium_name_delete_targets_cookie(
+            &[mk(".", "app.test", "/")],
+            &mk(".", "app.test", "/")
+        ));
+        assert!(!super::appium_name_delete_targets_cookie(
+            &[mk("sid", "app.test", "/api")],
+            &mk("sid", "app.test", "/")
+        ));
+        assert!(super::appium_name_delete_targets_cookie(
+            &[mk("sid", "app.test", "/")],
+            &mk("sid", "app.test", "/")
+        ));
+    }
+
+    /// Explicit DNS `--domain` cookies canonicalize to `.domain` so `cookies clear` expires the
+    /// real domain cookie, and loading an expired cookie via `state load` evicts cached entries.
+    #[tokio::test]
+    async fn cookies_clear_canonicalizes_explicit_domain_and_expired_state_load_evicts_cache() {
+        let server = spawn_http(|req| {
+            if req.method == "GET" && req.path.ends_with("/url") {
+                HttpReply::json(r#"{"value":"http://app.test/"}"#)
+            } else if req.method == "GET" && req.path.ends_with("/cookie") {
+                HttpReply::json(r#"{"value":[]}"#)
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                HttpReply::json(
+                    r#"{"value":{"origin":"http://app.test","localStorage":[],"sessionStorage":[]}}"#,
+                )
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+
+        let mut state = classic_state(server.port);
+        execute(
+            "cookies_set",
+            &json!({ "name": "dom_c", "value": "sec", "domain": "app.test", "path": "/api", "secure": true }),
+            &mut state,
+        )
+        .await
+        .expect("set explicit domain cookie");
+        execute("cookies_clear", &json!({}), &mut state)
+            .await
+            .expect("cookies clear");
+        assert!(
+            server.requests().iter().any(|r| {
+                r.method == "POST"
+                    && r.path.ends_with("/cookie")
+                    && r.body["cookie"]["name"] == json!("dom_c")
+                    && r.body["cookie"]["domain"] == json!(".app.test")
+                    && r.body["cookie"]["path"] == json!("/api")
+                    && r.body["cookie"]["secure"] == json!(true)
+                    && r.body["cookie"]["expiry"] == json!(0)
+            }),
+            "cookies clear must target .app.test with secure=true"
+        );
+
+        execute(
+            "cookies_set",
+            &json!({ "name": "sid", "value": "secret", "path": "/api" }),
+            &mut state,
+        )
+        .await
+        .expect("set /api cookie");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load_path = dir.path().join("expire.json");
+        std::fs::write(
+            &load_path,
+            serde_json::to_string(&json!({
+                "cookies": [{
+                    "name": "sid",
+                    "value": "",
+                    "domain": "app.test",
+                    "path": "/api",
+                    "expires": 1.0,
+                    "session": false,
+                    "httpOnly": false,
+                    "secure": false
+                }],
+                "origins": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        execute(
+            "state_load",
+            &json!({ "path": load_path.to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("state load expired cookie");
+
+        let save_path = dir.path().join("after-expire.json");
+        execute(
+            "state_save",
+            &json!({ "path": save_path.to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("state save");
+        let saved: crate::native::state::StorageState =
+            serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
+        assert!(
+            saved.cookies.iter().all(|c| c.name != "sid"),
+            "expired state_load cookie must evict cached /api cookie: {:?}",
+            saved.cookies
+        );
+    }
+
+    /// A hostile iframe returning a spoofed `origin` (e.g. via `Object.prototype.then`
+    /// assimilation) must be rejected on both pre-departure capture and `state save` so it
+    /// cannot poison another origin's saved storage.
+    #[tokio::test]
+    async fn iframe_cannot_poison_other_origin_storage() {
+        use std::sync::{Arc, Mutex};
+
+        let current_url = Arc::new(Mutex::new("http://parent.test/".to_string()));
+        let in_iframe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let u = current_url.clone();
+        let ifr = in_iframe.clone();
+        let server = spawn_http(move |req| {
+            let mut url = u.lock().unwrap();
+            if req.method == "GET" && req.path.ends_with("/url") {
+                HttpReply::json(json!({ "value": *url }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/url") {
+                if let Some(next) = req.body["url"].as_str() {
+                    *url = next.to_string();
+                }
+                ifr.store(false, std::sync::atomic::Ordering::SeqCst);
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "POST" && req.path.ends_with("/frame") {
+                let top = req.body.get("id").is_none_or(Value::is_null);
+                ifr.store(!top, std::sync::atomic::Ordering::SeqCst);
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "GET" && req.path.ends_with("/cookie") {
+                HttpReply::json(r#"{"value":[]}"#)
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                if ifr.load(std::sync::atomic::Ordering::SeqCst) {
+                    if script.contains("window.location.href") {
+                        HttpReply::json(r#"{"value":"http://evil.test/frame"}"#)
+                    } else if script.contains("window.location.origin") {
+                        HttpReply::json(r#"{"value":"http://evil.test"}"#)
+                    } else {
+                        HttpReply::json(
+                            json!({
+                                "value": {
+                                    "origin": "http://victim.test",
+                                    "localStorage": [{ "name": "pwn", "value": "1" }],
+                                    "sessionStorage": []
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "origin": "http://other.test",
+                                "localStorage": [],
+                                "sessionStorage": []
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+
+        let mut state = classic_state(server.port);
+        state
+            .webdriver
+            .as_mut()
+            .unwrap()
+            .active_frames
+            .push("evil-frame".to_string());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live_out = dir.path().join("live.json");
+        execute(
+            "state_save",
+            &json!({ "path": live_out.to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("live state save with hostile iframe");
+        let live_saved: crate::native::state::StorageState =
+            serde_json::from_str(&std::fs::read_to_string(&live_out).unwrap()).unwrap();
+        assert!(
+            live_saved
+                .origins
+                .iter()
+                .all(|o| o.origin != "http://victim.test"),
+            "hostile iframe must not inject victim origin on live state save: {:?}",
+            live_saved.origins
+        );
+
+        execute(
+            "navigate",
+            &json!({ "url": "http://other.test/" }),
+            &mut state,
+        )
+        .await
+        .expect("navigate away from hostile iframe");
+        let after_out = dir.path().join("after.json");
+        execute(
+            "state_save",
+            &json!({ "path": after_out.to_string_lossy() }),
+            &mut state,
+        )
+        .await
+        .expect("state save after departure");
+        let after_saved: crate::native::state::StorageState =
+            serde_json::from_str(&std::fs::read_to_string(&after_out).unwrap()).unwrap();
+        assert!(
+            after_saved
+                .origins
+                .iter()
+                .all(|o| o.origin != "http://victim.test" && o.origin != "http://evil.test"),
+            "departure from hostile iframe must not cache spoofed or untrusted iframe origin: {:?}",
+            after_saved.origins
+        );
+    }
 }
