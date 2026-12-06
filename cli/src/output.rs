@@ -4493,12 +4493,11 @@ Supported URL formats:
   - WebSocket URL: ws://localhost:9222/devtools/browser/...
   - Remote service: wss://remote-browser.example.com/cdp?token=...
   - Root endpoint: wss://remote-browser.example.com?token=... (slash optional)
-  - Firefox BiDi: ws://localhost:9222/session?devtools=6080
+  - Firefox BiDi: ws://localhost:9222/session
 
 A WebSocket URL with a /session path is treated as Firefox BiDi. Other targets
-try CDP first, then probe for Firefox. Firefox uses DevTools port 6000 unless
-the URL sets ?devtools=<port>. Remote Firefox requires forwarding both ports
-through an encrypted tunnel because its DevTools connection is unencrypted.
+try CDP first, then probe for Firefox. For remote Firefox, forward the debugging
+port through an encrypted tunnel and connect to 127.0.0.1.
 
 Options:
   --cdp-headers <json>  Headers for CDP discovery and handshake, e.g. Authorization
@@ -4513,7 +4512,7 @@ Examples:
   agent-browser connect 9222
 
   # Connect to Firefox 150 or newer over WebDriver BiDi
-  # Start Firefox with --remote-debugging-port 9333 --start-debugger-server 6000
+  # Start Firefox with --remote-debugging-port 9333
   agent-browser connect 9333
 
   # Connect using WebSocket URL from /json/version endpoint
@@ -5399,7 +5398,7 @@ Options:
   --no-auto-connect          Return a session attached with --auto-connect to a local launch
                              (or --auto-connect false; overrides AGENT_BROWSER_AUTO_CONNECT)
   --cdp <port|url>           Connect via CDP or Firefox WebDriver BiDi; root query
-                             slash is optional, Firefox accepts ?devtools=<port>
+                             slash is optional
   --cdp-headers <json>       Headers for --cdp discovery and handshake, e.g. Authorization
                              (or AGENT_BROWSER_CDP_HEADERS env)
   --pin-tab                  Pin the session to its bound tab (CDP only; Firefox
