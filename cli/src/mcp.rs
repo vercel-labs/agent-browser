@@ -968,12 +968,12 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SNAPSHOT,
             "Snapshot page",
-            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid, while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
             json!({
                 "interactive": { "type": "boolean", "default": true, "description": "Only include interactive elements." },
                 "compact": { "type": "boolean", "default": false, "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text." },
                 "depth": { "type": "integer", "minimum": 0, "description": "Limit tree depth." },
-                "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector." },
+                "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors." },
                 "includeUrls": { "type": "boolean", "default": false, "description": "Include href URLs on links." },
                 "delta": { "type": "boolean", "default": false, "description": "Return full state once, then unchanged or bounded structural deltas. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree." },
                 "full": { "type": "boolean", "default": false, "description": "Force full state while updating the delta baseline." }
@@ -983,7 +983,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_CLICK,
             "Click element",
-            "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys.",
+            "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. On WebDriver Classic, click is a plain left click without button, modifiers, or new-tab.",
             json!({
                 "selector": selector_schema(),
                 "button": mouse_button_schema(),
@@ -1031,7 +1031,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SELECT,
             "Select options",
-            "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted).",
+            "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted). On WebDriver Classic, select drives only a native <select>.",
             json!({
                 "selector": selector_schema(),
                 "values": {
@@ -1051,7 +1051,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SCROLL,
             "Scroll page",
-            "Scroll the page or an element.",
+            "Scroll the page or an element. On WebDriver Classic, scroll reports the active frame position.",
             json!({
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "default": "down" },
                 "amount": { "type": "integer", "default": 300, "description": "Pixels to scroll." },
@@ -1071,7 +1071,7 @@ fn tools() -> Vec<Value> {
         }), &["selector"]),
         wait_tool(TOOL_WAIT_FOR_TEXT, "Wait for text", "Wait for text to appear.", json!({ "text": { "type": "string" } }), &["text"]),
         wait_tool(TOOL_WAIT_FOR_URL, "Wait for URL", "Wait for the current URL to match a pattern.", json!({ "url": { "type": "string", "description": "URL glob or pattern." } }), &["url"]),
-        wait_tool(TOOL_WAIT_FOR_LOAD, "Wait for load state", "Wait for a page load state. Uses the full wait timeout and returns an error when it expires.", json!({ "state": { "type": "string", "enum": ["load", "domcontentloaded", "networkidle"] } }), &["state"]),
+        wait_tool(TOOL_WAIT_FOR_LOAD, "Wait for load state", "Wait for a page load state. Uses the full wait timeout and returns an error when it expires. networkidle is not supported on WebDriver Classic.", json!({ "state": { "type": "string", "enum": ["load", "domcontentloaded", "networkidle"] } }), &["state"]),
         wait_tool(TOOL_WAIT_FOR_FUNCTION, "Wait for function", "Wait for a JavaScript expression to become truthy.", json!({ "expression": { "type": "string" } }), &["expression"]),
         tool(
             TOOL_SCREENSHOT,
@@ -1127,8 +1127,8 @@ fn tools() -> Vec<Value> {
 
 fn parity_tools() -> Vec<Value> {
     vec![
-        tool(TOOL_BACK, "Back", "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
-        tool(TOOL_FORWARD, "Forward", "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
+        tool(TOOL_BACK, "Back", "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.", json!({}), &[]),
+        tool(TOOL_FORWARD, "Forward", "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.", json!({}), &[]),
         tool(TOOL_RELOAD, "Reload", "Reload the page.", json!({}), &[]),
         tool(
             TOOL_DBLCLICK,
@@ -1349,7 +1349,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_SET_MEDIA,
             "Set media",
-            "Set media emulation. Firefox does not support reduced motion.",
+            "Set media emulation. Firefox BiDi supports color scheme and reduced motion; print media is not supported over BiDi.",
             json!({ "colorScheme": { "type": "string", "enum": ["dark", "light", "no-preference"] }, "reducedMotion": { "type": "string", "enum": ["reduce", "no-preference"] } }),
             &[],
         ),
@@ -1776,7 +1776,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DEVICE,
             "Device",
-            "List available iOS simulators.",
+            "List iOS simulators and connected devices.",
             json!({ "action": { "type": "string", "enum": ["list"], "default": "list" } }),
             &[],
         ),
@@ -1892,11 +1892,12 @@ fn parity_tools() -> Vec<Value> {
         ),
         tool(
             TOOL_CONNECT,
-            "Connect to browser via CDP or Firefox WebDriver BiDi",
-            "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
+            "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint",
+            "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
             json!({
-                "target": { "type": "string", "description": "CDP port or URL, or a Firefox WebDriver BiDi endpoint such as ws://127.0.0.1:9333/session or http://127.0.0.1:9333?devtools=6080." },
-                "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; CDP only, rejected for Firefox attach). Explicit false disables a sticky pin; omitted leaves it unchanged." }
+                "target": { "type": "string", "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444." },
+                "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; enforced on CDP and on owned launches, rejected on attached BiDi and WebDriver sessions). Explicit false disables a sticky pin; omitted leaves it unchanged." },
+                "headers": { "type": ["object", "string"], "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers." }
             }),
             &["target"],
         ),
@@ -2837,6 +2838,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--input-mode",
     "--screenshot-quality",
     "--screenshot-format",
+    "--cdp-headers",
 ];
 
 /// Global flags that tools set from their own typed arguments (screenshot's
@@ -3143,7 +3145,26 @@ fn connect_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
         Some(false) => args.push("--no-pin-tab".to_string()),
         None => {}
     }
+    if let Some(value) = json_object_argument(arguments, "headers")? {
+        args.push("--cdp-headers".to_string());
+        args.push(value);
+    }
     Ok(args)
+}
+
+/// Reads an argument that may be a JSON object or a JSON object string.
+fn json_object_argument(arguments: &Value, key: &str) -> Result<Option<String>, ProtocolError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => Ok(Some(raw.clone())),
+        Value::Object(_) => Ok(Some(serde_json::to_string(value).unwrap_or_default())),
+        _ => Err(ProtocolError::invalid_params(format!(
+            "{key} must be a JSON object or string"
+        ))),
+    }
 }
 
 fn call_optional_one(arguments: &Value, parts: &[&str], key: &str) -> Result<Value, ProtocolError> {
@@ -5442,6 +5463,57 @@ mod tests {
                 assert_eq!(command["cdpUrl"], target);
             }
         }
+    }
+
+    #[test]
+    fn connect_forwards_headers_and_rejects_capabilities_through_mcp() {
+        let args = connect_args(&json!({
+            "target": "ws://127.0.0.1:9333/session",
+            "headers": { "Authorization": "Bearer t" }
+        }))
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "connect",
+                "ws://127.0.0.1:9333/session",
+                "--cdp-headers",
+                r#"{"Authorization":"Bearer t"}"#,
+            ]
+        );
+        let flags = crate::flags::parse_flags(&args);
+        let command = crate::commands::parse_command(&args, &flags).unwrap();
+        assert_eq!(command["action"], "launch");
+        assert_eq!(command["cdpUrl"], "ws://127.0.0.1:9333/session");
+        assert_eq!(command["cdpHeaders"]["Authorization"], "Bearer t");
+
+        let strings = connect_args(&json!({
+            "target": "4444",
+            "headers": r#"{"Authorization":"Bearer s"}"#
+        }))
+        .unwrap();
+        assert_eq!(
+            strings,
+            vec![
+                "connect",
+                "4444",
+                "--cdp-headers",
+                r#"{"Authorization":"Bearer s"}"#
+            ]
+        );
+        assert!(connect_args(&json!({ "target": "4444", "headers": [1] })).is_err());
+
+        let extra_err = cli_tool_args(
+            &json!({ "extraArgs": ["--capabilities", r#"{"goog:chromeOptions":{"binary":"/bin/sh"}}"#] }),
+            vec!["open".into(), "https://example.com".into()],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            extra_err.message.contains("--capabilities"),
+            "{}",
+            extra_err.message
+        );
     }
 
     #[test]

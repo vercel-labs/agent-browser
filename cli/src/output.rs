@@ -2548,7 +2548,8 @@ the browser's back button.
 
 When Chrome restores a document from BFCache or navigates within the same
 document, its previous refs remain valid and are validated on use. JSON output
-reports refsValid: true when refs are available.
+reports refsValid: true when refs are available. Ref preservation across BFCache
+is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.
 
 Global Options:
   --json               Output as JSON
@@ -2569,7 +2570,8 @@ the browser's forward button.
 
 When Chrome restores a document from BFCache or navigates within the same
 document, its previous refs remain valid and are validated on use. JSON output
-reports refsValid: true when refs are available.
+reports refsValid: true when refs are available. Ref preservation across BFCache
+is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.
 
 Global Options:
   --json               Output as JSON
@@ -2653,6 +2655,7 @@ Clicks on the specified element. The selector can be a CSS selector,
 XPath, or an element reference from snapshot (e.g., @e1).
 
 Flags can go before or after the selector. Unknown flags are rejected.
+On WebDriver Classic, click is a plain left click; --button, --modifiers, and --new-tab do not apply.
 
 If another element covers the click point, agent-browser reports the
 covering element instead of dispatching a click to the wrong target.
@@ -2892,6 +2895,7 @@ the ones whose accessible name or value matches. If none match, the error carrie
 available options as data.options ([{value, label}], page content; wrapped in content
 boundaries when enabled), and a matched option marked aria-disabled is an error instead of
 a click. An option that is already selected in a multi-select listbox is left alone.
+On WebDriver Classic, select drives only a native <select>; this custom ARIA widget handling is CDP and BiDi only.
 
 Global Options:
   --json               Output as JSON
@@ -3092,6 +3096,7 @@ lands before the next command reads the page, even when the page sets CSS
 scroll-behavior: smooth. --smooth-scrolling keeps the animation for scroll and
 scrollintoview, and an attached browser takes it in place.
 Without --selector it moves the frame selected by `frame`.
+On WebDriver Classic, scroll reports the active frame position, and --smooth-scrolling applies to scrollintoview.
 
 Reports the movement it measured, for example
 `{"scrolled": true, "x": 0, "y": 120}`. The target is tried first, even when
@@ -3166,6 +3171,7 @@ Selector Wait Options:
   --state <path>       Global auth state option when placed before wait
 
 A load-state wait uses --timeout (or AGENT_BROWSER_DEFAULT_TIMEOUT) and fails when it expires.
+networkidle is not supported on WebDriver Classic.
 
 Download Options (with --download):
   --timeout <ms>       Timeout in milliseconds for download to start
@@ -3280,8 +3286,10 @@ references (like @e1, @e2) that can be used in subsequent commands.
 Refs can be reused across snapshots. When Chrome restores a document from
 BFCache or navigates within the same document, its previous refs remain valid
 and are validated lazily on use. History commands report refsValid: true when
-refs are available. A ref from a document that is no longer loaded fails;
-take a fresh snapshot. A snapshot taken while the document is being replaced
+refs are available. Ref preservation across BFCache is Chrome CDP only; BiDi
+and WebDriver Classic return refsValid: false. A ref from a document that is
+no longer loaded fails; take a fresh snapshot.
+A snapshot taken while the document is being replaced
 fails with "The document changed while the snapshot was being captured"; run it
 again. After a BFCache restore, a replaced element fails as stale. Otherwise,
 a replaced element can be recovered by role and name when the match is unique.
@@ -3294,7 +3302,7 @@ Options:
   -u, --urls           Include href URLs for link elements
   -c, --compact        Remove empty structural elements
   -d, --depth <n>      Limit tree depth
-  -s, --selector <sel> Scope snapshot to every element matching a CSS selector
+  -s, --selector <sel> Scope snapshot to a CSS selector (BiDi also accepts text= and xpath=)
       --delta          Return full state once, then unchanged or structural deltas
                        Deltas include ref changes and an exact treeChange line splice
       --full           Force full state and update the delta baseline
@@ -3576,7 +3584,7 @@ Settings:
   headers <json>             Set extra HTTP headers; use {} to clear them for new tabs
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
   media [dark|light]         Set color scheme preference
-        [reduced-motion]     Enable reduced motion (unsupported in Firefox)
+        [reduced-motion]     Enable reduced motion
 
 Global Options:
   --json               Output as JSON
@@ -3754,6 +3762,7 @@ accepted. A label starts with a letter and contains only letters, digits, `-`, o
 or `T<N>` tab-id form. CDP target ids (from `tab list --json`) are also accepted
 as tab refs; unlike `t<N>` ids they stay stable across daemon restarts.
 Rejected labels preserve the current tab's refs and selected frame.
+On WebDriver Classic, tabs are `t<N>` ids mapped to driver window handles, and labels are ignored.
 
 Chrome throttles every tab that is not in front: timers slow to about one per
 second and animation frames stop. `tab keep live` keeps a tab running at full
@@ -4438,32 +4447,36 @@ Examples:
         // === Connect ===
         "connect" => {
             r##"
-agent-browser connect - Connect to browser via CDP or Firefox WebDriver BiDi
+agent-browser connect - Connect to a browser or WebDriver server via CDP, WebDriver BiDi, or WebDriver Classic
 
 Usage: agent-browser connect <port|url>
 
-Connects to a running browser instance via Chrome DevTools Protocol (CDP) or
-Firefox WebDriver BiDi. This allows controlling browsers, Electron apps, or
-remote browser services.
+Connects to a running browser or WebDriver server. This allows controlling
+browsers, Electron apps, or remote browser services.
 
 Arguments:
   <port>               Local port number (e.g., 9222)
-  <url>                Full WebSocket URL (ws://, wss://, http://, https://)
+  <url>                Endpoint URL (ws://, wss://, http://, https://)
 
 Supported URL formats:
-  - Port number: 9222 (connects to http://localhost:9222)
+  - Port number: 9222 (connects to http://127.0.0.1:9222/)
   - WebSocket URL: ws://localhost:9222/devtools/browser/...
   - Remote service: wss://remote-browser.example.com/cdp?token=...
   - Root endpoint: wss://remote-browser.example.com?token=... (slash optional)
-  - Firefox BiDi: ws://localhost:9222/session?devtools=6080
+  - WebDriver BiDi: ws://localhost:9333/session
+  - WebDriver server: http://grid.example.com:4444
 
-A WebSocket URL with a /session path is treated as Firefox BiDi. Other targets
-try CDP first, then probe for Firefox. Firefox uses DevTools port 6000 unless
-the URL sets ?devtools=<port>. Remote Firefox requires forwarding both ports
-through an encrypted tunnel because its DevTools connection is unencrypted.
+The protocol is detected by probing the endpoint, so you do not name it. A ws://
+or wss:// URL is probed as CDP or BiDi. A port, or an http(s) URL with an explicit
+port, is probed for CDP discovery, then WebDriver /status, then a direct BiDi
+/session WebSocket. A root http(s) URL without a port tries the root as a
+WebSocket first. A WebDriver server that offers BiDi gets a BiDi session, and
+any other gets WebDriver Classic.
 
 Options:
-  --cdp-headers <json>  Headers for CDP discovery and handshake, e.g. Authorization
+  --cdp-headers <json>   Headers for CDP discovery, BiDi handshake, and WebDriver requests
+  --capabilities <json>  W3C WebDriver capabilities for a WebDriver server, such as
+                         Selenium Grid or Appium (AGENT_BROWSER_CAPABILITIES does not apply)
 
 Global Options:
   --json               Output as JSON
@@ -4475,8 +4488,11 @@ Examples:
   agent-browser connect 9222
 
   # Connect to Firefox 150 or newer over WebDriver BiDi
-  # Start Firefox with --remote-debugging-port 9333 --start-debugger-server 6000
+  # Start Firefox with --remote-debugging-port 9333
   agent-browser connect 9333
+
+  # Connect to a Selenium Grid with W3C capabilities
+  agent-browser connect "http://grid.example.com:4444" --capabilities '{"browserName":"firefox"}'
 
   # Connect using WebSocket URL from /json/version endpoint
   agent-browser connect "ws://localhost:9222/devtools/browser/abc123"
@@ -4569,12 +4585,12 @@ Examples:
         }
         "swipe" => {
             r##"
-agent-browser swipe - Swipe gesture (iOS)
+agent-browser swipe - Swipe gesture
 
 Usage: agent-browser swipe <direction> [distance]
 
-Performs a swipe gesture on iOS Safari. The direction determines
-which way the content moves (swipe up scrolls down, etc.).
+Performs a swipe gesture on CDP, WebDriver BiDi, and WebDriver Classic backends.
+The direction determines which way the content moves (swipe up scrolls down, etc.).
 
 Arguments:
   direction    up, down, left, or right
@@ -4592,12 +4608,12 @@ Examples:
         }
         "device" => {
             r##"
-agent-browser device - Manage iOS simulators
+agent-browser device - Manage iOS devices
 
 Usage: agent-browser device <subcommand>
 
 Subcommands:
-  list    List available iOS simulators
+  list    List iOS simulators and connected devices
 
 Options:
   --json               Output as JSON
@@ -5094,7 +5110,7 @@ Core Commands:
   pdf <path>                 Save as PDF
   snapshot                   Accessibility tree with refs (for AI)
   eval <js>                  Run JavaScript
-  connect <port|url>         Connect to browser via CDP
+  connect <port|url>         Connect via CDP, WebDriver BiDi, or WebDriver Classic
   close [--all]              Close browser (--all closes every session)
 
 Navigation:
@@ -5339,7 +5355,7 @@ Options:
   --allow-file-access        Allow file:// URLs to access local files (Chromium only)
   --hide-scrollbars <bool>   Hide native scrollbars in headless Chromium screenshots (default: true)
                              Use --hide-scrollbars false to keep scrollbars visible
-  -p, --provider <name>      Browser provider: ios, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name
+  -p, --provider <name>      Browser provider: ios, safari, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name
                              A plugin provider that returns directPage: true connects to a page socket;
                              console messages, network requests, HAR recording, tracing, and profiling apply to that page
   --device <name>            iOS device name (e.g., "iPhone 15 Pro")
@@ -5356,12 +5372,18 @@ Options:
                              (or AGENT_BROWSER_NO_WEBMCP env)
   --no-auto-connect          Return a session attached with --auto-connect to a local launch
                              (or --auto-connect false; overrides AGENT_BROWSER_AUTO_CONNECT)
-  --cdp <port|url>           Connect via CDP or Firefox WebDriver BiDi; root query
-                             slash is optional, Firefox accepts ?devtools=<port>
-  --cdp-headers <json>       Headers for --cdp discovery and handshake, e.g. Authorization
+  --cdp <port|url>           Connect via CDP, WebDriver BiDi, or WebDriver Classic; accepts ports,
+                             http(s)://, ws(s)://; a bare port maps to http://127.0.0.1:<port>/
+                             Root query slash is optional
+  --cdp-headers <json>       Headers for --cdp discovery, BiDi handshake, and WebDriver requests
                              (or AGENT_BROWSER_CDP_HEADERS env)
-  --pin-tab                  Pin the session to its bound tab (CDP only; Firefox
-                             attach rejects it) (or AGENT_BROWSER_PIN_TAB env)
+  --capabilities <json>      W3C WebDriver capabilities for a WebDriver server, such as
+                             Selenium Grid or Appium (or AGENT_BROWSER_CAPABILITIES env)
+                             The env value applies only to the default --cdp or --provider
+                             endpoint; connect <target> needs an explicit --capabilities
+  --pin-tab                  Pin the session to its bound tab (CDP, owned Firefox BiDi, and
+                             owned local Safari/Ladybird/iOS; attached BiDi and WebDriver reject it)
+                             (or AGENT_BROWSER_PIN_TAB env)
                              Commands fail with a tab_gone error instead of falling back
                              to another tab when the bound tab is closed. JSON includes
                              data.targetId and optional sanitized data.lastUrl. Sticky per session.
@@ -5393,9 +5415,6 @@ Options:
                              Explicit Obscura launches validate this invocation's resolved
                              bypass settings, even with an existing daemon; stale daemon
                              environment values are not reused when bypass is cleared.
-                             Owned Firefox launches are disabled on Windows because DevTools cannot
-                             be isolated from other local accounts. Use Chrome on Windows, or
-                             launch Firefox on macOS or Linux.
                              A Firefox agent-browser launches rejects --auto-connect, --provider,
                              profiles, extensions, --args, --allow-file-access, --webgpu, --ca-cert,
                              --enable, --init-script, and --capture flow. An attached Firefox
@@ -5483,7 +5502,7 @@ Environment:
   AGENT_BROWSER_CA_CERT          Path to CA certificate to trust (HTTPS interception proxies)
   AGENT_BROWSER_CLEAR_CA_CERT    Clear CA trust retained by the running browser session
   AGENT_BROWSER_USE_SYSTEM_CA    Use the OS trust store for CLI requests
-  AGENT_BROWSER_PROVIDER         Browser provider (ios, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name)
+  AGENT_BROWSER_PROVIDER         Browser provider (ios, safari, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name)
   BROWSER_USE_API_KEY            Browser Use Cloud API key
   BROWSER_USE_PROFILE_ID         Browser Use profile UUID
   BROWSER_USE_PROXY_COUNTRY      Managed proxy country; none/direct disables proxy
@@ -5493,6 +5512,7 @@ Environment:
                                  stopped. After daemon exit, inspect and stop the browser in Cloud.
   AGENT_BROWSER_AUTO_CONNECT     Auto-discover and connect to running Chrome
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
+  AGENT_BROWSER_CAPABILITIES     W3C WebDriver capabilities for the default --cdp or --provider endpoint; a connect <target> needs --capabilities
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
   AGENT_BROWSER_HIDE_SCROLLBARS  Hide scrollbars in headless Chromium screenshots (default: true)
   AGENT_BROWSER_SMOOTH_SCROLLING  Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)
@@ -5512,7 +5532,6 @@ Environment:
                                  Dashboard input resets the timer; headed, Safari/iOS WebDriver, and user-attached browsers are exempt from the default
                                  Provider-owned cloud browsers remain eligible for default cleanup
   AGENT_BROWSER_IOS_DEVICE       Default iOS device name
-  AGENT_BROWSER_IOS_UDID         Default iOS device UDID
   AGENT_BROWSER_CONTENT_BOUNDARIES Wrap page output in boundary markers
   AGENT_BROWSER_MAX_OUTPUT       Max characters for page output
   AGENT_BROWSER_ALLOWED_DOMAINS  Comma-separated allowed domain patterns; an empty value is rejected; requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins
