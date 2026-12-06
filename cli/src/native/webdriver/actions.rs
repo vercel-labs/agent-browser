@@ -213,7 +213,7 @@ async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     Ok(response)
 }
 
-async fn click(cmd: &Value, state: &DaemonState, default_count: u8) -> Result<Value, String> {
+async fn click(cmd: &Value, state: &mut DaemonState, default_count: u8) -> Result<Value, String> {
     let plan = ClickPlan::from_command(cmd, default_count)?;
     let selector = cmd
         .get("selector")
@@ -222,7 +222,7 @@ async fn click(cmd: &Value, state: &DaemonState, default_count: u8) -> Result<Va
 
     let wb = state
         .webdriver
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
     match plan {
         ClickPlan::Pointer(spec) if spec.is_plain() => {
@@ -240,7 +240,7 @@ async fn click(cmd: &Value, state: &DaemonState, default_count: u8) -> Result<Va
     }
 }
 
-async fn fill(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
         .and_then(|v| v.as_str())
@@ -252,13 +252,13 @@ async fn fill(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
     let wb = state
         .webdriver
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
     wb.fill(&state.ref_map, selector, value).await?;
     Ok(json!({ "filled": selector }))
 }
 
-async fn hover(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
         .and_then(|v| v.as_str())
@@ -266,7 +266,7 @@ async fn hover(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
     let wb = state
         .webdriver
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
     wb.hover(&state.ref_map, selector).await?;
     Ok(json!({ "hovered": selector }))
