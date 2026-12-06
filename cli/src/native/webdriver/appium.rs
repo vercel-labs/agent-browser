@@ -2,42 +2,54 @@ use serde_json::{json, Value};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use super::client::WebDriverClient;
+use crate::native::connect::Endpoint;
+use crate::native::webdriver::client::WebDriverClient;
+use crate::tls::TrustOptions;
 
 const APPIUM_DEFAULT_PORT: u16 = 4723;
 const APPIUM_STARTUP_TIMEOUT_SECS: u64 = 30;
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct AppiumManager {
-    client: Option<WebDriverClient>,
+    /// The server this manager started, or `None` when it attached to one it does not own.
     appium_process: Option<Child>,
     pub device_udid: Option<String>,
 }
 
 impl AppiumManager {
-    pub async fn connect_or_launch(device_udid: Option<&str>) -> Result<Self, String> {
+    /// Connects to a running Appium server or starts one, returning the server
+    /// endpoint so the caller can open the WebDriver session.
+    pub async fn connect_or_launch(device_udid: Option<&str>) -> Result<(Self, Endpoint), String> {
         let port = APPIUM_DEFAULT_PORT;
-        let client = WebDriverClient::new(port);
+        let endpoint = Endpoint::parse(&port.to_string(), Vec::new(), TrustOptions::default())?;
 
-        // Check if Appium is already running
-        if is_appium_running(port).await {
-            return Ok(Self {
-                client: Some(client),
-                appium_process: None,
-                device_udid: device_udid.map(String::from),
-            });
+        let startup_timeout = Duration::from_secs(APPIUM_STARTUP_TIMEOUT_SECS);
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(STATUS_PROBE_TIMEOUT, WebDriverClient::status(&endpoint)).await
+        {
+            WebDriverClient::wait_until_ready(&endpoint, startup_timeout)
+                .await
+                .map_err(|error| format!("Appium is not ready: {error}"))?;
+            return Ok((
+                Self {
+                    appium_process: None,
+                    device_udid: device_udid.map(String::from),
+                },
+                endpoint,
+            ));
         }
 
-        // Try to launch Appium
-        let appium_process = launch_appium(port)?;
-
-        // Wait for Appium to be ready
-        wait_for_appium(port, APPIUM_STARTUP_TIMEOUT_SECS).await?;
-
-        Ok(Self {
-            client: Some(client),
-            appium_process: Some(appium_process),
+        let child = launch_appium(port)?;
+        let mut manager = Self {
+            appium_process: Some(child),
             device_udid: device_udid.map(String::from),
-        })
+        };
+        if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
+            manager.kill_process();
+            return Err(format!("Appium failed to become ready: {error}"));
+        }
+
+        Ok((manager, endpoint))
     }
 
     pub fn build_ios_capabilities(
@@ -69,32 +81,7 @@ impl AppiumManager {
         caps
     }
 
-    pub async fn create_ios_session(
-        &mut self,
-        device_name: Option<&str>,
-        platform_version: Option<&str>,
-    ) -> Result<Value, String> {
-        let caps = Self::build_ios_capabilities(
-            self.device_udid.as_deref(),
-            device_name,
-            platform_version,
-        );
-        self.client
-            .as_mut()
-            .ok_or("No active WebDriver client")?
-            .create_session(caps)
-            .await
-    }
-
-    pub fn take_client(&mut self) -> Option<WebDriverClient> {
-        self.client.take()
-    }
-
     pub async fn tap(client: &WebDriverClient, x: f64, y: f64) -> Result<(), String> {
-        let sid = client
-            .session_id_pub()
-            .ok_or("No active session")?
-            .to_string();
         let actions = json!({
             "actions": [{
                 "type": "pointer",
@@ -108,7 +95,7 @@ impl AppiumManager {
                 ]
             }]
         });
-        client.execute_actions(&sid, &actions).await
+        client.execute_actions(&actions).await
     }
 
     pub async fn swipe(
@@ -119,10 +106,6 @@ impl AppiumManager {
         end_y: f64,
         duration_ms: u64,
     ) -> Result<(), String> {
-        let sid = client
-            .session_id_pub()
-            .ok_or("No active session")?
-            .to_string();
         let actions = json!({
             "actions": [{
                 "type": "pointer",
@@ -136,15 +119,7 @@ impl AppiumManager {
                 ]
             }]
         });
-        client.execute_actions(&sid, &actions).await
-    }
-
-    pub async fn close(&mut self) -> Result<(), String> {
-        if let Some(client) = self.client.as_mut() {
-            let _ = client.delete_session().await;
-        }
-        self.kill_process();
-        Ok(())
+        client.execute_actions(&actions).await
     }
 
     fn kill_process(&mut self) {
@@ -159,17 +134,6 @@ impl Drop for AppiumManager {
     fn drop(&mut self) {
         self.kill_process();
     }
-}
-
-async fn is_appium_running(port: u16) -> bool {
-    let addr = format!("127.0.0.1:{}", port);
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false)
 }
 
 fn launch_appium(port: u16) -> Result<Child, String> {
@@ -195,19 +159,6 @@ fn launch_appium(port: u16) -> Result<Child, String> {
                     e
                 )
             }),
-    }
-}
-
-async fn wait_for_appium(port: u16, timeout_secs: u64) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        if tokio::time::Instant::now() > deadline {
-            return Err("Timeout waiting for Appium to start".to_string());
-        }
-        if is_appium_running(port).await {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 

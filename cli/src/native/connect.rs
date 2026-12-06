@@ -325,7 +325,15 @@ async fn probe_inner(endpoint: &Endpoint) -> Result<Probe, Failure> {
         "ws" | "wss" => probe_websocket(endpoint, endpoint.url(), true).await,
         "http" | "https" if !endpoint.explicit_port && is_root_path(endpoint.url()) => {
             let root = endpoint.websocket_root();
-            probe_websocket(endpoint, &root, true).await
+            match probe_websocket(endpoint, &root, true).await {
+                Ok(probe) => Ok(probe),
+                Err(failure) if failure.terminal => Err(failure),
+                Err(failure) => match probe_webdriver(endpoint).await {
+                    Ok(WebDriverProbe::Ready) => Ok(Probe::WebDriver),
+                    Ok(WebDriverProbe::Unrecognized) => Err(failure),
+                    Err(error) => Err(error),
+                },
+            }
         }
         "http" | "https" => {
             let cdp_error = match BrowserManager::resolve_cdp_target_with_discovery(
@@ -1058,6 +1066,21 @@ mod tests {
         let probe = probe(&endpoint(&target)).await.unwrap();
         assert_eq!(probe.protocol(), Protocol::WebDriver);
         assert!(paths(&server).iter().any(|path| path == "/wd/hub/status"));
+    }
+
+    #[tokio::test]
+    async fn root_http_endpoint_without_explicit_port_probes_webdriver() {
+        let server = http_server(
+            None,
+            Some(("/status", 200, json!({"value": {"ready": true}}))),
+            vec![],
+        )
+        .await;
+        let mut endpoint = endpoint(&format!("http://127.0.0.1:{}", server.port));
+        endpoint.explicit_port = false;
+        let probe = probe(&endpoint).await.unwrap();
+        assert_eq!(probe.protocol(), Protocol::WebDriver);
+        assert!(paths(&server).iter().any(|path| path == "/status"));
     }
 
     #[tokio::test]

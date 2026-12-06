@@ -1,13 +1,20 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{json, Value};
+use url::Url;
 
+use super::super::bidi::client::BidiClient;
+use super::super::bidi::session::{BidiLink, SessionEnd};
 use super::appium::AppiumManager;
-use super::client::{WebDriverClient, ELEMENT_KEY};
+use super::client::{ProtocolError, WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
+use crate::native::connect::Endpoint;
 use crate::native::element::{
     intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
 };
+
+const BIDI_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An element the browser handed out, with the iframe elements leading to its frame from the top.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -19,6 +26,13 @@ pub struct ElementHandle {
 pub(crate) enum OwnedDriver {
     Local(DriverProcess),
     Appium(AppiumManager),
+}
+
+/// A session opened from an endpoint: a BiDi socket when the endpoint offered one, else WebDriver.
+#[allow(clippy::large_enum_variant)]
+pub enum Opened {
+    Classic(WebDriverSession),
+    Bidi { link: BidiLink },
 }
 
 /// Browser commands backed by a WebDriver session.
@@ -49,9 +63,13 @@ pub(super) const MAX_RETAINED_ELEMENTS: usize = 100_000;
 
 impl WebDriverSession {
     pub fn new(client: WebDriverClient) -> Self {
+        Self::with_driver(client, None)
+    }
+
+    pub(crate) fn with_driver(client: WebDriverClient, owned_driver: Option<OwnedDriver>) -> Self {
         Self {
             client,
-            owned_driver: None,
+            owned_driver,
             elements: HashMap::new(),
             handles: HashMap::new(),
             next_id: 1,
@@ -60,21 +78,18 @@ impl WebDriverSession {
         }
     }
 
-    pub(crate) fn with_driver(client: WebDriverClient, owned_driver: OwnedDriver) -> Self {
-        Self {
-            client,
-            owned_driver: Some(owned_driver),
-            elements: HashMap::new(),
-            handles: HashMap::new(),
-            next_id: 1,
-            generation: 0,
-            document: None,
-        }
+    /// Opens a session through the module-level [`open`], so both entry points share one path.
+    pub async fn open(
+        endpoint: &Endpoint,
+        capabilities: Value,
+        owned_driver: Option<OwnedDriver>,
+    ) -> Result<Opened, String> {
+        crate::native::webdriver::backend::open(endpoint, capabilities, owned_driver).await
     }
 
     #[cfg(test)]
     pub fn stub() -> Self {
-        Self::new(WebDriverClient::new(1))
+        Self::new(WebDriverClient::new_stub())
     }
 
     pub fn is_headless(&self) -> bool {
@@ -86,10 +101,7 @@ impl WebDriverSession {
 
     /// The WebDriver session id, which scopes refs the way a CDP session does.
     pub fn session_key(&self) -> Result<String, String> {
-        self.client
-            .session_id_pub()
-            .map(String::from)
-            .ok_or("No active WebDriver session".to_string())
+        self.client.session_id().map(String::from)
     }
 
     pub(super) fn durable_id(&mut self, handle: &ElementHandle) -> i64 {
@@ -237,9 +249,7 @@ impl WebDriverSession {
                 "parameters": { "pointerType": "mouse" },
                 "actions": steps,
             }] });
-            self.client
-                .execute_actions(&self.session_key()?, &pointer)
-                .await
+            self.client.execute_actions(&pointer).await
         }
         .await;
         if !handle.frames.is_empty() {
@@ -394,6 +404,157 @@ impl WebDriverSession {
     }
 }
 
+/// Opens a W3C session and upgrades it to the BiDi socket the endpoint negotiated.
+///
+/// A driver that rejects the BiDi capability gets one retry without it, a socket
+/// that fails its guards is closed, and the HTTP session stays on the same client.
+pub async fn open(
+    endpoint: &Endpoint,
+    capabilities: Value,
+    owned_driver: Option<OwnedDriver>,
+) -> Result<Opened, String> {
+    let (requested, negotiated) = request_bidi(&capabilities);
+    let client = match WebDriverClient::new_session(endpoint, negotiated).await {
+        Ok(client) => client,
+        Err(error) if requested && rejects_bidi_capability(&error) => {
+            WebDriverClient::new_session(endpoint, without_bidi(capabilities))
+                .await
+                .map_err(String::from)?
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+
+    if let Some(target) = bidi_target(endpoint, client.negotiated_capabilities()) {
+        if let Ok(bidi) = BidiClient::connect_with_options(
+            target.as_str(),
+            bidi_headers(endpoint, &target),
+            endpoint.trust(),
+        )
+        .await
+        {
+            if bind_bidi(&bidi).await.is_ok() {
+                return Ok(Opened::Bidi {
+                    link: BidiLink::new(
+                        bidi,
+                        SessionEnd::HttpDelete(Box::new(client), owned_driver),
+                        true,
+                    ),
+                });
+            }
+            bidi.close().await;
+        }
+    }
+    Ok(Opened::Classic(WebDriverSession::with_driver(
+        client,
+        owned_driver,
+    )))
+}
+
+/// Proves the socket is bound to the HTTP session before it is handed out, without `session.new`.
+async fn bind_bidi(client: &BidiClient) -> Result<(), String> {
+    client
+        .send_timeout("browsingContext.getTree", json!({}), BIDI_GUARD_TIMEOUT)
+        .await?;
+    client
+        .send_timeout(
+            "session.subscribe",
+            json!({ "events": ["browsingContext.contextCreated"] }),
+            BIDI_GUARD_TIMEOUT,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Adds a `webSocketUrl: true` preference via `firstMatch` unless the caller already chose a value.
+fn request_bidi(capabilities: &Value) -> (bool, Value) {
+    let Some(object) = capabilities.as_object() else {
+        return (false, capabilities.clone());
+    };
+    let is_wrapper = object.contains_key("alwaysMatch") || object.contains_key("firstMatch");
+    if is_wrapper {
+        if object
+            .get("alwaysMatch")
+            .and_then(Value::as_object)
+            .is_some_and(|always| always.contains_key("webSocketUrl"))
+        {
+            return (false, capabilities.clone());
+        }
+        let mut wrapped = object.clone();
+        let existing = wrapped
+            .get("firstMatch")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut next_first = Vec::new();
+        if existing.is_empty() {
+            next_first.push(json!({ "webSocketUrl": true }));
+            next_first.push(json!({}));
+        } else {
+            for arm in &existing {
+                if let Some(mut map) = arm.as_object().cloned() {
+                    if !map.contains_key("webSocketUrl") {
+                        map.insert("webSocketUrl".to_string(), Value::Bool(true));
+                        next_first.push(Value::Object(map));
+                    }
+                }
+            }
+            next_first.extend(existing);
+        }
+        wrapped.insert("firstMatch".to_string(), Value::Array(next_first));
+        return (true, Value::Object(wrapped));
+    }
+    if object.contains_key("webSocketUrl") {
+        return (false, capabilities.clone());
+    }
+    (
+        true,
+        json!({
+            "alwaysMatch": capabilities,
+            "firstMatch": [{ "webSocketUrl": true }, {}],
+        }),
+    )
+}
+
+fn without_bidi(capabilities: Value) -> Value {
+    capabilities
+}
+
+/// Whether the driver refused the session over the BiDi capability itself, so dropping it can succeed.
+fn rejects_bidi_capability(error: &ProtocolError) -> bool {
+    match error.error.as_deref() {
+        Some(code) if code.eq_ignore_ascii_case("invalid argument") => true,
+        Some(code) if code.eq_ignore_ascii_case("session not created") => error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("websocketurl"),
+        _ => false,
+    }
+}
+
+/// The socket a session negotiated, refused when it would downgrade a secure endpoint to plaintext.
+fn bidi_target(endpoint: &Endpoint, capabilities: &Value) -> Option<Url> {
+    let raw = capabilities.get("webSocketUrl").and_then(Value::as_str)?;
+    let target = endpoint.url().join(raw).ok()?;
+    if !matches!(target.scheme(), "ws" | "wss") {
+        return None;
+    }
+    if matches!(endpoint.url().scheme(), "https" | "wss") && target.scheme() == "ws" {
+        return None;
+    }
+    Some(target)
+}
+
+/// Endpoint headers only for the socket's own host and port, never across an origin boundary.
+fn bidi_headers<'a>(endpoint: &'a Endpoint, target: &Url) -> &'a [(String, String)] {
+    let same_host = endpoint.url().host() == target.host();
+    let same_port = endpoint.url().port_or_known_default() == target.port_or_known_default();
+    if same_host && same_port {
+        endpoint.headers()
+    } else {
+        &[]
+    }
+}
+
 /// Scrolls the target element into view and checks actionability and hit-test blockers.
 fn click_preflight_js() -> String {
     format!(
@@ -503,7 +664,7 @@ mod tests {
     /// pointing at whichever element took their place.
     #[test]
     fn test_element_ids_resolve_until_they_are_reset() {
-        let mut backend = WebDriverSession::new(WebDriverClient::new(4444));
+        let mut backend = WebDriverSession::new(WebDriverClient::new_stub());
         let first = ElementHandle {
             frames: Vec::new(),
             id: "a".to_string(),
@@ -533,7 +694,7 @@ mod tests {
     /// elements still on the page keep their ids so their refs survive.
     #[test]
     fn test_pruning_keeps_live_ids_and_forgets_pruned_refs() {
-        let mut backend = WebDriverSession::new(WebDriverClient::new(4444));
+        let mut backend = WebDriverSession::new(WebDriverClient::new_stub());
         let mut ref_map = RefMap::new();
         ref_map.observe_document("s", None, Some("loader"));
         let old = ElementHandle {
@@ -568,7 +729,7 @@ mod tests {
     /// Two refs that resolved to the same id would target the wrong element on every action.
     #[test]
     fn test_durable_ids_are_stable_and_distinct() {
-        let mut backend = WebDriverSession::new(WebDriverClient::new(4444));
+        let mut backend = WebDriverSession::new(WebDriverClient::new_stub());
         let first = ElementHandle {
             frames: Vec::new(),
             id: "a".to_string(),
@@ -636,6 +797,450 @@ mod tests {
         (port, handle)
     }
 
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+    }
+
+    impl CapturedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+        let method = request_line.next().unwrap_or("").to_string();
+        let path = request_line.next().unwrap_or("").to_string();
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_string(), value.trim().to_string()))
+            })
+            .collect();
+        let body = serde_json::from_str(body).unwrap_or(Value::Null);
+        CapturedRequest {
+            method,
+            path,
+            headers,
+            body,
+        }
+    }
+
+    async fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn scripted_http(
+        replies: Vec<(&'static str, String)>,
+    ) -> (u16, JoinHandle<Vec<CapturedRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                requests.push(read_request(&mut stream).await);
+                write_response(&mut stream, status, &body).await;
+            }
+            requests
+        });
+        (port, handle)
+    }
+
+    async fn finish(handle: JoinHandle<Vec<CapturedRequest>>) -> Vec<CapturedRequest> {
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("the mock WebDriver server did not finish")
+            .expect("the mock WebDriver server task failed")
+    }
+
+    fn endpoint(port: u16, headers: Vec<(String, String)>) -> Endpoint {
+        Endpoint::parse(&port.to_string(), headers, Default::default()).unwrap()
+    }
+
+    fn session_body(session_id: &str, capabilities: Value) -> String {
+        json!({ "value": { "sessionId": session_id, "capabilities": capabilities } }).to_string()
+    }
+
+    async fn accept_websocket(stream: TcpStream) -> (Vec<(String, String)>, Vec<Value>) {
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let headers = captured.clone();
+        let Ok(mut websocket) =
+            accept_hdr_async(stream, move |request: &Request, response: Response| {
+                *headers.lock().unwrap() = request
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            value.to_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect();
+                Ok(response)
+            })
+            .await
+        else {
+            return (Vec::new(), Vec::new());
+        };
+
+        let mut messages = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(500), websocket.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let method = value["method"].as_str().unwrap_or_default();
+                    if matches!(method, "browsingContext.getTree" | "session.subscribe") {
+                        let result = if method == "browsingContext.getTree" {
+                            json!({ "contexts": [] })
+                        } else {
+                            json!({})
+                        };
+                        let reply = json!({
+                            "type": "success",
+                            "id": value["id"].clone(),
+                            "result": result,
+                        });
+                        let _ = websocket.send(Message::Text(reply.to_string())).await;
+                    }
+                    messages.push(value);
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        let headers = captured.lock().unwrap().clone();
+        (headers, messages)
+    }
+
+    fn authorization(headers: &[(String, String)]) -> Option<&str> {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The driver's answer decides the protocol: no socket capability keeps the HTTP session, and a
+    /// driver that refuses the capability gets one retry and then a working HTTP session.
+    #[tokio::test]
+    async fn test_open_keeps_http_and_retries_a_rejected_bidi_capability() {
+        let (port, server) = scripted_http(vec![
+            (
+                "400 Bad Request",
+                r#"{"value":{"error":"invalid argument","message":"unknown capability webSocketUrl"}}"#
+                    .to_string(),
+            ),
+            (
+                "200 OK",
+                session_body("s2", json!({ "browserName": "safari" })),
+            ),
+        ])
+        .await;
+
+        let opened = open(
+            &endpoint(port, Vec::new()),
+            json!({ "browserName": "safari" }),
+            None,
+        )
+        .await
+        .unwrap();
+        let Opened::Classic(session) = opened else {
+            panic!("a refused socket must keep the HTTP session");
+        };
+        assert_eq!(session.session_key().unwrap(), "s2");
+
+        let requests = finish(server).await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/session");
+        assert_eq!(
+            requests[0].body["capabilities"]["firstMatch"],
+            json!([{ "webSocketUrl": true }, {}])
+        );
+        assert!(requests[1].body["capabilities"].get("firstMatch").is_none());
+        assert!(requests[1].body["capabilities"]["alwaysMatch"]
+            .get("webSocketUrl")
+            .is_none());
+    }
+
+    /// An ordinary session failure must surface instead of being retried as a capability problem.
+    #[tokio::test]
+    async fn test_open_does_not_retry_a_real_session_failure() {
+        let (port, server) = scripted_http(vec![(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"session not created","message":"browser crashed"}}"#.to_string(),
+        )])
+        .await;
+
+        let error = match open(
+            &endpoint(port, Vec::new()),
+            json!({ "browserName": "safari" }),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a failed session must not open"),
+            Err(error) => error,
+        };
+        assert!(error.contains("session not created"), "got: {error}");
+        assert_eq!(finish(server).await.len(), 1);
+    }
+
+    /// A negotiated socket on the endpoint's own origin carries the endpoint headers, is marked
+    /// bound so no `session.new` is sent, and hands its teardown the HTTP session.
+    #[tokio::test]
+    async fn test_open_upgrades_to_a_bound_same_origin_bidi_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut http, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut http).await;
+            let body = session_body(
+                "s1",
+                json!({
+                    "browserName": "safari",
+                    "webSocketUrl": format!("ws://127.0.0.1:{port}/session"),
+                }),
+            );
+            write_response(&mut http, "200 OK", &body).await;
+            let (stream, _) = listener.accept().await.unwrap();
+            let (headers, messages) = accept_websocket(stream).await;
+            (request, headers, messages)
+        });
+
+        let opened = open(
+            &endpoint(
+                port,
+                vec![("authorization".to_string(), "Bearer secret".to_string())],
+            ),
+            json!({ "browserName": "safari" }),
+            None,
+        )
+        .await
+        .unwrap();
+        let Opened::Bidi { link } = opened else {
+            panic!("a negotiated socket must be used");
+        };
+        assert!(link.bound, "a WebDriver socket belongs to the HTTP session");
+        let SessionEnd::HttpDelete(client, driver) = link.end else {
+            panic!("the HTTP session must be deleted on close");
+        };
+        assert_eq!(client.session_id().unwrap(), "s1");
+        assert!(driver.is_none());
+
+        let (request, headers, messages) = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.path, "/session");
+        assert_eq!(request.header("authorization"), Some("Bearer secret"));
+        assert_eq!(authorization(&headers), Some("Bearer secret"));
+        let methods: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| message["method"].as_str())
+            .collect();
+        assert!(methods.contains(&"browsingContext.getTree"), "{methods:?}");
+        assert!(methods.contains(&"session.subscribe"), "{methods:?}");
+        assert!(
+            !methods.contains(&"session.new"),
+            "open must not bind again"
+        );
+    }
+
+    /// A socket on another port is another origin, so the endpoint's credentials stay off it.
+    #[tokio::test]
+    async fn test_open_withholds_headers_from_a_cross_origin_bidi_socket() {
+        let websocket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let websocket_port = websocket.local_addr().unwrap().port();
+        let websocket_server = tokio::spawn(async move {
+            let (stream, _) = websocket.accept().await.unwrap();
+            accept_websocket(stream).await
+        });
+        let (port, server) = scripted_http(vec![(
+            "200 OK",
+            session_body(
+                "s1",
+                json!({
+                    "browserName": "safari",
+                    "webSocketUrl": format!("ws://127.0.0.1:{websocket_port}/session"),
+                }),
+            ),
+        )])
+        .await;
+
+        let opened = open(
+            &endpoint(
+                port,
+                vec![("authorization".to_string(), "Bearer secret".to_string())],
+            ),
+            json!({ "browserName": "safari" }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(opened, Opened::Bidi { .. }));
+
+        let requests = finish(server).await;
+        assert_eq!(requests[0].header("authorization"), Some("Bearer secret"));
+        let (headers, _) = tokio::time::timeout(Duration::from_secs(2), websocket_server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(authorization(&headers), None);
+    }
+
+    /// A failed socket keeps the session the endpoint already created, so later commands still work.
+    #[tokio::test]
+    async fn test_open_falls_back_to_the_same_client_when_the_socket_fails() {
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (port, server) = scripted_http(vec![
+            (
+                "200 OK",
+                session_body(
+                    "s1",
+                    json!({
+                        "browserName": "safari",
+                        "webSocketUrl": format!("ws://127.0.0.1:{dead_port}/session"),
+                    }),
+                ),
+            ),
+            ("200 OK", r#"{"value":"Example"}"#.to_string()),
+        ])
+        .await;
+
+        let opened = open(
+            &endpoint(port, Vec::new()),
+            json!({ "browserName": "safari" }),
+            None,
+        )
+        .await
+        .unwrap();
+        let Opened::Classic(session) = opened else {
+            panic!("an unreachable socket must fall back to HTTP");
+        };
+        assert_eq!(session.get_title().await.unwrap(), "Example");
+
+        let requests = finish(server).await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].path, "/session/s1/title");
+    }
+
+    /// Close deletes the session it opened exactly once, then forgets it.
+    #[tokio::test]
+    async fn test_close_deletes_the_opened_session_once() {
+        let (port, server) = scripted_http(vec![
+            ("200 OK", session_body("s1", json!({}))),
+            ("200 OK", r#"{"value":null}"#.to_string()),
+        ])
+        .await;
+
+        let opened = open(
+            &endpoint(port, Vec::new()),
+            json!({ "browserName": "safari" }),
+            None,
+        )
+        .await
+        .unwrap();
+        let Opened::Classic(mut session) = opened else {
+            panic!("no socket was offered");
+        };
+        session.close().await.unwrap();
+        session.close().await.unwrap();
+
+        let requests = finish(server).await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "DELETE");
+        assert_eq!(requests[1].path, "/session/s1");
+    }
+
+    /// A secure endpoint never hands its socket to plaintext, and headers stay on its own port.
+    #[test]
+    fn test_bidi_target_refuses_a_secure_downgrade() {
+        let endpoint = Endpoint::parse(
+            "https://grid.test:4444/wd/hub",
+            vec![("authorization".to_string(), "Bearer secret".to_string())],
+            Default::default(),
+        )
+        .unwrap();
+
+        assert!(bidi_target(
+            &endpoint,
+            &json!({ "webSocketUrl": "ws://grid.test:4444/session" })
+        )
+        .is_none());
+        assert!(bidi_target(&endpoint, &json!({ "browserName": "safari" })).is_none());
+
+        let target = bidi_target(
+            &endpoint,
+            &json!({ "webSocketUrl": "wss://grid.test:4444/session" }),
+        )
+        .expect("a secure socket is allowed");
+        assert_eq!(
+            authorization(bidi_headers(&endpoint, &target)),
+            Some("Bearer secret")
+        );
+        assert!(bidi_headers(
+            &endpoint,
+            &Url::parse("wss://grid.test:5555/session").unwrap()
+        )
+        .is_empty());
+    }
+
     /// The compile probe decides the form, so a driver that reports an unparseable body as `null`
     /// and one that reports it as an error both run the script as a function body, while a runtime
     /// error from a real expression is returned instead of being retried.
@@ -660,7 +1265,8 @@ mod tests {
         ])
         .await;
 
-        let backend = WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
+        let backend =
+            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
 
         assert_eq!(backend.evaluate("1 + 1").await.unwrap(), json!(2));
         assert_eq!(
@@ -710,7 +1316,7 @@ mod tests {
         .await;
 
         let mut backend =
-            WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
+            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
         let options = crate::native::snapshot::SnapshotOptions {
             selector: None,
             interactive: false,
@@ -757,7 +1363,8 @@ mod tests {
         ])
         .await;
 
-        let backend = WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
+        let backend =
+            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
         let err = backend
             .click(&RefMap::new(), "#btn")
             .await

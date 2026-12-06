@@ -1,107 +1,213 @@
+use std::time::Duration;
+
+use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::time::Duration;
+use tokio::time::Instant;
+use url::Url;
+
+use crate::native::connect::Endpoint;
+use crate::tls::{apply_to_reqwest, TrustOptions};
 
 /// The key a W3C WebDriver payload uses for an element reference.
 pub const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 
-pub struct WebDriverClient {
-    base_url: String,
-    session_id: Option<String>,
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_REDIRECTS: usize = 10;
+
+/// A failure talking to a WebDriver endpoint. `error` is the W3C error code when
+/// the endpoint sent one, and Display renders the message the CLI shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolError {
+    pub error: Option<String>,
+    status: Option<u16>,
+    message: String,
 }
 
-impl WebDriverClient {
-    pub fn new(port: u16) -> Self {
+impl ProtocolError {
+    fn new(message: impl Into<String>) -> Self {
         Self {
-            base_url: format!("http://127.0.0.1:{}", port),
-            session_id: None,
+            error: None,
+            status: None,
+            message: message.into(),
         }
     }
 
-    pub async fn create_session(&mut self, capabilities: Value) -> Result<Value, String> {
-        let body = json!({
-            "capabilities": {
-                "alwaysMatch": capabilities,
-            }
-        });
+    fn status(code: u16, detail: Option<String>) -> Self {
+        let message = match detail {
+            Some(detail) => format!("WebDriver request failed with HTTP {}: {}", code, detail),
+            None => format!("WebDriver request failed with HTTP {}", code),
+        };
+        Self {
+            error: None,
+            status: Some(code),
+            message,
+        }
+    }
 
-        let response = self.post("/session", &body).await?;
+    fn command(code: String, message: String, status: u16) -> Self {
+        Self {
+            error: Some(code),
+            status: Some(status),
+            message,
+        }
+    }
+
+    fn is_authentication_failure(&self) -> bool {
+        matches!(self.status, Some(401 | 403))
+    }
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.error {
+            Some(error) => write!(f, "{}: {}", error, self.message),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl From<ProtocolError> for String {
+    fn from(error: ProtocolError) -> Self {
+        error.to_string()
+    }
+}
+
+/// A WebDriver session on a local driver or a remote endpoint, reached through
+/// the endpoint's base path with its headers and TLS trust.
+pub struct WebDriverClient {
+    client: reqwest::Client,
+    base_url: Url,
+    session_id: Option<String>,
+    capabilities: Value,
+    timeout: Duration,
+}
+
+impl WebDriverClient {
+    /// Opens a W3C session on `endpoint` with `capabilities` as `alwaysMatch`.
+    pub async fn new_session(
+        endpoint: &Endpoint,
+        capabilities: Value,
+    ) -> Result<Self, ProtocolError> {
+        let mut session = Self::from_endpoint(endpoint)?;
+        let capabilities = if capabilities.get("alwaysMatch").is_some()
+            || capabilities.get("firstMatch").is_some()
+        {
+            capabilities
+        } else {
+            json!({"alwaysMatch": capabilities})
+        };
+        let body = json!({"capabilities": capabilities});
+        let response = session
+            .request(Method::POST, "/session", Some(&body))
+            .await?;
 
         let session_id = response
             .get("value")
-            .and_then(|v| v.get("sessionId"))
-            .and_then(|v| v.as_str())
-            .ok_or("No sessionId in response")?
+            .and_then(|value| value.get("sessionId"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProtocolError::new("No sessionId in response"))?
             .to_string();
+        session.session_id = Some(session_id);
+        session.capabilities = response
+            .get("value")
+            .and_then(|value| value.get("capabilities"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        Ok(session)
+    }
 
-        self.session_id = Some(session_id);
-        Ok(response)
+    fn from_endpoint(endpoint: &Endpoint) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            client: http_client(endpoint.trust(), endpoint.headers())?,
+            base_url: endpoint.url().clone(),
+            session_id: None,
+            capabilities: Value::Null,
+            timeout: REQUEST_TIMEOUT,
+        })
+    }
+
+    /// The capabilities the driver negotiated for the session.
+    pub fn negotiated_capabilities(&self) -> &Value {
+        &self.capabilities
+    }
+
+    /// A client for tests that never reaches a driver.
+    #[cfg(test)]
+    pub fn new_stub() -> Self {
+        Self::stub(1, None)
+    }
+
+    /// A client for tests on `port` that already has a session.
+    #[cfg(test)]
+    pub fn new_stub_with_session(port: u16, session_id: String) -> Self {
+        Self::stub(port, Some(session_id))
+    }
+
+    #[cfg(test)]
+    fn stub(port: u16, session_id: Option<String>) -> Self {
+        Self {
+            client: http_client(&TrustOptions::default(), &[]).expect("a test HTTP client builds"),
+            base_url: local_url(port),
+            session_id,
+            capabilities: Value::Null,
+            timeout: REQUEST_TIMEOUT,
+        }
     }
 
     pub async fn delete_session(&mut self) -> Result<(), String> {
-        if let Some(ref sid) = self.session_id.clone() {
-            let _ = self.delete(&format!("/session/{}", sid)).await;
+        if self.session_id.is_some() {
+            let result = self.call(Method::DELETE, "", None).await;
             self.session_id = None;
+            result?;
         }
         Ok(())
     }
 
     pub async fn navigate(&self, url: &str) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(&format!("/session/{}/url", sid), &json!({ "url": url }))
+        self.call(Method::POST, "/url", Some(&json!({"url": url})))
             .await?;
         Ok(())
     }
 
     pub async fn get_window_handles(&self) -> Result<Vec<String>, String> {
-        let sid = self.session_id()?;
-        let response = self
-            .get(&format!("/session/{}/window/handles", sid))
-            .await?;
+        let response = self.call(Method::GET, "/window/handles", None).await?;
         serde_json::from_value(response["value"].clone())
             .map_err(|e| format!("Invalid window handles response: {}", e))
     }
 
     pub async fn get_url(&self) -> Result<String, String> {
-        let sid = self.session_id()?.to_string();
-        let response = self.get(&format!("/session/{}/url", sid)).await?;
-        Ok(response
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string())
+        let response = self.call(Method::GET, "/url", None).await?;
+        Ok(response["value"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn get_title(&self) -> Result<String, String> {
-        let sid = self.session_id()?.to_string();
-        let response = self.get(&format!("/session/{}/title", sid)).await?;
-        Ok(response
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string())
+        let response = self.call(Method::GET, "/title", None).await?;
+        Ok(response["value"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn find_element(&self, using: &str, value: &str) -> Result<String, String> {
-        let sid = self.session_id()?.to_string();
         let response = self
-            .post(
-                &format!("/session/{}/element", sid),
-                &json!({ "using": using, "value": value }),
+            .call(
+                Method::POST,
+                "/element",
+                Some(&json!({"using": using, "value": value})),
             )
             .await
             .map_err(|error| locator_error(error, using, value))?;
-
         let element_value = response.get("value").ok_or("No element in response")?;
         element_id_from_value(element_value)
     }
 
     /// Clicks an element with the driver's Element Click, which selects an `<option>` in a select.
     pub async fn click_element(&self, element_id: &str) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(
-            &format!("/session/{}/element/{}/click", sid, element_id),
-            &json!({}),
+        self.call(
+            Method::POST,
+            &format!("/element/{}/click", element_id),
+            Some(&json!({})),
         )
         .await?;
         Ok(())
@@ -109,137 +215,240 @@ impl WebDriverClient {
 
     /// Switches to the child frame `element` of the current frame, or to the top-level frame for `None`.
     pub async fn switch_to_frame(&self, element: Option<&str>) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
         let id = element.map_or(Value::Null, |e| json!({ ELEMENT_KEY: e }));
-        self.post(&format!("/session/{}/frame", sid), &json!({ "id": id }))
+        self.call(Method::POST, "/frame", Some(&json!({"id": id})))
             .await?;
         Ok(())
     }
 
     pub async fn switch_to_parent_frame(&self) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(&format!("/session/{}/frame/parent", sid), &json!({}))
+        self.call(Method::POST, "/frame/parent", Some(&json!({})))
             .await?;
         Ok(())
     }
 
     pub async fn send_keys(&self, element_id: &str, text: &str) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(
-            &format!("/session/{}/element/{}/value", sid, element_id),
-            &json!({ "text": text }),
+        self.call(
+            Method::POST,
+            &format!("/element/{}/value", element_id),
+            Some(&json!({"text": text})),
         )
         .await?;
         Ok(())
     }
 
     pub async fn clear_element(&self, element_id: &str) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(
-            &format!("/session/{}/element/{}/clear", sid, element_id),
-            &json!({}),
+        self.call(
+            Method::POST,
+            &format!("/element/{}/clear", element_id),
+            Some(&json!({})),
         )
         .await?;
         Ok(())
     }
 
     pub async fn execute_script(&self, script: &str, args: Vec<Value>) -> Result<Value, String> {
-        let sid = self.session_id()?.to_string();
         let response = self
-            .post(
-                &format!("/session/{}/execute/sync", sid),
-                &json!({ "script": script, "args": args }),
+            .call(
+                Method::POST,
+                "/execute/sync",
+                Some(&json!({"script": script, "args": args})),
             )
             .await?;
         Ok(response.get("value").cloned().unwrap_or(Value::Null))
     }
 
     pub async fn screenshot(&self) -> Result<String, String> {
-        let sid = self.session_id()?.to_string();
-        let response = self.get(&format!("/session/{}/screenshot", sid)).await?;
-        Ok(response
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string())
+        let response = self.call(Method::GET, "/screenshot", None).await?;
+        Ok(response["value"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn get_cookies(&self) -> Result<Value, String> {
-        let sid = self.session_id()?.to_string();
-        let response = self.get(&format!("/session/{}/cookie", sid)).await?;
+        let response = self.call(Method::GET, "/cookie", None).await?;
         Ok(response.get("value").cloned().unwrap_or(Value::Null))
     }
 
     pub async fn get_page_source(&self) -> Result<String, String> {
-        let sid = self.session_id()?.to_string();
-        let response = self.get(&format!("/session/{}/source", sid)).await?;
-        Ok(response
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string())
+        let response = self.call(Method::GET, "/source", None).await?;
+        Ok(response["value"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn back(&self) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(&format!("/session/{}/back", sid), &json!({}))
-            .await?;
+        self.call(Method::POST, "/back", Some(&json!({}))).await?;
         Ok(())
     }
 
     pub async fn forward(&self) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(&format!("/session/{}/forward", sid), &json!({}))
+        self.call(Method::POST, "/forward", Some(&json!({})))
             .await?;
         Ok(())
     }
 
     pub async fn refresh(&self) -> Result<(), String> {
-        let sid = self.session_id()?.to_string();
-        self.post(&format!("/session/{}/refresh", sid), &json!({}))
+        self.call(Method::POST, "/refresh", Some(&json!({})))
             .await?;
         Ok(())
+    }
+
+    /// Reads whether the endpoint is ready to create sessions.
+    pub async fn status(endpoint: &Endpoint) -> Result<bool, String> {
+        let client = Self::from_endpoint(endpoint).map_err(String::from)?;
+        let response = client
+            .request(Method::GET, "/status", None)
+            .await
+            .map_err(String::from)?;
+        response["value"]["ready"]
+            .as_bool()
+            .ok_or_else(|| "Invalid WebDriver status response: missing value.ready".to_string())
+    }
+
+    /// Polls the endpoint until it is ready or the timeout expires.
+    pub async fn wait_until_ready(endpoint: &Endpoint, timeout: Duration) -> Result<(), String> {
+        let client = Self::from_endpoint(endpoint).map_err(String::from)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, client.request(Method::GET, "/status", None))
+                .await
+            {
+                Ok(Ok(response)) if response["value"]["ready"].as_bool() == Some(true) => {
+                    return Ok(())
+                }
+                Ok(Err(error)) if error.is_authentication_failure() => {
+                    return Err(error.to_string())
+                }
+                _ => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(READY_POLL_INTERVAL.min(remaining)).await;
+        }
+        Err("Timed out waiting for the WebDriver endpoint to become ready".to_string())
     }
 
     pub fn session_id_pub(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
 
-    pub fn new_with_session(port: u16, session_id: String) -> Self {
-        Self {
-            base_url: format!("http://127.0.0.1:{}", port),
-            session_id: Some(session_id),
-        }
-    }
-
-    pub async fn execute_actions(&self, session_id: &str, actions: &Value) -> Result<(), String> {
-        self.post(&format!("/session/{}/actions", session_id), actions)
-            .await?;
+    /// Dispatches W3C action sequences to the client's current session.
+    pub async fn execute_actions(&self, actions: &Value) -> Result<(), String> {
+        self.call(Method::POST, "/actions", Some(actions)).await?;
         Ok(())
     }
 
-    fn session_id(&self) -> Result<&str, String> {
+    /// Returns the active session id.
+    pub fn session_id(&self) -> Result<&str, String> {
         self.session_id
             .as_deref()
-            .ok_or("No active WebDriver session".to_string())
+            .ok_or_else(|| "No active WebDriver session".to_string())
     }
 
-    async fn get(&self, path: &str) -> Result<Value, String> {
-        http_request(Method::GET, &format!("{}{}", self.base_url, path), None).await
+    /// Returns the endpoint's base URL.
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
-        http_request(
-            Method::POST,
-            &format!("{}{}", self.base_url, path),
-            Some(body),
-        )
-        .await
+    /// Sends a W3C command for the active session.
+    pub async fn call(
+        &self,
+        method: Method,
+        session_path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        let path = format!("/session/{}{}", self.session_id()?, session_path);
+        self.request(method, &path, body)
+            .await
+            .map_err(String::from)
     }
 
-    async fn delete(&self, path: &str) -> Result<Value, String> {
-        http_request(Method::DELETE, &format!("{}{}", self.base_url, path), None).await
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ProtocolError> {
+        let mut request = self
+            .client
+            .request(method, self.endpoint_url(path))
+            .timeout(self.timeout);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+
+        let resp = request.send().await.map_err(send_error)?;
+        let status = resp.status();
+        let json_body = resp.text().await.map_err(read_error)?;
+
+        if json_body.trim().is_empty() {
+            if !status.is_success() {
+                return Err(ProtocolError::status(status.as_u16(), None));
+            }
+            return Ok(json!({}));
+        }
+
+        let response: Value = match serde_json::from_str(&json_body) {
+            Ok(response) => response,
+            Err(error) => {
+                let detail = json_body.chars().take(100).collect::<String>();
+                return Err(if status.is_success() {
+                    ProtocolError::new(format!(
+                        "Invalid JSON response: {} (body: {})",
+                        error, detail
+                    ))
+                } else {
+                    ProtocolError::status(status.as_u16(), Some(detail))
+                });
+            }
+        };
+        if !status.is_success() {
+            if let Some(error) = response["value"]["error"].as_str() {
+                let message = response["value"]["message"].as_str().unwrap_or_default();
+                return Err(ProtocolError::command(
+                    error.to_string(),
+                    message.to_string(),
+                    status.as_u16(),
+                ));
+            }
+            return Err(ProtocolError::status(status.as_u16(), None));
+        }
+        Ok(response)
     }
+
+    fn endpoint_url(&self, path: &str) -> Url {
+        let mut url = self.base_url.clone();
+        let base = url.path().trim_end_matches('/');
+        url.set_path(&format!("{}{}", base, path));
+        url
+    }
+}
+
+#[cfg(test)]
+fn local_url(port: u16) -> Url {
+    Url::parse(&format!("http://127.0.0.1:{}/", port)).expect("a loopback URL is valid")
+}
+
+/// Follows a redirect only while it keeps the endpoint's origin, so headers such
+/// as `Authorization` never reach another host.
+fn redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// Translates a find-element failure for the CLI.
@@ -267,82 +476,222 @@ fn element_id_from_value(element_value: &Value) -> Result<String, String> {
         .ok_or("No element ID in response".to_string())
 }
 
-async fn http_request(method: Method, url: &str, body: Option<&Value>) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
-
-    let mut request = client.request(method, url);
-    if let Some(body) = body {
-        request = request.json(body);
+fn http_client(
+    trust: &TrustOptions,
+    headers: &[(String, String)],
+) -> Result<reqwest::Client, ProtocolError> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ProtocolError::new("Invalid WebDriver endpoint header name"))?;
+        let value = HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| ProtocolError::new("Invalid WebDriver endpoint header value"))?;
+        default_headers.insert(name, value);
     }
 
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    let status = resp.status();
-    let json_body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Read failed: {}", e))?;
+    let builder = apply_to_reqwest(reqwest::Client::builder(), trust)
+        .map_err(|error| ProtocolError::new(format!("Endpoint TLS error: {}", error)))?
+        .default_headers(default_headers)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(redirect_policy());
+    builder.build().map_err(|error| {
+        ProtocolError::new(format!(
+            "Failed to build HTTP client: {}",
+            error.without_url()
+        ))
+    })
+}
 
-    if json_body.trim().is_empty() {
-        if !status.is_success() {
-            return Err(format!("WebDriver request failed with HTTP {}", status));
-        }
-        return Ok(json!({}));
+fn send_error(error: reqwest::Error) -> ProtocolError {
+    if error.is_timeout() {
+        ProtocolError::new("WebDriver request timed out")
+    } else {
+        ProtocolError::new(format!("Connection failed: {}", error.without_url()))
     }
+}
 
-    let response: Value = serde_json::from_str(&json_body).map_err(|e| {
-        if !status.is_success() {
-            return format!(
-                "WebDriver request failed with HTTP {}: {}",
-                status,
-                json_body.chars().take(100).collect::<String>()
-            );
-        }
-        format!(
-            "Invalid JSON response: {} (body: {})",
-            e,
-            json_body.chars().take(100).collect::<String>()
-        )
-    })?;
-    if !status.is_success() {
-        if let Some(error) = response["value"]["error"].as_str() {
-            let message = response["value"]["message"].as_str().unwrap_or_default();
-            return Err(format!("{}: {}", error, message));
-        }
-        return Err(format!("WebDriver request failed with HTTP {}", status));
+fn read_error(error: reqwest::Error) -> ProtocolError {
+    if error.is_timeout() {
+        ProtocolError::new("WebDriver request timed out")
+    } else {
+        ProtocolError::new(format!("Read failed: {}", error.without_url()))
     }
-    Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
-    #[test]
-    fn test_client_new() {
-        let client = WebDriverClient::new(4444);
-        assert_eq!(client.base_url, "http://127.0.0.1:4444");
-        assert!(client.session_id.is_none());
+    struct Reply {
+        status: &'static str,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+    }
+
+    impl Reply {
+        fn json(body: &str) -> Self {
+            Self {
+                status: "200 OK",
+                headers: Vec::new(),
+                body: body.to_string(),
+            }
+        }
+
+        fn status(status: &'static str, body: &str) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: body.to_string(),
+            }
+        }
+
+        fn empty() -> Self {
+            Self::status("200 OK", "")
+        }
+
+        fn redirect(location: String) -> Self {
+            Self {
+                status: "302 Found",
+                headers: vec![("location", location)],
+                body: String::new(),
+            }
+        }
+    }
+
+    struct Request {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: Value,
+    }
+
+    impl Request {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+    }
+
+    fn endpoint(port: u16, path: &str, headers: Vec<(String, String)>) -> Endpoint {
+        Endpoint::parse(
+            &format!("http://127.0.0.1:{}{}", port, path),
+            headers,
+            TrustOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn headers_end(buffer: &[u8]) -> Option<usize> {
+        buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n".as_slice())
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> Request {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(end) = headers_end(&buffer) else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buffer.len() >= end + 4 + length {
+                break;
+            }
+        }
+
+        let text = String::from_utf8_lossy(&buffer);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or_default();
+        let (method, path) = request_line
+            .split_once(' ')
+            .map(|(method, rest)| {
+                (
+                    method.to_string(),
+                    rest.split(' ').next().unwrap_or(rest).to_string(),
+                )
+            })
+            .unwrap_or_default();
+        let headers: HashMap<String, String> = lines
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect();
+        Request {
+            method,
+            path,
+            headers,
+            body: serde_json::from_str(body).unwrap_or(Value::Null),
+        }
+    }
+
+    fn spawn_server(
+        listener: TcpListener,
+        replies: Vec<Reply>,
+    ) -> tokio::task::JoinHandle<Vec<Request>> {
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut stream).await;
+                let mut response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    reply.status,
+                    reply.body.len()
+                );
+                for (name, value) in &reply.headers {
+                    response.push_str(&format!("{}: {}\r\n", name, value));
+                }
+                response.push_str("\r\n");
+                response.push_str(&reply.body);
+                stream.write_all(response.as_bytes()).await.unwrap();
+                requests.push(request);
+            }
+            requests
+        })
+    }
+
+    async fn mock_server(replies: Vec<Reply>) -> (u16, tokio::task::JoinHandle<Vec<Request>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (port, spawn_server(listener, replies))
+    }
+
+    async fn hang_accepting_one_request() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut stream).await;
+            std::future::pending::<()>().await;
+        });
+        (port, server)
     }
 
     #[test]
     fn test_session_id_none() {
-        let client = WebDriverClient::new(4444);
+        let client = WebDriverClient::new_stub();
         let result = client.session_id();
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("No active WebDriver session"));
-    }
-
-    #[test]
-    fn test_client_custom_port() {
-        let client = WebDriverClient::new(9515);
-        assert_eq!(client.base_url, "http://127.0.0.1:9515");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("No active WebDriver session"));
     }
 
     /// In the WebDriver engine a genuine locator miss surfaces as a
@@ -379,31 +728,16 @@ mod tests {
     /// WebDriver error payload is an error.
     #[tokio::test]
     async fn test_http_200_error_property_is_value_while_non_2xx_is_error() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        let (port, server) = mock_server(vec![
+            Reply::json(r#"{"value":{"error":"boom"}}"#),
+            Reply::status(
+                "404 Not Found",
+                r#"{"value":{"error":"no such element","message":"Missing"}}"#,
+            ),
+        ])
+        .await;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            for (status, body) in [
-                ("200 OK", r#"{"value":{"error":"boom"}}"#),
-                (
-                    "404 Not Found",
-                    r#"{"value":{"error":"no such element","message":"Missing"}}"#,
-                ),
-            ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = [0_u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-
-        let client = WebDriverClient::new_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
         let val = client
             .execute_script("return ({error: 'boom'})", vec![])
             .await
@@ -416,5 +750,298 @@ mod tests {
             .expect_err("404 WebDriver error should fail");
         assert_eq!(err, "No element found by css selector '.missing'");
         server.await.unwrap();
+    }
+
+    /// Session creation must keep the endpoint's base path, send its headers, and
+    /// name the capabilities as `alwaysMatch`.
+    #[tokio::test]
+    async fn new_session_posts_capabilities_below_the_endpoint_path() {
+        let (port, server) = mock_server(vec![Reply::json(
+            r#"{"value":{"sessionId":"abc","capabilities":{"browserName":"safari"}}}"#,
+        )])
+        .await;
+        let endpoint = endpoint(
+            port,
+            "/wd/hub",
+            vec![("authorization".to_string(), "Bearer token".to_string())],
+        );
+
+        let client = WebDriverClient::new_session(&endpoint, json!({ "browserName": "safari" }))
+            .await
+            .unwrap();
+
+        assert_eq!(client.session_id_pub(), Some("abc"));
+        assert_eq!(client.negotiated_capabilities()["browserName"], "safari");
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/wd/hub/session");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer token"));
+        assert_eq!(
+            requests[0].body["capabilities"]["alwaysMatch"]["browserName"],
+            "safari"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_preserves_a_capabilities_wrapper() {
+        let (port, server) = mock_server(vec![Reply::json(
+            r#"{"value":{"sessionId":"abc","capabilities":{}}}"#,
+        )])
+        .await;
+        let endpoint = endpoint(port, "/wd/hub", Vec::new());
+        let capabilities = json!({"alwaysMatch": {"browserName": "firefox"}, "firstMatch": [{}]});
+        WebDriverClient::new_session(&endpoint, capabilities.clone())
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].body["capabilities"], capabilities);
+    }
+
+    #[tokio::test]
+    async fn a_session_response_without_an_id_fails() {
+        let (port, server) = mock_server(vec![Reply::json(r#"{"value":{}}"#)]).await;
+        let endpoint = endpoint(port, "", Vec::new());
+
+        let error = match WebDriverClient::new_session(&endpoint, json!({})).await {
+            Ok(_) => panic!("a session without an id must fail"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.to_string(), "No sessionId in response");
+        assert!(error.error.is_none());
+        server.await.unwrap();
+    }
+
+    /// A trailing slash and a query on the endpoint survive, so grid tokens and
+    /// `/wd/hub` prefixes reach every command, including the session-scoped ones.
+    #[tokio::test]
+    async fn session_commands_keep_the_endpoint_path_and_query() {
+        let (port, server) = mock_server(vec![
+            Reply::json(r#"{"value":{"sessionId":"abc"}}"#),
+            Reply::json(r#"{"value":null}"#),
+        ])
+        .await;
+        let endpoint = endpoint(port, "/wd/hub/?token=secret", Vec::new());
+
+        let client = WebDriverClient::new_session(&endpoint, json!({}))
+            .await
+            .unwrap();
+        client.navigate("https://example.test/").await.unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].path, "/wd/hub/session?token=secret");
+        assert_eq!(requests[1].path, "/wd/hub/session/abc/url?token=secret");
+        assert_eq!(requests[1].body["url"], "https://example.test/");
+    }
+
+    #[tokio::test]
+    async fn w3c_error_payload_becomes_a_typed_command_error() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "404 Not Found",
+            r#"{"value":{"error":"no such element","message":"Missing"}}"#,
+        )])
+        .await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .request(Method::GET, "/status", None)
+            .await
+            .expect_err("a 404 must fail");
+
+        assert_eq!(error.error.as_deref(), Some("no such element"));
+        assert_eq!(error.to_string(), "no such element: Missing");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_non_json_error_body_is_a_status_error_with_its_preview() {
+        let (port, server) =
+            mock_server(vec![Reply::status("502 Bad Gateway", "upstream said no")]).await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .request(Method::GET, "/status", None)
+            .await
+            .expect_err("a 502 must fail");
+
+        assert!(error.error.is_none());
+        assert_eq!(
+            error.to_string(),
+            "WebDriver request failed with HTTP 502: upstream said no"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_non_json_success_body_is_an_invalid_body_error() {
+        let (port, server) = mock_server(vec![Reply::status("200 OK", "not json")]).await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .request(Method::GET, "/status", None)
+            .await
+            .expect_err("a non-JSON body must fail");
+
+        assert!(error.error.is_none());
+        assert!(
+            error.to_string().starts_with("Invalid JSON response: "),
+            "got: {}",
+            error
+        );
+        assert!(
+            error.to_string().contains("(body: not json)"),
+            "got: {}",
+            error
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_success_body_is_an_empty_object() {
+        let (port, server) = mock_server(vec![Reply::empty()]).await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        assert_eq!(
+            client.request(Method::GET, "/status", None).await.unwrap(),
+            json!({})
+        );
+        server.await.unwrap();
+    }
+
+    /// Endpoint headers carry credentials, so a redirect to another origin is
+    /// reported instead of followed.
+    #[tokio::test]
+    async fn a_cross_origin_redirect_is_not_followed() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let (port, server) = mock_server(vec![Reply::redirect(format!(
+            "http://127.0.0.1:{}/wd/hub/session",
+            target_port
+        ))])
+        .await;
+        let endpoint = endpoint(
+            port,
+            "/wd/hub",
+            vec![("authorization".to_string(), "Bearer token".to_string())],
+        );
+
+        let error = match WebDriverClient::new_session(&endpoint, json!({})).await {
+            Ok(_) => panic!("a cross-origin redirect must fail"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("HTTP 302"), "got: {}", error);
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].header("authorization"), Some("Bearer token"));
+        let leaked = tokio::time::timeout(Duration::from_millis(250), target.accept()).await;
+        assert!(
+            leaked.is_err(),
+            "the redirect target must not receive the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_redirect_keeps_the_endpoint_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = spawn_server(
+            listener,
+            vec![
+                Reply::json(r#"{"value":{"sessionId":"abc"}}"#),
+                Reply::redirect(format!("http://127.0.0.1:{}/wd/hub/status", port)),
+                Reply::json(r#"{"value":{"ready":true}}"#),
+            ],
+        );
+        let endpoint = endpoint(
+            port,
+            "/wd/hub",
+            vec![("authorization".to_string(), "Bearer token".to_string())],
+        );
+
+        WebDriverClient::new_session(&endpoint, json!({}))
+            .await
+            .unwrap();
+        let status = WebDriverClient::status(&endpoint).await.unwrap();
+
+        assert!(status);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].path, "/wd/hub/status");
+        assert_eq!(requests[2].header("authorization"), Some("Bearer token"));
+    }
+
+    /// A driver that accepts the connection and never answers must not hang the command.
+    #[tokio::test]
+    async fn a_hung_endpoint_times_out() {
+        let (port, server) = hang_accepting_one_request().await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        client.timeout = Duration::from_millis(100);
+
+        let error = client
+            .request(Method::GET, "/status", None)
+            .await
+            .expect_err("a hung endpoint must time out");
+
+        assert_eq!(error.to_string(), "WebDriver request timed out");
+        server.abort();
+    }
+
+    /// The wait deadline must cover the status request itself, not only the pauses between polls.
+    #[tokio::test]
+    async fn wait_until_ready_is_bounded_by_its_deadline() {
+        let (port, server) = hang_accepting_one_request().await;
+        let endpoint = endpoint(port, "/wd/hub", Vec::new());
+        let started = std::time::Instant::now();
+
+        let error = WebDriverClient::wait_until_ready(&endpoint, Duration::from_millis(200))
+            .await
+            .expect_err("a hung endpoint must not become ready");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the wait ran past its deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            error,
+            "Timed out waiting for the WebDriver endpoint to become ready"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_until_ready_polls_until_the_endpoint_reports_ready() {
+        let (port, server) = mock_server(vec![
+            Reply::json(r#"{"value":{"ready":false}}"#),
+            Reply::json(r#"{"value":{"ready":true}}"#),
+        ])
+        .await;
+        let endpoint = endpoint(port, "/wd/hub", Vec::new());
+
+        WebDriverClient::wait_until_ready(&endpoint, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|request| request.path == "/wd/hub/status"));
+    }
+
+    #[tokio::test]
+    async fn execute_actions_targets_the_stored_session() {
+        let (port, server) = mock_server(vec![Reply::json(r#"{"value":null}"#)]).await;
+        let client = WebDriverClient::new_stub_with_session(port, "abc".to_string());
+        let actions = json!({"actions":[{"type":"pointer","id":"mouse","actions":[{"type":"pointerDown","button":0}]}]});
+
+        client.execute_actions(&actions).await.unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/session/abc/actions");
+        assert_eq!(requests[0].body, actions);
     }
 }
