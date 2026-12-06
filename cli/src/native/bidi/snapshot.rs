@@ -724,4 +724,181 @@ mod tests {
         assert_eq!(ff.next_node_id, 11);
         assert_eq!(ff.shadow_ids, std::collections::HashSet::from([7]));
     }
+
+    #[test]
+    fn walker_args_carry_scope_nodes_and_keep_flag_last() {
+        let args = walker_args(
+            Some("xpath=//b"),
+            Some(&["n1".to_string()]),
+            false,
+            &[],
+            true,
+        );
+        assert_eq!(args.len(), 8);
+        assert_eq!(
+            args[6],
+            json!({"type": "array", "value": [{"sharedId": "n1"}]})
+        );
+        assert_eq!(args[7], json!(true));
+        let plain = walker_args(None, None, true, &[], false);
+        assert!(plain[6].is_null());
+        assert_eq!(plain[7], json!(false));
+    }
+
+    /// A walker reply with a named root and an unnamed landmark, keeping the landmark's element
+    /// only when the walker was told to keep every element.
+    fn landmark_walker_reply(keep_element: bool) -> Value {
+        let mut main = vec![
+            json!({"type": "number", "value": 0}),
+            json!({"type": "string", "value": "main"}),
+            json!({"type": "string", "value": ""}),
+        ];
+        if keep_element {
+            main.push(json!({"type": "node", "sharedId": "main-1"}));
+        } else {
+            main.push(json!({"type": "null"}));
+        }
+        json!({"type": "success", "result": {"type": "object", "value": [
+            ["nodes", {"type": "array", "value": [
+                {"type": "array", "value": [
+                    {"type": "number", "value": -1},
+                    {"type": "string", "value": "RootWebArea"},
+                    {"type": "string", "value": "Fixture"},
+                    {"type": "node", "sharedId": "doc-el"}
+                ]},
+                {"type": "array", "value": main},
+            ]}],
+            ["doc", {"type": "node", "sharedId": "doc-el"}],
+            ["scoped", {"type": "array", "value": []}],
+        ]}})
+    }
+
+    /// A fake session that answers the walker and records the arguments each walker call received.
+    async fn landmark_session() -> (BidiSession, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let walkers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = walkers.clone();
+        let (ff, _tx, _calls) = fake_session_with(move |request: &Value| {
+            if request["method"] != "script.callFunction" {
+                return json!({});
+            }
+            let params = &request["params"];
+            let js = params["functionDeclaration"].as_str().unwrap_or_default();
+            if js.contains("RootWebArea") {
+                log.lock().unwrap().push(params.clone());
+                let keep = params["arguments"][7]["value"].as_bool().unwrap_or(false);
+                return landmark_walker_reply(keep);
+            }
+            if js.contains("shadowRoot") {
+                return json!({"type": "success", "result": {"type": "array", "value": []}});
+            }
+            if js == "() => document" {
+                return json!({"type": "success", "result": {"type": "node", "sharedId": "doc-el"}});
+            }
+            json!({"type": "success", "result": {"type": "undefined"}})
+        })
+        .await;
+        (ff, walkers)
+    }
+
+    /// `find role` walks with every element kept, so an unnamed landmark resolves to its sharedId.
+    #[tokio::test]
+    async fn role_nodes_keeps_live_elements_for_unnamed_landmarks() {
+        let (mut ff, walkers) = landmark_session().await;
+
+        let (nodes, targets) = role_nodes(&mut ff, "ctx-active").await.unwrap();
+
+        assert_eq!(
+            walkers.lock().unwrap()[0]["arguments"][7],
+            json!({"type": "boolean", "value": true})
+        );
+        let (backend_id, name) = chrome::find_ax_node_by_role(&nodes, "main", None, false).unwrap();
+        assert_eq!(name, "");
+        assert_eq!(
+            targets[backend_id as usize],
+            ("ctx-active".to_string(), "main-1".to_string())
+        );
+    }
+
+    /// Snapshot capture walks without keeping every element, so refs stay the only live handles.
+    #[tokio::test]
+    async fn snapshot_capture_walks_without_keeping_every_element() {
+        let (mut ff, walkers) = landmark_session().await;
+        let mut ref_map = RefMap::new();
+
+        take_snapshot(&mut ff, &SnapshotOptions::default(), &mut ref_map)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            walkers.lock().unwrap()[0]["arguments"][7],
+            json!({"type": "boolean", "value": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn css_selectors_are_left_to_the_walker() {
+        let (ff, _, _) = fake_session_with_script(
+            |_| json!({"type": "success", "result": {"type": "boolean", "value": true}}),
+        )
+        .await;
+        assert_eq!(
+            scope_nodes_for(&ff, "ctx-active", "#main").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn non_css_scope_selectors_resolve_to_shared_ids() {
+        let (ff, _, calls) = fake_session_with_script(|params| {
+            let js = params["functionDeclaration"].as_str().unwrap_or_default();
+            assert!(
+                js.contains("XPathResult.ORDERED_NODE_SNAPSHOT_TYPE"),
+                "{js}"
+            );
+            json!({"type": "success", "result": {"type": "array", "value": [
+                {"type": "node", "sharedId": "n1"},
+                {"type": "node", "sharedId": "n2"}
+            ]}})
+        })
+        .await;
+
+        let nodes = scope_nodes_for(&ff, "ctx-active", "xpath=//button")
+            .await
+            .unwrap();
+
+        assert_eq!(nodes, Some(vec!["n1".to_string(), "n2".to_string()]));
+        assert_eq!(*calls.lock().unwrap(), ["script.callFunction"]);
+    }
+
+    #[tokio::test]
+    async fn a_child_frame_document_change_fails_revalidation_and_rolls_back() {
+        let (mut ff, _, _) = fake_session_with_script(|params| {
+            let context = params["target"]["context"].as_str().unwrap_or_default();
+            let document = if context == "ctx-child" {
+                "doc-new"
+            } else {
+                "doc-root"
+            };
+            json!({"type": "success", "result": {"type": "node", "sharedId": document}})
+        })
+        .await;
+        ff.refs
+            .insert(("ctx-root".into(), "old".into(), "doc-root".into()), 1);
+        ff.next_node_id = 1;
+        let checkpoint = SnapshotCheckpoint::capture(&ff);
+        ff.refs
+            .insert(("ctx-child".into(), "fresh".into(), "doc-root".into()), 2);
+        ff.next_node_id = 2;
+        let document_ids = HashMap::from([
+            ("ctx-root".to_string(), "doc-root".to_string()),
+            ("ctx-child".to_string(), "doc-root".to_string()),
+        ]);
+
+        let changed = documents_unchanged(&ff, &document_ids).await;
+        assert_eq!(changed.unwrap_err(), PAGE_CHANGED);
+
+        recover_failed_capture(&mut ff, checkpoint);
+        assert_eq!(ff.refs.len(), 1);
+        assert_eq!(ff.next_node_id, 1);
+    }
 }
