@@ -6,7 +6,7 @@ allowed-tools: Bash(agent-browser:*), Bash(npx agent-browser:*)
 
 # agent-browser core
 
-agent-browser drives Chrome over CDP or Firefox over WebDriver BiDi from the command line. A snapshot returns the page's accessibility tree with a compact `@eN` ref for each element, and you act on those refs. This guide covers the loop and the common web tasks. Detailed flags, edge cases, and specialized workflows live in references and other skills; [Load more when you need it](#load-more-when-you-need-it) says which one to load for what.
+agent-browser drives Chrome over CDP, Firefox over WebDriver BiDi, and Safari, iOS, or other WebDriver servers over WebDriver Classic from the command line. A snapshot returns the page's accessibility tree with a compact `@eN` ref for each element, and you act on those refs. This guide covers the loop and the common web tasks. Detailed flags, edge cases, and specialized workflows live in references and other skills; [Load more when you need it](#load-more-when-you-need-it) says which one to load for what.
 
 Pass `--engine firefox` when opening a session to use Firefox 150 or newer, or Zen Browser, a Gecko fork found on `PATH` and in standard install locations as a fallback to Firefox. See the [Firefox engine guide](https://agent-browser.dev/engines/firefox).
 
@@ -43,7 +43,7 @@ Install once with `npm i -g agent-browser && agent-browser install` (on Linux, `
 
 ### Attach to a running browser
 
-Use `connect <port|url>` or `--cdp <port|url>` to attach to a browser you started. Chrome uses CDP; Firefox 150 or newer uses WebDriver BiDi. Firefox auto-detection probes after CDP discovery fails, and a `/session` WebSocket URL selects BiDi directly. `--auto-connect` does not support Firefox, and Firefox allows one BiDi client at a time. See [CDP mode](https://agent-browser.dev/cdp-mode) for setup and remote-port security.
+Use `connect <port|url>` or `--cdp <port|url>` to attach to a browser or WebDriver server you started. agent-browser probes the endpoint to detect its protocol: CDP for Chrome, WebDriver BiDi for Firefox 150 or newer, and WebDriver Classic for servers without BiDi. Pass W3C capabilities with `--capabilities <json>`. `--auto-connect` does not support Firefox, and Firefox allows one BiDi client at a time. See [CDP mode](https://agent-browser.dev/cdp-mode) for setup and remote-port security.
 
 ## Load more when you need it
 

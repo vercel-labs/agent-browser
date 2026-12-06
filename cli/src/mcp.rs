@@ -1892,11 +1892,13 @@ fn parity_tools() -> Vec<Value> {
         ),
         tool(
             TOOL_CONNECT,
-            "Connect to browser via CDP or Firefox WebDriver BiDi",
-            "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
+            "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint",
+            "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers; W3C WebDriver capabilities go in capabilities. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; BiDi attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
             json!({
-                "target": { "type": "string", "description": "CDP port or URL, or a Firefox WebDriver BiDi endpoint such as ws://127.0.0.1:9333/session or http://127.0.0.1:9333?devtools=6080." },
-                "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; CDP only, rejected for Firefox attach). Explicit false disables a sticky pin; omitted leaves it unchanged." }
+                "target": { "type": "string", "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444." },
+                "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; CDP only, rejected for Firefox attach). Explicit false disables a sticky pin; omitted leaves it unchanged." },
+                "headers": { "type": ["object", "string"], "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers." },
+                "capabilities": { "type": ["object", "string"], "description": "W3C WebDriver capabilities for the endpoint, as an object or a JSON object string. Forwarded as --capabilities." }
             }),
             &["target"],
         ),
@@ -2837,6 +2839,8 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--input-mode",
     "--screenshot-quality",
     "--screenshot-format",
+    "--cdp-headers",
+    "--capabilities",
 ];
 
 /// Global flags that tools set from their own typed arguments (screenshot's
@@ -3143,7 +3147,31 @@ fn connect_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
         Some(false) => args.push("--no-pin-tab".to_string()),
         None => {}
     }
+    for (key, flag) in [
+        ("headers", "--cdp-headers"),
+        ("capabilities", "--capabilities"),
+    ] {
+        if let Some(value) = json_object_argument(arguments, key)? {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+    }
     Ok(args)
+}
+
+/// Reads an argument that may be a JSON object or a JSON object string.
+fn json_object_argument(arguments: &Value, key: &str) -> Result<Option<String>, ProtocolError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => Ok(Some(raw.clone())),
+        Value::Object(_) => Ok(Some(serde_json::to_string(value).unwrap_or_default())),
+        _ => Err(ProtocolError::invalid_params(format!(
+            "{key} must be a JSON object or string"
+        ))),
+    }
 }
 
 fn call_optional_one(arguments: &Value, parts: &[&str], key: &str) -> Result<Value, ProtocolError> {
@@ -5442,6 +5470,52 @@ mod tests {
                 assert_eq!(command["cdpUrl"], target);
             }
         }
+    }
+
+    #[test]
+    fn connect_forwards_headers_and_capabilities_to_the_cli_parser() {
+        let args = connect_args(&json!({
+            "target": "ws://127.0.0.1:9333/session",
+            "headers": { "Authorization": "Bearer t" },
+            "capabilities": { "browserName": "firefox" }
+        }))
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "connect",
+                "ws://127.0.0.1:9333/session",
+                "--cdp-headers",
+                r#"{"Authorization":"Bearer t"}"#,
+                "--capabilities",
+                r#"{"browserName":"firefox"}"#,
+            ]
+        );
+        let flags = crate::flags::parse_flags(&args);
+        let command = crate::commands::parse_command(&args, &flags).unwrap();
+        assert_eq!(command["action"], "launch");
+        assert_eq!(command["cdpUrl"], "ws://127.0.0.1:9333/session");
+        assert_eq!(command["cdpHeaders"]["Authorization"], "Bearer t");
+        assert_eq!(command["capabilities"]["browserName"], "firefox");
+
+        let strings = connect_args(&json!({
+            "target": "4444",
+            "headers": r#"{"Authorization":"Bearer s"}"#,
+            "capabilities": r#"{"platformName":"linux"}"#
+        }))
+        .unwrap();
+        assert_eq!(
+            strings,
+            vec![
+                "connect",
+                "4444",
+                "--cdp-headers",
+                r#"{"Authorization":"Bearer s"}"#,
+                "--capabilities",
+                r#"{"platformName":"linux"}"#,
+            ]
+        );
+        assert!(connect_args(&json!({ "target": "4444", "capabilities": [1] })).is_err());
     }
 
     #[test]

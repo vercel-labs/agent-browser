@@ -361,6 +361,29 @@ pub fn parse_cdp_headers(raw: &str) -> Result<Value, String> {
     Ok(headers)
 }
 
+/// Parses `--capabilities`: a JSON object of WebDriver `alwaysMatch`
+/// capabilities for the endpoint a launch attaches to.
+pub fn parse_capabilities(raw: &str) -> Result<Value, String> {
+    let capabilities = serde_json::from_str::<Value>(raw)
+        .map_err(|e| format!("Invalid JSON for --capabilities at column {}", e.column()))?;
+    if !capabilities.is_object() {
+        return Err("--capabilities must be a JSON object".to_string());
+    }
+    Ok(capabilities)
+}
+
+/// Adds explicit `--capabilities` to an attach envelope when one was given.
+fn attach_capabilities(cmd: &mut Value, flags: &Flags) -> Result<(), ParseError> {
+    let Some(raw) = flags.capabilities.as_deref() else {
+        return Ok(());
+    };
+    cmd["capabilities"] = parse_capabilities(raw).map_err(|message| ParseError::InvalidValue {
+        message,
+        usage: r#"connect <url> --capabilities '{"browserName":"firefox"}'"#,
+    })?;
+    Ok(())
+}
+
 /// Resolves a local file path argument against this process's working
 /// directory, expanding a leading `~`. The daemon runs elsewhere, so a relative
 /// path sent as-is would resolve there.
@@ -1975,6 +1998,7 @@ fn parse_command_inner(
                             usage: r#"connect <url> --cdp-headers '{"Authorization":"Bearer <token>"}'"#,
                         })?;
                 }
+                attach_capabilities(&mut cmd, flags)?;
                 Ok(cmd)
             } else {
                 // It's a port number - validate and use cdpPort field
@@ -2014,6 +2038,7 @@ fn parse_command_inner(
                             usage: r#"connect <port> --cdp-headers '{"Authorization":"Bearer <token>"}'"#,
                         })?;
                 }
+                attach_capabilities(&mut cmd, flags)?;
                 Ok(cmd)
             }
         }
@@ -5105,6 +5130,7 @@ mod tests {
             enable: Vec::new(),
             cdp: None,
             cdp_headers: None,
+            capabilities: None,
             profile: None,
             state: None,
             proxy: None,
@@ -5152,6 +5178,7 @@ mod tests {
             cli_auto_connect: false,
             cli_cdp: false,
             cli_cdp_headers: false,
+            cli_capabilities: false,
             default_cdp: None,
             cli_provider: false,
             no_auto_connect: false,
@@ -8409,6 +8436,24 @@ mod tests {
             let err = parse_cdp_headers(raw).unwrap_err();
             assert!(!err.contains("SECRET"), "{err}");
         }
+    }
+
+    #[test]
+    fn test_connect_forwards_capabilities() {
+        let mut flags = default_flags();
+        flags.capabilities = Some(r#"{"browserName":"firefox"}"#.to_string());
+        let cmd = parse_command(&args("connect wss://example.com/cdp"), &flags).unwrap();
+        assert_eq!(cmd["capabilities"]["browserName"], "firefox");
+        let port = parse_command(&args("connect 9222"), &flags).unwrap();
+        assert_eq!(port["capabilities"]["browserName"], "firefox");
+    }
+
+    #[test]
+    fn test_parse_capabilities_rejects_invalid_shapes() {
+        assert!(parse_capabilities(r#"{"browserName":"firefox"}"#).is_ok());
+        assert!(parse_capabilities("{bad").is_err());
+        assert!(parse_capabilities(r#"["x"]"#).is_err());
+        assert!(parse_capabilities("null").is_err());
     }
 
     #[test]

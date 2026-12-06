@@ -53,13 +53,24 @@ pub struct ResolvedCredential {
     pub submit_selector: Option<String>,
 }
 
+/// What a `browser.provider` plugin returns: an endpoint of any supported
+/// protocol plus optional connect headers and capabilities.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserProviderResult {
-    #[serde(alias = "wsUrl", alias = "connectUrl", alias = "cdp_url")]
-    pub cdp_url: String,
+    #[serde(
+        alias = "cdpUrl",
+        alias = "wsUrl",
+        alias = "connectUrl",
+        alias = "cdp_url"
+    )]
+    pub endpoint: String,
     #[serde(default)]
     pub direct_page: bool,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
     #[serde(default)]
     pub cleanup: Option<serde_json::Value>,
     #[serde(default)]
@@ -408,9 +419,9 @@ pub async fn connect_browser_provider_with_plugins(
         .browser
         .or(response.data)
         .ok_or_else(|| format!("Browser provider plugin '{}' returned no browser", provider))?;
-    if browser.cdp_url.is_empty() {
+    if browser.endpoint.is_empty() {
         return Err(format!(
-            "Browser provider plugin '{}' returned an empty CDP URL",
+            "Browser provider plugin '{}' returned an empty endpoint URL",
             provider
         ));
     }
@@ -1006,6 +1017,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_provider_result_accepts_every_endpoint_alias_and_extras() {
+        let result: BrowserProviderResult = serde_json::from_value(json!({
+            "endpoint": "ws://127.0.0.1:9333/session",
+            "headers": { "Authorization": "Bearer token" },
+            "capabilities": { "browserName": "firefox" }
+        }))
+        .unwrap();
+        assert_eq!(result.endpoint, "ws://127.0.0.1:9333/session");
+        assert_eq!(
+            result
+                .headers
+                .unwrap()
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer token")
+        );
+        assert_eq!(result.capabilities.unwrap()["browserName"], "firefox");
+
+        for (field, url) in [
+            ("cdpUrl", "ws://127.0.0.1:9222/devtools/browser/a"),
+            ("wsUrl", "ws://127.0.0.1:9222/devtools/browser/b"),
+            ("connectUrl", "ws://127.0.0.1:9222/devtools/browser/c"),
+            ("cdp_url", "ws://127.0.0.1:9222/devtools/browser/d"),
+        ] {
+            let mut object = serde_json::Map::new();
+            object.insert(field.to_string(), json!(url));
+            let legacy: BrowserProviderResult =
+                serde_json::from_value(serde_json::Value::Object(object)).unwrap();
+            assert_eq!(legacy.endpoint, url, "{field}");
+            assert!(legacy.headers.is_none(), "{field}");
+            assert!(legacy.capabilities.is_none(), "{field}");
+        }
+    }
+
+    #[test]
     fn find_plugin_prefers_last_entry() {
         let plugins = vec![
             PluginConfig {
@@ -1532,7 +1578,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .await
             .unwrap();
 
-        assert_eq!(browser.cdp_url, "ws://127.0.0.1:9222/devtools/browser/test");
+        assert_eq!(
+            browser.endpoint,
+            "ws://127.0.0.1:9222/devtools/browser/test"
+        );
         assert!(browser.direct_page);
         assert_eq!(browser.metadata.unwrap()["sessionId"], "s1");
         assert_eq!(browser.cleanup.unwrap()["sessionId"], "s1");
