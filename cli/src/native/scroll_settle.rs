@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::actions::DaemonState;
 use super::bidi::client::SANDBOX;
-use super::bidi::session::FirefoxSession;
+use super::bidi::session::BidiSession;
 use super::cdp::client::CdpClient;
 
 const SETTLED: &[&str] = &[
@@ -74,7 +74,7 @@ pub(crate) async fn after_input(
             Some(target) => Some(tokio::time::timeout(DEADLINE, settle_chrome(&target)).await),
             None => None,
         },
-        "firefox" => match state.firefox.as_ref() {
+        "firefox" => match state.bidi.as_ref() {
             Some(firefox) => {
                 let tab = firefox.contexts.active_tab().to_string();
                 if tab.is_empty() {
@@ -136,7 +136,7 @@ fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
 }
 
 /// Runs the settle check in every context of `tab`, ending early when a prompt opens there.
-async fn settle_firefox(firefox: &FirefoxSession, tab: &str) -> Settle {
+async fn settle_firefox(firefox: &BidiSession, tab: &str) -> Settle {
     let contexts = firefox.contexts.in_tab(tab);
     let args = vec![
         json!(CAP.as_millis() as u64),
@@ -468,10 +468,10 @@ mod tests {
         }
     }
 
-    fn firefox_state(firefox: FirefoxSession) -> DaemonState {
+    fn firefox_state(firefox: BidiSession) -> DaemonState {
         let mut state = DaemonState::new();
         state.engine = "firefox".to_string();
-        state.firefox = Some(firefox);
+        state.bidi = Some(firefox);
         state
     }
 
@@ -505,7 +505,7 @@ mod tests {
         .await;
         let mut state = firefox_state(firefox);
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts
                 .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
             ff.contexts.record(&json!({"context": "ctx-other"}));
@@ -586,6 +586,6 @@ mod tests {
         assert!(elapsed >= DEADLINE, "{elapsed:?}");
         assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
         assert!(state.pending_dialog.is_none());
-        assert!(state.firefox.is_some());
+        assert!(state.bidi.is_some());
     }
 }

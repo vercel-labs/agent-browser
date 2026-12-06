@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use super::client::SANDBOX;
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::element::BLOCKER_AT_JS;
 
 /// One frame's mapping from its document's viewport to its parent's viewport: where the child's
@@ -259,7 +259,7 @@ pub(super) fn hop_error(label: &str, error: &str) -> String {
 }
 
 /// The frame tree the browser reports for the active tab.
-pub(super) async fn tree(ff: &FirefoxSession) -> Result<Value, String> {
+pub(super) async fn tree(ff: &BidiSession) -> Result<Value, String> {
     ff.bidi
         .send(
             "browsingContext.getTree",
@@ -307,7 +307,7 @@ pub(super) fn chain(tree: &Value, from: &str, to: &str) -> Option<Vec<(String, S
 /// The frame element that hosts `child` inside `parent`, as the browser reports it. Exactly one
 /// element must match, so a page cannot substitute another frame for the one it was asked about.
 pub(super) async fn verified_frame(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     parent: &str,
     child: &str,
 ) -> Result<Value, String> {
@@ -328,7 +328,7 @@ pub(super) async fn verified_frame(
 }
 
 /// The viewport the document in `context` reports.
-pub(super) async fn viewport(ff: &FirefoxSession, context: &str) -> Result<(f64, f64), String> {
+pub(super) async fn viewport(ff: &BidiSession, context: &str) -> Result<(f64, f64), String> {
     let reply = ff
         .bidi
         .call_function_in_sandbox(context, SANDBOX, VIEWPORT_JS, Vec::new())
@@ -345,7 +345,7 @@ pub(super) async fn viewport(ff: &FirefoxSession, context: &str) -> Result<(f64,
 /// viewport is measured when the caller has not already read it, and the parent's viewport comes
 /// back with the mapping so the next hop out needs no extra round trip.
 pub(super) async fn of(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     parent: &str,
     child: &str,
     child_viewport: Option<(f64, f64)>,
@@ -383,7 +383,7 @@ pub(super) async fn of(
 /// Maps a point out of a frame's viewport into the top-level viewport the pointer state is kept in.
 /// `hops` are the hops down to that frame, outermost first, so they are applied from the frame out.
 pub(super) async fn to_root(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     hops: &[(String, String)],
     point: (f64, f64),
 ) -> Result<(f64, f64), String> {
@@ -399,7 +399,7 @@ pub(super) async fn to_root(
 
 /// Maps a point from the top-level viewport back into a frame's viewport, the inverse of `to_root`.
 pub(super) async fn to_context(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     hops: &[(String, String)],
     point: (f64, f64),
 ) -> Result<(f64, f64), String> {
@@ -418,7 +418,7 @@ pub(super) async fn to_context(
 /// Maps a box out of a frame's viewport into an ancestor's, position and size alike. A frame the
 /// browser cannot measure exactly, a rotated one for instance, is an error rather than a guess.
 pub(super) async fn lift_rect(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     hops: &[(String, String)],
     rect: (f64, f64, f64, f64),
 ) -> Result<(f64, f64, f64, f64), String> {
@@ -477,7 +477,7 @@ mod tests {
         requested: Arc<Mutex<Vec<Value>>>,
         child_viewport: (f64, f64),
         reply: fn(&Value) -> Value,
-    ) -> FirefoxSession {
+    ) -> BidiSession {
         let (ff, _tx, _calls) = fake_session_with(move |request| {
             requested.lock().unwrap().push(request.clone());
             if request["method"] == "browsingContext.locateNodes" {

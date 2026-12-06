@@ -239,7 +239,7 @@ pub fn unsupported_error(action: &str, protocol: Protocol) -> Option<String> {
         return None;
     }
     Some(match protocol {
-        Protocol::Bidi => format!("`{action}` is not supported on Firefox"),
+        Protocol::Bidi => format!("`{action}` is not supported on BiDi"),
         Protocol::WebDriver => {
             format!("Action '{action}' is not supported on the WebDriver backend")
         }

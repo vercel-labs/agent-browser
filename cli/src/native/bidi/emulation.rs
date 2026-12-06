@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::client::BidiClient;
 use super::daemon::session;
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::{DaemonState, EmulatedMedia, SessionSetup, ViewportSetup};
 
 type Viewport = (i64, i64, f64);
@@ -246,7 +246,7 @@ fn media_command_error(error: &str) -> Option<String> {
 
 /// Sends a media override for the tab `context` in the scope the session uses.
 async fn send_media_override(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     media: &EmulatedMedia,
 ) -> Result<(), String> {
@@ -265,7 +265,7 @@ async fn send_media_override(
 }
 
 /// Sends an emulation command for the tab `context` in the scope the session uses.
-async fn send_scoped(ff: &FirefoxSession, context: &str, command: Command) -> Result<(), String> {
+async fn send_scoped(ff: &BidiSession, context: &str, command: Command) -> Result<(), String> {
     let scope = ff
         .emulation
         .settings
@@ -578,7 +578,7 @@ fn parse_media(cmd: &Value) -> EmulatedMedia {
 
 /// Replays every stored setting onto `context` as it becomes the active tab, including media
 /// features.
-pub async fn apply_to_context(ff: &FirefoxSession, context: &str) -> Result<(), String> {
+pub async fn apply_to_context(ff: &BidiSession, context: &str) -> Result<(), String> {
     apply_overrides(&ff.bidi, &ff.emulation, context, ff.contexts.jar(context)).await?;
     let media = ff.emulation.settings.read().unwrap().media.clone();
     if let Some(ref media) = media {
@@ -682,7 +682,7 @@ mod tests {
         assert!(error.contains("Firefox 159"), "{error}");
     }
 
-    async fn message_session() -> (FirefoxSession, Messages) {
+    async fn message_session() -> (BidiSession, Messages) {
         let messages = Messages::default();
         let seen = messages.clone();
         let (ff, _, _) = fake_session_with_replies(move |request| {
@@ -788,7 +788,7 @@ mod tests {
     async fn session_state() -> (DaemonState, crate::native::bidi::session::tests::Calls) {
         let (ff, _, calls) = fake_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (state, calls)
     }
 
@@ -832,7 +832,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .emulation
@@ -883,7 +883,7 @@ mod tests {
             ff.permissions.clone(),
         );
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         set_viewport(&json!({"width": 800, "height": 600}), &mut state)
             .await
             .unwrap();
@@ -938,7 +938,7 @@ mod tests {
         set_viewport(&json!({"width": 900, "height": 600}), &mut state)
             .await
             .unwrap();
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         assert!(ff
             .emulation
             .settings
@@ -959,7 +959,7 @@ mod tests {
             mobile: false,
         });
         state.session_setup.viewport = expected_viewport;
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         ff.emulation.settings.write().unwrap().viewport = Some((800, 600, 1.5));
         ff.emulation.settings.write().unwrap().user_agent = Some("Desktop Agent".to_string());
 
@@ -973,7 +973,7 @@ mod tests {
         assert_eq!(state.session_setup.viewport, expected_viewport);
         assert_eq!(
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .emulation
@@ -994,7 +994,7 @@ mod tests {
         assert_eq!(state.session_setup.viewport, expected_viewport);
         assert_eq!(
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .emulation
@@ -1006,7 +1006,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .emulation
@@ -1024,7 +1024,7 @@ mod tests {
     async fn timezone_locale_and_offline_are_scoped_to_the_cookie_jar_of_the_active_tab() {
         let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         set_timezone(&json!({"timezoneId": "Asia/Tokyo"}), &mut state)
             .await
@@ -1089,7 +1089,7 @@ mod tests {
     async fn media_updates_the_selected_tab_using_user_contexts() {
         let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let result = set_media(
             &json!({
@@ -1115,7 +1115,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .emulation
@@ -1138,7 +1138,7 @@ mod tests {
         let (ff, bidi) = message_session().await;
         ff.emulation.settings.write().unwrap().tab_scoped = true;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         set_media(
             &json!({
@@ -1164,7 +1164,7 @@ mod tests {
 
         let (ff, _, _) = fake_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         set_viewport(
             &json!({"width": 800, "height": 600, "deviceScaleFactor": 1.5}),
             &mut state,
@@ -1284,7 +1284,7 @@ mod tests {
     async fn a_new_tab_replays_the_session_emulation() {
         let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         set_timezone(&json!({"timezoneId": "Asia/Tokyo"}), &mut state)
             .await

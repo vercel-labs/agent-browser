@@ -148,14 +148,44 @@ pub struct BidiClient {
 impl BidiClient {
     /// Connects to a BiDi WebSocket URL and starts the reader task.
     pub async fn connect(url: &str) -> Result<Self, String> {
+        Self::connect_with_options(url, &[], &crate::tls::TrustOptions::default()).await
+    }
+
+    /// Connects with the supplied headers and TLS trust settings.
+    pub async fn connect_with_options(
+        url: &str,
+        headers: &[(String, String)],
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<Self, String> {
         let config = WebSocketConfig {
             max_message_size: Some(MAX_MESSAGE_SIZE),
             max_frame_size: Some(MAX_MESSAGE_SIZE),
             ..Default::default()
         };
-        let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
-            .await
-            .map_err(|e| format!("BiDi connect failed: {e}"))?;
+        let request = crate::native::connect::Endpoint::websocket_request(url, headers)?;
+        let connector = if url::Url::parse(url).is_ok_and(|url| url.scheme() == "wss") {
+            crate::tls::tungstenite_connector(trust)?
+        } else {
+            None
+        };
+        let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(config),
+            false,
+            connector,
+        )
+        .await
+        .map_err(|e| format!("BiDi connect failed: {e}"))?;
+        Ok(Self::from_stream(ws, 1))
+    }
+
+    /// Starts a client on an existing socket with the specified first command ID.
+    pub fn from_stream(
+        ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        first_id: u64,
+    ) -> Self {
         let (sink, mut stream) = ws.split();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let buffered_events = Arc::new(Mutex::new(Vec::<Subscriber>::new()));
@@ -235,15 +265,15 @@ impl BidiClient {
             p.lock().unwrap().clear();
             subscribers.lock().unwrap().clear();
         });
-        Ok(Self {
+        Self {
             sink: tokio::sync::Mutex::new(sink),
             pending,
             buffered_events,
             lost_events,
             closed,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_id),
             reader: AbortOnDrop(reader),
-        })
+        }
     }
 
     pub fn take_event_loss(&self) -> bool {
@@ -298,6 +328,18 @@ impl BidiClient {
     #[cfg(test)]
     pub(crate) fn stop_reader(&self) {
         self.reader.0.abort();
+    }
+
+    /// Closes the WebSocket and wakes pending commands even if handles remain.
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.reader.0.abort();
+        self.pending.lock().unwrap().clear();
+        self.buffered_events.lock().unwrap().clear();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = self.sink.lock().await.close().await;
+        })
+        .await;
     }
 
     /// Returns whether the BiDi WebSocket reader has stopped.

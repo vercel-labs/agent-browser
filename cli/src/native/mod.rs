@@ -11,6 +11,7 @@ pub mod cdp;
 #[allow(dead_code)]
 pub mod click_point;
 pub mod command_spec;
+pub mod connect;
 #[allow(dead_code)]
 pub mod cookies;
 #[allow(dead_code)]

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::client::{remote_to_json, Events, SANDBOX};
 use super::daemon;
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 use crate::native::browser::{load_state_timeout_error, WaitUntil};
 
@@ -182,7 +182,7 @@ pub async fn load(state: &mut DaemonState, load: Load<'_>) -> Result<Landing, St
 }
 
 async fn wire_load(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     method: &str,
     mut params: Value,
@@ -201,7 +201,7 @@ async fn wire_load(
     }
 }
 
-async fn current_url(ff: &FirefoxSession, context: &str, requested: &str) -> String {
+async fn current_url(ff: &BidiSession, context: &str, requested: &str) -> String {
     ff.url_in_context(context)
         .await
         .ok()
@@ -217,7 +217,7 @@ struct Document {
 }
 
 impl Document {
-    async fn read(ff: &FirefoxSession, context: &str) -> Option<Self> {
+    async fn read(ff: &BidiSession, context: &str) -> Option<Self> {
         let result = ff.bidi.send_without_deadline("script.evaluate", json!({
             "expression": "({ entryKey: window.navigation?.currentEntry?.key ?? null, url: location.href, readyState: document.readyState })",
             "target": { "context": context, "sandbox": SANDBOX },
@@ -262,11 +262,7 @@ fn history_event(event: &Value) -> bool {
     )
 }
 
-async fn traverse_history(
-    ff: &FirefoxSession,
-    context: &str,
-    delta: i64,
-) -> Result<String, String> {
+async fn traverse_history(ff: &BidiSession, context: &str, delta: i64) -> Result<String, String> {
     let before = Document::read(ff, context).await;
     let events = ff.bidi.subscribe_matching(history_event);
     match ff
@@ -296,7 +292,7 @@ async fn traverse_history(
 }
 
 async fn wait_history_document(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     before: Option<&Document>,
 ) -> String {
@@ -314,7 +310,7 @@ async fn wait_history_document(
 }
 
 async fn wait_history_events(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     before: Option<&Document>,
     mut events: Events,
@@ -452,7 +448,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         *state.domain_filter.write().await =
             Some(crate::native::network::DomainFilter::new("example.com"));
         let error = load(
@@ -500,9 +496,9 @@ mod tests {
     async fn a_load_drops_refs_and_reports_the_landed_url() {
         let (ff, _events, calls) = fake_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .refs
@@ -524,9 +520,9 @@ mod tests {
         assert!(!landing.prompt);
         assert!(neterror_message(&landing.url).is_none());
         assert!(state.active_frame_id.is_none());
-        assert!(state.firefox.as_ref().unwrap().refs.is_empty());
+        assert!(state.bidi.as_ref().unwrap().refs.is_empty());
         assert!(state
-            .firefox
+            .bidi
             .as_ref()
             .unwrap()
             .visited_origins
@@ -550,7 +546,7 @@ mod tests {
             })
             .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.default_timeout_ms = 60_000;
 
         let error = load(
@@ -584,7 +580,7 @@ mod tests {
         ff.bidi = bidi.unwrap().into();
         let mut state = DaemonState::new();
         state.default_timeout_ms = 2_000;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (state, socket)
     }
 
