@@ -154,12 +154,6 @@ async fn connect_provider_with_plugins_options_and_trust(
     }
 }
 
-/// Close a provider session (call on CDP connect failure).
-pub async fn close_provider_session(session: &ProviderSession) -> Result<(), String> {
-    let plugins = crate::plugins::plugins_from_env();
-    close_provider_session_with_plugins(session, &plugins).await
-}
-
 /// Close a provider session with the plugin registry that created it.
 pub async fn close_provider_session_with_plugins(
     session: &ProviderSession,
@@ -242,14 +236,6 @@ pub async fn close_provider_session_with_plugins_and_trust(
         _ => {}
     }
     Ok(())
-}
-
-pub async fn connect_plugin_provider_with_plugins(
-    provider_name: &str,
-    plugins: &[crate::plugins::PluginConfig],
-    settings: &Running,
-) -> Result<ProviderConnection, String> {
-    connect_plugin_provider_with_plugins_and_options(provider_name, plugins, settings, None).await
 }
 
 pub async fn connect_plugin_provider_with_plugins_and_options(

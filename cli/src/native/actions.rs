@@ -414,7 +414,6 @@ impl AttachedTarget {
         Some(match Self::from_launch_command(cmd)? {
             Self::CdpUrl(url) if engine == "firefox" => Self::Firefox(url),
             Self::CdpPort(port) if engine == "firefox" => Self::Firefox(port.to_string()),
-            Self::Provider(provider) if provider == "ios" || provider == "safari" => return None,
             target => target,
         })
     }

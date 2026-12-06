@@ -1237,16 +1237,6 @@ impl BrowserManager {
         Self::connect_cdp_inner(url, false, None, trust).await
     }
 
-    /// Like [`Self::connect_cdp`], but first waits up to two seconds while the target
-    /// port refuses connections, so attaching right after a browser starts succeeds.
-    pub async fn connect_cdp_when_listening(
-        url: &str,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
-        wait_while_cdp_port_refuses(url, CDP_PORT_WAIT).await;
-        Self::connect_cdp_with_headers(url, headers).await
-    }
-
     /// Resolves and probes a CDP target without creating or attaching pages.
     /// The returned transport keeps the probed socket, so the attach that
     /// follows reuses it instead of dialing the browser again (#2777).
@@ -1316,14 +1306,6 @@ impl BrowserManager {
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
         Self::connect_cdp_inner(url, true, None, trust).await
-    }
-
-    pub async fn connect_cdp_with_headers(
-        url: &str,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Result<Self, String> {
-        Self::connect_cdp_with_headers_and_tls(url, headers, &crate::tls::TrustOptions::default())
-            .await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
@@ -2389,10 +2371,6 @@ impl BrowserManager {
 
     pub fn has_pages(&self) -> bool {
         !self.pages.is_empty()
-    }
-
-    pub fn default_timeout_ms(&self) -> u64 {
-        self.default_timeout_ms
     }
 
     /// Checks if the CDP connection is alive by sending a simple command.
