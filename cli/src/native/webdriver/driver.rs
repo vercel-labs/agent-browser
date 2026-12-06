@@ -4,7 +4,6 @@ use std::time::Duration;
 
 pub struct DriverProcess {
     child: Child,
-    pub port: u16,
     /// True when the browser was launched without a window.
     pub headless: bool,
 }
@@ -113,11 +112,7 @@ impl LocalDriver {
         // Wait for driver to be ready
         std::thread::sleep(Duration::from_millis(500));
 
-        Ok(DriverProcess {
-            child,
-            port,
-            headless,
-        })
+        Ok(DriverProcess { child, headless })
     }
 }
 
