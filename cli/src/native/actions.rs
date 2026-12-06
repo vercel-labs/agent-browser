@@ -10147,8 +10147,9 @@ fn snapshot_delta_response(
         "deleteCount": before_lines.len() - prefix - suffix,
         "lines": after_lines[prefix..after_lines.len() - suffix],
     });
-    // The cutoff measures the compact hunk payload that the CLI and MCP text
-    // render; `treeChange` stays in the JSON delta for legacy replay.
+    // Measure the smaller of the compact hunk payload and the legacy single-splice
+    // payload: deletions that stay compact under `treeChange` remain deltas, while
+    // separated multi-hunk edits stay deltas instead of falling back to `full`.
     let hunk_delta_size = serde_json::to_vec(&json!({
         "kind": "delta",
         "baseRevision": previous.revision,
@@ -10157,6 +10158,15 @@ fn snapshot_delta_response(
         "hunks": &hunks,
     }))
     .map_or(usize::MAX, |bytes| bytes.len());
+    let legacy_delta_size = serde_json::to_vec(&json!({
+        "kind": "delta",
+        "baseRevision": previous.revision,
+        "revision": revision,
+        "changes": &changes,
+        "treeChange": &tree_change,
+    }))
+    .map_or(usize::MAX, |bytes| bytes.len());
+    let effective_delta_size = hunk_delta_size.min(legacy_delta_size);
     let delta = json!({
         "kind": "delta",
         "baseRevision": previous.revision,
@@ -10167,7 +10177,7 @@ fn snapshot_delta_response(
     });
     // Exact 70% comparison in u128: no overflow and no integer-division
     // rounding. An empty new tree still falls back to `full`.
-    if (hunk_delta_size as u128) * 10 >= (tree.len() as u128) * 7 {
+    if (effective_delta_size as u128) * 10 >= (tree.len() as u128) * 7 {
         json!({
             "snapshot": { "kind": "full", "revision": revision, "tree": tree, "refs": refs },
             "origin": origin,
@@ -31939,7 +31949,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let payload = |padding: usize| {
             let (before, after) = build(padding);
             let hunks = diff::line_hunks(&before, &after);
-            let size = serde_json::to_vec(&json!({
+            let hunk_size = serde_json::to_vec(&json!({
                 "kind": "delta",
                 "baseRevision": 1,
                 "revision": 2,
@@ -31948,7 +31958,33 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             }))
             .unwrap()
             .len();
-            (size, after.len())
+            let before_lines: Vec<&str> = before.split('\n').collect();
+            let after_lines: Vec<&str> = after.split('\n').collect();
+            let prefix = before_lines
+                .iter()
+                .zip(&after_lines)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = before_lines[prefix..]
+                .iter()
+                .rev()
+                .zip(after_lines[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let legacy_size = serde_json::to_vec(&json!({
+                "kind": "delta",
+                "baseRevision": 1,
+                "revision": 2,
+                "changes": Vec::<Value>::new(),
+                "treeChange": {
+                    "startLine": prefix,
+                    "deleteCount": before_lines.len() - prefix - suffix,
+                    "lines": after_lines[prefix..after_lines.len() - suffix],
+                },
+            }))
+            .unwrap()
+            .len();
+            (hunk_size.min(legacy_size), after.len())
         };
 
         let (padding, size, tree_len) = (0..500)
