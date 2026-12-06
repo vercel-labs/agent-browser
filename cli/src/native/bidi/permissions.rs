@@ -161,9 +161,7 @@ fn set_permission(name: &str, state: &str, origin: &str) -> Value {
 mod tests {
     use super::*;
     use crate::native::bidi::network::{spawn_dispatcher, subscribe_dispatcher};
-    use crate::native::bidi::session::tests::{
-        fake_session, fake_session_with_rdp, fake_session_with_replies, FakeReply,
-    };
+    use crate::native::bidi::session::tests::{fake_session, fake_session_with_replies, FakeReply};
     use std::time::Duration;
 
     fn set_permission_calls(messages: &[Value]) -> Vec<&Value> {
@@ -265,7 +263,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_open_tab_origin_receives_every_granted_name() {
-        let (ff, _, _, messages, _) = fake_session_with_rdp().await;
+        let sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let log = sent.clone();
+        let (ff, _, _) = fake_session_with_replies(move |v: &Value| {
+            log.lock().unwrap().push(v.clone());
+            if v["method"] == "browsingContext.getTree" {
+                return FakeReply::Result(json!({"contexts": [{"context": "ctx-active", "url": "https://example.com/", "userContext": "default"}]}));
+            }
+            FakeReply::Result(json!({}))
+        })
+        .await;
         let mut state = state_with(ff);
 
         grant(
@@ -275,7 +282,7 @@ mod tests {
         .await
         .unwrap();
 
-        let messages = messages.lock().unwrap().clone();
+        let messages = sent.lock().unwrap().clone();
         let granted: Vec<&Value> = set_permission_calls(&messages)
             .into_iter()
             .filter(|m| m["params"]["state"] == "granted")

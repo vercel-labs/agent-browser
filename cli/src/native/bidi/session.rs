@@ -11,10 +11,7 @@ use super::attach::AttachTarget;
 use super::client::{remote_to_json, unserializable, BidiClient, Events, SANDBOX};
 use super::contexts::{Contexts, Removed};
 use super::emulation::{self, Emulation, Settings as EmulationSettings};
-use super::firefox::{
-    check_firefox_capabilities, find_firefox, DevtoolsEndpoint, FirefoxProcess, NONCE_PREF,
-};
-use super::firefox_devtools::RdpClient;
+use super::firefox::{check_firefox_capabilities, find_firefox, FirefoxProcess};
 use super::interact::closed_prompt_owns_hold;
 use super::network::{AbortOnDrop, NetContext, NETWORK_EVENTS};
 use super::permissions;
@@ -26,8 +23,6 @@ use crate::session_settings::Key;
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
-const DEVTOOLS_CONNECT_WINDOW: Duration = Duration::from_secs(10);
-const ATTACH_DEVTOOLS_CONNECT_WINDOW: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTACHED_RESET_TIMEOUT: Duration = Duration::from_secs(1);
 const CONTEXT_EVENTS: [&str; 6] = [
@@ -87,12 +82,10 @@ pub struct FirefoxSession {
     pub bidi: Arc<BidiClient>,
     pub auto_dialog: Arc<AtomicBool>,
     pub auto_dialog_changed: Arc<Notify>,
-    pub rdp: RdpClient,
     pub contexts: Contexts,
     /// Durable ref ids keyed by `(context, sharedId, document sharedId)`.
     pub refs: HashMap<(String, String, String), i64>,
     pub next_node_id: i64,
-    pub frames: Option<super::snapshot::FrameWatch>,
     pub touches: HashMap<String, usize>,
     /// Durable ids of nodes inside open shadow roots, which a stale ref must never recover by role and name.
     pub shadow_ids: std::collections::HashSet<i64>,
@@ -188,73 +181,8 @@ async fn within_attach_deadline<T>(
     }
 }
 
-async fn connect_devtools(
-    endpoint: &DevtoolsEndpoint,
-    window: Duration,
-) -> Result<RdpClient, String> {
-    let deadline = tokio::time::Instant::now() + window;
-    tokio::time::timeout(window, async {
-        loop {
-            let attempt = match endpoint {
-                #[cfg(unix)]
-                DevtoolsEndpoint::Unix(path) => RdpClient::connect_unix(path).await,
-                #[cfg(not(unix))]
-                DevtoolsEndpoint::Unix(_) => Err("unix sockets are unavailable".to_string()),
-                DevtoolsEndpoint::Tcp { host, port } => RdpClient::connect_tcp(host, *port).await,
-            };
-            match attempt {
-                Ok(client) => return Ok(client),
-                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-    })
-    .await
-    .map_err(|_| "Firefox DevTools connection timed out".to_string())?
-}
-
-/// Fails unless the DevTools peer returns the nonce from the launch profile, which only the
-/// Firefox this launch started can read.
-async fn check_devtools_peer(rdp: &RdpClient, root: &Value, nonce: &str) -> Result<(), String> {
-    let preferences = root["preferenceActor"]
-        .as_str()
-        .ok_or("Firefox DevTools did not expose the preference actor")?;
-    let read = rdp
-        .request(preferences, "getCharPref", json!({ "value": NONCE_PREF }))
-        .await;
-    if !matches!(read, Ok(reply) if reply["value"].as_str() == Some(nonce)) {
-        return Err(
-            "Another process answered on the Firefox DevTools endpoint, so the launch was stopped"
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Re-enables DevTools connection prompts and turns off remote debugging for later clients once
-/// the daemon holds its own RDP connection to an owned Firefox process.
-async fn lock_down_devtools(rdp: &RdpClient, root: &Value) -> Result<(), String> {
-    let preferences = root["preferenceActor"]
-        .as_str()
-        .ok_or("Firefox DevTools did not expose the preference actor")?;
-    rdp.request(
-        preferences,
-        "setBoolPref",
-        json!({ "name": "devtools.debugger.prompt-connection", "value": true }),
-    )
-    .await?;
-    rdp.request(
-        preferences,
-        "setBoolPref",
-        json!({ "name": "devtools.debugger.remote-enabled", "value": false }),
-    )
-    .await?;
-    Ok(())
-}
-
 impl FirefoxSession {
-    /// Finds and launches Firefox, opens the BiDi session, starts the network dispatcher
-    /// and enables the accessibility actor.
+    /// Finds and launches Firefox, opens the BiDi session, and starts the network dispatcher.
     /// The daemon handles automatic prompts so the setting can change without relaunching Firefox.
     pub async fn launch(
         options: &LaunchOptions,
@@ -272,8 +200,6 @@ impl FirefoxSession {
 
         let target = AttachTarget {
             bidi_url: format!("{}/session", process.bidi_url),
-            devtools: process.devtools.clone(),
-            devtools_explicit: false,
         };
         Self::initialize(
             &target,
@@ -357,7 +283,6 @@ impl FirefoxSession {
             deadline,
             Self::open_session(
                 bidi,
-                target,
                 process,
                 options,
                 net,
@@ -406,7 +331,6 @@ impl FirefoxSession {
     #[allow(clippy::too_many_arguments)]
     async fn open_session(
         bidi: Arc<BidiClient>,
-        target: &AttachTarget,
         process: Option<FirefoxProcess>,
         options: &LaunchOptions,
         net: NetContext,
@@ -426,30 +350,10 @@ impl FirefoxSession {
             .collect();
         bidi.send("session.subscribe", json!({"events": events_to_watch}))
             .await?;
-        let window = if attached {
-            ATTACH_DEVTOOLS_CONNECT_WINDOW
-        } else {
+        if !attached {
             bidi.send("network.addIntercept", json!({"phases": ["authRequired"]}))
                 .await?;
-            DEVTOOLS_CONNECT_WINDOW
-        };
-        let rdp = match connect_devtools(&target.devtools, window).await {
-            Ok(rdp) => rdp,
-            Err(_) if attached => return Err(target.devtools_unreachable_error()),
-            Err(error) => return Err(error),
-        };
-        let root = rdp.request("root", "getRoot", json!({})).await?;
-        if let Some(process) = &process {
-            check_devtools_peer(&rdp, &root, &process.nonce).await?;
-            lock_down_devtools(&rdp, &root).await?;
         }
-        let accessibility_actor = root["parentAccessibilityActor"]
-            .as_str()
-            .ok_or("Firefox DevTools did not expose the accessibility actor")?
-            .to_string();
-        rdp.request(&accessibility_actor, "enable", json!({}))
-            .await?;
-
         let tree = bidi.send("browsingContext.getTree", json!({})).await?;
         let mut contexts = if attached {
             Contexts::from_tree(&tree).unwrap_or_default()
@@ -487,11 +391,9 @@ impl FirefoxSession {
             bidi,
             auto_dialog: Arc::new(AtomicBool::new(auto_dialog)),
             auto_dialog_changed: Arc::new(Notify::new()),
-            rdp,
             contexts,
             refs: HashMap::new(),
             next_node_id: 0,
-            frames: None,
             touches: HashMap::new(),
             shadow_ids: Default::default(),
             emulation,
@@ -698,8 +600,7 @@ impl FirefoxSession {
     }
 
     /// Puts the download folder back and clears the emulation overrides this session set in each
-    /// tab of a browser it does not own, then takes its permission grants back. Media emulation
-    /// needs no reset because Firefox ends it when the DevTools connection closes with the session.
+    /// tab of a browser it does not own, then takes its permission grants back.
     async fn undo_attached_changes(&self) {
         if !self.is_attached() {
             return;
@@ -730,8 +631,7 @@ impl FirefoxSession {
             .await;
     }
 
-    /// Undoes what it changed, ends the BiDi session and releases any owned Firefox process. The
-    /// DevTools connection closes with the session, which is what ends media emulation.
+    /// Undoes what it changed, ends the BiDi session and releases any owned Firefox process.
     pub async fn close(self) {
         self.undo_attached_changes().await;
         let _ = self
@@ -1245,7 +1145,6 @@ fn apply_event(
 pub(crate) mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
     pub(crate) fn active_only() -> Contexts {
@@ -1255,31 +1154,9 @@ pub(crate) mod tests {
     pub(crate) type Calls = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
     pub(crate) type Messages = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
 
-    async fn put<S: tokio::io::AsyncWrite + Unpin>(s: &mut S, v: Value) {
-        let b = v.to_string();
-        s.write_all(format!("{}:{}", b.len(), b).as_bytes())
-            .await
-            .unwrap();
-    }
-
-    async fn get<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Option<Value> {
-        let mut len = Vec::new();
-        loop {
-            let b = s.read_u8().await.ok()?;
-            if b == b':' {
-                break;
-            }
-            len.push(b);
-        }
-        let n: usize = String::from_utf8(len).ok()?.parse().ok()?;
-        let mut buf = vec![0; n];
-        s.read_exact(&mut buf).await.ok()?;
-        serde_json::from_slice(&buf).ok()
-    }
-
-    /// A session with no process, a BiDi socket that answers an empty `success`
-    /// to every command and an idle DevTools stream. The sender injects BiDi events
-    /// and `Calls` records the methods the socket received.
+    /// A session with no process and a BiDi socket that answers an empty `success`
+    /// to every command. The sender injects BiDi events and `Calls` records the methods the socket
+    /// received.
     pub(crate) async fn fake_session() -> (
         FirefoxSession,
         tokio::sync::mpsc::UnboundedSender<Value>,
@@ -1379,17 +1256,29 @@ pub(crate) mod tests {
         (session_over_bidi(bidi).await, tx, calls)
     }
 
+    /// A fake session whose BiDi socket has already closed, so `has_exited()` returns true.
+    pub(crate) async fn fake_session_dead() -> FirefoxSession {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            drop(tokio_tungstenite::accept_async(s).await.unwrap());
+        });
+        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !bidi.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        session_over_bidi(bidi).await
+    }
+
     async fn session_over_bidi(bidi: Arc<BidiClient>) -> FirefoxSession {
         let events = bidi.subscribe_matching(lifecycle_event);
         let network_events = bidi.subscribe_buffered();
-        let (a, mut b) = tokio::io::duplex(4096);
-        let greeting = json!({"from":"root"}).to_string();
-        b.write_all(format!("{}:{}", greeting.len(), greeting).as_bytes())
-            .await
-            .unwrap();
-        std::mem::forget(b);
-        let rdp = RdpClient::from_stream(a).await.unwrap();
-        test_session(bidi, rdp, events, network_events)
+        test_session(bidi, events, network_events)
     }
 
     pub(crate) async fn fake_bidi_with(
@@ -1463,7 +1352,6 @@ pub(crate) mod tests {
 
     fn test_session(
         bidi: Arc<BidiClient>,
-        rdp: RdpClient,
         events: Events,
         network_events: Events,
     ) -> FirefoxSession {
@@ -1473,11 +1361,9 @@ pub(crate) mod tests {
             bidi,
             auto_dialog: Arc::new(AtomicBool::new(false)),
             auto_dialog_changed: Arc::new(Notify::new()),
-            rdp,
             contexts: active_only(),
             refs: HashMap::new(),
             next_node_id: 0,
-            frames: None,
             touches: HashMap::new(),
             shadow_ids: Default::default(),
             emulation: Arc::default(),
@@ -1698,519 +1584,6 @@ pub(crate) mod tests {
         assert_eq!(last["params"]["state"], "prompt");
         assert_eq!(last["params"]["origin"], "https://example.com");
         assert_eq!(last["params"]["descriptor"]["name"], "geolocation");
-    }
-
-    /// Media emulation ends when the DevTools connection closes, so close must close it.
-    #[tokio::test]
-    async fn closing_a_session_closes_its_devtools_connection() {
-        let (url, _tx, _calls, _) =
-            fake_bidi_with(|_| json!({"contexts": [{"context": "ctx-active"}]})).await;
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
-        let events = bidi.subscribe_matching(lifecycle_event);
-        let network_events = bidi.subscribe_buffered();
-        let (devtools, mut server) = tokio::io::duplex(4096);
-        put(&mut server, json!({"from": "root"})).await;
-        let rdp = RdpClient::from_stream(devtools).await.unwrap();
-
-        test_session(bidi, rdp, events, network_events)
-            .close()
-            .await;
-
-        let mut buffer = [0; 8];
-        let read = tokio::time::timeout(Duration::from_secs(2), server.read(&mut buffer))
-            .await
-            .expect("the DevTools stream must end when the session closes")
-            .unwrap();
-        assert_eq!(
-            read, 0,
-            "close must close the session's DevTools connection"
-        );
-    }
-
-    /// A session whose BiDi socket has closed, as when its Firefox goes away.
-    pub(crate) async fn fake_session_dead() -> FirefoxSession {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", l.local_addr().unwrap());
-        tokio::spawn(async move {
-            let (s, _) = l.accept().await.unwrap();
-            drop(tokio_tungstenite::accept_async(s).await.unwrap());
-        });
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !bidi.is_closed() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        session_over_bidi(bidi).await
-    }
-
-    /// Runs `attach` against a BiDi socket that answers `steps` in order and returns the error.
-    async fn attach_error(
-        steps: &[(&str, Value)],
-        timeout: Duration,
-        delayed_method: Option<&str>,
-    ) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}/session", listener.local_addr().unwrap());
-        let steps: Vec<(String, Value)> = steps
-            .iter()
-            .map(|(method, reply)| (method.to_string(), reply.clone()))
-            .collect();
-        let delayed_method = delayed_method.map(str::to_owned);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for (method, reply) in steps {
-                let message = tokio::time::timeout(Duration::from_secs(2), ws.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                let request: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
-                assert_eq!(request["method"], method, "{request}");
-                if delayed_method.as_deref() == Some(method.as_str()) {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                let response = match reply.get("error").and_then(Value::as_str) {
-                    Some(error) => json!({
-                        "type": "error",
-                        "id": request["id"],
-                        "error": error,
-                        "message": reply["message"].as_str().unwrap_or(""),
-                    }),
-                    None => json!({
-                        "type": "success",
-                        "id": request["id"],
-                        "result": reply,
-                    }),
-                };
-                ws.send(Message::Text(response.to_string())).await.unwrap();
-            }
-        });
-        let target = AttachTarget {
-            bidi_url: url,
-            devtools: DevtoolsEndpoint::Tcp {
-                host: "127.0.0.1".into(),
-                port: 6000,
-            },
-            devtools_explicit: false,
-        };
-        let error = FirefoxSession::initialize(
-            &target,
-            None,
-            &LaunchOptions::default(),
-            NetContext::default(),
-            false,
-            EmulationSettings::default(),
-            Some(tokio::time::Instant::now() + timeout),
-        )
-        .await
-        .err()
-        .unwrap();
-        server.await.unwrap();
-        error
-    }
-
-    #[tokio::test]
-    async fn attach_timeout_ends_created_session() {
-        let error = attach_error(
-            &[
-                (
-                    "session.new",
-                    json!({"capabilities": {"browserVersion": "150.0"}}),
-                ),
-                ("session.subscribe", json!({})),
-                ("session.end", json!({})),
-            ],
-            Duration::from_millis(50),
-            Some("session.subscribe"),
-        )
-        .await;
-        assert!(error.contains("attach timed out"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn attach_ends_created_session_after_initialization_failure() {
-        let error = attach_error(
-            &[
-                (
-                    "session.new",
-                    json!({"capabilities": {"browserVersion": "150.0"}}),
-                ),
-                (
-                    "session.subscribe",
-                    json!({"error": "unsupported operation", "message": "subscription rejected"}),
-                ),
-                ("session.end", json!({})),
-            ],
-            ATTACH_TIMEOUT,
-            None,
-        )
-        .await;
-        assert_eq!(error, "unsupported operation: subscription rejected");
-    }
-
-    #[tokio::test]
-    async fn attach_reports_the_session_another_client_holds() {
-        let error = attach_error(
-            &[(
-                "session.new",
-                json!({
-                    "error": "invalid argument",
-                    "message": "Maximum number of active sessions reached",
-                }),
-            )],
-            ATTACH_TIMEOUT,
-            None,
-        )
-        .await;
-        assert!(
-            error.contains("already has a WebDriver BiDi session"),
-            "{error}"
-        );
-        assert!(error.contains("restart Firefox"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn attach_rejects_unreachable_devtools_and_ends_the_bidi_session() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Keep the port reserved without an RDP greeting, so it cannot serve DevTools.
-        let (url, _tx, calls, _) = fake_bidi_with(|v: &Value| match v["method"].as_str() {
-            Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
-            _ => json!({}),
-        })
-        .await;
-        let target =
-            super::super::attach::parse_attach_url(&format!("{url}/session?devtools={port}"))
-                .unwrap()
-                .unwrap();
-        let error = FirefoxSession::attach(
-            &target,
-            &LaunchOptions::default(),
-            NetContext::default(),
-            false,
-        )
-        .await
-        .err()
-        .expect("attach must fail when the required DevTools server is unreachable");
-        assert_eq!(error, target.devtools_unreachable_error());
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.last().map(String::as_str), Some("session.end"));
-        assert!(!calls
-            .iter()
-            .any(|method| method == "browsingContext.getTree"));
-    }
-
-    /// A DevTools server on TCP that answers the accessibility handshake and ignores the rest.
-    pub(crate) async fn fake_devtools() -> DevtoolsEndpoint {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = l.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (mut s, _) = l.accept().await.unwrap();
-            put(&mut s, json!({"from":"root"})).await;
-            while let Some(v) = get(&mut s).await {
-                let to = v["to"].as_str().unwrap_or("");
-                let reply = if v["type"] == "getRoot" {
-                    json!({"from": "root", "parentAccessibilityActor": "acc"})
-                } else {
-                    json!({"from": to})
-                };
-                put(&mut s, reply).await;
-            }
-        });
-        DevtoolsEndpoint::Tcp {
-            host: "127.0.0.1".into(),
-            port,
-        }
-    }
-
-    #[tokio::test]
-    async fn attach_creates_a_tab_when_firefox_reports_none() {
-        let (url, _tx, calls, _) = fake_bidi_with(|v: &Value| match v["method"].as_str() {
-            Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
-            Some("browsingContext.getTree") => json!({"contexts": []}),
-            Some("browsingContext.create") => json!({"context": "ctx-new"}),
-            _ => json!({}),
-        })
-        .await;
-        let target = AttachTarget {
-            bidi_url: url,
-            devtools: fake_devtools().await,
-            devtools_explicit: true,
-        };
-        let options = LaunchOptions {
-            viewport_size: Some((1280, 720)),
-            ..LaunchOptions::default()
-        };
-        let session = FirefoxSession::attach(&target, &options, NetContext::default(), false)
-            .await
-            .unwrap();
-        assert_eq!(session.contexts.active(), "ctx-new");
-        let calls = calls.lock().unwrap();
-        assert!(calls
-            .iter()
-            .any(|method| method == "browsingContext.create"));
-        assert!(
-            !calls
-                .iter()
-                .any(|method| method == "browsingContext.setViewport"),
-            "attaching must not resize a tab the user owns"
-        );
-    }
-
-    #[tokio::test]
-    async fn attach_applies_user_agent_to_every_open_tab() {
-        let (url, _tx, _calls, messages) = fake_bidi_with(|v: &Value| match v["method"].as_str() {
-            Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
-            Some("browsingContext.getTree") => json!({"contexts": [
-                {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
-                {"context": "ctx-2", "url": "https://b.example/", "userContext": "default"},
-            ]}),
-            Some("script.callFunction") => {
-                json!({"type": "success", "result": {"type": "number", "value": 7}})
-            }
-            _ => json!({}),
-        })
-        .await;
-        let target = AttachTarget {
-            bidi_url: url,
-            devtools: fake_devtools().await,
-            devtools_explicit: true,
-        };
-        let options = LaunchOptions {
-            user_agent: Some("Agent/2.0".to_string()),
-            ..LaunchOptions::default()
-        };
-
-        let session = FirefoxSession::attach(&target, &options, NetContext::default(), false)
-            .await
-            .unwrap();
-        let applied: Vec<(Value, Value)> = messages
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| m["method"] == "emulation.setUserAgentOverride")
-            .map(|m| {
-                (
-                    m["params"]["contexts"].clone(),
-                    m["params"]["userAgent"].clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            applied,
-            vec![
-                (json!(["ctx-1"]), json!("Agent/2.0")),
-                (json!(["ctx-2"]), json!("Agent/2.0")),
-            ]
-        );
-
-        session.close().await;
-        let resets: Vec<(Value, Value)> = messages
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| {
-                m["method"] == "emulation.setUserAgentOverride"
-                    && m["params"]["userAgent"].is_null()
-            })
-            .map(|m| {
-                (
-                    m["params"]["contexts"].clone(),
-                    m["params"]["userAgent"].clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            resets,
-            vec![
-                (json!(["ctx-1"]), Value::Null),
-                (json!(["ctx-2"]), Value::Null),
-            ]
-        );
-    }
-
-    /// A session whose BiDi server records full messages, answers `browsingContext.create`
-    /// with a new context and whose DevTools stream answers tab configuration requests.
-    pub(crate) async fn fake_session_with_rdp() -> (
-        FirefoxSession,
-        tokio::sync::mpsc::UnboundedSender<Value>,
-        Calls,
-        Messages,
-        Messages,
-    ) {
-        let (url, tx, calls, bidi_messages) = fake_bidi_with(|v: &Value| {
-            if v["method"] == "browsingContext.create" {
-                json!({"context": "ctx-new"})
-            } else if v["method"] == "browsingContext.getTree" {
-                json!({"contexts": [{"context": "ctx-active", "url": "https://example.com/", "userContext": "default"}]})
-            } else {
-                json!({})
-            }
-        })
-        .await;
-        let bidi = BidiClient::connect(&url).await.unwrap();
-        let events = bidi.subscribe_matching(lifecycle_event);
-        let network_events = bidi.subscribe_buffered();
-
-        let (a, mut b) = tokio::io::duplex(65536);
-        let rdp_messages = Messages::default();
-        let rdp_log = rdp_messages.clone();
-        tokio::spawn(async move {
-            put(&mut b, json!({"from":"root"})).await;
-            while let Some(v) = get(&mut b).await {
-                rdp_log.lock().unwrap().push(v.clone());
-                let to = v["to"].as_str().unwrap_or("");
-                let kind = v["type"].as_str().unwrap_or("");
-                let reply = match (to, kind) {
-                    ("root", "getRoot") => json!({"from": "root", "preferenceActor": "prefs1"}),
-                    ("root", "listTabs") => json!({
-                        "from": "root",
-                        "tabs": [{"actor": "tab1", "selected": true}],
-                    }),
-                    ("tab1", "getWatcher") => json!({"from": "tab1", "actor": "watcher1"}),
-                    ("watcher1", "getTargetConfigurationActor") => json!({
-                        "from": "watcher1",
-                        "configuration": {"actor": "cfg1"},
-                    }),
-                    ("cfg1", "updateConfiguration") => json!({
-                        "from": "cfg1",
-                        "configuration": {},
-                    }),
-                    _ => json!({"from": to}),
-                };
-                put(&mut b, reply).await;
-            }
-        });
-        let rdp = RdpClient::from_stream(a).await.unwrap();
-        let session = test_session(Arc::new(bidi), rdp, events, network_events);
-        (session, tx, calls, bidi_messages, rdp_messages)
-    }
-
-    /// A session whose DevTools stream replies through `responder` and follows each
-    /// `evaluateJSAsync` reply with an `evaluationResult` event carrying the reply's `result`.
-    /// A `true` result stands for the page that holds the marker, so the event carries its secret.
-    pub(crate) async fn fake_session_with_rdp_replies(
-        responder: impl Fn(&Value) -> Value + Send + 'static,
-    ) -> (FirefoxSession, Messages) {
-        let secret = Arc::new(std::sync::Mutex::new(String::new()));
-        let placed = secret.clone();
-        let (url, _tx, _calls, _) = fake_bidi_with(move |v: &Value| {
-            if let Some(value) = v["params"]["arguments"][1]["value"].as_str() {
-                *placed.lock().unwrap() = value.to_string();
-            }
-            if v["method"] == "browsingContext.getTree" {
-                json!({"contexts": [{"context": "ctx-active"}]})
-            } else {
-                json!({})
-            }
-        })
-        .await;
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
-        let events = bidi.subscribe_matching(lifecycle_event);
-        let network_events = bidi.subscribe_buffered();
-        let (a, mut b) = tokio::io::duplex(65536);
-        let rdp_messages = Messages::default();
-        let log = rdp_messages.clone();
-        tokio::spawn(async move {
-            put(&mut b, json!({"from": "root"})).await;
-            while let Some(v) = get(&mut b).await {
-                log.lock().unwrap().push(v.clone());
-                let reply = responder(&v);
-                put(&mut b, reply.clone()).await;
-                if v["type"] == "evaluateJSAsync" {
-                    let result = match reply.get("result") {
-                        Some(Value::Bool(true)) => json!(secret.lock().unwrap().clone()),
-                        other => other.cloned().unwrap_or(Value::Null),
-                    };
-                    put(
-                        &mut b,
-                        json!({
-                            "from": v["to"],
-                            "type": "evaluationResult",
-                            "resultID": reply["resultID"],
-                            "result": result,
-                            "exception": reply.get("exception").cloned().unwrap_or(Value::Null),
-                        }),
-                    )
-                    .await;
-                }
-            }
-        });
-        let rdp = RdpClient::from_stream(a).await.unwrap();
-        (
-            test_session(bidi, rdp, events, network_events),
-            rdp_messages,
-        )
-    }
-
-    /// Runs the peer check against a fake DevTools server that answers `getRoot` and then `reply`
-    /// to the nonce read, so the real check decides the outcome.
-    #[cfg(unix)]
-    async fn open_fake_devtools(reply: Value) -> Result<(), String> {
-        use super::super::firefox_devtools::tests::{get, put};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            put(&mut s, json!({"from": "root"})).await;
-            assert_eq!(get(&mut s).await["type"], "getRoot");
-            put(&mut s, json!({"from": "root", "preferenceActor": "pref1"})).await;
-            let read = get(&mut s).await;
-            assert_eq!(read["to"], "pref1", "{read}");
-            assert_eq!(read["value"], NONCE_PREF, "{read}");
-            put(&mut s, reply).await;
-        });
-        let rdp = RdpClient::connect_unix(&path).await?;
-        let root = rdp.request("root", "getRoot", json!({})).await?;
-        check_devtools_peer(&rdp, &root, "right-nonce").await
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn lock_down_devtools_re_enables_prompts_and_disables_remote_debugging() {
-        use super::super::firefox_devtools::tests::{get, put};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("s");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = seen.clone();
-        tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            put(&mut s, json!({"from": "root"})).await;
-            assert_eq!(get(&mut s).await["type"], "getRoot");
-            put(&mut s, json!({"from": "root", "preferenceActor": "pref1"})).await;
-            for _ in 0..2 {
-                let req = get(&mut s).await;
-                log.lock().unwrap().push(req);
-                put(&mut s, json!({"from": "pref1"})).await;
-            }
-        });
-        let rdp = RdpClient::connect_unix(&path).await.unwrap();
-        let root = rdp.request("root", "getRoot", json!({})).await.unwrap();
-        lock_down_devtools(&rdp, &root).await.unwrap();
-        let calls = seen.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0]["type"], "setBoolPref");
-        assert_eq!(calls[0]["name"], "devtools.debugger.prompt-connection");
-        assert_eq!(calls[0]["value"], true);
-        assert_eq!(calls[1]["type"], "setBoolPref");
-        assert_eq!(calls[1]["name"], "devtools.debugger.remote-enabled");
-        assert_eq!(calls[1]["value"], false);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn devtools_peer_must_read_back_the_launch_nonce() {
-        let own = json!({"from": "pref1", "value": "right-nonce"});
-        assert!(open_fake_devtools(own).await.is_ok());
-        let other = json!({"from": "pref1", "value": "someone-elses-profile"});
-        let error = open_fake_devtools(other).await.unwrap_err();
-        assert!(error.contains("Another process"), "{error}");
     }
 
     #[test]

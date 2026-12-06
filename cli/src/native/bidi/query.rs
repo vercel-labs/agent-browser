@@ -419,20 +419,10 @@ pub async fn getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             shared_id: shared_id.to_string(),
         })
     } else {
-        let root = super::snapshot::capture_tree(ff, &context).await?;
-        let mut targets = Vec::new();
-        let nodes = super::snapshot::ax_nodes_from_snapshot(&root, &mut |node| {
-            let shared_id = node["abSid"].as_str()?.to_string();
-            let node_context = node["abCtx"].as_str()?.to_string();
-            let backend_node_id = targets.len() as i64;
-            targets.push(Target {
-                context: node_context,
-                shared_id,
-            });
-            Some(backend_node_id)
-        });
+        let (nodes, mut targets) = super::snapshot::role_nodes(ff, &context).await?;
         let (backend_node_id, _) = chrome::find_ax_node_by_role(&nodes, role, name, exact)?;
-        Some(targets.swap_remove(backend_node_id as usize))
+        let (context, shared_id) = targets.swap_remove(backend_node_id as usize);
+        Some(Target { context, shared_id })
     };
     let Some(target) = target else {
         return Err(format!(

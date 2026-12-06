@@ -7,7 +7,6 @@ use serde_json::{json, Map, Value};
 
 use super::client::BidiClient;
 use super::daemon::session;
-use super::firefox_devtools::RdpClient;
 use super::session::FirefoxSession;
 use crate::native::actions::{DaemonState, EmulatedMedia, SessionSetup, ViewportSetup};
 
@@ -158,59 +157,111 @@ pub(crate) fn offline(enabled: bool) -> Command {
     )
 }
 
-/// Validates media emulation and maps it to DevTools `targetConfiguration` values.
-pub(crate) fn validate_media(media: &EmulatedMedia) -> Result<Value, String> {
-    let mut config = Map::new();
-    if let Some(media_type) = &media.media {
-        match media_type.to_lowercase().as_str() {
-            "print" => {
-                config.insert("printSimulationEnabled".to_string(), Value::Bool(true));
-            }
-            "screen" => {
-                config.insert("printSimulationEnabled".to_string(), Value::Bool(false));
-            }
-            other => {
-                return Err(format!(
-                    "Unsupported media type '{other}'. Supported media types: print, screen"
-                ));
-            }
-        }
+/// Converts one media feature into a BiDi override value.
+fn media_feature_value(name: &str, value: &str) -> Result<Option<Value>, String> {
+    let value = value.trim().to_ascii_lowercase();
+    match name {
+        "prefers-color-scheme" => match value.as_str() {
+            "dark" | "light" => Ok(Some(Value::String(value))),
+            "" | "no-preference" => Ok(None),
+            other => Err(format!(
+                "Unsupported color scheme '{other}'. Supported color schemes: dark, light, no-preference"
+            )),
+        },
+        "prefers-reduced-motion" => match value.as_str() {
+            "reduce" => Ok(Some(Value::String(value))),
+            "" | "no-preference" => Ok(None),
+            other => Err(format!(
+                "Unsupported reduced motion '{other}'. Supported reduced motion values: reduce, no-preference"
+            )),
+        },
+        other => Err(format!(
+            "Unsupported media feature '{other}'. Supported media features: prefers-color-scheme, prefers-reduced-motion"
+        )),
     }
-    for (name, value) in &media.features {
-        if value.trim().is_empty() || value.eq_ignore_ascii_case("no-preference") {
-            continue;
-        }
-        match name.as_str() {
-            "prefers-color-scheme" => {
-                let scheme = value.to_ascii_lowercase();
-                if color_scheme_pref(&scheme).is_none() {
-                    return Err(format!(
-                        "Unsupported color scheme '{value}'. Supported color schemes: dark, light"
-                    ));
-                }
-                config.insert("colorSchemeSimulation".to_string(), Value::String(scheme));
-            }
-            other => {
-                return Err(format!(
-                    "Unsupported media feature '{other}'. Supported media features: prefers-color-scheme"
-                ));
-            }
-        }
-    }
-    Ok(Value::Object(config))
 }
 
-/// Adds the reset values so one call replaces the previous media emulation completely.
-fn media_config(media: &EmulatedMedia) -> Result<Value, String> {
-    let mut config = validate_media(media)?;
-    let object = config
-        .as_object_mut()
-        .ok_or("Media configuration must be an object")?;
-    object.entry("colorSchemeSimulation").or_insert(Value::Null);
-    object
-        .entry("printSimulationEnabled")
-        .or_insert(Value::Bool(false));
-    Ok(config)
+/// Builds the `features` payload for `emulation.setMediaFeaturesOverride`.
+fn media_features(media: &EmulatedMedia) -> Result<Value, String> {
+    let mut config = Map::new();
+    let mut has_override = false;
+
+    if let Some(media_type) = &media.media {
+        match media_type.to_ascii_lowercase().as_str() {
+            "print" => {
+                return Err(
+                    "Print media emulation is not supported over WebDriver BiDi".to_string()
+                );
+            }
+            "screen" => {}
+            other => {
+                return Err(format!(
+                    "Unsupported media type '{other}'. Supported media types: screen"
+                ));
+            }
+        }
+    }
+
+    for (name, value) in &media.features {
+        match media_feature_value(name, value)? {
+            Some(value) => {
+                config.insert(name.clone(), value);
+                has_override = true;
+            }
+            None => {
+                config.insert(name.clone(), Value::Null);
+            }
+        }
+    }
+
+    if has_override {
+        Ok(Value::Object(config))
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+fn media_command(media: &EmulatedMedia) -> Result<Command, String> {
+    Ok((
+        "emulation.setMediaFeaturesOverride",
+        json!({ "features": media_features(media)? }),
+    ))
+}
+
+fn media_command_error(error: &str) -> Option<String> {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("unknown command")
+        || lower.contains("unknown method")
+        || lower.contains("method not found")
+        || lower.contains("wasn't found")
+        || lower.contains("was not found")
+    {
+        Some(format!(
+            "Firefox 159 or newer is required for `emulation.setMediaFeaturesOverride`: {error}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Sends a media override for the tab `context` in the scope the session uses.
+async fn send_media_override(
+    ff: &FirefoxSession,
+    context: &str,
+    media: &EmulatedMedia,
+) -> Result<(), String> {
+    let scope = ff
+        .emulation
+        .settings
+        .read()
+        .unwrap()
+        .scope(ff.contexts.jar(context));
+    let (method, params) = scoped(context, scope, media_command(media)?);
+    ff.bidi
+        .send(method, params)
+        .await
+        .map(|_| ())
+        .map_err(|error| media_command_error(&error).unwrap_or(error))
 }
 
 /// Sends an emulation command for the tab `context` in the scope the session uses.
@@ -262,8 +313,7 @@ pub(crate) async fn send_to_tabs(
 
 /// The commands that clear every override in `settings`, each addressed to one tab by
 /// `send_to_tabs`, so a browser the session does not own gets its own values back. Media
-/// emulation is not listed because Firefox ends it as soon as the DevTools connection closes
-/// with the session.
+/// emulation is reset explicitly too.
 pub(crate) fn resets(settings: &Settings) -> Vec<Command> {
     let shared = [
         (
@@ -293,17 +343,25 @@ pub(crate) fn resets(settings: &Settings) -> Vec<Command> {
         ),
     ];
     let viewports = settings.viewport.is_some().then(viewport_reset);
+    let media = settings.media.is_some().then(media_reset);
     let shared = shared
         .into_iter()
         .filter(|(set, ..)| *set)
         .map(|(_, method, field)| (method, json!({ field: null })));
-    viewports.into_iter().chain(shared).collect()
+    viewports.into_iter().chain(shared).chain(media).collect()
 }
 
 fn viewport_reset() -> Command {
     (
         "browsingContext.setViewport",
         json!({ "viewport": null, "devicePixelRatio": null }),
+    )
+}
+
+fn media_reset() -> Command {
+    (
+        "emulation.setMediaFeaturesOverride",
+        json!({ "features": null }),
     )
 }
 
@@ -317,138 +375,6 @@ pub(crate) async fn reset_window_viewports(
         bidi.send_timeout(method, params, timeout).await.map(|_| ())
     }))
     .await
-}
-
-const COLOR_SCHEME_PREF: &str = "layout.css.prefers-color-scheme.content-override";
-
-/// The value Firefox's content color scheme preference takes for `scheme`.
-fn color_scheme_pref(scheme: &str) -> Option<i64> {
-    match scheme {
-        "dark" => Some(0),
-        "light" => Some(1),
-        _ => None,
-    }
-}
-
-/// Sets the color scheme every page of the browser reports, or follows the system for `None`.
-/// It is a browser preference, so a tab a page opens has it before it loads.
-async fn set_color_scheme(rdp: &RdpClient, scheme: Option<&str>) -> Result<(), String> {
-    let root = rdp.request("root", "getRoot", json!({})).await?;
-    let preferences = root["preferenceActor"]
-        .as_str()
-        .ok_or("Firefox DevTools did not expose the preference actor")?;
-    match scheme.and_then(color_scheme_pref) {
-        Some(value) => {
-            let pref = json!({"name": COLOR_SCHEME_PREF, "value": value});
-            rdp.request(preferences, "setIntPref", pref).await?;
-        }
-        None => {
-            let pref = json!({"name": COLOR_SCHEME_PREF});
-            rdp.request(preferences, "clearUserPref", pref).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Applies a media configuration. A browser the session owns takes the color scheme as a
-/// preference for every tab and print simulation for the selected tab. One it attached to takes
-/// both for the selected tab only, which leaves the user's preferences alone.
-async fn apply_media(ff: &FirefoxSession, context: &str, config: &Value) -> Result<(), String> {
-    if ff.emulation.settings.read().unwrap().tab_scoped {
-        return update_tab_configuration(&ff.bidi, &ff.rdp, context, config).await;
-    }
-    set_color_scheme(&ff.rdp, config["colorSchemeSimulation"].as_str()).await?;
-    let print = json!({"printSimulationEnabled": config["printSimulationEnabled"]});
-    update_tab_configuration(&ff.bidi, &ff.rdp, context, &print).await
-}
-
-/// Applies a media configuration to the selected tab through its DevTools configuration actor.
-pub(crate) async fn update_tab_configuration(
-    bidi: &BidiClient,
-    rdp: &RdpClient,
-    context: &str,
-    config: &Value,
-) -> Result<(), String> {
-    bidi.send("browsingContext.activate", json!({"context": context}))
-        .await?;
-    let tabs = rdp.tabs().await?;
-    let descriptor = tabs
-        .iter()
-        .find(|tab| tab.selected)
-        .or_else(|| tabs.iter().find(|tab| tab.loaded))
-        .map(|tab| tab.actor.as_str())
-        .ok_or("Firefox reported no tabs for target configuration")?;
-    let watcher = rdp.request(descriptor, "getWatcher", json!({})).await?;
-    let watcher_actor = watcher["actor"]
-        .as_str()
-        .ok_or("Firefox did not return a watcher actor")?;
-    let configuration = rdp
-        .request(watcher_actor, "getTargetConfigurationActor", json!({}))
-        .await?;
-    let actor = configuration["configuration"]["actor"]
-        .as_str()
-        .ok_or("Firefox did not return the target configuration actor")?;
-    rdp.request(
-        actor,
-        "updateConfiguration",
-        json!({"configuration": config}),
-    )
-    .await?;
-    Ok(())
-}
-
-/// Replays every stored setting onto `context` as it becomes the active tab, including the
-/// print simulation Firefox only accepts for the selected tab.
-pub async fn apply_to_context(ff: &FirefoxSession, context: &str) -> Result<(), String> {
-    apply_overrides(&ff.bidi, &ff.emulation, context, ff.contexts.jar(context)).await?;
-    let media = ff.emulation.settings.read().unwrap().media.clone();
-    if let Some(ref media) = media {
-        apply_media(ff, context, &media_config(media)?).await?;
-    }
-    Ok(())
-}
-
-/// Replays the overrides onto the tab `context` or its cookie jar `jar`, whichever the session
-/// uses, and the viewport onto `context`. The media configuration is left to `apply_to_context`.
-pub(crate) async fn apply_overrides(
-    bidi: &BidiClient,
-    emulation: &Emulation,
-    context: &str,
-    jar: &str,
-) -> Result<(), String> {
-    let settings = {
-        let _gate = emulation.viewport_gate.lock().await;
-        let settings = emulation.settings.read().unwrap().clone();
-        if let Some(size) = settings
-            .window_viewports
-            .get(context)
-            .copied()
-            .or(settings.viewport)
-        {
-            send_viewport(bidi, context, size).await?;
-        }
-        settings
-    };
-    let mut commands = Vec::new();
-    if let Some(ref user_agent) = settings.user_agent {
-        commands.push(self::user_agent(user_agent));
-    }
-    if let Some(ref locale) = settings.locale {
-        commands.push(self::locale(locale));
-    }
-    if let Some(ref timezone) = settings.timezone {
-        commands.push(self::timezone(timezone));
-    }
-    if let Some((latitude, longitude, accuracy)) = settings.geolocation {
-        commands.push(geolocation(latitude, longitude, accuracy));
-    }
-    if let Some(offline) = settings.offline {
-        commands.push(self::offline(offline));
-    }
-    for command in commands {
-        send_scoped_bidi(bidi, context, settings.scope(jar), command).await?;
-    }
-    Ok(())
 }
 
 fn parse_viewport(cmd: &Value) -> Result<Viewport, String> {
@@ -617,14 +543,13 @@ pub async fn set_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     Ok(json!({ "offline": offline }))
 }
 
-/// Applies the color scheme and print media, to every tab where the session owns the browser.
+/// Applies media features to the active tab and any tab opened later.
 pub async fn set_media(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let media = parse_media(cmd);
-    let config = media_config(&media)?;
     {
         let ff = session(state)?;
         let context = ff.contexts.active_tab().to_string();
-        apply_media(ff, &context, &config).await?;
+        send_media_override(ff, &context, &media).await?;
     }
     session(state)?.emulation.settings.write().unwrap().media = Some(media.clone());
     state.session_setup.emulated_media = Some(media);
@@ -651,35 +576,127 @@ fn parse_media(cmd: &Value) -> EmulatedMedia {
     }
 }
 
+/// Replays every stored setting onto `context` as it becomes the active tab, including media
+/// features.
+pub async fn apply_to_context(ff: &FirefoxSession, context: &str) -> Result<(), String> {
+    apply_overrides(&ff.bidi, &ff.emulation, context, ff.contexts.jar(context)).await?;
+    let media = ff.emulation.settings.read().unwrap().media.clone();
+    if let Some(ref media) = media {
+        send_media_override(ff, context, media).await?;
+    }
+    Ok(())
+}
+
+/// Replays the overrides onto the tab `context` or its cookie jar `jar`, whichever the session
+/// uses, and the viewport onto `context`. The media configuration is left to `apply_to_context`.
+pub(crate) async fn apply_overrides(
+    bidi: &BidiClient,
+    emulation: &Emulation,
+    context: &str,
+    jar: &str,
+) -> Result<(), String> {
+    let settings = {
+        let _gate = emulation.viewport_gate.lock().await;
+        let settings = emulation.settings.read().unwrap().clone();
+        if let Some(size) = settings
+            .window_viewports
+            .get(context)
+            .copied()
+            .or(settings.viewport)
+        {
+            send_viewport(bidi, context, size).await?;
+        }
+        settings
+    };
+    let mut commands = Vec::new();
+    if let Some(ref user_agent) = settings.user_agent {
+        commands.push(self::user_agent(user_agent));
+    }
+    if let Some(ref locale) = settings.locale {
+        commands.push(self::locale(locale));
+    }
+    if let Some(ref timezone) = settings.timezone {
+        commands.push(self::timezone(timezone));
+    }
+    if let Some((latitude, longitude, accuracy)) = settings.geolocation {
+        commands.push(geolocation(latitude, longitude, accuracy));
+    }
+    if let Some(offline) = settings.offline {
+        commands.push(self::offline(offline));
+    }
+    for command in commands {
+        send_scoped_bidi(bidi, context, settings.scope(jar), command).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use crate::native::bidi::session::tests::{fake_session, fake_session_with_rdp};
+    use crate::native::bidi::session::tests::{
+        fake_session, fake_session_with_replies, FakeReply, Messages,
+    };
     use crate::native::bidi::tabs;
     use crate::native::stream::{IdleActivity, StreamServer};
     use futures_util::StreamExt;
 
-    fn media_with_feature(name: &str, value: &str) -> EmulatedMedia {
-        EmulatedMedia {
+    #[test]
+    fn media_features_allow_dark_light_and_reduce() {
+        let config = media_features(&EmulatedMedia {
             media: None,
-            features: vec![(name.to_string(), value.to_string())],
-        }
+            features: vec![
+                ("prefers-color-scheme".to_string(), "dark".to_string()),
+                ("prefers-reduced-motion".to_string(), "reduce".to_string()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(config["prefers-color-scheme"], "dark");
+        assert_eq!(config["prefers-reduced-motion"], "reduce");
     }
 
     #[test]
-    fn color_scheme_dark_maps_to_color_scheme_simulation() {
-        let config = validate_media(&media_with_feature("prefers-color-scheme", "dark")).unwrap();
-        assert_eq!(config["colorSchemeSimulation"], "dark");
+    fn media_features_reset_to_null_when_everything_is_no_preference() {
+        let config = media_features(&EmulatedMedia {
+            media: None,
+            features: vec![
+                (
+                    "prefers-color-scheme".to_string(),
+                    "no-preference".to_string(),
+                ),
+                (
+                    "prefers-reduced-motion".to_string(),
+                    "no-preference".to_string(),
+                ),
+            ],
+        })
+        .unwrap();
+        assert!(config.is_null());
     }
 
     #[test]
-    fn reduced_motion_lists_supported_features() {
-        let error = validate_media(&media_with_feature("prefers-reduced-motion", "reduce"))
-            .expect_err("reduced motion is not supported");
-        assert!(error.contains("prefers-reduced-motion"));
-        assert!(error.contains("prefers-color-scheme"));
+    fn media_command_error_explains_firefox_159() {
+        let error =
+            media_command_error("unknown command: emulation.setMediaFeaturesOverride").unwrap();
+        assert!(error.contains("Firefox 159"), "{error}");
+    }
+
+    async fn message_session() -> (FirefoxSession, Messages) {
+        let messages = Messages::default();
+        let seen = messages.clone();
+        let (ff, _, _) = fake_session_with_replies(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request["method"] == "browsingContext.create" {
+                FakeReply::Result(json!({"context": "ctx-new"}))
+            } else if request["method"] == "browsingContext.getTree" {
+                FakeReply::Result(json!({"contexts": [{"context": "ctx-active"}]}))
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        (ff, messages)
     }
 
     #[test]
@@ -698,6 +715,10 @@ mod tests {
         let settings = Settings {
             user_agent: Some("Agent/1.0".to_string()),
             offline: Some(true),
+            media: Some(EmulatedMedia {
+                media: None,
+                features: vec![("prefers-color-scheme".to_string(), "dark".to_string())],
+            }),
             ..Settings::default()
         };
         assert_eq!(
@@ -710,6 +731,10 @@ mod tests {
                 (
                     "emulation.setNetworkConditions",
                     json!({ "networkConditions": null })
+                ),
+                (
+                    "emulation.setMediaFeaturesOverride",
+                    json!({ "features": null })
                 ),
             ]
         );
@@ -729,7 +754,7 @@ mod tests {
 
     #[tokio::test]
     async fn window_viewport_resets_name_only_their_recorded_contexts() {
-        let (ff, _, _, bidi, _) = fake_session_with_rdp().await;
+        let (ff, bidi) = message_session().await;
         let mut settings = Settings::default();
         settings
             .window_viewports
@@ -997,7 +1022,7 @@ mod tests {
 
     #[tokio::test]
     async fn timezone_locale_and_offline_are_scoped_to_the_cookie_jar_of_the_active_tab() {
-        let (ff, _, _, bidi, _) = fake_session_with_rdp().await;
+        let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
         state.firefox = Some(ff);
 
@@ -1048,27 +1073,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_media_feature_fails_before_touching_the_page() {
+    async fn print_media_is_rejected_before_touching_the_page() {
         let (mut state, calls) = session_state().await;
-        let error = set_media(&json!({"reducedMotion": "reduce"}), &mut state)
+        let error = set_media(&json!({"media": "print"}), &mut state)
             .await
             .unwrap_err();
-        assert!(error.contains("prefers-reduced-motion"), "{error}");
-        assert!(error.contains("prefers-color-scheme"), "{error}");
+        assert_eq!(
+            error,
+            "Print media emulation is not supported over WebDriver BiDi"
+        );
         assert!(calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn media_updates_the_selected_tab_configuration_actor() {
-        let (ff, _, _, _, rdp) = fake_session_with_rdp().await;
+    async fn media_updates_the_selected_tab_using_user_contexts() {
+        let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
         state.firefox = Some(ff);
 
         let result = set_media(
             &json!({
                 "colorScheme": "dark",
-                "media": "screen",
-                "reducedMotion": "no-preference"
+                "reducedMotion": "reduce"
             }),
             &mut state,
         )
@@ -1076,31 +1102,16 @@ mod tests {
         .unwrap();
         assert_eq!(result, json!({"set": true}));
 
-        let messages = rdp.lock().unwrap().clone();
-        let kinds: Vec<&str> = messages
-            .iter()
-            .map(|m| m["type"].as_str().unwrap())
-            .collect();
+        let messages = bidi.lock().unwrap().clone();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["method"], "emulation.setMediaFeaturesOverride");
+        assert_eq!(messages[0]["params"]["userContexts"], json!(["default"]));
         assert_eq!(
-            kinds,
-            vec![
-                "getRoot",
-                "setIntPref",
-                "listTabs",
-                "getWatcher",
-                "getTargetConfigurationActor",
-                "updateConfiguration",
-            ]
-        );
-        assert_eq!(messages[1]["to"], "prefs1");
-        assert_eq!(messages[1]["name"], COLOR_SCHEME_PREF);
-        assert_eq!(messages[1]["value"], 0);
-        assert_eq!(messages[3]["to"], "tab1");
-        assert_eq!(messages[4]["to"], "watcher1");
-        assert_eq!(messages[5]["to"], "cfg1");
-        assert_eq!(
-            messages[5]["configuration"],
-            json!({"printSimulationEnabled": false})
+            messages[0]["params"]["features"],
+            json!({
+                "prefers-color-scheme": "dark",
+                "prefers-reduced-motion": "reduce"
+            })
         );
         assert_eq!(
             state
@@ -1117,57 +1128,33 @@ mod tests {
                 .features,
             vec![
                 ("prefers-color-scheme".to_string(), "dark".to_string()),
-                (
-                    "prefers-reduced-motion".to_string(),
-                    "no-preference".to_string()
-                ),
+                ("prefers-reduced-motion".to_string(), "reduce".to_string()),
             ]
         );
     }
 
     #[tokio::test]
-    async fn tab_configuration_skips_an_unloaded_first_tab() {
-        let (ff, rdp) = crate::native::bidi::session::tests::fake_session_with_rdp_replies(
-            |v: &Value| match (v["to"].as_str().unwrap(), v["type"].as_str().unwrap()) {
-                ("root", "listTabs") => json!({"from": "root", "tabs": [
-                    {"actor": "tab-unloaded", "selected": false, "isZombieTab": true},
-                    {"actor": "tab-loaded", "selected": false},
-                ]}),
-                ("tab-loaded", "getWatcher") => {
-                    json!({"from": "tab-loaded", "actor": "watcher1"})
-                }
-                ("watcher1", "getTargetConfigurationActor") => {
-                    json!({"from": "watcher1", "configuration": {"actor": "cfg1"}})
-                }
-                ("cfg1", "updateConfiguration") => {
-                    json!({"from": "cfg1", "configuration": {}})
-                }
-                _ => json!({"from": v["to"]}),
-            },
-        )
-        .await;
+    async fn media_resets_the_selected_tab_using_contexts_when_tab_scoped() {
+        let (ff, bidi) = message_session().await;
         ff.emulation.settings.write().unwrap().tab_scoped = true;
         let mut state = DaemonState::new();
         state.firefox = Some(ff);
 
-        set_media(&json!({"colorScheme": "dark"}), &mut state)
-            .await
-            .unwrap();
+        set_media(
+            &json!({
+                "colorScheme": "no-preference",
+                "reducedMotion": "no-preference"
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap();
 
-        let messages = rdp.lock().unwrap().clone();
-        let sent: Vec<(&str, &str)> = messages
-            .iter()
-            .map(|m| (m["to"].as_str().unwrap(), m["type"].as_str().unwrap()))
-            .collect();
-        assert_eq!(
-            sent,
-            vec![
-                ("root", "listTabs"),
-                ("tab-loaded", "getWatcher"),
-                ("watcher1", "getTargetConfigurationActor"),
-                ("cfg1", "updateConfiguration"),
-            ]
-        );
+        let messages = bidi.lock().unwrap().clone();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["method"], "emulation.setMediaFeaturesOverride");
+        assert_eq!(messages[0]["params"]["contexts"], json!(["ctx-active"]));
+        assert!(messages[0]["params"]["features"].is_null());
     }
 
     #[tokio::test]
@@ -1175,7 +1162,7 @@ mod tests {
         use super::super::network::{self, NetContext};
         use std::sync::Arc;
 
-        let (ff, _, _, _, _) = fake_session_with_rdp().await;
+        let (ff, _, _) = fake_session().await;
         let mut state = DaemonState::new();
         state.firefox = Some(ff);
         set_viewport(
@@ -1202,9 +1189,12 @@ mod tests {
         set_offline(&json!({"offline":true}), &mut state)
             .await
             .unwrap();
-        set_media(&json!({"media":"print"}), &mut state)
-            .await
-            .unwrap();
+        set_media(
+            &json!({"colorScheme":"dark", "reducedMotion":"reduce"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
         network::headers(&json!({"headers":{"x-example":"sample"}}), &mut state)
             .await
             .unwrap();
@@ -1238,7 +1228,7 @@ mod tests {
             .unwrap();
         assert!(!replay_net(&state).needs_request_intercept().await);
 
-        let (mut next, _, _, bidi, rdp) = fake_session_with_rdp().await;
+        let (mut next, bidi) = message_session().await;
         next.emulation = Arc::new(Emulation::new((&state.session_setup).into()));
         apply_to_context(&next, "ctx-active").await.unwrap();
         let bidi = bidi.lock().unwrap();
@@ -1269,6 +1259,14 @@ mod tests {
                 "networkConditions",
                 json!({"type":"offline"}),
             ),
+            (
+                "emulation.setMediaFeaturesOverride",
+                "features",
+                json!({
+                    "prefers-color-scheme": "dark",
+                    "prefers-reduced-motion": "reduce"
+                }),
+            ),
         ] {
             assert!(
                 bidi.iter()
@@ -1276,22 +1274,27 @@ mod tests {
                 "{method}: {bidi:?}"
             );
         }
-        assert!(rdp
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|request| request["configuration"]["printSimulationEnabled"] == true));
+        assert!(bidi.iter().any(|request| {
+            request["method"] == "emulation.setMediaFeaturesOverride"
+                && request["params"]["userContexts"] == json!(["default"])
+        }));
     }
 
     #[tokio::test]
     async fn a_new_tab_replays_the_session_emulation() {
-        let (ff, _, _, bidi, _) = fake_session_with_rdp().await;
+        let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
         state.firefox = Some(ff);
 
         set_timezone(&json!({"timezoneId": "Asia/Tokyo"}), &mut state)
             .await
             .unwrap();
+        set_media(
+            &json!({"colorScheme":"dark", "reducedMotion":"reduce"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
         tabs::tab_new(&json!({}), &mut state).await.unwrap();
 
         let messages = bidi.lock().unwrap().clone();
@@ -1302,5 +1305,19 @@ mod tests {
         assert_eq!(timezones.len(), 2);
         assert_eq!(timezones[0]["params"]["userContexts"], json!(["default"]));
         assert_eq!(timezones[1]["params"]["userContexts"], json!(["default"]));
+        let media: Vec<&Value> = messages
+            .iter()
+            .filter(|m| m["method"] == "emulation.setMediaFeaturesOverride")
+            .collect();
+        assert_eq!(media.len(), 2);
+        assert_eq!(media[0]["params"]["userContexts"], json!(["default"]));
+        assert_eq!(media[1]["params"]["userContexts"], json!(["default"]));
+        assert_eq!(
+            media[1]["params"]["features"],
+            json!({
+                "prefers-color-scheme": "dark",
+                "prefers-reduced-motion": "reduce"
+            })
+        );
     }
 }
