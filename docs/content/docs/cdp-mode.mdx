@@ -38,6 +38,26 @@ agent-browser --cdp "wss://api.cloudflare.com/.../devtools/browser" \
   --cdp-headers '{"Authorization":"Bearer YOUR_API_TOKEN"}' snapshot
 ```
 
+### Persistent hosted Chrome
+
+Some providers issue a browser-level CDP link for an existing, persistent Chrome desktop instead of allocating a new browser on every connection. Put the complete link in an environment variable and pass it to `--cdp`:
+
+```bash
+export CLOUDBROWSER_CDP_URL="wss://cloudbrowser.tv/connect/<browser-id>?token=<credential>"
+agent-browser --cdp "$CLOUDBROWSER_CDP_URL" open https://example.com
+agent-browser snapshot
+```
+
+The full URL is a credential. Keep it in a secret manager and avoid passing it on command lines that are recorded in shell history or process logs. `agent-browser close` disconnects that session; it does not terminate a hosted browser that agent-browser attached to.
+
+For [Cloudbrowser](https://cloudbrowser.tv/docs/connections), create the desktop and link with the CLI, then provide the returned URL:
+
+```bash
+export CLOUDBROWSER_BROWSER_ID="$(cloudbrowser create -name agent-browser -output json | jq -r .browserId)"
+export CLOUDBROWSER_CDP_URL="$(cloudbrowser links create "$CLOUDBROWSER_BROWSER_ID" -audience cdp -permission control -output url)"
+agent-browser --cdp "$CLOUDBROWSER_CDP_URL" open https://example.com
+```
+
 The `--cdp` flag accepts either:
 
 - A port number (e.g., `9222`) for local connections via `http://localhost:{port}`
