@@ -16,7 +16,6 @@ pub(crate) use std::process::Child;
 
 const DOWNLOAD_LINK: &str = "https://www.mozilla.org/firefox/new/";
 const MIN_MAJOR: u32 = 150;
-pub const NONCE_PREF: &str = "agent-browser.devtools-nonce";
 const STDERR_TAIL_LINES: usize = 40;
 const BIDI_PREFIX: &str = "WebDriver BiDi listening on ";
 const FIXED_PATHS: &[&str] = &[
@@ -26,22 +25,12 @@ const FIXED_PATHS: &[&str] = &[
     "/opt/firefox/firefox",
 ];
 
-/// Where Firefox's DevTools (RDP) server listens.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DevtoolsEndpoint {
-    Unix(PathBuf),
-    Tcp { host: String, port: u16 },
-}
-
 /// An owned Firefox child, its temp profile and its stderr tail. Dropping it
 /// kills the process tree and deletes the profile.
 pub struct FirefoxProcess {
     child: Child,
     pub bidi_url: String,
-    pub devtools: DevtoolsEndpoint,
     pub profile_dir: PathBuf,
-    pub nonce: String,
-    socket_dir: Option<PathBuf>,
     tail: Arc<Mutex<VecDeque<String>>>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
@@ -362,14 +351,9 @@ fn ua_version(user_agent: &str, marker: &str) -> Result<Option<(u32, u32)>, Geck
 
 /// The prefs of an owned profile. `dom.confirm_repost` lets `reload` resend a POST the way Chrome
 /// does; without it Firefox asks to resend through a prompt WebDriver BiDi does not report.
-fn user_js(nonce: &str, options: &LaunchOptions) -> String {
-    let nonce = serde_json::to_string(nonce).unwrap_or_default();
-    let mut js = format!(
-        "user_pref(\"{NONCE_PREF}\", {nonce});\n\
-         user_pref(\"dom.confirm_repost.testing.always_accept\", true);\n\
-         user_pref(\"devtools.debugger.remote-enabled\", true);\n\
-         user_pref(\"devtools.chrome.enabled\", true);\n\
-         user_pref(\"devtools.debugger.prompt-connection\", false);\n\
+fn user_js(options: &LaunchOptions) -> String {
+    let mut js = String::from(
+        "user_pref(\"dom.confirm_repost.testing.always_accept\", true);\n\
          user_pref(\"dom.w3c_touch_events.enabled\", 1);\n\
          user_pref(\"browser.download.useDownloadDir\", true);\n\
          user_pref(\"browser.download.always_ask_before_handling_new_types\", false);\n\
@@ -401,31 +385,6 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// Windows loopback TCP does not isolate DevTools from other local accounts. Refuse owned
-/// launches until an account-isolated transport is available; post-connect lockdown is too late.
-#[cfg(windows)]
-fn devtools_endpoint(
-    _profile_dir: &Path,
-) -> Result<(DevtoolsEndpoint, String, Option<PathBuf>), String> {
-    Err("Launching Firefox on Windows is not supported: its DevTools server cannot be isolated from other local accounts. Use Chrome or run Firefox on macOS or Linux.".into())
-}
-
-#[cfg(not(windows))]
-fn devtools_endpoint(
-    profile_dir: &Path,
-) -> Result<(DevtoolsEndpoint, String, Option<PathBuf>), String> {
-    let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let dir = Path::new("/tmp").join(format!("abff-{id}"));
-    if create_private_dir(&dir).is_ok() {
-        let sock = dir.join("s");
-        let arg = sock.to_string_lossy().into_owned();
-        return Ok((DevtoolsEndpoint::Unix(sock), arg, Some(dir)));
-    }
-    let sock = profile_dir.join("rdp.sock");
-    let arg = sock.to_string_lossy().into_owned();
-    Ok((DevtoolsEndpoint::Unix(sock), arg, None))
-}
-
 /// The headless choice and platform flags that keep the process tied to its child handle.
 pub(crate) fn base_args(headless: bool) -> Vec<String> {
     let mut args = Vec::new();
@@ -441,44 +400,29 @@ pub(crate) fn base_args(headless: bool) -> Vec<String> {
     args
 }
 
-fn prepare(
-    path: &Path,
-    profile_dir: &Path,
-    options: &LaunchOptions,
-    nonce: &str,
-) -> Result<(DevtoolsEndpoint, Option<PathBuf>, Child), String> {
-    std::fs::write(profile_dir.join("user.js"), user_js(nonce, options))
+fn prepare(path: &Path, profile_dir: &Path, options: &LaunchOptions) -> Result<Child, String> {
+    std::fs::write(profile_dir.join("user.js"), user_js(options))
         .map_err(|e| format!("Failed to write Firefox profile: {e}"))?;
-    let (devtools, rdp, socket_dir) = devtools_endpoint(profile_dir)?;
     let mut args = base_args(options.headless);
-    args.extend(["--remote-debugging-port", "0", "--start-debugger-server"].map(String::from));
-    args.push(rdp);
+    args.extend(["--remote-debugging-port", "0"].map(String::from));
     args.extend([
         "-profile".into(),
         profile_dir.to_string_lossy().into_owned(),
     ]);
     args.extend(["-no-remote".into(), "about:blank".into()]);
-    let child = spawn(path, &args, options.headless).inspect_err(|_| {
-        if let Some(dir) = &socket_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    })?;
-    Ok((devtools, socket_dir, child))
+    spawn(path, &args, options.headless)
 }
 
 impl FirefoxProcess {
     /// Spawns Firefox with a fresh temp profile and waits for the BiDi URL until `timeout`.
-    /// Windows launches fail before spawning because DevTools has no account-isolated transport.
     pub fn launch(path: &Path, options: &LaunchOptions, timeout: Duration) -> Result<Self, String> {
         let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let profile_dir = std::env::temp_dir().join(format!("agent-browser-firefox-{id}"));
         create_private_dir(&profile_dir)
             .map_err(|e| format!("Failed to create Firefox profile dir: {e}"))?;
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let (devtools, socket_dir, mut child) = prepare(path, &profile_dir, options, &nonce)
-            .inspect_err(|_| {
-                let _ = std::fs::remove_dir_all(&profile_dir);
-            })?;
+        let mut child = prepare(path, &profile_dir, options).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+        })?;
         let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let (tx, rx) = mpsc::channel();
@@ -501,10 +445,7 @@ impl FirefoxProcess {
         let mut p = FirefoxProcess {
             child,
             bidi_url: String::new(),
-            devtools,
             profile_dir,
-            nonce,
-            socket_dir,
             tail,
             reader,
         };
@@ -555,9 +496,6 @@ impl Drop for FirefoxProcess {
     fn drop(&mut self) {
         self.kill();
         remove_private_dir(&self.profile_dir);
-        if let Some(dir) = &self.socket_dir {
-            remove_private_dir(dir);
-        }
     }
 }
 
@@ -705,13 +643,13 @@ mod tests {
             restrict_webrtc: true,
             ..LaunchOptions::default()
         };
-        assert!(user_js("", &restricted).contains("media.peerconnection.enabled\", false"));
-        assert!(!user_js("", &LaunchOptions::default()).contains("peerconnection"));
+        assert!(user_js(&restricted).contains("media.peerconnection.enabled\", false"));
+        assert!(!user_js(&LaunchOptions::default()).contains("peerconnection"));
     }
 
     #[test]
     fn smooth_scrolling_is_disabled_by_default() {
-        assert!(user_js("", &LaunchOptions::default()).contains("general.smoothScroll\", false"));
+        assert!(user_js(&LaunchOptions::default()).contains("general.smoothScroll\", false"));
     }
 
     #[test]
@@ -720,7 +658,7 @@ mod tests {
             smooth_scrolling: true,
             ..LaunchOptions::default()
         };
-        assert!(!user_js("", &smooth).contains("general.smoothScroll"));
+        assert!(!user_js(&smooth).contains("general.smoothScroll"));
     }
 
     #[test]
@@ -919,37 +857,6 @@ mod tests {
         p
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_refuses_devtools_tcp_endpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = devtools_endpoint(dir.path()).unwrap_err();
-        assert!(
-            error.contains("cannot be isolated from other local accounts"),
-            "{error}"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_launch_fails_before_spawning_in_headless_and_headed_modes() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("missing-firefox.exe");
-        for headless in [true, false] {
-            let options = LaunchOptions {
-                headless,
-                ..LaunchOptions::default()
-            };
-            let error = FirefoxProcess::launch(&bin, &options, Duration::from_secs(1))
-                .err()
-                .unwrap();
-            assert!(
-                error.contains("Launching Firefox on Windows is not supported"),
-                "{error}"
-            );
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn launch_parses_url_and_drop_removes_profile() {
@@ -970,36 +877,6 @@ mod tests {
             .starts_with("agent-browser-firefox-"));
         drop(p);
         assert!(!profile.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn long_tmpdir_profile_yields_short_socket_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let long_profile = dir.path().join("t".repeat(150)).join("profile");
-        std::fs::create_dir_all(&long_profile).unwrap();
-        let (endpoint, _arg, socket_dir) = devtools_endpoint(&long_profile).unwrap();
-        let DevtoolsEndpoint::Unix(sock) = endpoint else {
-            panic!("expected a unix socket endpoint");
-        };
-        assert!(
-            sock.as_os_str().len() < 100,
-            "socket path too long: {}",
-            sock.display()
-        );
-        let socket_dir = socket_dir.unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&socket_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert!(socket_dir.starts_with("/tmp"));
-        assert!(socket_dir
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("abff-"));
-        std::fs::remove_dir_all(socket_dir).unwrap();
     }
 
     #[cfg(unix)]

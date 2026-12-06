@@ -1594,8 +1594,13 @@ mod tests {
 
     #[tokio::test]
     async fn blank_context_bypasses_abort_route() {
-        let (ff, _tx, _, messages, _) =
-            crate::native::bidi::session::tests::fake_session_with_rdp().await;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let (ff, _tx, _) = fake_session_with_replies(move |message: &Value| {
+            log.lock().unwrap().push(message.clone());
+            FakeReply::Result(json!({}))
+        })
+        .await;
         let net = NetContext::default();
         net.blank_contexts
             .write()
@@ -1613,15 +1618,20 @@ mod tests {
         )
         .await
         .unwrap();
-        let sent = messages.lock().unwrap().last().unwrap().clone();
+        let sent = sent.lock().unwrap().last().unwrap().clone();
         assert_eq!(sent["method"], "network.provideResponse");
         assert_eq!(sent["params"]["body"]["value"], "PGh0bWw+PC9odG1sPg==");
     }
 
     #[tokio::test]
     async fn mocked_responses_preserve_json_cors_and_base64_over_bidi() {
-        let (ff, _tx, _, messages, _) =
-            crate::native::bidi::session::tests::fake_session_with_rdp().await;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let (ff, _tx, _) = fake_session_with_replies(move |message: &Value| {
+            log.lock().unwrap().push(message.clone());
+            FakeReply::Result(json!({}))
+        })
+        .await;
         let net = NetContext::default();
         let mut route = mock_route("*", r#"{"mock":true}"#, 201);
         route.response.as_mut().unwrap().allow_origin = Some("https://page.example".to_string());
@@ -1662,7 +1672,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let sent = messages.lock().unwrap().last().unwrap().clone();
+            let sent = sent.lock().unwrap().last().unwrap().clone();
             assert_eq!(sent["method"], "network.provideResponse");
             let params = &sent["params"];
             assert_eq!(params["request"], "r1");

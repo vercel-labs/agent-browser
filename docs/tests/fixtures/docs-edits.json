@@ -389,11 +389,11 @@
       },
       {
         "from": "    <tr><td><code>{\"--cdp <port|url>\"}</code></td><td>CDP connection (port or WebSocket URL)</td></tr>",
-        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts <code>?devtools=&lt;port&gt;</code>)</td></tr>"
+        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP or Firefox WebDriver BiDi connection (port or WebSocket URL)</td></tr>"
       },
       {
         "from": "CDP connection (port or WebSocket URL)",
-        "to": "CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts ?devtools=<port>)"
+        "to": "CDP or Firefox WebDriver BiDi connection (port or WebSocket URL)"
       },
       {
         "from": "Pin the session to its bound tab (strict tab binding)",
