@@ -2461,6 +2461,7 @@ mod tests {
         let (tx, _) = broadcast::channel::<CdpEvent>(8);
         let mut events = tx.subscribe();
         let dialog = |session: Option<&str>, dialog_type: &str| CdpEvent {
+            sequence: 0,
             method: "Page.javascriptDialogOpening".to_string(),
             params: serde_json::json!({ "type": dialog_type, "message": "sure?" }),
             session_id: session.map(str::to_string),
