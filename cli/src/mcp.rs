@@ -4735,6 +4735,7 @@ fn doctor_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     Ok(args)
 }
 
+/// Run the CLI doctor so it uses the same saved-state expiration policy.
 fn call_doctor(arguments: &Value) -> Result<Value, ProtocolError> {
     let args = doctor_args(arguments)?;
     call_cli_tool(arguments, args, None)

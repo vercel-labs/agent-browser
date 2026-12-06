@@ -103,6 +103,8 @@ When `--restore` or another restore key is configured, state is loaded before na
 
 Firefox state saves include local storage from visited origins and previously saved session storage from closed origins; session storage that was never saved cannot be recovered.
 
+Saved states expire after 30 days by default. Set `AGENT_BROWSER_STATE_EXPIRE_DAYS=0` to disable automatic expiration.
+
 ```bash
 agent-browser --session "$SESSION" --restore --restore-check-url "**/dashboard" open https://app.example.com/dashboard
 agent-browser --session "$SESSION" --restore --restore-check-text Dashboard open https://app.example.com/dashboard

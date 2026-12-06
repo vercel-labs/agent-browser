@@ -4,14 +4,17 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use super::helpers::parse_json_file;
 use super::{Check, Status};
-use crate::native::state::{get_sessions_dir, get_state_dir};
+use crate::native::state::{
+    get_sessions_dir, get_state_dir, is_state_file_entry, state_expiration_days,
+    state_file_is_expired, state_max_age_duration,
+};
 
 pub(super) fn check(checks: &mut Vec<Check>) {
     let category = "Security";
@@ -73,60 +76,61 @@ pub(super) fn check(checks: &mut Vec<Check>) {
 
     let sessions_dir = get_sessions_dir();
     if sessions_dir.exists() {
-        let expire_days = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(30);
-        let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(expire_days * 86_400))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let expiration = state_expiration_days()
+            .map(|days| state_max_age_duration(days).map(|max_age| (days, max_age)))
+            .transpose();
+        let now = SystemTime::now();
         let mut total = 0usize;
         let mut old = 0usize;
         if let Ok(entries) = fs::read_dir(&sessions_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    total += 1;
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(modified) = meta.modified() {
-                            if modified < cutoff {
-                                old += 1;
-                            }
-                        }
-                    }
+            for entry in entries.flatten().filter(is_state_file_entry) {
+                total += 1;
+                if let Ok(Some((_, max_age))) = &expiration {
+                    old += usize::from(state_file_is_expired(&entry, now, *max_age));
                 }
             }
         }
-        if total == 0 {
-            checks.push(Check::new(
+        let state_check = match (total, expiration) {
+            (0, _) => Check::new(
                 "security.state_count",
                 category,
                 Status::Info,
                 "No saved state files",
-            ));
-        } else if old > 0 {
-            checks.push(
-                Check::new(
-                    "security.state_count",
-                    category,
-                    Status::Warn,
-                    format!(
-                        "{} state file(s) older than {} days ({} total)",
-                        old, expire_days, total
-                    ),
-                )
-                .with_fix(format!(
-                    "agent-browser state clean --older-than {}",
-                    expire_days
-                )),
-            );
-        } else {
-            checks.push(Check::new(
+            ),
+            (_, Ok(None)) => Check::new(
+                "security.state_count",
+                category,
+                Status::Pass,
+                format!(
+                    "{} saved state file(s) with expiration disabled (0 days)",
+                    total
+                ),
+            ),
+            (_, Err(error)) => Check::new(
+                "security.state_count",
+                category,
+                Status::Warn,
+                format!("Could not evaluate state expiration: {}", error),
+            )
+            .with_fix("set AGENT_BROWSER_STATE_EXPIRE_DAYS to 0 or a smaller positive value"),
+            (_, Ok(Some((days, _)))) if old > 0 => Check::new(
+                "security.state_count",
+                category,
+                Status::Warn,
+                format!(
+                    "{} state file(s) older than {} days ({} total)",
+                    old, days, total
+                ),
+            )
+            .with_fix(format!("agent-browser state clean --older-than {}", days)),
+            _ => Check::new(
                 "security.state_count",
                 category,
                 Status::Pass,
                 format!("{} saved state file(s)", total),
-            ));
-        }
+            ),
+        };
+        checks.push(state_check);
     }
 
     if let Ok(policy_path) = env::var("AGENT_BROWSER_ACTION_POLICY") {
@@ -163,5 +167,41 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                 ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn zero_expiration_does_not_report_saved_states_as_old() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "HOME",
+            "USERPROFILE",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_STATE_EXPIRE_DAYS",
+            "AGENT_BROWSER_ENCRYPTION_KEY",
+        ]);
+        let tmp = TempDir::new().unwrap();
+        guard.set("HOME", tmp.path().to_str().unwrap());
+        guard.set("USERPROFILE", tmp.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.set("AGENT_BROWSER_STATE_EXPIRE_DAYS", "0");
+        guard.remove("AGENT_BROWSER_ENCRYPTION_KEY");
+
+        let sessions = get_sessions_dir();
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("keep.json"), "{}").unwrap();
+
+        let mut checks = Vec::new();
+        check(&mut checks);
+        let state_check = checks
+            .iter()
+            .find(|item| item.id == "security.state_count")
+            .expect("state count check should be present");
+        assert_eq!(state_check.status, Status::Pass);
+        assert!(state_check.message.contains("expiration disabled"));
     }
 }
