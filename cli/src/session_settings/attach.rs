@@ -16,6 +16,8 @@ pub(super) const FIREFOX: &str = "firefox";
 pub enum Where {
     /// Relaunches a local browser; takes effect in place in any attached browser without reconnecting.
     AttachInPlace,
+    /// Relaunches a local browser or attached Firefox; takes effect in place in any other attached browser.
+    NonFirefoxAttachInPlace,
     /// Only in a browser this daemon launches.
     Launch,
     /// In any attached browser, once the session attaches again.
@@ -38,6 +40,7 @@ pub fn placement(key: Key) -> Where {
         Key::DownloadPath => Where::FirefoxOrAttach,
         Key::Engine => Where::Engine,
         Key::SmoothScrolling => Where::AttachInPlace,
+        Key::Capture => Where::NonFirefoxAttachInPlace,
         Key::AllowFileAccess
         | Key::Args
         | Key::ExecutablePath
@@ -65,7 +68,6 @@ pub fn placement(key: Key) -> Where {
         | Key::Enable
         | Key::Plugins
         | Key::ColorScheme
-        | Key::Capture
         | Key::AllowedDomains
         | Key::ActionPolicy
         | Key::ConfirmActions
@@ -113,6 +115,10 @@ pub fn reach(key: Key, engine: Engine, selects_firefox: bool) -> Reach {
     match placement(key) {
         Where::Launch => Reach::Ignored,
         Where::AttachInPlace => Reach::InPlace,
+        Where::NonFirefoxAttachInPlace => match engine {
+            Engine::Firefox => Reach::Launch,
+            Engine::Other | Engine::Undetected => Reach::InPlace,
+        },
         Where::Attach => Reach::Launch,
         Where::FirefoxOnly => match engine {
             Engine::Firefox => Reach::InPlace,
