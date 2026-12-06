@@ -750,6 +750,17 @@ const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
     "--host-resolver-rules",
 ];
 
+/// Page state an observation can change: refs, the delta baseline, and the
+/// implicit `diff snapshot` baseline. A failed or stalled observation is rolled
+/// back to this instead of leaving half-applied refs and revisions behind.
+pub(crate) struct ObservationCheckpoint {
+    ref_map: RefMap,
+    snapshot_revisions: HashMap<String, SnapshotRevision>,
+    last_snapshots: HashMap<String, LastSnapshot>,
+    /// Firefox's ref/node-id tracking; a capture can move it and then cancel.
+    firefox: Option<super::bidi::snapshot::SnapshotCheckpoint>,
+}
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub appium: Option<AppiumManager>,
@@ -1100,6 +1111,104 @@ impl DaemonState {
     #[cfg(test)]
     pub(crate) fn pending_action_warning(&self) -> Option<&str> {
         self.pending_action_warning.as_deref()
+    }
+
+    /// Takes the warning queued for the command in flight.
+    pub(crate) fn take_action_warning(&mut self) -> Option<String> {
+        self.pending_action_warning.take()
+    }
+
+    /// Drops failure data a nested command staged for its own reply.
+    pub(crate) fn discard_error_data(&mut self) {
+        self.error_data = None;
+    }
+
+    /// The option set of the delta baseline recorded for a page session, so an
+    /// observation continues the same revision series.
+    pub(crate) fn delta_baseline_options(&self, session_id: &str) -> Option<String> {
+        self.snapshot_revisions
+            .get(session_id)
+            .map(|entry| entry.options.clone())
+    }
+
+    /// Captures everything an observation can change, so a failure leaves the
+    /// session exactly as the successful action left it.
+    pub(crate) fn checkpoint_observation(&self) -> ObservationCheckpoint {
+        ObservationCheckpoint {
+            ref_map: self.ref_map.clone(),
+            snapshot_revisions: self.snapshot_revisions.clone(),
+            last_snapshots: self.last_snapshots.clone(),
+            firefox: self
+                .firefox
+                .as_ref()
+                .map(super::bidi::snapshot::SnapshotCheckpoint::capture),
+        }
+    }
+
+    pub(crate) fn restore_observation(&mut self, checkpoint: ObservationCheckpoint) {
+        let ObservationCheckpoint {
+            ref_map,
+            snapshot_revisions,
+            last_snapshots,
+            firefox,
+        } = checkpoint;
+        self.ref_map = ref_map;
+        self.snapshot_revisions = snapshot_revisions;
+        self.last_snapshots = last_snapshots;
+        if let (Some(session), Some(firefox)) = (self.firefox.as_mut(), firefox) {
+            firefox.restore(session);
+        }
+    }
+
+    /// Mutates every piece of state a checkpoint covers, so a rollback test can
+    /// tell a restore apart from an untouched session.
+    #[cfg(test)]
+    pub(crate) fn pollute_observation_state(&mut self) {
+        self.ref_map = RefMap::new();
+        self.snapshot_revisions.insert(
+            "polluted".to_string(),
+            SnapshotRevision {
+                revision: 99,
+                url: "https://polluted.test/".to_string(),
+                options: "{}".to_string(),
+                tree: "- polluted".to_string(),
+                refs: serde_json::Map::new(),
+            },
+        );
+        self.last_snapshots.insert(
+            "polluted".to_string(),
+            LastSnapshot {
+                session_id: "polluted".to_string(),
+                frame_id: None,
+                scope: SnapshotScope::default(),
+                text: "- polluted".to_string(),
+            },
+        );
+    }
+
+    /// A stable rendering of the checkpointed state, for rollback assertions.
+    #[cfg(test)]
+    pub(crate) fn observation_state_fingerprint(&self) -> String {
+        let mut refs: Vec<String> = self.ref_map.ref_ids().into_iter().collect();
+        refs.sort();
+        let mut revisions: Vec<String> = self
+            .snapshot_revisions
+            .iter()
+            .map(|(session, entry)| {
+                format!(
+                    "{session}:{}:{}:{}:{}",
+                    entry.revision, entry.url, entry.options, entry.tree
+                )
+            })
+            .collect();
+        revisions.sort();
+        let mut snapshots: Vec<String> = self
+            .last_snapshots
+            .iter()
+            .map(|(session, entry)| format!("{session}:{:?}:{}", entry.frame_id, entry.text))
+            .collect();
+        snapshots.sort();
+        format!("refs={refs:?}\nrevisions={revisions:?}\nsnapshots={snapshots:?}")
     }
 
     /// The client received the `page_wedged` response to request `id`, so it
@@ -4181,6 +4290,17 @@ fn attach_flow_stop(resp: &mut Value, state: &mut DaemonState) {
     }
 }
 
+/// A command parked for confirmation keeps its work but not its observation: the
+/// reply that carries an observation is the one the client is waiting for, and a
+/// replay after `confirm` must not capture one nobody rendered.
+fn parked_confirmation_cmd(cmd: &Value) -> Value {
+    let mut parked = cmd.clone();
+    if let Some(object) = parked.as_object_mut() {
+        object.remove("observe");
+    }
+    parked
+}
+
 /// Parks a `flow_run` whose writes the policy does not cover, for confirmation.
 #[inline(never)]
 fn park_unconfirmed_flow_write(
@@ -4197,7 +4317,7 @@ fn park_unconfirmed_flow_write(
     let policy_action = unconfirmed_flow_write(cmd, flow, state)?;
     state.pending_confirmation = Some(PendingConfirmation {
         action: policy_action.clone(),
-        cmd: cmd.clone(),
+        cmd: parked_confirmation_cmd(cmd),
         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
         flow: Some(Box::new(flow.clone())),
     });
@@ -4381,6 +4501,31 @@ fn policy_actions_for_command(
     actions
 }
 
+/// Whether an observation snapshot may run. The active policy can deny it, or
+/// require a confirmation the client never asked for; an observation never
+/// parks one, so that reply carries no page state.
+pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static str> {
+    let confirmed = state.confirmed_policy_actions.contains("snapshot");
+    if let Some(policy) = state.policy.as_ref() {
+        match policy.check("snapshot") {
+            PolicyResult::Allow => {}
+            PolicyResult::Deny(_) => return Some("policy"),
+            PolicyResult::RequiresConfirmation if !confirmed => {
+                return Some("confirmation_required");
+            }
+            PolicyResult::RequiresConfirmation => {}
+        }
+    }
+    if state
+        .confirm_actions
+        .as_ref()
+        .is_some_and(|confirm| !confirmed && confirm.requires_confirmation("snapshot"))
+    {
+        return Some("confirmation_required");
+    }
+    None
+}
+
 /// Whether a lowercase provider name is driven over WebDriver instead of CDP.
 fn is_webdriver_provider(provider: &str) -> bool {
     provider == "ios" || LocalDriver::from_provider(provider).is_some()
@@ -4472,9 +4617,11 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 
 /// The command future is large; boxing it keeps it off the caller's stack,
 /// which a debug-build test thread would otherwise overflow.
-/// Fields the CLI adds to every command to carry session configuration. They
-/// are not part of the action, so stream broadcasts and flow recordings drop them.
+/// Fields the CLI adds to a command for the daemon rather than for the page:
+/// session configuration and per-request switches. They are not part of the
+/// action, so stream broadcasts and flow recordings drop them.
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
+    "observe",
     "plugins",
     "settings",
     "tls",
@@ -4524,6 +4671,9 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
         state.flow.end(seq, ok, url, value, traits);
         resp["recorded"] = json!({ "seq": seq });
     }
+    // After the flow closes, so the observation is not recorded as a step, and
+    // before version warnings, so the reply keeps its own top-level warning.
+    Box::pin(super::observe::attach(cmd, state, &mut resp)).await;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if !skip_launch_action(action) {
         warn_if_browser_outdated(state, &mut resp).await;
@@ -4817,7 +4967,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         if let Some(policy_action) = confirmation_required {
             state.pending_confirmation = Some(PendingConfirmation {
                 action: policy_action.clone(),
-                cmd: cmd.clone(),
+                cmd: parked_confirmation_cmd(cmd),
                 approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                 flow: run_flow.clone(),
             });
@@ -4845,7 +4995,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 if ca.requires_confirmation(policy_action) {
                     state.pending_confirmation = Some(PendingConfirmation {
                         action: policy_action.to_string(),
-                        cmd: cmd.clone(),
+                        cmd: parked_confirmation_cmd(cmd),
                         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                         flow: run_flow.clone(),
                     });
@@ -9950,7 +10100,7 @@ pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
     }
 }
 
-async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_mut()) {
         let options = snapshot_options(cmd);
         let previous_refs = state.ref_map.ref_ids();
@@ -30465,6 +30615,38 @@ mod tests {
             state.settings.security().action_policy_path.as_deref(),
             deny_read.to_str()
         );
+    }
+
+    /// An observation never rides a parked confirmation: approving it later must
+    /// not capture a page state nobody asked to render (O2).
+    #[tokio::test]
+    async fn test_a_parked_confirmation_drops_the_observation() {
+        let mut state = DaemonState::new();
+        let parked = execute_command(
+            &json!({
+                "id": "parked",
+                "action": "navigate",
+                "url": "https://a.test/",
+                "observe": true,
+                "settings": { "confirm-actions": "navigate" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(parked["data"]["confirmation_required"], true, "{parked}");
+        let pending = state.pending_confirmation.as_ref().expect("parked");
+        assert!(pending.cmd.get("observe").is_none(), "{}", pending.cmd);
+        assert_eq!(pending.cmd["url"], "https://a.test/");
+        state.pending_confirmation = None;
+
+        let cmd = json!({ "action": "click", "selector": "@e1", "observe": true });
+        let parked = parked_confirmation_cmd(&cmd);
+        assert!(parked.get("observe").is_none(), "{parked}");
+        assert_eq!(parked["selector"], "@e1");
+        assert_eq!(cmd["observe"], true, "the caller's command stays intact");
+        assert!(confirmation_replay_command(&parked)
+            .get("observe")
+            .is_none());
     }
 
     #[test]

@@ -1854,6 +1854,9 @@ fn main() {
         return;
     }
     attach_input_mode(&mut cmd, &flags);
+    if flags.observe && native::observe::is_observable_command(&cmd) {
+        cmd["observe"] = json!(true);
+    }
     if cmd.get("action").and_then(|v| v.as_str()) == Some("poppy_join") {
         cmd["cwd"] = json!(std::env::current_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
@@ -2220,6 +2223,51 @@ fn read_batch_stdin(flags: &Flags) -> Vec<Vec<String>> {
     }
 }
 
+/// Parses every batch item before the run so the observation target is known up
+/// front. Items after a `--bail` failure are parsed too, so this stays quiet and
+/// leaves every diagnostic to the loop, which reports each outcome in order.
+fn prepare_batch(
+    commands: &[Vec<String>],
+    flags: &Flags,
+) -> (
+    Vec<Option<Result<serde_json::Value, ParseError>>>,
+    Option<usize>,
+) {
+    let prepared: Vec<Option<Result<serde_json::Value, ParseError>>> =
+        commands::without_parse_notices(|| {
+            commands
+                .iter()
+                .map(|cmd_args| {
+                    (!cmd_args.is_empty()).then(|| commands::parse_batch_command(cmd_args, flags))
+                })
+                .collect()
+        });
+    let observe_at = flags.observe.then(|| observe_index(&prepared)).flatten();
+    (prepared, observe_at)
+}
+
+/// Index of the batch item whose reply carries the observation: the last
+/// observable command, unless a later `snapshot` shows the change itself.
+fn observe_index(items: &[Option<Result<serde_json::Value, ParseError>>]) -> Option<usize> {
+    let mut observed = None;
+    for (i, item) in items.iter().enumerate() {
+        if let Some(Ok(cmd)) = item {
+            if native::observe::is_observable_command(cmd) {
+                observed = Some(i);
+            }
+        }
+    }
+    let last = observed?;
+    let later_snapshot = items.iter().skip(last + 1).any(|item| {
+        matches!(
+            item,
+            Some(Ok(cmd))
+                if cmd.get("action").and_then(serde_json::Value::as_str) == Some("snapshot")
+        )
+    });
+    (!later_snapshot).then_some(last)
+}
+
 /// Runs a batch, optionally omitting command arrays without redacting errors or response data.
 fn run_batch(
     flags: &Flags,
@@ -2239,16 +2287,18 @@ fn run_batch(
 
     let output_opts = OutputOptions::from_flags(flags);
 
+    let (prepared, observe_at) = prepare_batch(&commands, flags);
+
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut had_error = false;
     let mut relaunch_applied = false;
 
-    for (i, cmd_args) in commands.iter().enumerate() {
-        if cmd_args.is_empty() {
+    for (i, (cmd_args, prepared_item)) in commands.iter().zip(prepared).enumerate() {
+        let Some(prepared_item) = prepared_item else {
             continue;
-        }
+        };
 
-        let mut parsed = match commands::parse_batch_command(cmd_args, flags) {
+        let mut parsed = match prepared_item {
             Ok(mut c) => {
                 if flags.default_timeout.is_none() {
                     commands::inherit_wait_timeout(
@@ -2294,6 +2344,9 @@ fn run_batch(
         let settings = batch_item_settings(flags, &parsed, relaunch_applied);
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;
+        }
+        if Some(i) == observe_at {
+            parsed["observe"] = json!(true);
         }
 
         match send_command_with_respawn(parsed, &flags.session, daemon_opts) {
@@ -3982,5 +4035,118 @@ mod tests {
         assert_eq!(prompt.action, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.description, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.confirmation_id, "original-command");
+    }
+
+    fn batch_items(actions: &[&str]) -> Vec<Option<Result<serde_json::Value, ParseError>>> {
+        actions
+            .iter()
+            .map(|action| {
+                if action.is_empty() {
+                    return None;
+                }
+                Some(Ok(json!({ "action": action })))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn observe_index_picks_the_last_page_changing_command() {
+        assert_eq!(
+            observe_index(&batch_items(&["navigate", "click", "gettext"])),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_defers_to_a_later_snapshot() {
+        assert_eq!(observe_index(&batch_items(&["click", "snapshot"])), None);
+        assert_eq!(
+            observe_index(&batch_items(&["click", "hover", "snapshot"])),
+            None
+        );
+    }
+
+    #[test]
+    fn observe_index_ignores_a_snapshot_before_the_change() {
+        assert_eq!(observe_index(&batch_items(&["snapshot", "click"])), Some(1));
+    }
+
+    #[test]
+    fn observe_index_reads_the_item_after_a_snapshot() {
+        assert_eq!(
+            observe_index(&batch_items(&["click", "snapshot", "click"])),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn observe_index_skips_empty_items_reads_and_parse_errors() {
+        let items = vec![
+            None,
+            Some(Err(ParseError::MissingArguments {
+                context: "click".to_string(),
+                usage: "click <ref>",
+            })),
+            Some(Ok(json!({ "action": "click" }))),
+            Some(Ok(json!({ "action": "gettext" }))),
+        ];
+        assert_eq!(observe_index(&items), Some(2));
+        assert_eq!(observe_index(&batch_items(&["gettext", "snapshot"])), None);
+        assert_eq!(observe_index(&[]), None);
+    }
+
+    #[test]
+    fn prepare_batch_tolerates_a_failing_item_after_the_observed_one() {
+        let mut flags = parse_flags(&[]);
+        flags.observe = true;
+        let commands = vec![
+            vec!["click".to_string(), "@e1".to_string()],
+            vec!["click".to_string()],
+        ];
+
+        let (prepared, observe_at) = prepare_batch(&commands, &flags);
+
+        assert_eq!(prepared.len(), 2);
+        assert!(prepared[0].as_ref().unwrap().is_ok(), "{:?}", prepared[0]);
+        assert!(
+            matches!(
+                prepared[1].as_ref().unwrap(),
+                Err(ParseError::MissingArguments { .. })
+            ),
+            "{:?}",
+            prepared[1]
+        );
+        // `--bail` reports item 1 in order; the observation stays on item 0.
+        assert_eq!(observe_at, Some(0));
+    }
+
+    #[test]
+    fn prepare_batch_skips_an_empty_argv_and_finds_no_target() {
+        let flags = parse_flags(&[]);
+        let commands = vec![Vec::new(), vec!["snapshot".to_string()]];
+
+        let (prepared, observe_at) = prepare_batch(&commands, &flags);
+
+        assert!(prepared[0].is_none());
+        assert!(prepared[1].as_ref().unwrap().is_ok());
+        assert_eq!(observe_at, None);
+    }
+
+    #[test]
+    fn batch_items_reject_the_global_observe_flag() {
+        let flags = parse_flags(&["click".to_string(), "@e1".to_string()]);
+        for item in [
+            ["click", "@e1", "--observe"],
+            ["click", "@e1", "--observe=false"],
+        ] {
+            let command: Vec<String> = item.iter().map(|value| value.to_string()).collect();
+            let error = commands::parse_batch_command(&command, &flags)
+                .unwrap_err()
+                .format();
+            assert!(
+                error.contains("outer batch invocation"),
+                "{item:?}: {error}"
+            );
+        }
     }
 }

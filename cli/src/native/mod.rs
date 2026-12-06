@@ -32,6 +32,7 @@ pub mod inspect_server;
 pub mod interaction;
 #[allow(dead_code)]
 pub mod network;
+pub(crate) mod observe;
 #[allow(dead_code)]
 pub mod pointer;
 #[allow(dead_code)]

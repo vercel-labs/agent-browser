@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::io::{self, BufRead};
 
 use crate::color;
@@ -434,6 +435,31 @@ pub fn strip_operand_marker(args: &mut Vec<String>) {
     }
 }
 
+thread_local! {
+    /// Whether a parse may print its operational notices. The batch lookahead
+    /// parses items it may never run, so it turns them off.
+    static PARSE_NOTICES: Cell<bool> = const { Cell::new(true) };
+}
+
+fn parse_notices_enabled() -> bool {
+    PARSE_NOTICES.with(Cell::get)
+}
+
+fn parse_notice(message: std::fmt::Arguments<'_>) {
+    if parse_notices_enabled() {
+        eprintln!("{message}");
+    }
+}
+
+/// Runs `f` without the operational notices a parse prints, so a caller that
+/// parses speculatively never reports on a command it does not run.
+pub(crate) fn without_parse_notices<T>(f: impl FnOnce() -> T) -> T {
+    let previous = PARSE_NOTICES.with(|enabled| enabled.replace(false));
+    let result = f();
+    PARSE_NOTICES.with(|enabled| enabled.set(previous));
+    result
+}
+
 fn parse_command_with_batch_scope(
     args: &[String],
     flags: &Flags,
@@ -798,10 +824,10 @@ fn parse_command_inner(
     let id = gen_id();
 
     if flags.cli_annotate && cmd != "screenshot" {
-        eprintln!(
+        parse_notice(format_args!(
             "{} --annotate only applies to the screenshot command",
             color::warning_indicator()
-        );
+        ));
     }
 
     match cmd {
@@ -881,6 +907,16 @@ fn parse_command_inner(
                 context: "fill".to_string(),
                 usage: "fill <selector> <text>",
             })?;
+            // Only text after `--` is literal by request. Before it, `--observe`
+            // is a global flag, not something to type into the field.
+            if rest.get(1) != Some(&"--") {
+                if let Some(flag) = rest[1..]
+                    .iter()
+                    .find(|arg| **arg == "--observe" || arg.starts_with("--observe="))
+                {
+                    reject_batch_global_flag(batch_item, flag)?;
+                }
+            }
             let text = if rest.get(1) == Some(&"--") {
                 &rest[2..]
             } else {
@@ -1474,10 +1510,10 @@ fn parse_command_inner(
             if let Some(q) = flags.screenshot_quality {
                 cmd["quality"] = json!(q);
                 if resolved_format.format != "jpeg" {
-                    eprintln!(
+                    parse_notice(format_args!(
                         "{} --screenshot-quality is ignored for PNG; use --screenshot-format jpeg or a .jpg path",
                         color::warning_indicator()
-                    );
+                    ));
                 }
             }
             if let Some(ref dir) = flags.screenshot_dir {
@@ -5186,6 +5222,7 @@ mod tests {
             verbose: false,
             quiet: false,
             input_mode: "instant".to_string(),
+            observe: false,
         }
     }
 
@@ -9565,6 +9602,55 @@ mod tests {
                 "{item}"
             );
         }
+    }
+
+    #[test]
+    fn test_batch_fill_rejects_the_observe_flag_before_the_separator() {
+        for item in [
+            "fill #field --observe",
+            "fill #field hello --observe",
+            "fill #field hello --observe=true",
+        ] {
+            let err = parse_batch_command(&args(item), &default_flags())
+                .unwrap_err()
+                .format();
+            assert!(err.contains("outer batch invocation"), "{item}: {err}");
+        }
+        // Text after `--` is literal, so a field can still receive the word.
+        let cmd = parse_batch_command(&args("fill #field -- --observe"), &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "--observe");
+        let cmd = parse_batch_command(&args("fill #field hello"), &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "hello");
+    }
+
+    #[test]
+    fn test_batch_stdin_items_reject_the_observe_flag_the_same_way() {
+        // `batch` reads stdin as an array of argv arrays, and every item goes
+        // through the same batch parser as an argument item.
+        let items: Vec<Vec<String>> =
+            serde_json::from_value(serde_json::json!([["fill", "#field", "--observe"]])).unwrap();
+        let err = parse_batch_command(&items[0], &default_flags())
+            .unwrap_err()
+            .format();
+        assert!(err.contains("outer batch invocation"), "{err}");
+
+        let items: Vec<Vec<String>> =
+            serde_json::from_value(serde_json::json!([["fill", "#field", "--", "--observe"]]))
+                .unwrap();
+        let cmd = parse_batch_command(&items[0], &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "--observe");
+    }
+
+    #[test]
+    fn parse_notices_stay_quiet_only_inside_the_guard() {
+        assert!(parse_notices_enabled());
+        let value = without_parse_notices(|| {
+            assert!(!parse_notices_enabled());
+            without_parse_notices(|| assert!(!parse_notices_enabled()));
+            7
+        });
+        assert_eq!(value, 7);
+        assert!(parse_notices_enabled());
     }
 
     #[test]

@@ -38210,3 +38210,303 @@ async fn e2e_campaign_aria_disabled_is_enabled() {
     assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
     server.abort();
 }
+
+fn observe_data(resp: &Value) -> &Value {
+    resp.get("data")
+        .and_then(|data| data.get("observation"))
+        .unwrap_or_else(|| panic!("no observation in {resp}"))
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_click_twice_and_revision_continuity() {
+    // The page is large enough that the change is a delta, not a full fallback.
+    let items: String = (1..=30)
+        .map(|i| format!("<li><button>Item {i}</button></li>"))
+        .collect();
+    let html = format!(
+        "<!doctype html><title>observe</title><ul>{items}</ul>{}",
+        "<button id='next' onclick=\"this.textContent = this.textContent === 'Click' ? 'Clicked once' : 'Click'\">Click</button>"
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let first = execute_command(
+        &json!({ "id": "3", "action": "click", "selector": "#next", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&first);
+    let snapshot = &observe_data(&first)["snapshot"];
+    assert_eq!(snapshot["kind"], "full", "{first}");
+    assert_eq!(snapshot["revision"], 1, "{first}");
+
+    let second = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#next", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&second);
+    let snapshot = &observe_data(&second)["snapshot"];
+    assert_eq!(snapshot["kind"], "delta", "{second}");
+    assert_eq!(snapshot["baseRevision"], 1, "{second}");
+    assert_eq!(snapshot["revision"], 2, "{second}");
+
+    // The next explicit delta snapshot continues the observation's series (O7).
+    let follow = execute_command(
+        &json!({ "id": "5", "action": "snapshot", "delta": true, "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&follow);
+    assert_eq!(
+        get_data(&follow)["snapshot"]["baseRevision"],
+        2,
+        "{}",
+        get_data(&follow)
+    );
+
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_dialog_skipped_without_snapshot() {
+    let html = "<!doctype html><button id='ask' onclick=\"confirm('leave?')\">Ask</button>";
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let click = execute_command(
+        &json!({
+            "id": "3",
+            "action": "click",
+            "selector": "#ask",
+            "observe": true,
+            "settings": { "no-auto-dialog": true }
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&click);
+    assert_eq!(get_data(&click)["dialogOpened"], true, "{click}");
+    assert_eq!(observe_data(&click)["skipped"], "dialog", "{click}");
+    assert!(
+        observe_data(&click).get("snapshot").is_none(),
+        "a dialog reply must not carry a snapshot: {click}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "dialog", "response": "dismiss" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_failed_click_has_no_observation() {
+    let html = "<!doctype html><button id='go'>Go</button>";
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let failed = execute_command(
+        &json!({ "id": "3", "action": "click", "selector": "#missing", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(failed["success"], false, "{failed}");
+    assert!(
+        failed
+            .get("data")
+            .and_then(|data| data.get("observation"))
+            .is_none(),
+        "a failed action must not carry an observation: {failed}"
+    );
+
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_flow_does_not_record_observation() {
+    let html =
+        "<!doctype html><button id='next' onclick=\"this.textContent='Done'\">Click</button>";
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    state.flow.begin_capture(None);
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "click", "selector": "#next" }),
+            &mut state,
+        )
+        .await,
+    );
+    let plain = execute_command(&json!({ "id": "4", "action": "flow_steps" }), &mut state).await;
+    assert_success(&plain);
+    let plain_steps = get_data(&plain)["steps"]
+        .as_array()
+        .expect("flow steps")
+        .len();
+
+    // The same click with an observation records the same number of steps (O5).
+    state.flow.begin_capture(None);
+    let observed = execute_command(
+        &json!({ "id": "5", "action": "click", "selector": "#next", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&observed);
+    observe_data(&observed);
+    let observed_steps =
+        execute_command(&json!({ "id": "6", "action": "flow_steps" }), &mut state).await;
+    assert_success(&observed_steps);
+    let observed_steps = get_data(&observed_steps)["steps"]
+        .as_array()
+        .expect("flow steps")
+        .len();
+
+    assert_eq!(plain_steps, 1, "{plain}");
+    assert_eq!(
+        observed_steps, plain_steps,
+        "an observation must not record a flow step: {observed_steps}"
+    );
+
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_navigate_and_frame_full() {
+    let html = concat!(
+        "<!doctype html><button id='go'>Go</button>",
+        "<iframe id='f' srcdoc=\"<button id='inner'>Inner</button>\"></iframe>"
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let nav = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url, "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&nav);
+    assert_eq!(observe_data(&nav)["snapshot"]["kind"], "full", "{nav}");
+
+    // A baseline at this URL: without `full`, the framed observation would be a delta.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "snapshot", "delta": true, "interactive": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "frame", "selector": "#f" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(
+        state.active_frame_id.is_some(),
+        "the frame command must select a frame"
+    );
+
+    let scoped = execute_command(
+        &json!({ "id": "5", "action": "click", "selector": "#inner", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&scoped);
+    let observation = observe_data(&scoped);
+    let tree = observation["snapshot"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a frame-scoped observation is a plain full tree: {scoped}"));
+    assert!(tree.contains("Inner"), "{scoped}");
+    assert!(observation.get("origin").is_some(), "{scoped}");
+
+    // Leaving the frame, the tab's delta baseline is still the one the explicit
+    // snapshot recorded: the frame observation moved no revision (O8b).
+    state.active_frame_id = None;
+    let follow = execute_command(
+        &json!({ "id": "6", "action": "snapshot", "delta": true, "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&follow);
+    assert_eq!(
+        get_data(&follow)["snapshot"]["baseRevision"],
+        2,
+        "the frame observation must not clobber the tab baseline: {}",
+        get_data(&follow)
+    );
+
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}

@@ -753,14 +753,14 @@ async fn annotate(
 }
 
 /// Ref tracking captured before a snapshot so it can be rolled back.
-struct SnapshotCheckpoint {
+pub(crate) struct SnapshotCheckpoint {
     refs: HashMap<(String, String, String), i64>,
     next_node_id: i64,
     shadow_ids: HashSet<i64>,
 }
 
 impl SnapshotCheckpoint {
-    fn capture(ff: &FirefoxSession) -> Self {
+    pub(crate) fn capture(ff: &FirefoxSession) -> Self {
         Self {
             refs: ff.refs.clone(),
             next_node_id: ff.next_node_id,
@@ -768,7 +768,7 @@ impl SnapshotCheckpoint {
         }
     }
 
-    fn restore(self, ff: &mut FirefoxSession) {
+    pub(crate) fn restore(self, ff: &mut FirefoxSession) {
         ff.refs = self.refs;
         ff.next_node_id = self.next_node_id;
         ff.shadow_ids = self.shadow_ids;
@@ -1543,6 +1543,37 @@ mod tests {
             render(true),
             "- link \"Docs\" [ref=e1, url=https://x.test/docs]"
         );
+    }
+
+    /// A capture cancelled from outside never reaches the error path, so the
+    /// checkpoint must be restorable on its own.
+    #[tokio::test]
+    async fn a_cancelled_capture_restores_refs_ids_and_shadow_ids() {
+        let (mut ff, tx, _) = crate::native::bidi::session::tests::fake_session().await;
+        std::mem::forget(tx);
+        ff.refs
+            .insert(("ctx-active".into(), "node-1".into(), "doc-1".into()), 7);
+        ff.next_node_id = 7;
+        ff.shadow_ids.insert(7);
+
+        let checkpoint = SnapshotCheckpoint::capture(&ff);
+        ff.refs
+            .insert(("ctx-active".into(), "node-2".into(), "doc-1".into()), 8);
+        ff.next_node_id = 8;
+        ff.shadow_ids.insert(8);
+        checkpoint.restore(&mut ff);
+
+        assert_eq!(ff.refs.len(), 1);
+        assert_eq!(
+            ff.refs[&(
+                "ctx-active".to_string(),
+                "node-1".to_string(),
+                "doc-1".to_string()
+            )],
+            7
+        );
+        assert_eq!(ff.next_node_id, 7);
+        assert_eq!(ff.shadow_ids, HashSet::from([7]));
     }
 
     #[tokio::test]

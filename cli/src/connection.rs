@@ -1460,7 +1460,14 @@ pub(crate) fn read_timeout_for(cmd: &Value) -> Duration {
     if cmd.get("action").and_then(Value::as_str) == Some("mousemove") {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
-    Duration::from_millis(op_ms.saturating_add(10_000).max(30_000))
+    let budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
+        // The observation takes its own bounded snapshot after the action, so
+        // the client waits for it and receives the daemon's structured
+        // `data.observation.error` instead of dying on this read deadline.
+        return budget + crate::native::observe::OBSERVE_TIMEOUT + Duration::from_secs(1);
+    }
+    budget
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
@@ -1724,6 +1731,36 @@ mod tests {
             read_timeout_for(&json!({"action":"mousemove", "duration": 35_000})),
             Duration::from_secs(45)
         );
+    }
+
+    #[test]
+    fn observation_commands_wait_for_the_snapshot_budget() {
+        let plain = read_timeout_for(&json!({ "action": "click", "selector": "#go" }));
+        let observed =
+            read_timeout_for(&json!({ "action": "click", "selector": "#go", "observe": true }));
+        assert_eq!(plain, Duration::from_secs(30));
+        assert_eq!(
+            observed,
+            plain + crate::native::observe::OBSERVE_TIMEOUT + Duration::from_secs(1)
+        );
+        assert_eq!(observed, Duration::from_secs(36));
+
+        // The 30s floor still applies, and an operation timeout above it keeps
+        // its own margin plus the observation budget.
+        let floored = read_timeout_for(&json!({
+            "action": "click",
+            "selector": "#go",
+            "timeout": 5_000,
+            "observe": true
+        }));
+        assert_eq!(floored, Duration::from_secs(36));
+        let waited = read_timeout_for(&json!({
+            "action": "click",
+            "selector": "#go",
+            "timeout": 40_000,
+            "observe": true
+        }));
+        assert_eq!(waited, Duration::from_secs(56));
     }
 
     #[test]
