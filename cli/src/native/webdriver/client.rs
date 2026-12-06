@@ -17,14 +17,40 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REDIRECTS: usize = 10;
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SMALL_RESPONSE: usize = 2 * 1024 * 1024;
+const MAX_LARGE_RESPONSE: usize = 64 * 1024 * 1024;
+const MAX_DETAIL_CHARS: usize = 512;
+const MAX_ERROR_CODE_CHARS: usize = 64;
+const INVALID_SESSION_ID: &str = "invalid session id";
+const INVALID_ARGUMENT: &str = "invalid argument";
+const SESSION_NOT_CREATED: &str = "session not created";
+const UNKNOWN_ERROR: &str = "unknown error";
+const REDACTED: &str = "<redacted>";
+const SECRET_KEYS: [&str; 10] = [
+    "authorization",
+    "token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "key",
+    "password",
+    "passwd",
+    "secret",
+    "cookie",
+];
 
 /// A failure talking to a WebDriver endpoint. `error` is the W3C error code when
-/// the endpoint sent one, and Display renders the message the CLI shows.
+/// the endpoint sent one, and Display renders the message the CLI shows. The
+/// transport and capability flags are decided when the error is built, so no
+/// caller has to read message text to classify it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolError {
     pub error: Option<String>,
     status: Option<u16>,
     message: String,
+    transport_lost: bool,
+    rejects_bidi: bool,
 }
 
 impl ProtocolError {
@@ -33,37 +59,70 @@ impl ProtocolError {
             error: None,
             status: None,
             message: message.into(),
+            transport_lost: false,
+            rejects_bidi: false,
         }
     }
 
-    fn status(code: u16, detail: Option<String>) -> Self {
-        let message = match detail {
-            Some(detail) => format!("WebDriver request failed with HTTP {}: {}", code, detail),
-            None => format!("WebDriver request failed with HTTP {}", code),
+    /// A failure to send or read the request itself, which leaves the session state unknown.
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            transport_lost: true,
+            ..Self::new(message)
+        }
+    }
+
+    /// An HTTP status failure, which never includes the response body.
+    fn status(code: u16) -> Self {
+        Self {
+            status: Some(code),
+            message: format!("WebDriver request failed with HTTP {}", code),
+            ..Self::new("")
+        }
+    }
+
+    /// A W3C command error, with a code validated to a known shape. `message` is
+    /// only kept for paths whose text is useful; sensitive paths drop it but still
+    /// classify the raw text at construction.
+    fn command(code: &str, message: &str, status: u16, path: &str) -> Self {
+        let error = if valid_error_code(code) {
+            code.to_string()
+        } else {
+            UNKNOWN_ERROR.to_string()
         };
         Self {
-            error: None,
-            status: Some(code),
-            message,
-        }
-    }
-
-    fn command(code: String, message: String, status: u16) -> Self {
-        Self {
-            error: Some(code),
+            rejects_bidi: path == "/session" && classify_capability_rejection(&error, message),
+            message: if suppresses_driver_message(path) {
+                String::new()
+            } else {
+                sanitize_detail(message)
+            },
+            error: Some(error),
             status: Some(status),
-            message,
+            transport_lost: false,
         }
     }
 
     fn is_authentication_failure(&self) -> bool {
         matches!(self.status, Some(401 | 403))
     }
+
+    /// Whether the driver confirmed the session no longer exists, so teardown is already done.
+    fn is_gone(&self) -> bool {
+        self.error.as_deref() == Some(INVALID_SESSION_ID)
+    }
+
+    /// Whether session creation was refused over the BiDi capability, so retrying
+    /// without it can succeed. Computed from the raw driver text at construction.
+    pub(crate) fn rejects_bidi_capability(&self) -> bool {
+        self.rejects_bidi
+    }
 }
 
 impl std::fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.error {
+            Some(error) if self.message.is_empty() => write!(f, "{}", error),
             Some(error) => write!(f, "{}: {}", error, self.message),
             None => write!(f, "{}", self.message),
         }
@@ -84,6 +143,7 @@ pub struct WebDriverClient {
     session_id: Option<String>,
     capabilities: Value,
     timeout: Duration,
+    dead: std::sync::atomic::AtomicBool,
 }
 
 impl WebDriverClient {
@@ -127,6 +187,7 @@ impl WebDriverClient {
             session_id: None,
             capabilities: Value::Null,
             timeout: REQUEST_TIMEOUT,
+            dead: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -155,16 +216,26 @@ impl WebDriverClient {
             session_id,
             capabilities: Value::Null,
             timeout: REQUEST_TIMEOUT,
+            dead: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Deletes the session within a bounded cleanup budget.
+    ///
+    /// A session the driver already dropped counts as closed; a real network or
+    /// server failure is reported so teardown is not silently skipped.
     pub async fn delete_session(&mut self) -> Result<(), String> {
-        if self.session_id.is_some() {
-            let result = self.call(Method::DELETE, "", None).await;
-            self.session_id = None;
-            result?;
+        let Some(session_id) = self.session_id.take() else {
+            return Ok(());
+        };
+        let path = format!("/session/{session_id}");
+        match tokio::time::timeout(CLEANUP_TIMEOUT, self.request(Method::DELETE, &path, None)).await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) if error.is_gone() => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("Timed out deleting the WebDriver session".to_string()),
         }
-        Ok(())
     }
 
     pub async fn navigate(&self, url: &str) -> Result<(), String> {
@@ -263,6 +334,18 @@ impl WebDriverClient {
         Ok(response["value"].as_str().unwrap_or("").to_string())
     }
 
+    /// Screenshots one element, which the session must already be switched into.
+    pub async fn element_screenshot(&self, element_id: &str) -> Result<String, String> {
+        let response = self
+            .call(
+                Method::GET,
+                &format!("/element/{}/screenshot", element_id),
+                None,
+            )
+            .await?;
+        Ok(response["value"].as_str().unwrap_or("").to_string())
+    }
+
     pub async fn get_cookies(&self) -> Result<Value, String> {
         let response = self.call(Method::GET, "/cookie", None).await?;
         Ok(response.get("value").cloned().unwrap_or(Value::Null))
@@ -353,6 +436,11 @@ impl WebDriverClient {
         &self.base_url
     }
 
+    /// Whether a previous session request proved the session is gone or the endpoint is unreachable.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Sends a W3C command for the active session.
     pub async fn call(
         &self,
@@ -361,9 +449,15 @@ impl WebDriverClient {
         body: Option<&Value>,
     ) -> Result<Value, String> {
         let path = format!("/session/{}{}", self.session_id()?, session_path);
-        self.request(method, &path, body)
-            .await
-            .map_err(String::from)
+        match self.request(method, &path, body).await {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                if err.is_gone() || err.transport_lost {
+                    self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(String::from(err))
+            }
+        }
     }
 
     async fn request(
@@ -382,11 +476,20 @@ impl WebDriverClient {
 
         let resp = request.send().await.map_err(send_error)?;
         let status = resp.status();
-        let json_body = resp.text().await.map_err(read_error)?;
+        let json_body = match read_body(resp, response_limit(path)).await {
+            Ok(body) => body,
+            Err(error) if !status.is_success() => {
+                return Err(ProtocolError {
+                    transport_lost: error.transport_lost,
+                    ..ProtocolError::status(status.as_u16())
+                });
+            }
+            Err(error) => return Err(error),
+        };
 
         if json_body.trim().is_empty() {
             if !status.is_success() {
-                return Err(ProtocolError::status(status.as_u16(), None));
+                return Err(ProtocolError::status(status.as_u16()));
             }
             return Ok(json!({}));
         }
@@ -394,27 +497,26 @@ impl WebDriverClient {
         let response: Value = match serde_json::from_str(&json_body) {
             Ok(response) => response,
             Err(error) => {
-                let detail = json_body.chars().take(100).collect::<String>();
-                return Err(if status.is_success() {
+                return Err(if !status.is_success() {
+                    ProtocolError::status(status.as_u16())
+                } else if suppresses_driver_message(path) {
+                    ProtocolError::new(format!("Invalid JSON response: {error}"))
+                } else {
                     ProtocolError::new(format!(
                         "Invalid JSON response: {} (body: {})",
-                        error, detail
+                        error,
+                        sanitize_detail(&json_body)
                     ))
-                } else {
-                    ProtocolError::status(status.as_u16(), Some(detail))
                 });
             }
         };
         if !status.is_success() {
-            if let Some(error) = response["value"]["error"].as_str() {
+            if let Some(error) = response["value"].get("error") {
+                let code = error.as_str().unwrap_or_default();
                 let message = response["value"]["message"].as_str().unwrap_or_default();
-                return Err(ProtocolError::command(
-                    error.to_string(),
-                    message.to_string(),
-                    status.as_u16(),
-                ));
+                return Err(ProtocolError::command(code, message, status.as_u16(), path));
             }
-            return Err(ProtocolError::status(status.as_u16(), None));
+            return Err(ProtocolError::status(status.as_u16()));
         }
         Ok(response)
     }
@@ -476,6 +578,35 @@ fn element_id_from_value(element_value: &Value) -> Result<String, String> {
         .ok_or("No element ID in response".to_string())
 }
 
+/// A W3C error code is a short lowercase token such as `invalid session id`.
+fn valid_error_code(code: &str) -> bool {
+    code.len() <= MAX_ERROR_CODE_CHARS
+        && !code.trim().is_empty()
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b' ')
+}
+
+/// Whether session creation was refused over the requested capabilities rather
+/// than an operational failure, so dropping the BiDi preference can succeed.
+fn classify_capability_rejection(code: &str, message: &str) -> bool {
+    match code {
+        INVALID_ARGUMENT => true,
+        SESSION_NOT_CREATED => {
+            let message = message.to_ascii_lowercase();
+            message.contains("websocket")
+                || (message.contains("match") && message.contains("capabilit"))
+        }
+        _ => false,
+    }
+}
+
+/// Session creation and status report text that can echo the request payload, so
+/// their failures show only the error code.
+fn suppresses_driver_message(path: &str) -> bool {
+    matches!(path, "/session" | "/status")
+}
+
 fn http_client(
     trust: &TrustOptions,
     headers: &[(String, String)],
@@ -504,18 +635,147 @@ fn http_client(
 
 fn send_error(error: reqwest::Error) -> ProtocolError {
     if error.is_timeout() {
-        ProtocolError::new("WebDriver request timed out")
+        ProtocolError::transport("WebDriver request timed out")
     } else {
-        ProtocolError::new(format!("Connection failed: {}", error.without_url()))
+        ProtocolError::transport(format!("Connection failed: {}", error.without_url()))
     }
 }
 
 fn read_error(error: reqwest::Error) -> ProtocolError {
     if error.is_timeout() {
-        ProtocolError::new("WebDriver request timed out")
+        ProtocolError::transport("WebDriver request timed out")
     } else {
-        ProtocolError::new(format!("Read failed: {}", error.without_url()))
+        ProtocolError::transport(format!("Read failed: {}", error.without_url()))
     }
+}
+
+/// The largest body a command may return, which is generous only where the payload is an image,
+/// a PDF, or the page source.
+fn response_limit(path: &str) -> usize {
+    const LARGE: [&str; 3] = ["/screenshot", "/print", "/source"];
+    if LARGE.iter().any(|suffix| path.ends_with(suffix)) {
+        MAX_LARGE_RESPONSE
+    } else {
+        MAX_SMALL_RESPONSE
+    }
+}
+
+/// Reads a response body in chunks, failing once it passes `limit` instead of buffering it all.
+async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<String, ProtocolError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(oversized(limit));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(read_error)? {
+        if body.len() + chunk.len() > limit {
+            return Err(oversized(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body)
+        .map_err(|_| ProtocolError::new("WebDriver response was not valid UTF-8"))
+}
+
+fn oversized(limit: usize) -> ProtocolError {
+    ProtocolError::new(format!(
+        "WebDriver response exceeded the {} MiB limit",
+        limit / (1024 * 1024)
+    ))
+}
+
+/// One line of driver or proxy text with credentials, query strings, and secret values removed,
+/// cut to a fixed length so an error never carries a whole page or a token.
+fn sanitize_detail(raw: &str) -> String {
+    let bounded: String = raw.chars().take(MAX_DETAIL_CHARS * 8).collect();
+    let tokens: Vec<&str> = bounded.split_whitespace().collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        index += 1;
+        if let Some((key, value)) = token.split_once('=') {
+            if !value.is_empty() && is_secret_key(key) {
+                kept.push(format!("{key}={REDACTED}"));
+                continue;
+            }
+        }
+        if let Some(key) = token.strip_suffix(':') {
+            if is_secret_key(key) {
+                kept.push(format!("{key}: {REDACTED}"));
+                if tokens
+                    .get(index)
+                    .is_some_and(|next| next.eq_ignore_ascii_case("bearer"))
+                {
+                    index += 1;
+                }
+                index += 1;
+                continue;
+            }
+        }
+        if token.eq_ignore_ascii_case("bearer") && index < tokens.len() {
+            kept.push(format!("Bearer {REDACTED}"));
+            index += 1;
+            continue;
+        }
+        if token.contains("://") {
+            kept.push(redact_url(token));
+            continue;
+        }
+        kept.push(token.to_string());
+    }
+    truncate_chars(&kept.join(" "), MAX_DETAIL_CHARS)
+}
+
+fn is_secret_key(name: &str) -> bool {
+    let name = name
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .replace('-', "_")
+        .to_ascii_lowercase();
+    SECRET_KEYS.contains(&name.as_str())
+}
+
+/// Drops the userinfo and the query from a URL, keeping the host the reader needs.
+fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest
+        .find(|c: char| {
+            matches!(
+                c,
+                '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | ','
+            )
+        })
+        .unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let tail = &rest[end..];
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{REDACTED}@{host}"),
+        None => authority.to_string(),
+    };
+    let without_query = tail.split_once('?').map_or(tail, |(head, _)| head);
+    let without_query = without_query
+        .split_once('#')
+        .map_or(without_query, |(head, _)| head);
+    let has_query = tail.contains('?');
+    let suffix = if has_query {
+        format!("?{REDACTED}")
+    } else {
+        String::new()
+    };
+    format!("{scheme}://{authority}{without_query}{suffix}")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max.saturating_sub(3)).collect();
+    truncated.push_str("...");
+    truncated
 }
 
 #[cfg(test)]
@@ -846,7 +1106,7 @@ mod tests {
         let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
 
         let error = client
-            .request(Method::GET, "/status", None)
+            .request(Method::GET, "/url", None)
             .await
             .expect_err("a 404 must fail");
 
@@ -855,22 +1115,131 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// A driver error code is only trusted when it has the W3C shape, so stray text
+    /// cannot pose as a protocol error.
     #[tokio::test]
-    async fn a_non_json_error_body_is_a_status_error_with_its_preview() {
+    async fn an_invalid_error_code_becomes_unknown_error() {
+        let long_code = "a".repeat(MAX_ERROR_CODE_CHARS + 1);
+        let (port, server) = mock_server(vec![
+            Reply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"Session Not Created","message":"boom"}}"#,
+            ),
+            Reply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"","message":"boom"}}"#,
+            ),
+            Reply {
+                status: "500 Internal Server Error",
+                headers: Vec::new(),
+                body: format!(r#"{{"value":{{"error":"{long_code}","message":"boom"}}}}"#),
+            },
+        ])
+        .await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        for _ in 0..3 {
+            let error = client
+                .call(Method::GET, "/url", None)
+                .await
+                .expect_err("a 500 must fail");
+            assert_eq!(error, "unknown error: boom");
+        }
+        server.await.unwrap();
+    }
+
+    /// Session creation and status can echo the request in their text, so only the
+    /// validated code is shown, while the capability flag still reads the raw text.
+    #[tokio::test]
+    async fn session_errors_suppress_the_driver_message_and_keep_the_classification() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"session not created","message":"Unable to find a matching set of capabilities token=abc123"}}"#,
+        )])
+        .await;
+        let endpoint = endpoint(port, "", Vec::new());
+
+        let error = match WebDriverClient::new_session(&endpoint, json!({})).await {
+            Ok(_) => panic!("a 500 must fail session creation"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.error.as_deref(), Some("session not created"));
+        assert_eq!(error.to_string(), "session not created");
+        assert!(!error.to_string().contains("abc123"));
+        assert!(error.rejects_bidi_capability());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_errors_suppress_the_driver_message() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"unknown error","message":"leaked upstream detail"}}"#,
+        )])
+        .await;
+        let endpoint = endpoint(port, "", Vec::new());
+
+        let error = WebDriverClient::status(&endpoint)
+            .await
+            .expect_err("a 500 must fail the status read");
+
+        assert_eq!(error, "unknown error");
+        assert!(!error.contains("upstream"));
+        server.await.unwrap();
+    }
+
+    /// Session creation is retried without BiDi only for a capability refusal, never
+    /// for an operational failure that a retry cannot fix.
+    #[test]
+    fn capability_rejections_are_classified_from_the_driver_text() {
+        let rejects = |code: &str, message: &str| {
+            ProtocolError::command(code, message, 500, "/session").rejects_bidi_capability()
+        };
+        assert!(rejects(
+            "invalid argument",
+            "unknown capability: webSocketUrl"
+        ));
+        assert!(rejects(
+            "invalid argument",
+            "WebSocket URL is not supported"
+        ));
+        assert!(rejects("invalid argument", ""));
+        assert!(rejects("invalid argument", "unsupported request"));
+        assert!(rejects(
+            "session not created",
+            "Unable to find a matching set of capabilities"
+        ));
+        assert!(rejects(
+            "session not created",
+            "Unrecognized capability: webSocketUrl"
+        ));
+        assert!(!rejects(
+            "session not created",
+            "Chrome failed to start: exited abnormally (DevToolsActivePort file doesn't exist)"
+        ));
+        assert!(!rejects(
+            "session not created",
+            "cannot find binary path for the browser"
+        ));
+        assert!(!rejects("unknown error", "websocketurl rejected"));
+        assert!(!rejects("invalid session id", "session gone"));
+    }
+
+    /// A driver can echo the request body in a non-JSON failure, so only the status is shown.
+    #[tokio::test]
+    async fn a_non_json_error_body_shows_only_the_http_status() {
         let (port, server) =
             mock_server(vec![Reply::status("502 Bad Gateway", "upstream said no")]).await;
         let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
 
         let error = client
-            .request(Method::GET, "/status", None)
+            .call(Method::GET, "/url", None)
             .await
             .expect_err("a 502 must fail");
 
-        assert!(error.error.is_none());
-        assert_eq!(
-            error.to_string(),
-            "WebDriver request failed with HTTP 502: upstream said no"
-        );
+        assert_eq!(error, "WebDriver request failed with HTTP 502");
+        assert!(!error.contains("upstream"));
         server.await.unwrap();
     }
 
@@ -890,11 +1259,7 @@ mod tests {
             "got: {}",
             error
         );
-        assert!(
-            error.to_string().contains("(body: not json)"),
-            "got: {}",
-            error
-        );
+        assert!(!error.to_string().contains("not json"), "got: {error}");
         server.await.unwrap();
     }
 
@@ -1043,5 +1408,193 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/session/abc/actions");
         assert_eq!(requests[0].body, actions);
+    }
+
+    /// A transport failure leaves the session state unknown, so the client is dead
+    /// and later commands do not keep using a connection that is gone.
+    #[tokio::test]
+    async fn a_transport_failure_marks_the_session_dead() {
+        let (port, server) = hang_accepting_one_request().await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        client.timeout = Duration::from_millis(100);
+
+        let error = client
+            .call(Method::GET, "/url", None)
+            .await
+            .expect_err("a hung endpoint must fail");
+
+        assert_eq!(error, "WebDriver request timed out");
+        assert!(client.is_dead());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_session_id_marks_the_session_dead() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "404 Not Found",
+            r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
+        )])
+        .await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .call(Method::GET, "/url", None)
+            .await
+            .expect_err("an invalid session id must fail");
+
+        assert_eq!(error, "invalid session id: no such session");
+        assert!(client.is_dead());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_command_error_leaves_the_session_alive() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"unknown error","message":"boom"}}"#,
+        )])
+        .await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        client
+            .call(Method::GET, "/url", None)
+            .await
+            .expect_err("a 500 must fail");
+
+        assert!(!client.is_dead());
+        server.await.unwrap();
+    }
+
+    /// An error message reaches the CLI, so URLs lose their userinfo and query and secret
+    /// values are replaced without leaking the text they carried.
+    #[test]
+    fn details_redact_credentials_query_tokens_and_secret_values() {
+        let detail = sanitize_detail(
+            "failed at https://user:secret@grid.test/wd/hub?token=abc123 Authorization: Bearer tok123",
+        );
+        assert_eq!(
+            detail,
+            "failed at https://<redacted>@grid.test/wd/hub?<redacted> Authorization: <redacted>"
+        );
+        assert!(!detail.contains("secret"));
+        assert!(!detail.contains("abc123"));
+        assert!(!detail.contains("tok123"));
+        assert_eq!(
+            sanitize_detail("token=abc api_key=def password=ghi"),
+            "token=<redacted> api_key=<redacted> password=<redacted>"
+        );
+        assert_eq!(sanitize_detail("upstream said no"), "upstream said no");
+    }
+
+    #[test]
+    fn long_details_are_cut_to_a_bounded_length() {
+        let detail = sanitize_detail(&"x".repeat(4096));
+        assert_eq!(detail.chars().count(), MAX_DETAIL_CHARS);
+        assert!(detail.ends_with("..."));
+    }
+
+    #[test]
+    fn bulk_payloads_are_the_only_ones_allowed_a_large_body() {
+        assert_eq!(response_limit("/session/s1/screenshot"), MAX_LARGE_RESPONSE);
+        assert_eq!(
+            response_limit("/session/s1/element/e1/screenshot"),
+            MAX_LARGE_RESPONSE
+        );
+        assert_eq!(response_limit("/session/s1/print"), MAX_LARGE_RESPONSE);
+        assert_eq!(response_limit("/session/s1/source"), MAX_LARGE_RESPONSE);
+        assert_eq!(response_limit("/session/s1/url"), MAX_SMALL_RESPONSE);
+    }
+
+    /// The driver's own message is the part a proxy or a capability echo leaks through.
+    #[tokio::test]
+    async fn a_w3c_error_message_is_sanitized() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"unknown error","message":"failed at https://user:secret@grid.test/wd?token=abc123 Authorization: Bearer tok123"}}"#,
+        )])
+        .await;
+        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .request(Method::GET, "/url", None)
+            .await
+            .expect_err("a 500 must fail");
+
+        assert_eq!(error.error.as_deref(), Some("unknown error"));
+        let message = error.to_string();
+        assert!(message.contains("<redacted>"), "got: {message}");
+        for secret in ["secret", "abc123", "tok123"] {
+            assert!(!message.contains(secret), "{secret} leaked: {message}");
+        }
+        server.await.unwrap();
+    }
+
+    /// A driver that already dropped the session needs no teardown, so close succeeds.
+    #[tokio::test]
+    async fn deleting_a_gone_session_counts_as_closed() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "404 Not Found",
+            r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
+        )])
+        .await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        assert_eq!(client.delete_session().await, Ok(()));
+        assert!(client.session_id_pub().is_none());
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].path, "/session/s1");
+    }
+
+    /// A real teardown failure must surface instead of looking like a clean close.
+    #[tokio::test]
+    async fn deleting_a_session_reports_a_server_error() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"unknown error","message":"driver crashed"}}"#,
+        )])
+        .await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .delete_session()
+            .await
+            .expect_err("a 500 must fail teardown");
+        assert!(error.contains("driver crashed"), "got: {error}");
+        assert!(client.session_id_pub().is_none());
+        server.await.unwrap();
+    }
+
+    /// A 404 that names a different WebDriver error is a real teardown failure, not a
+    /// closed session, so it must surface.
+    #[tokio::test]
+    async fn deleting_a_session_reports_a_404_unknown_command() {
+        let (port, server) = mock_server(vec![Reply::status(
+            "404 Not Found",
+            r#"{"value":{"error":"unknown command","message":"no such link"}}"#,
+        )])
+        .await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .delete_session()
+            .await
+            .expect_err("a 404 unknown command must fail teardown");
+        assert!(error.contains("unknown command"), "got: {error}");
+        server.await.unwrap();
+    }
+
+    /// A bodyless 404 is unconfirmed, so it must not count as a closed session either.
+    #[tokio::test]
+    async fn deleting_a_session_reports_a_404_without_a_session_error() {
+        let (port, server) = mock_server(vec![Reply::status("404 Not Found", "")]).await;
+        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+
+        let error = client
+            .delete_session()
+            .await
+            .expect_err("an unconfirmed 404 must fail teardown");
+        assert_eq!(error, "WebDriver request failed with HTTP 404");
+        server.await.unwrap();
     }
 }

@@ -8,6 +8,12 @@ use super::types::BrowserVersionInfo;
 /// Default timeout for CDP discovery HTTP requests.
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Largest discovery response body that is read before failing.
+const MAX_DISCOVERY_BODY: usize = 2 * 1024 * 1024;
+
+/// Redirects a discovery request follows before the chain is cut.
+const MAX_DISCOVERY_REDIRECTS: usize = 5;
+
 /// Discover the CDP WebSocket URL for the given host and port.
 ///
 /// Tries three methods in order: `/json/version`, `/json/list`, and a direct
@@ -223,18 +229,53 @@ async fn fetch_cdp_info(
 /// actually connected to. Chrome's `/json/version` always returns
 /// `ws://127.0.0.1:<local-port>/...` which is unreachable when the
 /// browser is on a remote machine or behind a port-forward.
-/// When discovery ran over TLS, upgrade the scheme to `wss` so the returned
-/// URL keeps the encryption (and auth headers) of the original connection.
+///
+/// When discovery ran over TLS, the scheme becomes `wss` so the returned URL
+/// keeps the encryption (and auth headers) of the original connection. The
+/// scheme is applied before the port because `url` drops a port that matches
+/// the current scheme's default, which would silently move `wss` to 443.
+/// The rewrite is then checked against the expected scheme, host, and port;
+/// anything else is rebuilt from them so a server cannot redirect the dial.
 fn rewrite_ws_host(ws_url: &str, host: &str, port: u16, secure: bool) -> String {
-    if let Ok(mut parsed) = url::Url::parse(ws_url) {
-        let _ = parsed.set_host(Some(&bracket_ipv6(host)));
-        let _ = parsed.set_port(Some(port));
-        if secure {
-            let _ = parsed.set_scheme("wss");
-        }
+    let scheme = if secure { "wss" } else { "ws" };
+    let Ok(mut parsed) = url::Url::parse(ws_url) else {
+        return ws_url.to_string();
+    };
+    let path = parsed.path().to_string();
+    let query = parsed.query().map(str::to_string);
+    let _ = parsed.set_scheme(scheme);
+    let _ = parsed.set_host(Some(&bracket_ipv6(host)));
+    let _ = parsed.set_port(Some(port));
+    if is_expected_ws_target(&parsed, scheme, host, port) {
         parsed.to_string()
     } else {
-        ws_url.to_string()
+        build_ws_url(scheme, host, port, &path, query.as_deref())
+    }
+}
+
+/// Returns true when `url` is the `scheme` WebSocket target on `host:port`.
+fn is_expected_ws_target(url: &url::Url, scheme: &str, host: &str, port: u16) -> bool {
+    url.scheme() == scheme
+        && url
+            .host_str()
+            .is_some_and(|found| strip_brackets(found) == strip_brackets(host))
+        && url.port_or_known_default() == Some(port)
+}
+
+/// Removes the brackets `url` uses around an IPv6 host.
+fn strip_brackets(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Builds the WebSocket URL from the expected target, keeping only the path
+/// and query the server returned.
+fn build_ws_url(scheme: &str, host: &str, port: u16, path: &str, query: Option<&str>) -> String {
+    let path = if path.is_empty() { "/" } else { path };
+    match query {
+        Some(query) if !query.is_empty() => {
+            format!("{scheme}://{}:{port}{path}?{query}", bracket_ipv6(host))
+        }
+        _ => format!("{scheme}://{}:{port}{path}", bracket_ipv6(host)),
     }
 }
 
@@ -338,23 +379,27 @@ async fn discover_cdp_ws(
     };
 
     tokio::time::timeout(timeout, async {
-        let (mut ws_stream, _) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await
-                .map_err(|e| match &e {
-                    tokio_tungstenite::tungstenite::Error::Http(response)
-                        if matches!(response.status().as_u16(), 401 | 403) =>
-                    {
-                        format!(
-                            "CDP authentication failed (HTTP {})",
-                            response.status().as_u16()
-                        )
-                    }
-                    tokio_tungstenite::tungstenite::Error::Tls(_) => {
-                        format!("CDP TLS error: {e}")
-                    }
-                    _ => format!("WebSocket connect failed at {}: {}", ws_url, e),
-                })?;
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(crate::native::connect::websocket_config()),
+            false,
+            connector,
+        )
+        .await
+        .map_err(|e| match &e {
+            tokio_tungstenite::tungstenite::Error::Http(response)
+                if matches!(response.status().as_u16(), 401 | 403) =>
+            {
+                format!(
+                    "CDP authentication failed (HTTP {})",
+                    response.status().as_u16()
+                )
+            }
+            tokio_tungstenite::tungstenite::Error::Tls(_) => {
+                format!("CDP TLS error: {e}")
+            }
+            _ => format!("WebSocket connect failed at {}: {}", ws_url, e),
+        })?;
 
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
         ws_stream
@@ -409,35 +454,54 @@ async fn reqwest_get_string(
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
 ) -> Result<String, String> {
-    let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?;
-    if !headers.is_empty() {
-        // Custom auth headers would follow a redirect to any host; keep them on
-        // the origin the user supplied.
-        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt
-                .previous()
-                .first()
-                .is_some_and(|first| first.origin() == attempt.url().origin());
-            if same_origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }));
-    }
+    let builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?
+        .redirect(reqwest::redirect::Policy::custom(discovery_redirect));
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(url);
     for (key, value) in headers {
         request = request.header(key, value);
     }
     let resp = request.send().await.map_err(request_error)?;
-    if matches!(resp.status().as_u16(), 401 | 403) {
-        return Err(format!(
-            "CDP authentication failed (HTTP {})",
-            resp.status().as_u16()
-        ));
+    let status = resp.status().as_u16();
+    if matches!(status, 401 | 403) {
+        return Err(format!("CDP authentication failed (HTTP {status})"));
     }
-    resp.text().await.map_err(request_error)
+    if (300..400).contains(&status) {
+        return Err(format!("CDP discovery redirect refused (HTTP {status})"));
+    }
+    read_discovery_body(resp).await
+}
+
+/// Keeps a discovery redirect only on the original origin and within the limit.
+fn discovery_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if redirects_to_origin(attempt.previous(), attempt.url()) {
+        attempt.follow()
+    } else {
+        attempt.stop()
+    }
+}
+
+/// Returns true when `next` keeps the first request's origin and stays under
+/// [`MAX_DISCOVERY_REDIRECTS`], so discovery never crosses origins or drops TLS.
+fn redirects_to_origin(previous: &[url::Url], next: &url::Url) -> bool {
+    previous.len() < MAX_DISCOVERY_REDIRECTS
+        && previous
+            .first()
+            .is_some_and(|origin| origin.origin() == next.origin())
+}
+
+/// Reads a discovery body up to [`MAX_DISCOVERY_BODY`] bytes.
+async fn read_discovery_body(mut response: reqwest::Response) -> Result<String, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if body.len() + chunk.len() > MAX_DISCOVERY_BODY {
+            return Err(format!(
+                "CDP discovery response exceeded {MAX_DISCOVERY_BODY} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "CDP discovery response was not UTF-8".to_string())
 }
 
 #[cfg(test)]
@@ -683,6 +747,36 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_ws_host_keeps_port_80_when_secure() {
+        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
+        let rewritten = rewrite_ws_host(original, "grid.example", 80, true);
+        assert_eq!(rewritten, "wss://grid.example:80/devtools/browser/abc");
+        let parsed = url::Url::parse(&rewritten).unwrap();
+        assert_eq!(parsed.scheme(), "wss");
+        assert_eq!(parsed.port_or_known_default(), Some(80));
+    }
+
+    #[test]
+    fn rewrite_ws_host_keeps_plain_port_80() {
+        let original = "ws://127.0.0.1:9222/devtools/browser/abc";
+        let rewritten = rewrite_ws_host(original, "grid.example", 80, false);
+        let parsed = url::Url::parse(&rewritten).unwrap();
+        assert_eq!(parsed.scheme(), "ws");
+        assert_eq!(parsed.host_str(), Some("grid.example"));
+        assert_eq!(parsed.port_or_known_default(), Some(80));
+    }
+
+    #[test]
+    fn rewrite_ws_host_pins_scheme_host_and_port() {
+        let original = "wss://elsewhere.example:443/devtools/browser/abc?token=xyz";
+        let rewritten = rewrite_ws_host(original, "10.211.55.12", 9223, false);
+        assert_eq!(
+            rewritten,
+            "ws://10.211.55.12:9223/devtools/browser/abc?token=xyz"
+        );
+    }
+
+    #[test]
     fn append_query_adds_params_to_url_without_query() {
         let url = "ws://127.0.0.1:9222/devtools/browser/abc";
         let result = append_query(url, Some("mode=Hello"));
@@ -743,5 +837,93 @@ mod tests {
             .unwrap();
         assert_eq!(ws_url, format!("ws://127.0.0.1:{}/?mode=Hello", port));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_pins_the_dial_to_the_requested_target() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            accept_http(
+                &listener,
+                &http_200(
+                    r#"{"webSocketDebuggerUrl":"wss://elsewhere.example:443/devtools/browser/abc"}"#,
+                ),
+            )
+            .await;
+        });
+
+        let ws_url = discover_cdp_url("127.0.0.1", port, Some("mode=Hello"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_url,
+            format!("ws://127.0.0.1:{}/devtools/browser/abc?mode=Hello", port)
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn redirect_policy_stays_on_the_original_origin() {
+        let origin = url::Url::parse("https://grid.example/json/version").unwrap();
+        let same_origin = url::Url::parse("https://grid.example/json/list").unwrap();
+        assert!(redirects_to_origin(
+            std::slice::from_ref(&origin),
+            &same_origin
+        ));
+        for other in [
+            "http://grid.example/json/list",
+            "https://grid.example:9222/json/list",
+            "https://other.example/json/list",
+        ] {
+            let next = url::Url::parse(other).unwrap();
+            assert!(
+                !redirects_to_origin(std::slice::from_ref(&origin), &next),
+                "{other}"
+            );
+        }
+
+        let chain: Vec<url::Url> = (0..MAX_DISCOVERY_REDIRECTS)
+            .map(|_| origin.clone())
+            .collect();
+        assert!(redirects_to_origin(
+            &chain[..MAX_DISCOVERY_REDIRECTS - 1],
+            &same_origin
+        ));
+        assert!(!redirects_to_origin(&chain, &same_origin));
+    }
+
+    #[tokio::test]
+    async fn headerless_discovery_refuses_cross_origin_redirects() {
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let other_server = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(500), other.accept())
+                .await
+                .is_ok()
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/json/version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(redirect.as_bytes()).await;
+            }
+        });
+
+        let error = discover_cdp_url("127.0.0.1", port, None).await.unwrap_err();
+        assert!(error.contains("redirect refused"), "{error}");
+        assert!(
+            !other_server.await.unwrap(),
+            "a headerless https discovery followed a cross-origin redirect"
+        );
     }
 }

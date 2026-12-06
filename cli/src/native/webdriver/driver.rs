@@ -20,6 +20,11 @@ impl DriverProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// Whether the spawned driver has exited, so a command can stop before its own timeout.
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
 }
 
 impl Drop for DriverProcess {

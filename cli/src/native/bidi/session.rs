@@ -7,12 +7,15 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-use super::client::{remote_to_json, unserializable, BidiClient, Events, SANDBOX};
+use super::client::{remote_to_json, unserializable, BidiClient, BidiError, Events, SANDBOX};
 use super::contexts::{Contexts, Removed};
 use super::emulation::{self, Emulation, Settings as EmulationSettings};
 use super::firefox::{check_firefox_capabilities, find_firefox, FirefoxProcess};
 use super::interact::closed_prompt_owns_hold;
-use super::network::{AbortOnDrop, NetContext, NETWORK_EVENTS};
+use super::network::{
+    Dispatcher, InterceptPhase, Intercepts, NetContext, DOWNLOAD_EVENTS, LOG_EVENTS,
+    PASSIVE_NETWORK_EVENTS,
+};
 use super::permissions;
 use super::types::UserPromptOpened;
 use crate::native::actions::{EmulatedMedia, PendingDialog};
@@ -26,18 +29,21 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTACHED_RESET_TIMEOUT: Duration = Duration::from_secs(1);
-const CONTEXT_EVENTS: [&str; 6] = [
+/// The total budget for removing intercepts and releasing the requests they hold on close.
+const INTERCEPT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The lifecycle and prompt events every BiDi session must receive; failing to subscribe to them
+/// aborts the session open.
+pub const CORE_CONTEXT_EVENTS: &[&str] = &[
     "browsingContext.contextCreated",
     "browsingContext.contextDestroyed",
-    "browsingContext.domContentLoaded",
     "browsingContext.navigationStarted",
+    "browsingContext.domContentLoaded",
     "browsingContext.load",
-    "browsingContext.fragmentNavigated",
-];
-const PROMPT_EVENTS: [&str; 2] = [
     "browsingContext.userPromptOpened",
     "browsingContext.userPromptClosed",
 ];
+const FRAGMENT_EVENTS: &[&str] = &["browsingContext.fragmentNavigated"];
 
 /// Outcome of draining buffered BiDi lifecycle events.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +119,12 @@ impl BidiLink {
         };
         Self::new(client, end, bound)
     }
+
+    /// Closes the socket and runs the teardown the link owes the browser. The result only reports
+    /// a failed WebDriver session deletion.
+    pub async fn close(self) -> Result<(), String> {
+        self.end.run(self.client).await
+    }
 }
 
 impl SessionEnd {
@@ -121,24 +133,59 @@ impl SessionEnd {
         matches!(self, Self::HttpDelete(_, Some(_)))
     }
 
-    /// Runs this teardown on `client`, closing the socket on every path.
-    async fn run(self, client: Arc<BidiClient>) {
+    /// Runs this teardown on `client`, closing the socket on every path and reporting a failed
+    /// session deletion.
+    async fn run(self, client: Arc<BidiClient>) -> Result<(), String> {
         match self {
             SessionEnd::SessionEnd => {
                 let _ = client
                     .send_timeout("session.end", json!({}), SHUTDOWN_TIMEOUT)
                     .await;
                 client.close().await;
+                Ok(())
             }
             SessionEnd::HttpDelete(mut session, driver) => {
                 client.close().await;
                 drop(client);
-                let _ = session.delete_session().await;
+                let deleted = session.delete_session().await;
                 drop(driver);
+                deleted
             }
-            SessionEnd::SocketOnly => client.close().await,
+            SessionEnd::SocketOnly => {
+                client.close().await;
+                Ok(())
+            }
         }
     }
+
+    /// The WebDriver client and owned driver of an `HttpDelete` end, so a session that never adopted
+    /// the browser can hand its classic session back intact.
+    fn into_classic(self) -> Result<FallbackClassic, SessionEnd> {
+        match self {
+            SessionEnd::HttpDelete(client, owned_driver) => Ok(FallbackClassic {
+                client: *client,
+                owned_driver,
+            }),
+            other => Err(other),
+        }
+    }
+}
+
+/// An intact WebDriver Classic session returned when BiDi startup fails on an upgraded endpoint.
+pub struct FallbackClassic {
+    pub client: WebDriverClient,
+    pub owned_driver: Option<OwnedDriver>,
+}
+
+/// Startup outcome of `BidiSession::open_with_fallback`.
+pub enum OpenFallbackError {
+    /// Startup failed and the session was closed.
+    Failed(String),
+    /// BiDi startup failed, and the classic session it upgraded from is still open.
+    Fallback {
+        message: String,
+        classic: Box<FallbackClassic>,
+    },
 }
 
 /// A browser session driven over WebDriver BiDi. Dropping it releases protocol clients and kills
@@ -172,13 +219,14 @@ pub struct BidiSession {
     events: Events,
     network_events: Events,
     pub net: NetContext,
-    /// True once the single global network intercept is installed; it is never installed twice.
-    pub intercepting: bool,
+    /// Intercept subscriptions the browser accepted and the intercepts installed from them.
+    pub(super) intercepts: Intercepts,
     /// Unfinished requests mapped to their reported browsing contexts.
     pub inflight: HashMap<String, Option<String>>,
     /// Origins of pages this session navigated to, kept so state saves still cover them after the tab moves on.
     pub visited_origins: HashSet<String>,
-    _dispatcher: Option<AbortOnDrop>,
+    /// The running network dispatcher, aborted when the session drops.
+    dispatcher: Option<Dispatcher>,
     pub browser_name: String,
     /// Version reported when the session opened, used for HAR browser metadata.
     pub browser_version: String,
@@ -251,6 +299,29 @@ async fn within_attach_deadline<T>(
     }
 }
 
+/// True when the browser refused an event group because it does not implement it.
+fn subscription_unsupported(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "invalid argument",
+        "unsupported operation",
+        "unknown command",
+        "unknown method",
+        "method not found",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
+/// Maps a failed `session.new` reply without echoing the server's own message.
+fn session_new_error(error: BidiError) -> String {
+    if error.message.contains("Maximum number of active sessions") {
+        "The browser already has an active WebDriver BiDi session. End it from the client that holds it, or restart the browser: a session whose client exited without ending it stays until the browser restarts.".to_string()
+    } else {
+        format!("BiDi session.new failed: {}", error.redacted())
+    }
+}
+
 /// Makes an attached browser tab-scoped, keeping a color scheme the caller already set.
 fn attached_emulation(
     mut settings: EmulationSettings,
@@ -316,6 +387,69 @@ impl BidiSession {
         emulation_settings: EmulationSettings,
         require_firefox: bool,
     ) -> Result<Self, String> {
+        match Self::try_open(
+            link,
+            process,
+            options,
+            net,
+            auto_dialog,
+            emulation_settings,
+            require_firefox,
+        )
+        .await
+        {
+            Ok(session) => Ok(session),
+            Err(failed) => {
+                let (session, error) = *failed;
+                Err(session.abandon(error).await)
+            }
+        }
+    }
+
+    /// Opens a session through a probe's link, returning the classic session it upgraded from when
+    /// BiDi startup fails and no Firefox engine is required.
+    pub async fn open_with_fallback(
+        link: BidiLink,
+        options: &LaunchOptions,
+        net: NetContext,
+        auto_dialog: bool,
+        emulation_settings: EmulationSettings,
+        require_firefox: bool,
+    ) -> Result<Self, OpenFallbackError> {
+        match Self::try_open(
+            link,
+            None,
+            options,
+            net,
+            auto_dialog,
+            emulation_settings,
+            require_firefox,
+        )
+        .await
+        {
+            Ok(session) => Ok(session),
+            Err(failed) => {
+                let (session, error) = *failed;
+                Err(if require_firefox {
+                    OpenFallbackError::Failed(session.abandon(error).await)
+                } else {
+                    session.fall_back(error).await
+                })
+            }
+        }
+    }
+
+    /// Opens the session and applies its settings, returning the half-built session with the error
+    /// so the caller decides whether to close it or hand back what the link owns.
+    async fn try_open(
+        link: BidiLink,
+        process: Option<FirefoxProcess>,
+        options: &LaunchOptions,
+        net: NetContext,
+        auto_dialog: bool,
+        emulation_settings: EmulationSettings,
+        require_firefox: bool,
+    ) -> Result<Self, Box<(Self, String)>> {
         let BidiLink { client, end, bound } = link;
         let attached = process.is_none() && !end.owns_browser();
         let deadline = attached.then(|| tokio::time::Instant::now() + ATTACH_TIMEOUT);
@@ -344,10 +478,10 @@ impl BidiSession {
             events,
             network_events,
             net,
-            intercepting: false,
+            intercepts: Intercepts::default(),
             inflight: HashMap::new(),
             visited_origins: HashSet::new(),
-            _dispatcher: None,
+            dispatcher: None,
             browser_name: "bidi".to_string(),
             browser_version: String::new(),
             #[cfg(test)]
@@ -357,15 +491,43 @@ impl BidiSession {
             .start(bound, options, require_firefox, deadline)
             .await
         {
-            session.close().await;
-            return Err(error);
+            return Err(Box::new((session, error)));
         }
         session.started = true;
         if let Err(error) = session.apply(options, deadline).await {
-            session.close().await;
-            return Err(error);
+            return Err(Box::new((session, error)));
         }
         Ok(session)
+    }
+
+    /// Closes a session that failed to start, keeping its error and adding any cleanup failure.
+    async fn abandon(self, error: String) -> String {
+        match self.close_checked().await {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}; closing the session also failed: {cleanup}"),
+        }
+    }
+
+    /// Hands back the classic session behind a link that never committed to BiDi, closing the
+    /// session instead when it already owns the browser.
+    async fn fall_back(mut self, error: String) -> OpenFallbackError {
+        if self.started {
+            return OpenFallbackError::Failed(self.abandon(error).await);
+        }
+        match std::mem::replace(&mut self.end, SessionEnd::SocketOnly).into_classic() {
+            Ok(classic) => {
+                self.release_network().await;
+                self.bidi.close().await;
+                OpenFallbackError::Fallback {
+                    message: error,
+                    classic: Box::new(classic),
+                }
+            }
+            Err(end) => {
+                self.end = end;
+                OpenFallbackError::Failed(self.abandon(error).await)
+            }
+        }
     }
 
     /// Subscribes to the events the session follows, opens the session when the link is unbound,
@@ -415,22 +577,40 @@ impl BidiSession {
                 .unwrap_or_default()
                 .to_string();
         }
-        let events_to_watch: Vec<&str> = CONTEXT_EVENTS
-            .into_iter()
-            .chain(PROMPT_EVENTS)
-            .chain(NETWORK_EVENTS)
-            .collect();
+        let required: Vec<&str> = CORE_CONTEXT_EVENTS.to_vec();
         within_attach_deadline(
             deadline,
             self.bidi
-                .send("session.subscribe", json!({"events": events_to_watch})),
+                .send("session.subscribe", json!({"events": required})),
         )
         .await?;
+        for group in [
+            FRAGMENT_EVENTS,
+            LOG_EVENTS,
+            PASSIVE_NETWORK_EVENTS,
+            DOWNLOAD_EVENTS,
+        ] {
+            self.subscribe_if_supported(group, deadline).await?;
+        }
+        for phase in InterceptPhase::ALL {
+            if self
+                .subscribe_if_supported(&[phase.event()], deadline)
+                .await?
+            {
+                self.intercepts.record_subscription(phase);
+            }
+        }
+        self.dispatcher = Some(super::network::spawn_dispatcher(
+            self.bidi.clone(),
+            self.net.clone(),
+            dispatch_events,
+            self.emulation.clone(),
+            self.permissions.clone(),
+        ));
         if !self.is_attached() {
             within_attach_deadline(
                 deadline,
-                self.bidi
-                    .send("network.addIntercept", json!({"phases": ["authRequired"]})),
+                super::network::add_intercept(self, InterceptPhase::AuthRequired),
             )
             .await?;
         }
@@ -467,13 +647,6 @@ impl BidiSession {
             };
             self.contexts.activate(&selected);
         }
-        self._dispatcher = Some(super::network::spawn_dispatcher(
-            self.bidi.clone(),
-            self.net.clone(),
-            dispatch_events,
-            self.emulation.clone(),
-            self.permissions.clone(),
-        ));
         if let Some(contexts) = tree["contexts"].as_array() {
             self.record_context_origins(contexts);
         }
@@ -481,6 +654,26 @@ impl BidiSession {
             within_attach_deadline(deadline, super::network::ensure_intercept(self)).await?;
         }
         Ok(())
+    }
+
+    /// Subscribes to one event group a partial BiDi implementation may not know, returning whether
+    /// the browser accepted it. A refused group keeps the session; any other failure aborts it.
+    async fn subscribe_if_supported(
+        &self,
+        events: &[&str],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, String> {
+        let subscribed = within_attach_deadline(
+            deadline,
+            self.bidi
+                .send("session.subscribe", json!({"events": events})),
+        )
+        .await;
+        match subscribed {
+            Ok(_) => Ok(true),
+            Err(error) if subscription_unsupported(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends `session.new` with the capabilities a launch or attach can honour.
@@ -496,20 +689,15 @@ impl BidiSession {
         if let Some(proxy) = options.proxy.as_deref() {
             caps["proxy"] = proxy_capability(proxy, options.proxy_bypass.as_deref())?;
         }
-        match within_attach_deadline(
-            deadline,
-            bidi.send(
+        within_attach_deadline(deadline, async {
+            bidi.send_raw(
                 "session.new",
                 json!({"capabilities": {"alwaysMatch": caps}}),
-            ),
-        )
+            )
+            .await
+            .map_err(session_new_error)
+        })
         .await
-        {
-            Err(error) if error.contains("Maximum number of active sessions") => Err(
-                "The browser already has an active WebDriver BiDi session. End it from the client that holds it, or restart the browser: a session whose client exited without ending it stays until the browser restarts.".to_string(),
-            ),
-            result => result,
-        }
     }
 
     /// Applies the emulation and the settings an attached browser takes in place.
@@ -723,8 +911,9 @@ impl BidiSession {
             .await
             .unwrap_or_default();
         let settings = self.emulation.settings.read().unwrap().clone();
-        for command in emulation::resets(&settings) {
-            emulation::send_to_tabs(&self.bidi, &tabs, &command, ATTACHED_RESET_TIMEOUT).await;
+        for (command, targets) in emulation::resets(&settings) {
+            let targets = targets.as_deref().unwrap_or(&tabs);
+            emulation::send_to_tabs(&self.bidi, targets, &command, ATTACHED_RESET_TIMEOUT).await;
         }
         emulation::reset_window_viewports(&self.bidi, &settings, ATTACHED_RESET_TIMEOUT).await;
         self.permissions
@@ -734,19 +923,41 @@ impl BidiSession {
             .await;
     }
 
-    /// Undoes what it changed, then runs the teardown its link owes the browser.
-    pub async fn close(self) {
+    /// Removes this session's intercepts and releases the requests they hold, for a BiDi session
+    /// that outlives this socket.
+    async fn release_network(&mut self) {
+        let deadline = tokio::time::Instant::now() + INTERCEPT_RELEASE_TIMEOUT;
+        let intercepts = self.intercepts.take_ids();
+        let dispatcher = self.dispatcher.take();
+        super::network::release_interception(
+            &self.bidi, &self.net, intercepts, dispatcher, deadline,
+        )
+        .await;
+    }
+
+    /// Undoes what it changed, releases the requests it holds for a socket that outlives this
+    /// session, then runs the teardown its link owes the browser, reporting a failed teardown
+    /// instead of hiding it.
+    pub async fn close_checked(mut self) -> Result<(), String> {
         if self.started {
             self.undo_attached_changes().await;
+        }
+        if matches!(self.end, SessionEnd::SocketOnly) {
+            self.release_network().await;
         }
         let Self {
             end,
             bidi,
-            _dispatcher,
+            dispatcher,
             ..
         } = self;
-        drop(_dispatcher);
-        end.run(bidi).await;
+        drop(dispatcher);
+        end.run(bidi).await
+    }
+
+    /// Undoes what it changed, then runs the teardown its link owes the browser.
+    pub async fn close(self) {
+        let _ = self.close_checked().await;
     }
 
     /// Applies buffered BiDi events and returns whether the active context changed.
@@ -1338,6 +1549,11 @@ pub(crate) mod tests {
         Silent,
     }
 
+    async fn fake_bidi_client(url: &str) -> Arc<BidiClient> {
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        Arc::new(BidiClient::from_stream(ws, 1))
+    }
+
     /// Same as `fake_session`, with `responder` deciding each command's `result`.
     pub(crate) async fn fake_session_with(
         responder: impl Fn(&Value) -> Value + Send + 'static,
@@ -1347,7 +1563,7 @@ pub(crate) mod tests {
         Calls,
     ) {
         let (url, tx, calls, _) = fake_bidi_with(responder).await;
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let bidi = fake_bidi_client(&url).await;
         (session_over_bidi(bidi).await, tx, calls)
     }
 
@@ -1361,7 +1577,7 @@ pub(crate) mod tests {
         Calls,
     ) {
         let (url, tx, calls, _) = fake_bidi_with_replies(responder).await;
-        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let bidi = fake_bidi_client(&url).await;
         (session_over_bidi(bidi).await, tx, calls)
     }
 
@@ -1491,9 +1707,9 @@ pub(crate) mod tests {
             events,
             network_events,
             net: NetContext::default(),
-            intercepting: false,
+            intercepts: Intercepts::subscribed_to_all(),
             inflight: HashMap::new(),
-            _dispatcher: None,
+            dispatcher: None,
             browser_name: "firefox".into(),
             browser_version: "159.0".into(),
             owned_for_test: false,
@@ -2261,6 +2477,130 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_browser_without_network_or_download_events_still_opens() {
+        let (url, _tx, calls, _) = fake_bidi_with_replies(|v: &Value| {
+            let network_group = v["params"]["events"].as_array().is_some_and(|events| {
+                events.iter().any(|event| {
+                    event
+                        .as_str()
+                        .is_some_and(|event| event.starts_with("network."))
+                })
+            });
+            if v["method"] == "session.subscribe" && network_group {
+                return FakeReply::Error {
+                    error: "invalid argument",
+                    message: "event group not supported",
+                };
+            }
+            match v["method"].as_str() {
+                Some("session.new") => FakeReply::Result(json!({
+                    "capabilities": {"browserName": "firefox", "browserVersion": "150.0"}
+                })),
+                Some("browsingContext.getTree") => {
+                    FakeReply::Result(json!({"contexts": [{"context": "ctx-active"}]}))
+                }
+                Some("browsingContext.create") => {
+                    FakeReply::Result(json!({"context": "ctx-active"}))
+                }
+                _ => FakeReply::Result(json!({})),
+            }
+        })
+        .await;
+        let link = BidiLink::new(
+            BidiClient::connect(&url).await.unwrap(),
+            SessionEnd::SessionEnd,
+            false,
+        );
+        let session = BidiSession::open(
+            link,
+            None,
+            &LaunchOptions::default(),
+            NetContext::default(),
+            false,
+            EmulationSettings::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        session.close().await;
+
+        let subscribes = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "session.subscribe")
+            .count();
+        assert_eq!(
+            subscribes, 7,
+            "core, fragment, log, passive network, download, and one per intercept phase"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socket_only_close_removes_intercepts_and_releases_paused_requests() {
+        let (url, _tx, _calls, messages) = fake_bidi_with(|v: &Value| {
+            if v["method"] == "network.addIntercept" {
+                json!({"intercept": "int-1"})
+            } else if v["method"] == "browsingContext.getTree" {
+                json!({"contexts": [{"context": "ctx-active"}]})
+            } else {
+                json!({})
+            }
+        })
+        .await;
+        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let events = bidi.subscribe_matching(lifecycle_event);
+        let network_events = bidi.subscribe_buffered();
+        let mut session = test_session_with(bidi, events, network_events, SessionEnd::SocketOnly);
+        super::super::network::add_intercept(&mut session, InterceptPhase::BeforeRequestSent)
+            .await
+            .unwrap();
+        session
+            .net
+            .paused
+            .lock()
+            .await
+            .insert("req-1".to_string(), InterceptPhase::BeforeRequestSent);
+        session
+            .net
+            .paused
+            .lock()
+            .await
+            .insert("req-2".to_string(), InterceptPhase::AuthRequired);
+
+        session.close_checked().await.unwrap();
+
+        let messages = messages.lock().unwrap();
+        let remove = messages
+            .iter()
+            .position(|message| {
+                message["method"] == "network.removeIntercept"
+                    && message["params"]["intercept"] == "int-1"
+            })
+            .expect("the intercept is removed");
+        let continued = messages
+            .iter()
+            .position(|message| {
+                message["method"] == "network.continueRequest"
+                    && message["params"]["request"] == "req-1"
+            })
+            .expect("the paused request is released");
+        let authenticated = messages
+            .iter()
+            .position(|message| {
+                message["method"] == "network.continueWithAuth"
+                    && message["params"]["request"] == "req-2"
+                    && message["params"]["action"] == "default"
+            })
+            .expect("the auth request is released with its default action");
+        assert!(
+            remove < continued && remove < authenticated,
+            "intercepts are removed before any release: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unbound_link_opens_and_ends_its_own_session() {
         let (opened, calls) = open_linked(SessionEnd::SessionEnd, false, true).await;
         let session = opened.unwrap();
@@ -2350,6 +2690,7 @@ pub(crate) mod tests {
 
     async fn webdriver_with_session(
         capabilities: Value,
+        fail_delete: bool,
     ) -> (
         WebDriverClient,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -2375,15 +2716,24 @@ pub(crate) mod tests {
                     let request = String::from_utf8_lossy(&buffer[..read]);
                     let line = request.lines().next().unwrap_or_default().to_string();
                     log.lock().unwrap().push(line.clone());
-                    let body = if line.starts_with("POST /session ") {
-                        format!(
-                            r#"{{"value":{{"sessionId":"sid-1","capabilities":{capabilities}}}}}"#
+                    let (status, body) = if line.starts_with("POST /session ") {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"value":{{"sessionId":"sid-1","capabilities":{capabilities}}}}}"#
+                            ),
+                        )
+                    } else if fail_delete && line.starts_with("DELETE /session/") {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"value":{"error":"unknown error","message":"delete failed"}}"#
+                                .to_string(),
                         )
                     } else {
-                        r#"{"value":null}"#.to_string()
+                        ("200 OK", r#"{"value":null}"#.to_string())
                     };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -2404,7 +2754,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn http_delete_teardown_deletes_the_webdriver_session() {
-        let (webdriver, requests) = webdriver_with_session(json!({})).await;
+        let (webdriver, requests) = webdriver_with_session(json!({}), false).await;
         let (url, _tx, calls, _) = fake_bidi_with(|v: &Value| {
             if v["method"] == "browsingContext.getTree" {
                 json!({"contexts": [{"context": "ctx-active"}]})
@@ -2447,7 +2797,7 @@ pub(crate) mod tests {
         Result<BidiSession, String>,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        let (webdriver, requests) = webdriver_with_session(capabilities).await;
+        let (webdriver, requests) = webdriver_with_session(capabilities, false).await;
         let (url, _tx, _calls, _) = fake_bidi_with(|v: &Value| match v["method"].as_str() {
             Some("browsingContext.getTree") => json!({"contexts": [{"context": "ctx-active"}]}),
             Some("browsingContext.create") => json!({"context": "ctx-active"}),
@@ -2508,5 +2858,104 @@ pub(crate) mod tests {
                 .any(|line| line.starts_with("DELETE /session/sid-1 ")),
             "a rejected session must be ended: {requests:?}"
         );
+    }
+
+    async fn webdriver_link_whose_tree_fails(
+        fail_delete: bool,
+    ) -> (BidiLink, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (webdriver, requests) = webdriver_with_session(
+            json!({"browserName": "firefox", "browserVersion": "151.0"}),
+            fail_delete,
+        )
+        .await;
+        let (url, _tx, _calls, _) = fake_bidi_with_replies(|v: &Value| {
+            if v["method"] == "browsingContext.getTree" {
+                return FakeReply::Error {
+                    error: "unknown error",
+                    message: "getTree failed",
+                };
+            }
+            FakeReply::Result(json!({}))
+        })
+        .await;
+        let link = BidiLink::new(
+            BidiClient::connect(&url).await.unwrap(),
+            SessionEnd::HttpDelete(Box::new(webdriver), None),
+            true,
+        );
+        (link, requests)
+    }
+
+    #[tokio::test]
+    async fn a_failed_bidi_upgrade_hands_back_the_classic_session() {
+        let (link, requests) = webdriver_link_whose_tree_fails(false).await;
+        let opened = BidiSession::open_with_fallback(
+            link,
+            &LaunchOptions::default(),
+            NetContext::default(),
+            false,
+            EmulationSettings::default(),
+            false,
+        )
+        .await;
+
+        let classic = match opened {
+            Err(OpenFallbackError::Fallback { message, classic }) => {
+                assert!(message.contains("getTree failed"), "{message}");
+                classic
+            }
+            Err(OpenFallbackError::Failed(error)) => panic!("expected a fallback: {error}"),
+            Ok(_) => panic!("a failing getTree cannot open a BiDi session"),
+        };
+        assert!(classic.owned_driver.is_none());
+        assert_eq!(classic.client.get_url().await.unwrap(), "");
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("DELETE ")),
+            "the classic session it upgraded from stays open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_startup_reports_its_cleanup_failure() {
+        let (link, requests) = webdriver_link_whose_tree_fails(true).await;
+        let error = BidiSession::open(
+            link,
+            None,
+            &LaunchOptions::default(),
+            NetContext::default(),
+            false,
+            EmulationSettings::default(),
+            true,
+        )
+        .await
+        .err()
+        .expect("a failing getTree cannot open a session");
+
+        assert!(error.contains("getTree failed"), "{error}");
+        assert!(error.contains("closing the session also failed"), "{error}");
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("DELETE /session/sid-1 ")));
+    }
+
+    #[tokio::test]
+    async fn an_intercept_is_refused_before_the_browser_when_its_event_was_not_subscribed() {
+        let (mut session, _tx, calls) = fake_session().await;
+        session.intercepts = Intercepts::default();
+
+        let error =
+            super::super::network::add_intercept(&mut session, InterceptPhase::AuthRequired)
+                .await
+                .unwrap_err();
+
+        assert!(error.contains("network.authRequired"), "{error}");
+        let calls = calls.lock().unwrap();
+        assert!(calls.is_empty(), "{calls:?}");
     }
 }

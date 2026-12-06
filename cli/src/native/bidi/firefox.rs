@@ -257,13 +257,26 @@ fn gecko_version_malformed_error() -> String {
 /// Fails unless the `session.new` capabilities describe a supported Gecko
 /// browser.
 ///
-/// Firefox is gated on `browserVersion`. Zen Browser reports its own release
-/// version there, so a recognized Zen build is gated on the Gecko version in
-/// its user agent instead (#2793). Zen is recognized only through
-/// `browserName`: a user agent is page data and never relabels Firefox as Zen.
-/// Missing, malformed or conflicting Gecko evidence fails closed.
+/// A reported `browserName` must name Firefox or Zen Browser; any other name is rejected before
+/// the version is read, so a Chrome build reporting a high version cannot pass for Firefox.
+/// Firefox is gated on `browserVersion`. Zen Browser reports its own release version there, so a
+/// recognized Zen build is gated on the Gecko version in its user agent instead (#2793). Zen is
+/// recognized only through `browserName`: a user agent is page data and never relabels Firefox as
+/// Zen. A missing or empty name falls back to browsers whose user agent names Firefox or Gecko;
+/// missing, malformed or conflicting Gecko evidence fails closed.
 pub fn check_firefox_capabilities(capabilities: &Value) -> Result<(), String> {
-    if !is_zen_browser(capabilities) {
+    let browser_name = capabilities
+        .get("browserName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !browser_name.is_empty() {
+        if is_zen_name(browser_name) {
+            return check_zen_capabilities(capabilities);
+        }
+        if !browser_name.eq_ignore_ascii_case("firefox") {
+            return Err(unsupported_browser_error(browser_name));
+        }
         return check_firefox_version(
             capabilities
                 .get("browserVersion")
@@ -271,6 +284,40 @@ pub fn check_firefox_capabilities(capabilities: &Value) -> Result<(), String> {
                 .unwrap_or(""),
         );
     }
+    let user_agent = capabilities
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !names_gecko(user_agent) {
+        return Err(unnamed_browser_error());
+    }
+    check_firefox_version(
+        capabilities
+            .get("browserVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+}
+
+fn unsupported_browser_error(browser_name: &str) -> String {
+    format!(
+        "The Firefox engine only supports Firefox and Zen Browser, but the browser reports {browser_name}. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
+    )
+}
+
+fn unnamed_browser_error() -> String {
+    format!(
+        "The Firefox engine only supports Firefox and Zen Browser, but this browser reports no name and its user agent does not identify Firefox or Gecko. Use --engine chrome or attach a Firefox build from {DOWNLOAD_LINK}"
+    )
+}
+
+/// Whether a user agent explicitly names Firefox or Gecko, the only fallback when a browser
+/// reports no name.
+fn names_gecko(user_agent: &str) -> bool {
+    user_agent.contains("Firefox/") || (user_agent.contains("Gecko/") && user_agent.contains("rv:"))
+}
+
+fn check_zen_capabilities(capabilities: &Value) -> Result<(), String> {
     let user_agent = capabilities
         .get("userAgent")
         .and_then(Value::as_str)
@@ -285,14 +332,8 @@ pub fn check_firefox_capabilities(capabilities: &Value) -> Result<(), String> {
 
 /// Zen Browser identifies itself through `browserName`. The user agent never
 /// decides this: a spoofed UA must not turn Firefox into Zen.
-fn is_zen_browser(capabilities: &Value) -> bool {
-    capabilities
-        .get("browserName")
-        .and_then(Value::as_str)
-        .is_some_and(|name| {
-            let name = name.trim();
-            name.eq_ignore_ascii_case("zen") || name.eq_ignore_ascii_case("zen browser")
-        })
+fn is_zen_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("zen") || name.trim().eq_ignore_ascii_case("zen browser")
 }
 
 /// Why a user agent did not yield a Gecko version.
@@ -689,6 +730,39 @@ mod tests {
 
         let firefox = serde_json::json!({ "browserName": "firefox", "browserVersion": "160.0" });
         assert!(check_firefox_capabilities(&firefox).is_ok());
+    }
+
+    #[test]
+    fn firefox_version_gate_checks_the_browser_name_first() {
+        let chrome = serde_json::json!({
+            "browserName": "chrome",
+            "browserVersion": "158.0.1",
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.1 Safari/537.36",
+        });
+        let error = check_firefox_capabilities(&chrome).unwrap_err();
+        assert!(error.contains("chrome"), "{error}");
+        assert!(
+            !error.contains("158"),
+            "a name mismatch must not read as a version failure: {error}"
+        );
+
+        for name in ["chromium", "msedge", "safari", "ladybird"] {
+            let caps = serde_json::json!({"browserName": name, "browserVersion": "160.0"});
+            assert!(check_firefox_capabilities(&caps).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unnamed_browser_needs_a_gecko_user_agent() {
+        let with_ua = serde_json::json!({
+            "browserVersion": "160.0",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+        });
+        assert!(check_firefox_capabilities(&with_ua).is_ok());
+
+        let blank = serde_json::json!({"browserName": "", "browserVersion": "160.0"});
+        let error = check_firefox_capabilities(&blank).unwrap_err();
+        assert!(error.contains("reports no name"), "{error}");
     }
 
     #[test]

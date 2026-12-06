@@ -14,21 +14,24 @@ use crate::native::snapshot::{
 };
 
 impl WebDriverSession {
-    /// Renders the page as a Chrome-format snapshot, descending into iframes and open shadow
-    /// roots, and records the refs it hands out in `ref_map`.
+    /// Renders the page as a Chrome-format snapshot, starting from the caller's frame chain and
+    /// descending into iframes and open shadow roots, and records the refs it hands out in `ref_map`.
     pub async fn snapshot(
         &mut self,
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
     ) -> Result<(SnapshotOutput, String), String> {
-        self.client.switch_to_frame(None).await?;
-        let (mut walked, document, scoped) = self.walk_frame(&[], options).await?;
+        WebDriverSession::enter(&self.client, &self.active_frames).await?;
+        let start_frames = self.active_frames.clone();
+        let (mut walked, document, scoped) = self
+            .walk_frame(&start_frames, options.selector.as_deref(), options)
+            .await?;
         let mut frames = 0;
         let result = self
             .walk_child_frames(&mut walked, 0, 0, &mut frames, options)
             .await;
         if frames > 0 {
-            let _ = self.client.switch_to_frame(None).await;
+            let _ = WebDriverSession::enter(&self.client, &start_frames).await;
         }
         result?;
         dom_walk::validate_walked_graph(&walked)?;
@@ -118,6 +121,9 @@ impl WebDriverSession {
             },
         )
         .await;
+        if !start_frames.is_empty() {
+            WebDriverSession::enter(&self.client, &start_frames).await?;
+        }
         let root = self
             .client
             .execute_script(
@@ -132,18 +138,13 @@ impl WebDriverSession {
         Ok((tree, root["url"].as_str().unwrap_or_default().to_string()))
     }
 
-    /// Runs the walker in the frame the session is switched to and returns its nodes, the
-    /// element id of its document root, and the node indices the selector matched.
+    /// Walks the current frame, returning its nodes, document element ID, and selector matches.
     async fn walk_frame(
         &self,
         frames: &[String],
+        selector: Option<&str>,
         options: &SnapshotOptions,
     ) -> Result<(Vec<WalkedNode<ElementHandle>>, String, Option<Vec<usize>>), String> {
-        let selector = if frames.is_empty() {
-            options.selector.as_deref()
-        } else {
-            None
-        };
         let result = self
             .client
             .execute_script(
@@ -186,7 +187,7 @@ impl WebDriverSession {
 
     /// Walks every iframe found from `start` on, at most `MAX_IFRAME_SNAPSHOT_DEPTH` levels down,
     /// and appends each frame's nodes under its Iframe node. The session ends in a child frame
-    /// when `frames` was incremented, so the caller switches back to the top.
+    /// when `frames` was incremented, so the caller switches back to its own frame chain.
     async fn walk_child_frames(
         &self,
         walked: &mut Vec<WalkedNode<ElementHandle>>,
@@ -213,7 +214,7 @@ impl WebDriverSession {
             }
             let mut path = frame.frames.clone();
             path.push(frame.id.clone());
-            if let Ok((child, _, _)) = self.walk_frame(&path, options).await {
+            if let Ok((child, _, _)) = self.walk_frame(&path, None, options).await {
                 if walked.len() + child.len() <= dom_walk::MAX_WALKED_NODES {
                     let offset = walked.len();
                     walked.extend(child.into_iter().map(|mut node| {
@@ -390,5 +391,59 @@ mod tests {
                 "{selector}: an out-of-scope ref must keep resolving"
             );
         }
+    }
+
+    /// A snapshot taken inside a frame the caller selected must still hand the selector to the
+    /// walker running in that frame, and must leave the session in that same frame chain.
+    #[tokio::test]
+    async fn snapshot_in_active_frame_scopes_by_selector_and_restores_frames() {
+        let (port, server) = mock_webdriver(vec![
+            json!({"value": Value::Null}),
+            json!({"value": Value::Null}),
+            walk_response(json!([2])),
+            json!({"value": Value::Null}),
+            json!({"value": Value::Null}),
+            json!({"value": {
+                "doc": element("doc"),
+                "url": "https://example.test/frame",
+            }}),
+        ])
+        .await;
+        let mut backend =
+            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
+        backend.active_frames = vec!["frame-1".to_string()];
+        let options = SnapshotOptions {
+            selector: Some("#keep".to_string()),
+            ..SnapshotOptions::default()
+        };
+        let mut ref_map = RefMap::new();
+        let (output, url) = backend.snapshot(&options, &mut ref_map).await.unwrap();
+        assert_eq!(url, "https://example.test/frame");
+        assert!(
+            output.tree.contains("Keep") && !output.tree.contains("Other"),
+            "{}",
+            output.tree
+        );
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert_eq!(
+            requests[2]["body"]["args"][0],
+            json!("#keep"),
+            "the root frame walk must receive the selector"
+        );
+        assert!(
+            requests[3]["line"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("/frame")
+                && requests[4]["line"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("/frame")
+                && requests[3]["body"]["id"].is_null()
+                && requests[4]["body"]["id"] == json!({ KEY: "frame-1" }),
+            "the snapshot must re-enter the caller's frame chain: {requests:?}"
+        );
     }
 }

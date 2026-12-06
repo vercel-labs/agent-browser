@@ -1282,9 +1282,40 @@ impl BrowserManager {
             headers.as_deref().unwrap_or_default(),
             trust,
             true,
-            explicit_port,
+            !explicit_port,
         )
         .await?;
+        Self::prepare_cdp_target(input, ws_url, headers, trust, address).await
+    }
+
+    /// Resolves CDP with HTTP discovery on the URL's authority, even for a root
+    /// URL without a port, so a plain HTTP(S) endpoint is probed for CDP first.
+    pub(crate) async fn resolve_cdp_target_with_http_discovery(
+        input: &str,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<PreparedCdp, String> {
+        let address = cdp_port_address(input);
+        let ws_url = resolve_cdp_url(
+            input,
+            headers.as_deref().unwrap_or_default(),
+            trust,
+            true,
+            false,
+        )
+        .await?;
+        Self::prepare_cdp_target(input, ws_url, headers, trust, address).await
+    }
+
+    /// Dials a resolved CDP WebSocket and verifies it answers `Browser.getVersion`.
+    async fn prepare_cdp_target(
+        input: &str,
+        ws_url: String,
+        headers: Option<Vec<(String, String)>>,
+        trust: &crate::tls::TrustOptions,
+        address: Option<String>,
+    ) -> Result<PreparedCdp, String> {
+        let headers = headers_for_resolved_websocket(input, &ws_url, headers);
         let client = tokio::time::timeout(
             CDP_PROBE_TIMEOUT,
             CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust),
@@ -1327,14 +1358,20 @@ impl BrowserManager {
     /// Connect to a provider CDP proxy where the WebSocket IS the page session.
     /// Skips browser-level Target.* commands that most proxies don't support.
     pub async fn connect_cdp_direct(url: &str) -> Result<Self, String> {
-        Self::connect_cdp_direct_with_tls(url, &crate::tls::TrustOptions::default()).await
+        Self::connect_cdp_direct_with_headers_and_tls(
+            url,
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
     }
 
-    pub async fn connect_cdp_direct_with_tls(
+    pub async fn connect_cdp_direct_with_headers_and_tls(
         url: &str,
+        headers: Option<Vec<(String, String)>>,
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
-        Self::connect_cdp_inner(url, true, None, trust).await
+        Self::connect_cdp_inner(url, true, headers, trust).await
     }
 
     pub async fn connect_cdp_with_headers_and_tls(
@@ -1368,9 +1405,10 @@ impl BrowserManager {
             headers.as_deref().unwrap_or_default(),
             trust,
             false,
-            false,
+            true,
         )
         .await?;
+        let headers = headers_for_resolved_websocket(url, &ws_url, headers);
         let client =
             Arc::new(CdpClient::connect_with_headers_and_tls(&ws_url, headers, trust).await?);
         Self::from_connected_client(client, ws_url, direct_page).await
@@ -4235,12 +4273,57 @@ async fn wait_for_cdp_address(address: &str, window: Duration) {
     }
 }
 
+/// The HTTP authority CDP discovery dials for a parsed CDP URL.
+struct CdpAuthority {
+    host: String,
+    port: u16,
+    secure: bool,
+}
+
+/// Derives the discovery authority from a CDP URL, using the scheme's default
+/// port when the URL omits one so credentials stay on the configured origin.
+fn cdp_authority(parsed: &url::Url) -> Result<CdpAuthority, String> {
+    Ok(CdpAuthority {
+        host: parsed
+            .host_str()
+            .ok_or_else(|| format!("No host in CDP URL: {parsed}"))?
+            .to_string(),
+        port: parsed
+            .port_or_known_default()
+            .ok_or_else(|| format!("No default port for CDP URL: {parsed}"))?,
+        secure: parsed.scheme() == "https",
+    })
+}
+
+/// Returns true for an empty or `/` path.
+fn is_cdp_root_path(parsed: &url::Url) -> bool {
+    parsed.path().is_empty() || parsed.path() == "/"
+}
+
+/// Keeps endpoint headers only when the resolved WebSocket stays on the origin
+/// of `input`, so discovery results cannot redirect credentials elsewhere.
+fn headers_for_resolved_websocket(
+    input: &str,
+    ws_url: &str,
+    headers: Option<Vec<(String, String)>>,
+) -> Option<Vec<(String, String)>> {
+    let headers = headers?;
+    let target = url::Url::parse(ws_url).ok()?;
+    match url::Url::parse(input) {
+        Ok(source) if source.host().is_some() => {
+            let allowed = crate::native::connect::headers_on_origin(&source, &target, &headers);
+            (!allowed.is_empty()).then_some(allowed)
+        }
+        _ => Some(headers),
+    }
+}
+
 async fn resolve_cdp_url(
     input: &str,
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
     retain_probe: bool,
-    explicit_port: bool,
+    provider_root: bool,
 ) -> Result<String, String> {
     if input.starts_with("ws://") || input.starts_with("wss://") {
         return Ok(input.to_string());
@@ -4248,44 +4331,40 @@ async fn resolve_cdp_url(
 
     if input.starts_with("http://") || input.starts_with("https://") {
         let parsed = url::Url::parse(input).map_err(|e| format!("Invalid CDP URL: {}", e))?;
-        // If no explicit port and path is empty/root, this is likely a provider
-        // WebSocket endpoint (e.g. https://xxx.cdp0.browser-use.com). Convert
-        // the scheme to ws/wss and connect directly instead of probing :9222.
-        if !explicit_port
-            && parsed.port().is_none()
-            && (parsed.path().is_empty() || parsed.path() == "/")
-        {
-            let ws_scheme = if input.starts_with("https://") {
+        // A root URL without a port is likely a provider WebSocket endpoint
+        // (e.g. https://xxx.cdp0.browser-use.com), so dial it directly unless
+        // the caller wants HTTP discovery on the default port.
+        if provider_root && parsed.port().is_none() && is_cdp_root_path(&parsed) {
+            let ws_scheme = if parsed.scheme() == "https" {
                 "wss"
             } else {
                 "ws"
             };
-            let mut ws_url = parsed.clone();
+            let mut ws_url = parsed;
             let _ = ws_url.set_scheme(ws_scheme);
             return Ok(ws_url.to_string());
         }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| format!("No host in CDP URL: {}", input))?;
-        let port = if explicit_port {
-            parsed.port_or_known_default()
-        } else {
-            parsed.port()
-        }
-        .unwrap_or(9222);
+        let authority = cdp_authority(&parsed)?;
         let query = parsed.query().map(|q| q.to_string());
         // Preserve the input's encryption: an https:// CDP URL must discover
         // over https/wss so CDP auth headers are never sent in plaintext.
-        let secure = parsed.scheme() == "https";
         return if retain_probe {
-            discover_cdp_target_with_tls(host, port, query.as_deref(), headers, secure, trust).await
-        } else {
-            discover_cdp_url_with_headers_and_tls(
-                host,
-                port,
+            discover_cdp_target_with_tls(
+                &authority.host,
+                authority.port,
                 query.as_deref(),
                 headers,
-                secure,
+                authority.secure,
+                trust,
+            )
+            .await
+        } else {
+            discover_cdp_url_with_headers_and_tls(
+                &authority.host,
+                authority.port,
+                query.as_deref(),
+                headers,
+                authority.secure,
                 trust,
             )
             .await
@@ -4418,6 +4497,56 @@ mod tests {
             Some("[::1]:9222")
         );
         assert_eq!(cdp_port_address("wss://cdp.example.com/session"), None);
+    }
+
+    #[test]
+    fn http_discovery_uses_the_default_port_not_9222() {
+        let https = url::Url::parse("https://grid.example/wd/hub").unwrap();
+        let authority = cdp_authority(&https).unwrap();
+        assert_eq!(authority.host, "grid.example");
+        assert_eq!(authority.port, 443);
+        assert!(authority.secure);
+
+        let http = url::Url::parse("http://grid.example/wd/hub").unwrap();
+        assert_eq!(cdp_authority(&http).unwrap().port, 80);
+
+        let explicit = url::Url::parse("https://grid.example:8443/wd/hub").unwrap();
+        assert_eq!(cdp_authority(&explicit).unwrap().port, 8443);
+    }
+
+    #[test]
+    fn resolved_websocket_keeps_headers_only_on_the_input_origin() {
+        let headers = Some(vec![(
+            "Authorization".to_string(),
+            "Bearer secret".to_string(),
+        )]);
+        let kept = headers_for_resolved_websocket(
+            "https://grid.example/wd/hub",
+            "wss://grid.example/devtools/browser/1",
+            headers.clone(),
+        );
+        assert_eq!(kept, headers);
+        for other in [
+            "ws://grid.example/devtools/browser/1",
+            "wss://other.example/devtools/browser/1",
+            "wss://grid.example:9222/devtools/browser/1",
+        ] {
+            assert!(
+                headers_for_resolved_websocket(
+                    "https://grid.example/wd/hub",
+                    other,
+                    headers.clone()
+                )
+                .is_none(),
+                "{other}"
+            );
+        }
+        assert!(headers_for_resolved_websocket(
+            "9222",
+            "ws://127.0.0.1:9222/devtools/browser",
+            headers
+        )
+        .is_some());
     }
 
     fn free_local_port() -> u16 {

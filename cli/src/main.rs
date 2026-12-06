@@ -2029,8 +2029,6 @@ fn main() {
         );
     }
 
-    // Reject a bad CDP target or capabilities object before the command runs,
-    // even when the daemon is already up, so the user gets an immediate error.
     let launch_flags =
         validate_cdp_flags(&flags, &cmd).and_then(|()| validate_capabilities_flag(&flags, &cmd));
     if let Err(msg) = launch_flags {

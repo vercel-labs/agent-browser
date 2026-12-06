@@ -14,7 +14,9 @@ use crate::native::dom_walk::{
     bidi_function, build_ax_nodes, decode_walked_frame, validate_walked_graph, WalkedFrame,
     WalkedNode, MAX_WALKED_NODES,
 };
-use crate::native::element::RefMap;
+use crate::native::element::{
+    build_find_element_js, split_text_selector, text_matcher_js, text_selector_needle, RefMap,
+};
 use crate::native::snapshot::{
     snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
     CONTENT_ROLES, HINT_FUNCTION, INTERACTIVE_ROLES, MAX_IFRAME_SNAPSHOT_DEPTH, TABLE_CELL_ROLES,
@@ -121,13 +123,30 @@ struct WalkCapture {
     root_scoped: Option<Vec<usize>>,
 }
 
+const PAGE_CHANGED: &str = "The page changed during the snapshot. Run snapshot again.";
+
 fn walker_ref_roles() -> Vec<&'static str> {
     let mut roles = INTERACTIVE_ROLES.to_vec();
     roles.extend(TABLE_CELL_ROLES.iter().copied());
     roles
 }
 
-fn walker_args(selector: Option<&str>, with_urls: bool, closed: &[(String, String)]) -> Vec<Value> {
+fn scope_nodes_arg(shared_ids: &[String]) -> Value {
+    json!({
+        "type": "array",
+        "value": shared_ids
+            .iter()
+            .map(|shared_id| json!({"sharedId": shared_id}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn walker_args(
+    selector: Option<&str>,
+    scope_nodes: Option<&[String]>,
+    with_urls: bool,
+    closed: &[(String, String)],
+) -> Vec<Value> {
     vec![
         selector.map(Value::from).unwrap_or(Value::Null),
         json!(with_urls),
@@ -135,7 +154,90 @@ fn walker_args(selector: Option<&str>, with_urls: bool, closed: &[(String, Strin
         json!(CONTENT_ROLES.to_vec()),
         closed_shadow_pairs_arg(closed),
         json!(true),
+        scope_nodes.map(scope_nodes_arg).unwrap_or(Value::Null),
     ]
+}
+
+/// Whether the browser parses `selector` as CSS; a selector it rejects is resolved with the
+/// element locators instead.
+async fn selector_is_css(ff: &BidiSession, context: &str, selector: &str) -> Result<bool, String> {
+    let js = format!(
+        "() => {{ try {{ document.querySelectorAll({selector}); return true; }} catch (error) {{ return false; }} }}",
+        selector = serde_json::to_string(selector).unwrap_or_default()
+    );
+    let parsed = ff
+        .bidi
+        .call_function_in_sandbox(context, SANDBOX, &js, vec![])
+        .await?;
+    Ok(parsed == true)
+}
+
+/// Every node a non-CSS selector matches in `context`, using the same `xpath=` and `text=` rules
+/// the element commands use.
+async fn resolve_scope_nodes(
+    ff: &BidiSession,
+    context: &str,
+    selector: &str,
+) -> Result<Vec<String>, String> {
+    let js = match split_text_selector(selector) {
+        Some(_) => match text_selector_needle(selector) {
+            Some(needle) => format!("() => ({matcher})(document)", matcher = text_matcher_js(needle)),
+            None => "() => []".to_string(),
+        },
+        None => match selector.strip_prefix("xpath=") {
+            Some(xpath) => format!(
+                "() => {{ const result = document.evaluate({xpath}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const nodes = []; for (let i = 0; i < result.snapshotLength; i++) nodes.push(result.snapshotItem(i)); return nodes; }}",
+                xpath = serde_json::to_string(xpath).unwrap_or_default()
+            ),
+            None => format!(
+                "() => {{ const el = {}; return el ? [el] : []; }}",
+                build_find_element_js(selector)
+            ),
+        },
+    };
+    let raw = ff
+        .bidi
+        .call_function_in_sandbox(context, SANDBOX, &js, vec![])
+        .await?;
+    Ok(raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node["sharedId"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// The nodes a non-CSS selector matched at the snapshot root, or `None` when the selector is CSS
+/// and the walker can query it itself.
+async fn scope_nodes_for(
+    ff: &BidiSession,
+    context: &str,
+    selector: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let non_css = split_text_selector(selector).is_some()
+        || selector.starts_with("xpath=")
+        || !selector_is_css(ff, context, selector).await?;
+    if non_css {
+        return resolve_scope_nodes(ff, context, selector).await.map(Some);
+    }
+    Ok(None)
+}
+
+/// Fails when any captured frame shows a different document now, such as a child frame that
+/// navigated while its siblings were walked.
+async fn documents_unchanged(
+    ff: &BidiSession,
+    document_ids: &HashMap<String, String>,
+) -> Result<(), String> {
+    for (context, expected) in document_ids {
+        let current = current_document_id(ff, context)
+            .await
+            .ok_or_else(|| PAGE_CHANGED.to_string())?;
+        if &current != expected {
+            return Err(PAGE_CHANGED.to_string());
+        }
+    }
+    Ok(())
 }
 
 async fn prepare_snapshot(ff: &mut BidiSession, context: &str) -> Result<(), String> {
@@ -156,10 +258,12 @@ fn backend_ids_for_shared_ids(shared_ids: &[Option<String>]) -> Vec<Option<i64>>
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_frame_tree_recursive<'a>(
     ff: &'a mut BidiSession,
     context: &'a str,
     selector: Option<&'a str>,
+    scope_nodes: Option<&'a [String]>,
     with_urls: bool,
     depth: usize,
     visited: &'a mut HashSet<String>,
@@ -167,9 +271,7 @@ fn capture_frame_tree_recursive<'a>(
 ) -> Pin<Box<dyn Future<Output = Result<WalkCapture, String>> + Send + 'a>> {
     Box::pin(async move {
         if !visited.insert(context.to_string()) {
-            return Err(
-                "The page's frames changed during the snapshot. Run snapshot again.".to_string(),
-            );
+            return Err(PAGE_CHANGED.to_string());
         }
         let closed = closed_shadow_roots(ff, context).await?;
         let raw = ff
@@ -178,7 +280,12 @@ fn capture_frame_tree_recursive<'a>(
                 context,
                 SANDBOX,
                 &bidi_function(),
-                walker_args(if depth == 0 { selector } else { None }, with_urls, &closed),
+                walker_args(
+                    if depth == 0 { selector } else { None },
+                    if depth == 0 { scope_nodes } else { None },
+                    with_urls,
+                    &closed,
+                ),
                 json!({"maxDomDepth": 0, "maxObjectDepth": null}),
             )
             .await?;
@@ -235,6 +342,7 @@ fn capture_frame_tree_recursive<'a>(
                 ff,
                 &child_context,
                 None,
+                None,
                 with_urls,
                 depth + 1,
                 visited,
@@ -269,12 +377,17 @@ async fn capture_frame_tree(
     with_urls: bool,
 ) -> Result<WalkCapture, String> {
     prepare_snapshot(ff, context).await?;
+    let scope_nodes = match selector {
+        Some(selector) => scope_nodes_for(ff, context, selector).await?,
+        None => None,
+    };
     let mut visited = HashSet::new();
     let mut budget = MAX_WALKED_NODES;
     let capture = capture_frame_tree_recursive(
         ff,
         context,
         selector,
+        scope_nodes.as_deref(),
         with_urls,
         0,
         &mut visited,
@@ -282,16 +395,7 @@ async fn capture_frame_tree(
     )
     .await?;
     validate_walked_graph(&capture.nodes)?;
-    let root_document = capture
-        .root_document_id
-        .clone()
-        .ok_or_else(|| "The page changed during the snapshot. Run snapshot again.".to_string())?;
-    let current_document = current_document_id(ff, context)
-        .await
-        .ok_or_else(|| "The page changed during the snapshot. Run snapshot again.".to_string())?;
-    if current_document != root_document {
-        return Err("The page changed during the snapshot. Run snapshot again.".to_string());
-    }
+    documents_unchanged(ff, &capture.document_ids).await?;
     Ok(capture)
 }
 
@@ -462,12 +566,7 @@ pub async fn take_snapshot(
             },
         )
         .await;
-        let current_document = current_document_id(ff, &context).await.ok_or_else(|| {
-            "The page changed during the snapshot. Run snapshot again.".to_string()
-        })?;
-        if current_document != root_document {
-            return Err("The page changed during the snapshot. Run snapshot again.".to_string());
-        }
+        documents_unchanged(ff, &capture.document_ids).await?;
         Ok(tree)
     }
     .await;
@@ -531,7 +630,9 @@ pub async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::bidi::session::tests::{fake_session, fake_session_with_replies, FakeReply};
+    use crate::native::bidi::session::tests::{
+        fake_session, fake_session_with_replies, fake_session_with_script, FakeReply,
+    };
     use serde_json::json;
 
     #[tokio::test]
@@ -606,5 +707,83 @@ mod tests {
         assert_eq!(ff.refs.len(), 1);
         assert_eq!(ff.next_node_id, 11);
         assert_eq!(ff.shadow_ids, std::collections::HashSet::from([7]));
+    }
+
+    #[test]
+    fn walker_args_carry_scope_nodes_last() {
+        let args = walker_args(Some("xpath=//b"), Some(&["n1".to_string()]), false, &[]);
+        assert_eq!(args.len(), 7);
+        assert_eq!(
+            args[6],
+            json!({"type": "array", "value": [{"sharedId": "n1"}]})
+        );
+        assert!(walker_args(None, None, true, &[])[6].is_null());
+    }
+
+    #[tokio::test]
+    async fn css_selectors_are_left_to_the_walker() {
+        let (ff, _, _) = fake_session_with_script(
+            |_| json!({"type": "success", "result": {"type": "boolean", "value": true}}),
+        )
+        .await;
+        assert_eq!(
+            scope_nodes_for(&ff, "ctx-active", "#main").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn non_css_scope_selectors_resolve_to_shared_ids() {
+        let (ff, _, calls) = fake_session_with_script(|params| {
+            let js = params["functionDeclaration"].as_str().unwrap_or_default();
+            assert!(
+                js.contains("XPathResult.ORDERED_NODE_SNAPSHOT_TYPE"),
+                "{js}"
+            );
+            json!({"type": "success", "result": {"type": "array", "value": [
+                {"type": "node", "sharedId": "n1"},
+                {"type": "node", "sharedId": "n2"}
+            ]}})
+        })
+        .await;
+
+        let nodes = scope_nodes_for(&ff, "ctx-active", "xpath=//button")
+            .await
+            .unwrap();
+
+        assert_eq!(nodes, Some(vec!["n1".to_string(), "n2".to_string()]));
+        assert_eq!(*calls.lock().unwrap(), ["script.callFunction"]);
+    }
+
+    #[tokio::test]
+    async fn a_child_frame_document_change_fails_revalidation_and_rolls_back() {
+        let (mut ff, _, _) = fake_session_with_script(|params| {
+            let context = params["target"]["context"].as_str().unwrap_or_default();
+            let document = if context == "ctx-child" {
+                "doc-new"
+            } else {
+                "doc-root"
+            };
+            json!({"type": "success", "result": {"type": "node", "sharedId": document}})
+        })
+        .await;
+        ff.refs
+            .insert(("ctx-root".into(), "old".into(), "doc-root".into()), 1);
+        ff.next_node_id = 1;
+        let checkpoint = SnapshotCheckpoint::capture(&ff);
+        ff.refs
+            .insert(("ctx-child".into(), "fresh".into(), "doc-root".into()), 2);
+        ff.next_node_id = 2;
+        let document_ids = HashMap::from([
+            ("ctx-root".to_string(), "doc-root".to_string()),
+            ("ctx-child".to_string(), "doc-root".to_string()),
+        ]);
+
+        let changed = documents_unchanged(&ff, &document_ids).await;
+        assert_eq!(changed.unwrap_err(), PAGE_CHANGED);
+
+        recover_failed_capture(&mut ff, checkpoint);
+        assert_eq!(ff.refs.len(), 1);
+        assert_eq!(ff.next_node_id, 1);
     }
 }

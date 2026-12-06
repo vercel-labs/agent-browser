@@ -5366,9 +5366,9 @@ Options:
   --cdp-headers <json>       Headers for --cdp discovery and handshake, e.g. Authorization
                              (or AGENT_BROWSER_CDP_HEADERS env)
   --capabilities <json>      W3C WebDriver capabilities for a WebDriver server, such as
-                             Selenium Grid or Appium
-  --pin-tab                  Pin the session to its bound tab (CDP only; Firefox
-                             attach rejects it) (or AGENT_BROWSER_PIN_TAB env)
+                             Selenium Grid or Appium (or AGENT_BROWSER_CAPABILITIES env)
+  --pin-tab                  Pin the session to its bound tab (CDP only; WebDriver and
+                             attached BiDi browsers reject it) (or AGENT_BROWSER_PIN_TAB env)
                              Commands fail with a tab_gone error instead of falling back
                              to another tab when the bound tab is closed. JSON includes
                              data.targetId and optional sanitized data.lastUrl. Sticky per session.
@@ -5497,6 +5497,7 @@ Environment:
                                  stopped. After daemon exit, inspect and stop the browser in Cloud.
   AGENT_BROWSER_AUTO_CONNECT     Auto-discover and connect to running Chrome
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
+  AGENT_BROWSER_CAPABILITIES     W3C WebDriver capabilities JSON object, as --capabilities sets it
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
   AGENT_BROWSER_HIDE_SCROLLBARS  Hide scrollbars in headless Chromium screenshots (default: true)
   AGENT_BROWSER_SMOOTH_SCROLLING  Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)

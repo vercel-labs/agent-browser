@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 
-use super::client::BidiClient;
+use super::client::{BidiClient, BidiError};
 use super::daemon::session;
 use super::session::{BidiSession, DataCollectorMode, DataCollectorState};
 use super::target::resolve_target;
@@ -117,17 +117,93 @@ pub(crate) fn decide_request(
     }
 }
 
-/// BiDi events the session subscribes to for network, console and download handling.
-pub const NETWORK_EVENTS: [&str; 8] = [
-    "network.beforeRequestSent",
+/// Tracking-only network events a browser may refuse without affecting interception.
+pub const PASSIVE_NETWORK_EVENTS: &[&str] = &[
     "network.responseStarted",
     "network.responseCompleted",
     "network.fetchError",
-    "network.authRequired",
-    "log.entryAdded",
+];
+
+/// The intercept phase a request is paused in, which decides the command that releases it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InterceptPhase {
+    BeforeRequestSent,
+    AuthRequired,
+}
+
+impl InterceptPhase {
+    /// Every phase the session can intercept.
+    pub const ALL: [InterceptPhase; 2] = [Self::BeforeRequestSent, Self::AuthRequired];
+
+    /// The event that reports a request paused in this phase.
+    pub(super) fn event(self) -> &'static str {
+        match self {
+            Self::BeforeRequestSent => "network.beforeRequestSent",
+            Self::AuthRequired => "network.authRequired",
+        }
+    }
+
+    /// The phase name `network.addIntercept` takes for this phase.
+    fn name(self) -> &'static str {
+        match self {
+            Self::BeforeRequestSent => "beforeRequestSent",
+            Self::AuthRequired => "authRequired",
+        }
+    }
+
+    /// The phase an event reports, when it reports a request an intercept paused.
+    fn of_event(method: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.event() == method)
+    }
+
+    /// The command that releases a request paused in this phase.
+    fn release(self, request: &str) -> (&'static str, Value) {
+        match self {
+            Self::BeforeRequestSent => ("network.continueRequest", json!({"request": request})),
+            Self::AuthRequired => (
+                "network.continueWithAuth",
+                json!({"request": request, "action": "default"}),
+            ),
+        }
+    }
+}
+
+/// Intercept events the browser accepted and the intercepts this session added, one per phase.
+#[derive(Default)]
+pub struct Intercepts {
+    subscribed: HashSet<InterceptPhase>,
+    installed: HashMap<InterceptPhase, Option<String>>,
+}
+
+impl Intercepts {
+    /// Records that the browser accepted this phase's event subscription.
+    pub(super) fn record_subscription(&mut self, phase: InterceptPhase) {
+        self.subscribed.insert(phase);
+    }
+
+    /// Takes the intercept ids still installed, so each one is removed once.
+    pub(super) fn take_ids(&mut self) -> Vec<String> {
+        self.installed.drain().filter_map(|(_, id)| id).collect()
+    }
+
+    /// A fake session for a browser that accepted every phase's event subscription.
+    #[cfg(test)]
+    pub(crate) fn subscribed_to_all() -> Self {
+        Self {
+            subscribed: InterceptPhase::ALL.into_iter().collect(),
+            installed: HashMap::new(),
+        }
+    }
+}
+
+/// Download events, subscribed separately since not every BiDi implementation reports them.
+pub const DOWNLOAD_EVENTS: &[&str] = &[
     "browsingContext.downloadWillBegin",
     "browsingContext.downloadEnd",
 ];
+
+/// Console events, subscribed separately so a browser without the log module still opens.
+pub const LOG_EVENTS: &[&str] = &["log.entryAdded"];
 
 const IDLE_WINDOW: Duration = Duration::from_millis(500);
 const DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
@@ -146,6 +222,8 @@ pub struct NetContext {
     /// finished before the command arrived.
     pub downloads: Arc<Mutex<DownloadLedger>>,
     pub blank_contexts: Arc<RwLock<HashSet<String>>>,
+    /// Requests an intercept is holding, kept until a release is acknowledged.
+    pub paused: Arc<Mutex<HashMap<String, InterceptPhase>>>,
 }
 
 impl NetContext {
@@ -226,15 +304,31 @@ pub(super) fn is_websocket(url: &str) -> bool {
 /// Installs the request intercept the first time it is needed. Auth challenges are intercepted
 /// from the start of the session.
 pub async fn ensure_intercept(ff: &mut BidiSession) -> Result<(), String> {
-    if !ff.intercepting {
-        ff.bidi
-            .send(
-                "network.addIntercept",
-                json!({"phases": ["beforeRequestSent"]}),
-            )
-            .await?;
-        ff.intercepting = true;
+    add_intercept(ff, InterceptPhase::BeforeRequestSent).await
+}
+
+/// Adds the intercept for `phase` once, refusing before the command when the browser never
+/// accepted that phase's event subscription.
+pub(super) async fn add_intercept(
+    ff: &mut BidiSession,
+    phase: InterceptPhase,
+) -> Result<(), String> {
+    if ff.intercepts.installed.contains_key(&phase) {
+        return Ok(());
     }
+    if !ff.intercepts.subscribed.contains(&phase) {
+        return Err(format!(
+            "Cannot intercept requests: the browser did not accept a subscription to {}",
+            phase.event()
+        ));
+    }
+    let created = ff
+        .bidi
+        .send("network.addIntercept", json!({ "phases": [phase.name()] }))
+        .await?;
+    ff.intercepts
+        .installed
+        .insert(phase, created["intercept"].as_str().map(str::to_owned));
     Ok(())
 }
 
@@ -305,6 +399,44 @@ fn request_completed(event: &Value) -> bool {
     )
 }
 
+/// The running dispatcher task and the signal that asks it to stop; dropping it aborts the task.
+pub struct Dispatcher {
+    task: AbortOnDrop,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Dispatcher {
+    /// Asks the dispatcher to record every blocked request still queued, then waits for it to exit
+    /// until `deadline`.
+    pub(super) async fn drain_and_stop(self, deadline: tokio::time::Instant) {
+        let Self { mut task, stop } = self;
+        let _ = stop.send(());
+        let _ = tokio::time::timeout_at(deadline, &mut task.0).await;
+    }
+}
+
+/// Records every blocked request still queued in `control` without releasing it, so a stopping
+/// dispatcher leaves no paused request untracked.
+async fn record_queued(
+    control: &mut super::client::Events,
+    paused: &Mutex<HashMap<String, InterceptPhase>>,
+) {
+    while let Ok(event) = control.try_recv() {
+        if let Some((id, phase)) = blocked_request(&event) {
+            paused.lock().await.insert(id.to_string(), phase);
+        }
+    }
+}
+
+/// The request id and phase of an event that reports an intercept holding a request.
+fn blocked_request(event: &Value) -> Option<(&str, InterceptPhase)> {
+    if event["params"]["isBlocked"] != true {
+        return None;
+    }
+    let phase = InterceptPhase::of_event(event["method"].as_str()?)?;
+    Some((event["params"]["request"]["request"].as_str()?, phase))
+}
+
 /// Resolves intercepted requests, tracks downloads, and replays emulation on new tabs.
 pub fn spawn_dispatcher(
     bidi: Arc<BidiClient>,
@@ -312,13 +444,18 @@ pub fn spawn_dispatcher(
     mut events: DispatchEvents,
     emulation: Arc<super::emulation::Emulation>,
     permissions: Arc<Mutex<super::permissions::Grants>>,
-) -> AbortOnDrop {
-    AbortOnDrop(tokio::spawn(async move {
+) -> Dispatcher {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let task = AbortOnDrop(tokio::spawn(async move {
         let mut legacy_downloads = LegacyDownloadIds::default();
         let mut completions_open = true;
         loop {
             let mut e = tokio::select! {
                 biased;
+                _ = &mut stopped => {
+                    record_queued(&mut events.control, &net.paused).await;
+                    break;
+                }
                 event = events.control.recv() => {
                     let Some(event) = event else { break };
                     event
@@ -328,6 +465,7 @@ pub fn spawn_dispatcher(
                         Some(event) => {
                             if let Some(id) = event["params"]["request"]["request"].as_str() {
                                 net.proxy_auth_requests.write().await.remove(id);
+                                net.paused.lock().await.remove(id);
                             }
                         }
                         None if events.completed.has_lost_events() => {
@@ -375,40 +513,116 @@ pub fn spawn_dispatcher(
                     eprintln!("Warning: failed to grant Firefox permissions for {url}: {error}");
                 }
             }
-            if e["params"]["isBlocked"] == true {
-                tokio::spawn(resolve(bidi.clone(), net.clone(), e));
+            let blocked = blocked_request(&e).map(|(id, phase)| (id.to_string(), phase));
+            if let Some((id, phase)) = blocked {
+                net.paused.lock().await.insert(id.clone(), phase);
+                tokio::spawn(resolve(bidi.clone(), net.clone(), id, phase, e));
             }
         }
-    }))
+    }));
+    Dispatcher { task, stop }
 }
 
-async fn resolve(bidi: Arc<BidiClient>, net: NetContext, event: Value) {
-    let id = event["params"]["request"]["request"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let (result, fallback, fallback_params) = match event["method"].as_str() {
-        Some("network.beforeRequestSent") => (
+async fn resolve(
+    bidi: Arc<BidiClient>,
+    net: NetContext,
+    id: String,
+    phase: InterceptPhase,
+    event: Value,
+) {
+    let result = match phase {
+        InterceptPhase::BeforeRequestSent => {
             before_request(
                 &bidi,
                 &net,
                 &event["params"]["request"],
                 event["params"]["context"].as_str(),
             )
-            .await,
-            "network.failRequest",
-            json!({"request": id}),
-        ),
-        Some("network.authRequired") => (
-            auth_required(&bidi, &net, &id, &event["params"]).await,
-            "network.continueWithAuth",
-            json!({"request": id, "action": "cancel"}),
-        ),
-        _ => return,
+            .await
+        }
+        InterceptPhase::AuthRequired => auth_required(&bidi, &net, &id, &event["params"]).await,
     };
-    if result.is_err() {
-        let _ = bidi.send(fallback, fallback_params).await;
+    if !acknowledged(&result) {
+        let fallback = match phase {
+            InterceptPhase::BeforeRequestSent => ("network.failRequest", json!({"request": id})),
+            InterceptPhase::AuthRequired => (
+                "network.continueWithAuth",
+                json!({"request": id, "action": "cancel"}),
+            ),
+        };
+        if !acknowledged(&bidi.send_raw(fallback.0, fallback.1).await) {
+            return;
+        }
     }
+    net.paused.lock().await.remove(&id);
+}
+
+/// True when the browser released the request, or reported it is no longer blocked.
+fn acknowledged<T>(result: &Result<T, BidiError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => error.code.as_deref() == Some("no such request"),
+    }
+}
+
+/// Removes `intercepts`, records the blocked requests still queued for `dispatcher`, and releases
+/// every paused request, all before `deadline`.
+pub(super) async fn release_interception(
+    bidi: &BidiClient,
+    net: &NetContext,
+    intercepts: Vec<String>,
+    dispatcher: Option<Dispatcher>,
+    deadline: tokio::time::Instant,
+) {
+    futures_util::future::join_all(intercepts.into_iter().map(|intercept| {
+        tokio::time::timeout_at(
+            deadline,
+            bidi.send_without_deadline_raw(
+                "network.removeIntercept",
+                json!({"intercept": intercept}),
+            ),
+        )
+    }))
+    .await;
+    if let Some(dispatcher) = dispatcher {
+        dispatcher.drain_and_stop(deadline).await;
+    }
+    let paused: Vec<(String, InterceptPhase)> = net
+        .paused
+        .lock()
+        .await
+        .iter()
+        .map(|(id, phase)| (id.clone(), *phase))
+        .collect();
+    let released = futures_util::future::join_all(paused.iter().map(|(id, phase)| async move {
+        let (method, params) = phase.release(id);
+        let done = acknowledged_before(bidi, deadline, method, params).await
+            || acknowledged_before(
+                bidi,
+                deadline,
+                "network.failRequest",
+                json!({"request": id}),
+            )
+            .await;
+        done.then_some(id.as_str())
+    }))
+    .await;
+    let mut queued = net.paused.lock().await;
+    for id in released.into_iter().flatten() {
+        queued.remove(id);
+    }
+}
+
+/// Sends a release command and reports whether the browser acknowledged it before `deadline`.
+async fn acknowledged_before(
+    bidi: &BidiClient,
+    deadline: tokio::time::Instant,
+    method: &str,
+    params: Value,
+) -> bool {
+    tokio::time::timeout_at(deadline, bidi.send_without_deadline_raw(method, params))
+        .await
+        .is_ok_and(|result| acknowledged(&result))
 }
 
 async fn before_request(
@@ -416,7 +630,7 @@ async fn before_request(
     net: &NetContext,
     request: &Value,
     context: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), BidiError> {
     let id = request["request"].as_str().unwrap_or("");
     let url = request["url"].as_str().unwrap_or("");
     let blank = match context {
@@ -464,7 +678,7 @@ async fn before_request(
     };
     match decision {
         NetworkDecision::Fail => {
-            bidi.send("network.failRequest", json!({"request": id}))
+            bidi.send_raw("network.failRequest", json!({"request": id}))
                 .await?;
         }
         NetworkDecision::Fulfill {
@@ -472,7 +686,7 @@ async fn before_request(
             headers,
             body,
         } => {
-            bidi.send(
+            bidi.send_raw(
                 "network.provideResponse",
                 json!({
                     "request": id,
@@ -488,7 +702,7 @@ async fn before_request(
             if let Some(headers) = headers {
                 params["headers"] = bidi_headers(headers);
             }
-            bidi.send("network.continueRequest", params).await?;
+            bidi.send_raw("network.continueRequest", params).await?;
         }
     }
     Ok(())
@@ -502,7 +716,7 @@ async fn auth_required(
     net: &NetContext,
     id: &str,
     event: &Value,
-) -> Result<(), String> {
+) -> Result<(), BidiError> {
     let status = event["response"]["status"].as_i64().unwrap_or(0);
     let credentials = if status == 407 {
         net.proxy_credentials.read().await.clone()
@@ -518,7 +732,7 @@ async fn auth_required(
         false
     };
     let params = auth_response(id, status, credentials, may_retry);
-    bidi.send("network.continueWithAuth", params).await?;
+    bidi.send_raw("network.continueWithAuth", params).await?;
     Ok(())
 }
 
@@ -1204,7 +1418,9 @@ pub async fn waitfordownload(cmd: &Value, state: &mut DaemonState) -> Result<Val
 mod tests {
     use super::*;
     use crate::native::actions::RouteResponse;
-    use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
+    use crate::native::bidi::session::tests::{
+        fake_bidi_with_replies, fake_session_with_replies, FakeReply,
+    };
 
     fn mock_route(pattern: &str, body: &str, status: u16) -> RouteEntry {
         RouteEntry {
@@ -1764,6 +1980,125 @@ mod tests {
                 "response": {"status": 200, "headers": []},
             },
         })
+    }
+
+    /// Runs one paused request through `resolve`, answering its releases with `replies` in order.
+    async fn resolve_blocked(
+        phase: InterceptPhase,
+        replies: Vec<FakeReply>,
+    ) -> (NetContext, Vec<String>) {
+        let replies = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        let (url, _tx, calls, _) = fake_bidi_with_replies(move |_: &Value| {
+            replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(FakeReply::Result(json!({})))
+        })
+        .await;
+        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let net = NetContext::default();
+        net.paused.lock().await.insert("req-1".to_string(), phase);
+        let event = request_event(phase.event(), "req-1", "https://example.com/", true);
+        resolve(bidi, net.clone(), "req-1".to_string(), phase, event).await;
+        let calls = calls.lock().unwrap().clone();
+        (net, calls)
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_falls_back_to_failing_the_request() {
+        let (net, calls) = resolve_blocked(
+            InterceptPhase::BeforeRequestSent,
+            vec![
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "release failed",
+                },
+                FakeReply::Result(json!({})),
+            ],
+        )
+        .await;
+
+        assert_eq!(calls, ["network.continueRequest", "network.failRequest"]);
+        assert!(net.paused.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_release_and_fallback_both_fail_stays_paused() {
+        let (net, calls) = resolve_blocked(
+            InterceptPhase::BeforeRequestSent,
+            vec![
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "release failed",
+                },
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "failing the request failed",
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(calls, ["network.continueRequest", "network.failRequest"]);
+        assert_eq!(
+            net.paused.lock().await.get("req-1"),
+            Some(&InterceptPhase::BeforeRequestSent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_browser_no_longer_holds_counts_as_released() {
+        let (net, calls) = resolve_blocked(
+            InterceptPhase::BeforeRequestSent,
+            vec![FakeReply::Error {
+                error: "no such request",
+                message: "the request is no longer blocked",
+            }],
+        )
+        .await;
+
+        assert_eq!(calls, ["network.continueRequest"]);
+        assert!(net.paused.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopping_dispatcher_records_blocked_events_that_are_still_queued() {
+        let (ff, tx, _) = fake_session().await;
+        let mut events = subscribe_dispatcher(&ff.bidi);
+        let mut received = ff.bidi.subscribe_buffered();
+        for event in [
+            request_event(
+                "network.beforeRequestSent",
+                "queued",
+                "https://example.com/",
+                true,
+            ),
+            request_event("network.authRequired", "auth", "https://example.com/", true),
+            request_event(
+                "network.beforeRequestSent",
+                "open",
+                "https://example.com/",
+                false,
+            ),
+        ] {
+            tx.send(event).unwrap();
+        }
+        for _ in 0..3 {
+            received.recv().await.unwrap();
+        }
+
+        let net = NetContext::default();
+        record_queued(&mut events.control, &net.paused).await;
+
+        let paused = net.paused.lock().await;
+        assert_eq!(
+            paused.get("queued"),
+            Some(&InterceptPhase::BeforeRequestSent)
+        );
+        assert_eq!(paused.get("auth"), Some(&InterceptPhase::AuthRequired));
+        assert!(!paused.contains_key("open"));
+        assert_eq!(paused.len(), 2);
     }
 
     #[tokio::test]
