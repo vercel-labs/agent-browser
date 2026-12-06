@@ -112,14 +112,19 @@ fn print_with_boundaries(content: &str, origin: Option<&str>, opts: &OutputOptio
     }
 }
 
+pub(crate) fn format_snapshot_delta_body(
+    snapshot: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    serde_json::to_string_pretty(snapshot)
+        .unwrap_or_else(|_| serde_json::Value::Object(snapshot.clone()).to_string())
+}
+
 fn format_snapshot_delta(
     snapshot: &serde_json::Map<String, serde_json::Value>,
     origin: Option<&str>,
     opts: &OutputOptions,
 ) -> String {
-    let content = serde_json::to_string_pretty(snapshot)
-        .unwrap_or_else(|_| serde_json::Value::Object(snapshot.clone()).to_string());
-    format_with_boundaries(&content, origin, opts)
+    format_with_boundaries(&format_snapshot_delta_body(snapshot), origin, opts)
 }
 
 /// Text a `dialog status` response takes from the page: the dialog message and
@@ -1405,9 +1410,7 @@ pub(crate) fn format_observation_with_nonce(
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0);
                     let body = observation_body(
-                        &serde_json::to_string_pretty(snapshot).unwrap_or_else(|_| {
-                            serde_json::Value::Object(snapshot.clone()).to_string()
-                        }),
+                        &format_snapshot_delta_body(snapshot),
                         origin,
                         opts,
                         nonce,
