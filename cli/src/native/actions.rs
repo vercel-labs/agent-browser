@@ -31537,13 +31537,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({ "action": "launch", "cdpPort": 9222, "allowedDomains": ["example.com"] }))
         );
-        let attached =
-            AttachedTarget::Firefox("ws://127.0.0.1:9333/session?devtools=6080".to_string());
+        let attached = AttachedTarget::Firefox("ws://127.0.0.1:9333/session".to_string());
         assert_eq!(
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({
                 "action": "launch",
-                "cdpUrl": "ws://127.0.0.1:9333/session?devtools=6080",
+                "cdpUrl": "ws://127.0.0.1:9333/session",
                 "allowedDomains": ["example.com"]
             }))
         );
@@ -31625,23 +31624,18 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[tokio::test]
-    async fn test_firefox_attach_detection_preserves_explicit_devtools() {
-        for (suffix, explicit) in [
-            ("/session", false),
-            ("/session?devtools=6080", true),
-            ("/session?devtools=6000", true),
-        ] {
-            let target = format!("ws://127.0.0.1:9333{suffix}");
-            let AttachConnection::Firefox(parsed) =
-                detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
-                    .await
-                    .unwrap()
-            else {
-                panic!("expected a Firefox attach target");
-            };
-            assert_eq!(parsed.bidi_url, "ws://127.0.0.1:9333/session");
-            assert_eq!(parsed.devtools_explicit, explicit);
-        }
+    async fn test_firefox_attach_detection_parses_firefox_session_endpoint() {
+        let parsed = detect_attach_connection(
+            "ws://127.0.0.1:9333/session",
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
+        .unwrap();
+        let AttachConnection::Firefox(parsed) = parsed else {
+            panic!("expected a Firefox attach target");
+        };
+        assert_eq!(parsed.bidi_url, "ws://127.0.0.1:9333/session");
     }
 
     async fn bare_cdp_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -31710,7 +31704,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         });
 
         let connection = detect_attach_connection(
-            &format!("ws://127.0.0.1:{port}/session?devtools=nope"),
+            &format!("ws://127.0.0.1:{port}/session"),
             None,
             &crate::tls::TrustOptions::default(),
         )
@@ -31722,7 +31716,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             error.starts_with("CDP WebSocket connect failed:"),
             "{error}"
         );
-        assert!(error.contains("invalid devtools port"), "{error}");
         server.abort();
     }
 
@@ -31731,7 +31724,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(
             combine_cdp_and_firefox_attach_errors(
                 "CDP discovery failed: connection refused",
-                "http://127.0.0.1:9333?devtools=6080",
+                "http://127.0.0.1:9333",
                 "handshake failed"
             ),
             "CDP discovery failed: connection refused; WebDriver BiDi: no Firefox remote agent for http://127.0.0.1:9333 (handshake failed)"
@@ -33751,15 +33744,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[test]
     fn test_auto_launch_error_context_names_a_firefox_attach() {
-        for target in [
-            "ws://127.0.0.1:9333/session",
-            "ws://127.0.0.1:9333/session?devtools=6080",
-        ] {
-            assert_eq!(
-                auto_launch_error_context(&Connection::Cdp(target.into()), None),
-                "Firefox attach failed"
-            );
-        }
+        assert_eq!(
+            auto_launch_error_context(&Connection::Cdp("ws://127.0.0.1:9333/session".into()), None),
+            "Firefox attach failed"
+        );
         assert_eq!(
             auto_launch_error_context(&Connection::Cdp("9333".into()), Some("firefox")),
             "Firefox attach failed"
@@ -37476,7 +37464,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let direct = json!({
             "id": "1",
             "action": "launch",
-            "cdpUrl": "ws://127.0.0.1:9/session?devtools=6080",
+            "cdpUrl": "ws://127.0.0.1:9/session",
             "restoreKey": "next-session",
         });
         let probed =
@@ -37527,7 +37515,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     #[tokio::test]
     async fn test_a_session_endpoint_is_parsed_while_a_port_is_detected_over_bidi() {
         let parsed = detect_attach_connection(
-            "ws://127.0.0.1:9/session?devtools=6080",
+            "ws://127.0.0.1:9/session",
             None,
             &crate::tls::TrustOptions::default(),
         )
@@ -37537,7 +37525,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             panic!("a /session endpoint is Firefox without a probe");
         };
         assert_eq!(target.bidi_url, "ws://127.0.0.1:9/session");
-        assert!(target.devtools_explicit);
 
         let (port, handshakes, server) = bidi_only_server().await;
         let detected = detect_attach_connection(
@@ -37551,14 +37538,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             panic!("a port that refuses CDP but answers the BiDi handshake is Firefox");
         };
         assert_eq!(target.bidi_url, format!("ws://127.0.0.1:{port}/session"));
-        assert!(!target.devtools_explicit);
         assert!(handshakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         server.abort();
     }
 
     #[tokio::test]
     async fn test_a_positional_attach_carries_the_user_agent_and_ignores_launch_only_flags() {
-        use crate::native::bidi::session::tests::{fake_bidi_with, fake_devtools};
+        use crate::native::bidi::session::tests::fake_bidi_with;
 
         let (_env, mut state) = isolated_state();
         state.settings = Running::defaults();
@@ -37582,16 +37568,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 _ => json!({}),
             })
             .await;
-        let devtools_port = match fake_devtools().await {
-            bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
-            bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
-        };
 
         let resp = execute_command(
             &json!({
                 "id": "1",
                 "action": "launch",
-                "cdpUrl": format!("{bidi_url}/session?devtools={devtools_port}"),
+                "cdpUrl": format!("{bidi_url}/session"),
                 "settings": {
                     "user-agent": "CarriedUA/1.0",
                     "allow-file-access": true,
@@ -37676,7 +37658,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_a_local_session_attaching_to_firefox_ignores_launch_only_flags() {
-        use crate::native::bidi::session::tests::{fake_bidi_with, fake_devtools};
+        use crate::native::bidi::session::tests::fake_bidi_with;
 
         for (named, settings) in [
             (true, json!({ "allow-file-access": true, "webgpu": true })),
@@ -37702,11 +37684,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                     _ => json!({}),
                 })
                 .await;
-            let devtools_port = match fake_devtools().await {
-                bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
-                bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
-            };
-            let target = format!("{bidi_url}/session?devtools={devtools_port}");
+            let target = format!("{bidi_url}/session");
 
             let resp = execute_command(
                 &json!({
@@ -38481,11 +38459,7 @@ mod firefox_routing_tests {
                 _ => json!({}),
             })
             .await;
-        let devtools_port = match bidi::session::tests::fake_devtools().await {
-            bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
-            bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
-        };
-        let target = format!("{bidi_url}/session?devtools={devtools_port}");
+        let target = format!("{bidi_url}/session");
 
         let mut state = DaemonState::new();
         state.engine = "firefox".to_string();
@@ -38543,7 +38517,7 @@ mod firefox_routing_tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             drop(listener);
-            format!("ws://127.0.0.1:{port}/session?devtools={port}")
+            format!("ws://127.0.0.1:{port}/session")
         };
         state.settings.set(Key::Cdp, json!(unreachable.clone()));
         state.attached_target = Some(AttachedTarget::Firefox(unreachable));
