@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use serde_json::{json, Value};
 
-use super::attach::{Destination, Engine, Reach, Transition, FIREFOX};
+use super::attach::{placement, Destination, Engine, Reach, Transition, Where, FIREFOX};
 use super::patch::{Patch, Requested};
 use super::running::{Connection, Running};
 use super::spec::{redacted, spec, Effect, Key, SPECS};
@@ -398,6 +398,16 @@ impl Running {
                     }
                     let reach = destination.reach(key);
                     if reach == Reach::Ignored {
+                        if placement(key) == Where::BidiOnly {
+                            changes.push(change(
+                                key,
+                                Requested::Default,
+                                Some(current.clone()),
+                                Reach::InPlace,
+                            ));
+                            next.unassign(key);
+                            continue;
+                        }
                         ignored.push(change(
                             key,
                             Requested::Default,

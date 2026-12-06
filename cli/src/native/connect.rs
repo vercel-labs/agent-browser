@@ -427,7 +427,7 @@ async fn probe_http_endpoint(endpoint: &Endpoint) -> Result<Probe, Failure> {
 /// Sorts a failed CDP attempt into a terminal or retryable failure and reports
 /// whether the endpoint rejected the credentials, which alone is not terminal.
 fn classify_cdp_failure(error: String) -> (Failure, bool) {
-    if is_tls_error(&error) {
+    if is_tls_failure(&error) {
         return (Failure::terminal(error), false);
     }
     let credentials_rejected = is_authentication_error(&error);
@@ -672,10 +672,11 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
     for (name, value) in endpoint.headers_for(&url) {
         request = request.header(name, value);
     }
+    let request_target = format!("WebDriver status request to {label}");
     let response = request
         .send()
         .await
-        .map_err(|error| request_failure(error, &label))?;
+        .map_err(|error| transport_failure(error, &request_target))?;
 
     let status = response.status().as_u16();
     if matches!(status, 401 | 403) {
@@ -685,10 +686,10 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
         return Ok(WebDriverProbe::Unrecognized);
     }
 
-    let body = match read_probe_body(response, &label).await {
-        Ok(body) => body,
-        Err(failure) => return Err(failure),
-    };
+    let body_target = format!("WebDriver status response from {label}");
+    let body = read_bounded_body(response, MAX_PROBE_BODY, &body_target)
+        .await
+        .map_err(transport_failure_message)?;
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return Ok(WebDriverProbe::Unrecognized);
     };
@@ -702,44 +703,109 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
     }
 }
 
-/// Reads a `/status` body up to [`MAX_PROBE_BODY`] bytes before parsing it.
-async fn read_probe_body(mut response: reqwest::Response, label: &str) -> Result<Vec<u8>, Failure> {
+/// Reads a response body up to `max_bytes`, failing as soon as the declared
+/// or streamed size passes the limit.
+pub(crate) async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let oversized = || body_limit_error(label, max_bytes);
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(oversized());
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| request_failure(error, label))?
+        .map_err(|error| format_transport(&error, label, "Endpoint"))?
     {
-        if body.len() + chunk.len() > MAX_PROBE_BODY {
-            return Err(Failure::retry(format!(
-                "WebDriver status response from {label} exceeded {MAX_PROBE_BODY} bytes"
-            )));
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Err(oversized());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
-fn request_failure(error: reqwest::Error, label: &str) -> Failure {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+pub(super) fn body_limit_error(label: &str, max_bytes: usize) -> String {
+    format!("{label} exceeded {max_bytes} bytes")
+}
+
+/// Returns whether a request failed because of TLS.
+pub(crate) fn is_tls_error(error: &reqwest::Error) -> bool {
+    tls_cause(error).is_some()
+}
+
+/// Formats a request failure with its target, dropping the URL and naming the
+/// TLS cause when there is one.
+pub(crate) fn format_transport_error(error: &reqwest::Error, target: &str) -> String {
+    format_transport(error, target, target)
+}
+
+fn format_transport(error: &reqwest::Error, target: &str, tls_target: &str) -> String {
+    if let Some(tls) = tls_cause(error) {
+        format!("{tls_target} TLS error: {tls}")
+    } else if error.is_timeout() {
+        format!("{target} timed out")
+    } else if let Some(detail) = transport_detail(error) {
+        format!("{target} failed: {detail}")
+    } else {
+        format!("{target} failed")
+    }
+}
+
+fn tls_cause(error: &reqwest::Error) -> Option<&rustls::Error> {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         if let Some(tls) = current.downcast_ref::<rustls::Error>() {
-            return Failure::terminal(format!("Endpoint TLS error: {tls}"));
+            return Some(tls);
         }
         cause = current.source();
     }
-    Failure::retry(format!(
-        "WebDriver status request to {label} failed: {}",
-        error.without_url()
-    ))
+    None
+}
+
+/// Renders a request failure with the URL it names removed, or nothing when
+/// the URL cannot be removed with certainty.
+fn transport_detail(error: &reqwest::Error) -> Option<String> {
+    let display = error.to_string();
+    let Some(url) = error.url() else {
+        return Some(display);
+    };
+    display
+        .strip_suffix(&format!(" for url ({url})"))
+        .map(str::to_string)
+}
+
+/// Maps a request failure to a terminal TLS failure or a retryable one.
+fn transport_failure(error: reqwest::Error, target: &str) -> Failure {
+    let message = format_transport(&error, target, "Endpoint");
+    if is_tls_error(&error) {
+        Failure::terminal(message)
+    } else {
+        Failure::retry(message)
+    }
+}
+
+fn transport_failure_message(message: String) -> Failure {
+    if is_tls_failure(&message) {
+        Failure::terminal(message)
+    } else {
+        Failure::retry(message)
+    }
 }
 
 fn authentication_failure(status: u16, label: &str) -> String {
     format!("Endpoint authentication failed (HTTP {status}) at {label}")
 }
 
-fn is_tls_error(error: &str) -> bool {
-    error.starts_with("CDP TLS error:") || error.starts_with("Endpoint TLS error:")
+pub(super) fn is_tls_failure(message: &str) -> bool {
+    message.starts_with("CDP TLS error:") || message.starts_with("Endpoint TLS error:")
 }
 
 fn is_authentication_error(error: &str) -> bool {
@@ -778,343 +844,130 @@ fn session_url(url: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
+    use crate::native::test_wire::{
+        spawn_http, spawn_http_ws, spawn_ws, HttpReply, MockServer, RecordedRequest, WsHandler,
+    };
     use serde_json::{json, Value};
-    use std::sync::{Arc, Mutex as StdMutex};
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::task::JoinHandle;
-    use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-    use tokio_tungstenite::tungstenite::Message;
 
-    #[derive(Clone)]
-    enum FakeWire {
-        Cdp,
-        Bidi { bound: bool },
-        BidiError { code: String, message: String },
+    fn route(request: &RecordedRequest) -> &str {
+        request.path.split('?').next().unwrap_or_default()
     }
 
-    #[derive(Clone)]
-    struct Recorded {
-        path: String,
-        headers: Vec<(String, String)>,
+    fn paths(server: &MockServer) -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .map(|request| route(request).to_string())
+            .collect()
     }
 
-    struct FakeServer {
-        port: u16,
-        records: Arc<StdMutex<Vec<Recorded>>>,
-        messages: Arc<StdMutex<Vec<(String, u64)>>>,
-        task: JoinHandle<()>,
+    fn not_found() -> HttpReply {
+        HttpReply::status("404 Not Found", "")
     }
 
-    impl Drop for FakeServer {
-        fn drop(&mut self) {
-            self.task.abort();
+    fn version_info(request: &RecordedRequest, path: &str) -> HttpReply {
+        if route(request) != "/json/version" {
+            return not_found();
         }
+        let host = request.header("host").unwrap_or_default();
+        HttpReply::json(json!({"webSocketDebuggerUrl": format!("ws://{host}{path}")}).to_string())
     }
 
-    #[derive(Clone)]
-    struct HttpConfig {
-        version_ws: Option<String>,
-        status: Option<(String, u16, Value)>,
-        routes: Vec<(String, FakeWire)>,
-        records: Arc<StdMutex<Vec<Recorded>>>,
-        messages: Arc<StdMutex<Vec<(String, u64)>>>,
+    fn status_reply(ready: bool) -> HttpReply {
+        HttpReply::json(json!({"value": {"ready": ready}}).to_string())
     }
 
-    async fn http_server(
-        version_ws: Option<&str>,
-        status: Option<(&str, u16, Value)>,
-        routes: Vec<(&str, FakeWire)>,
-    ) -> FakeServer {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let records = Arc::new(StdMutex::new(Vec::new()));
-        let messages = Arc::new(StdMutex::new(Vec::new()));
-        let config = HttpConfig {
-            version_ws: version_ws.map(|path| format!("ws://127.0.0.1:{port}{path}")),
-            status: status.map(|(path, code, body)| (path.to_string(), code, body)),
-            routes: routes
-                .into_iter()
-                .map(|(path, wire)| (path.to_string(), wire))
-                .collect(),
-            records: records.clone(),
-            messages: messages.clone(),
-        };
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let config = config.clone();
-                tokio::spawn(async move {
-                    handle_http(stream, config).await;
-                });
-            }
-        });
-        FakeServer {
-            port,
-            records,
-            messages,
-            task,
-        }
-    }
-
-    async fn ws_server(wire: FakeWire) -> FakeServer {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let records = Arc::new(StdMutex::new(Vec::new()));
-        let messages = Arc::new(StdMutex::new(Vec::new()));
-        let task = tokio::spawn({
-            let records = records.clone();
-            let messages = messages.clone();
-            async move {
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let wire = wire.clone();
-                    let records = records.clone();
-                    let messages = messages.clone();
-                    tokio::spawn(async move {
-                        serve_websocket(stream, wire, records, messages).await;
-                    });
-                }
-            }
-        });
-        FakeServer {
-            port,
-            records,
-            messages,
-            task,
-        }
-    }
-
-    async fn handle_http(mut stream: TcpStream, config: HttpConfig) {
-        let Some(head) = peek_head(&stream).await else {
-            return;
-        };
-        if head.is_empty() {
-            return;
-        }
-        let path = request_path(&head);
-        let websocket = is_websocket(&head);
-
-        if websocket {
-            let route = config
-                .routes
-                .iter()
-                .find(|(route, _)| route == &path)
-                .map(|(_, wire)| wire.clone());
-            if let Some(wire) = route {
-                serve_websocket(stream, wire, config.records, config.messages).await;
-                return;
-            }
-            record(&config.records, &path, &head);
-            drain_head(&mut stream).await;
-            respond(&mut stream, 404, "").await;
-            return;
-        }
-
-        record(&config.records, &path, &head);
-        drain_head(&mut stream).await;
-
-        if path == "/json/version" {
-            if let Some(ws) = &config.version_ws {
-                let body = json!({ "webSocketDebuggerUrl": ws }).to_string();
-                respond(&mut stream, 200, &body).await;
-                return;
+    fn status_server(
+        path: &'static str,
+        reply: fn() -> HttpReply,
+    ) -> impl Fn(RecordedRequest) -> HttpReply + Send + Sync + 'static {
+        move |request: RecordedRequest| {
+            if route(&request) == path {
+                reply()
+            } else {
+                not_found()
             }
         }
-        if let Some((route, code, body)) = &config.status {
-            if route == &path {
-                respond(&mut stream, *code, &body.to_string()).await;
-                return;
-            }
-        }
-        respond(&mut stream, 404, "").await;
     }
 
-    async fn serve_websocket(
-        stream: TcpStream,
-        wire: FakeWire,
-        records: Arc<StdMutex<Vec<Recorded>>>,
-        messages: Arc<StdMutex<Vec<(String, u64)>>>,
-    ) {
-        let handshake = accept_hdr_async(stream, move |request: &Request, response: Response| {
-            let path = request.uri().path().to_string();
-            let headers = request
-                .headers()
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.as_str().to_string(),
-                        value.to_str().unwrap_or_default().to_string(),
-                    )
-                })
-                .collect();
-            records.lock().unwrap().push(Recorded { path, headers });
-            Ok(response)
-        })
-        .await;
-        let Ok(mut stream) = handshake else {
-            return;
-        };
+    fn handler_at<H>(
+        path: &'static str,
+        handler: H,
+    ) -> impl Fn(&RecordedRequest) -> Option<WsHandler> + Send + Sync + 'static
+    where
+        H: Clone + Fn(Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        move |request: &RecordedRequest| {
+            if route(request) == path {
+                Some(Box::new(handler.clone()))
+            } else {
+                None
+            }
+        }
+    }
 
-        while let Some(Ok(message)) = stream.next().await {
-            let Message::Text(text) = message else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let method = value
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            messages.lock().unwrap().push((method.clone(), id));
-            let reply = match (wire.clone(), method.as_str()) {
-                (FakeWire::Cdp, "session.status") => json!({
-                    "id": id,
-                    "error": {"code": -32601, "message": "'session.status' wasn't found"}
-                }),
-                (FakeWire::Cdp, _) => json!({"id": id, "result": {}}),
-                (FakeWire::Bidi { .. }, "session.status") => json!({
+    fn request_id(message: &Value) -> Value {
+        message.get("id").cloned().unwrap_or_else(|| json!(0))
+    }
+
+    fn cdp_reply(message: Value) -> Option<Value> {
+        let id = request_id(&message);
+        match message.get("method").and_then(Value::as_str) {
+            Some("session.status") => Some(json!({
+                "id": id,
+                "error": {"code": -32601, "message": "'session.status' wasn't found"}
+            })),
+            _ => Some(json!({"id": id, "result": {}})),
+        }
+    }
+
+    fn bidi_reply(bound: bool) -> impl Clone + Fn(Value) -> Option<Value> + Send + Sync + 'static {
+        move |message: Value| {
+            let id = request_id(&message);
+            let reply = match (message.get("method").and_then(Value::as_str), bound) {
+                (Some("session.status"), _) => json!({
                     "type": "success",
                     "id": id,
                     "result": {"ready": true, "message": ""}
                 }),
-                (FakeWire::Bidi { bound: true }, "browsingContext.getTree") => json!({
+                (Some("browsingContext.getTree"), true) => json!({
                     "type": "success",
                     "id": id,
                     "result": {"contexts": []}
                 }),
-                (FakeWire::Bidi { bound: false }, "browsingContext.getTree") => json!({
+                (Some("browsingContext.getTree"), false) => json!({
                     "type": "error",
                     "id": id,
                     "error": "invalid session id",
                     "message": "no session"
                 }),
-                (FakeWire::BidiError { code, message }, "browsingContext.getTree") => json!({
+                _ => json!({"type": "success", "id": id, "result": {}}),
+            };
+            Some(reply)
+        }
+    }
+
+    fn bidi_error_reply(
+        code: &'static str,
+        detail: &'static str,
+    ) -> impl Clone + Fn(Value) -> Option<Value> + Send + Sync + 'static {
+        move |message: Value| {
+            let id = request_id(&message);
+            let reply = match message.get("method").and_then(Value::as_str) {
+                Some("browsingContext.getTree") => json!({
                     "type": "error",
                     "id": id,
                     "error": code,
-                    "message": message
+                    "message": detail
                 }),
-                (FakeWire::BidiError { .. }, "session.status") => json!({
+                _ => json!({
                     "type": "success",
                     "id": id,
                     "result": {"ready": true, "message": ""}
                 }),
-                (FakeWire::Bidi { .. }, _) | (FakeWire::BidiError { .. }, _) => {
-                    json!({"type": "success", "id": id, "result": {}})
-                }
             };
-            if stream.send(Message::Text(reply.to_string())).await.is_err() {
-                return;
-            }
+            Some(reply)
         }
-    }
-
-    async fn peek_head(stream: &TcpStream) -> Option<Vec<u8>> {
-        let mut buffer = vec![0u8; 8192];
-        for _ in 0..200 {
-            let read = stream.peek(&mut buffer).await.ok()?;
-            if read == 0 {
-                return Some(Vec::new());
-            }
-            let head = &buffer[..read];
-            if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                return Some(head.to_vec());
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        Some(Vec::new())
-    }
-
-    async fn drain_head(stream: &mut TcpStream) {
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 512];
-        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
-            }
-            if bytes.len() > 64 * 1024 {
-                break;
-            }
-        }
-    }
-
-    async fn respond(stream: &mut TcpStream, code: u16, body: &str) {
-        let reason = match code {
-            200 => "OK",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            _ => "Error",
-        };
-        let response = format!(
-            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-    }
-
-    fn record(records: &Arc<StdMutex<Vec<Recorded>>>, path: &str, head: &[u8]) {
-        records.lock().unwrap().push(Recorded {
-            path: path.to_string(),
-            headers: parse_headers(head),
-        });
-    }
-
-    fn parse_headers(head: &[u8]) -> Vec<(String, String)> {
-        let text = String::from_utf8_lossy(head);
-        text.lines()
-            .skip(1)
-            .take_while(|line| !line.is_empty())
-            .filter_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                Some((name.trim().to_string(), value.trim().to_string()))
-            })
-            .collect()
-    }
-
-    fn request_path(head: &[u8]) -> String {
-        let text = String::from_utf8_lossy(head);
-        text.lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/")
-            .split('?')
-            .next()
-            .unwrap_or("/")
-            .to_string()
-    }
-
-    fn is_websocket(head: &[u8]) -> bool {
-        String::from_utf8_lossy(head)
-            .to_ascii_lowercase()
-            .contains("\r\nupgrade: websocket")
-    }
-
-    fn paths(server: &FakeServer) -> Vec<String> {
-        server
-            .records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|record| record.path.clone())
-            .collect()
-    }
-
-    fn messages(server: &FakeServer) -> Vec<(String, u64)> {
-        server.messages.lock().unwrap().clone()
     }
 
     fn endpoint(target: &str) -> Endpoint {
@@ -1123,12 +976,12 @@ mod tests {
 
     #[tokio::test]
     async fn bare_port_json_version_probes_cdp() {
-        let server = http_server(
-            Some("/devtools/browser/test"),
-            None,
-            vec![("/devtools/browser/test", FakeWire::Cdp)],
+        let server = spawn_http_ws(
+            |request: RecordedRequest| version_info(&request, "/devtools/browser/test"),
+            handler_at("/devtools/browser/test", cdp_reply),
         )
         .await;
+
         let probe = probe(&endpoint(&server.port.to_string())).await.unwrap();
         let Probe::Cdp(prepared) = probe else {
             panic!("expected a CDP probe");
@@ -1140,16 +993,7 @@ mod tests {
 
     #[tokio::test]
     async fn webdriver_status_ready_preserves_the_base_path() {
-        let server = http_server(
-            None,
-            Some((
-                "/wd/hub/status",
-                200,
-                json!({"value": {"ready": true, "message": ""}}),
-            )),
-            vec![],
-        )
-        .await;
+        let server = spawn_http(status_server("/wd/hub/status", || status_reply(true))).await;
         let target = format!("http://127.0.0.1:{}/wd/hub", server.port);
         let probe = probe(&endpoint(&target)).await.unwrap();
         assert!(matches!(probe, Probe::WebDriver));
@@ -1158,12 +1002,7 @@ mod tests {
 
     #[tokio::test]
     async fn root_http_endpoint_without_explicit_port_probes_webdriver() {
-        let server = http_server(
-            None,
-            Some(("/status", 200, json!({"value": {"ready": true}}))),
-            vec![],
-        )
-        .await;
+        let server = spawn_http(status_server("/status", || status_reply(true))).await;
         let mut endpoint = endpoint(&format!("http://127.0.0.1:{}", server.port));
         endpoint.explicit_port = false;
         let probe = probe(&endpoint).await.unwrap();
@@ -1173,10 +1012,15 @@ mod tests {
 
     #[tokio::test]
     async fn root_http_endpoint_without_explicit_port_probes_cdp_discovery() {
-        let server = http_server(
-            Some("/devtools/browser/root"),
-            Some(("/status", 200, json!({"value": {"ready": true}}))),
-            vec![("/devtools/browser/root", FakeWire::Cdp)],
+        let server = spawn_http_ws(
+            |request: RecordedRequest| {
+                if route(&request) == "/status" {
+                    status_reply(true)
+                } else {
+                    version_info(&request, "/devtools/browser/root")
+                }
+            },
+            handler_at("/devtools/browser/root", cdp_reply),
         )
         .await;
         let mut endpoint = endpoint(&format!("http://127.0.0.1:{}", server.port));
@@ -1194,18 +1038,15 @@ mod tests {
 
     #[tokio::test]
     async fn webdriver_status_not_ready_is_terminal() {
-        let server = http_server(
-            None,
-            Some((
-                "/status",
-                200,
+        let server = spawn_http(status_server("/status", || {
+            HttpReply::json(
                 json!({"value": {
                     "ready": false,
                     "message": "starting token=topsecret <b>retry</b>"
-                }}),
-            )),
-            vec![],
-        )
+                }})
+                .to_string(),
+            )
+        }))
         .await;
         let target = format!("http://127.0.0.1:{}", server.port);
         let endpoint = endpoint(&target);
@@ -1224,11 +1065,9 @@ mod tests {
 
     #[tokio::test]
     async fn webdriver_auth_failure_is_terminal() {
-        let server = http_server(
-            None,
-            Some(("/status", 401, json!({"value": {"ready": false}}))),
-            vec![],
-        )
+        let server = spawn_http(status_server("/status", || {
+            HttpReply::status("401 Unauthorized", "")
+        }))
         .await;
         let target = format!("http://127.0.0.1:{}", server.port);
         let error = match probe(&endpoint(&target)).await {
@@ -1241,46 +1080,15 @@ mod tests {
 
     #[tokio::test]
     async fn speculative_json_version_auth_does_not_block_webdriver_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let records = Arc::new(StdMutex::new(Vec::new()));
-        let messages = Arc::new(StdMutex::new(Vec::new()));
-        let task = tokio::spawn({
-            let records = records.clone();
-            async move {
-                loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let records = records.clone();
-                    tokio::spawn(async move {
-                        let Some(head) = peek_head(&stream).await else {
-                            return;
-                        };
-                        if head.is_empty() {
-                            return;
-                        }
-                        let path = request_path(&head);
-                        record(&records, &path, &head);
-                        drain_head(&mut stream).await;
-                        match path.as_str() {
-                            "/json/version" => respond(&mut stream, 403, "").await,
-                            "/wd/hub/status" => {
-                                let body = json!({"value": {"ready": true}}).to_string();
-                                respond(&mut stream, 200, &body).await
-                            }
-                            _ => respond(&mut stream, 404, "").await,
-                        }
-                    });
-                }
+        let status = status_server("/wd/hub/status", || status_reply(true));
+        let server = spawn_http(move |request: RecordedRequest| {
+            if route(&request) == "/json/version" {
+                HttpReply::status("403 Forbidden", "")
+            } else {
+                status(request)
             }
-        });
-        let server = FakeServer {
-            port,
-            records,
-            messages,
-            task,
-        };
+        })
+        .await;
 
         let target = format!("http://127.0.0.1:{}/wd/hub", server.port);
         let probe = probe(&endpoint(&target)).await.unwrap();
@@ -1299,10 +1107,9 @@ mod tests {
 
     #[tokio::test]
     async fn http_fallback_reuses_the_unbound_bidi_socket() {
-        let server = http_server(
-            None,
-            None,
-            vec![("/session", FakeWire::Bidi { bound: false })],
+        let server = spawn_http_ws(
+            |_request: RecordedRequest| not_found(),
+            handler_at("/session", bidi_reply(false)),
         )
         .await;
         let target = format!("http://127.0.0.1:{}", server.port);
@@ -1314,7 +1121,11 @@ mod tests {
         assert!(!bound);
 
         client.send("session.new", json!({})).await.unwrap();
-        let ids: Vec<u64> = messages(&server).into_iter().map(|(_, id)| id).collect();
+        let ids: Vec<u64> = server
+            .messages()
+            .iter()
+            .filter_map(|message| message.get("id").and_then(Value::as_u64))
+            .collect();
         assert_eq!(ids, vec![1, 2, 3]);
         assert_eq!(
             paths(&server)
@@ -1324,24 +1135,20 @@ mod tests {
             1
         );
         let record = server
-            .records
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|record| record.path == "/session")
-            .cloned()
-            .unwrap();
+            .requests()
+            .into_iter()
+            .find(|request| route(request) == "/session")
+            .expect("no /session request");
         assert!(record.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("authorization") && value == "Bearer token"
+            name.eq_ignore_ascii_case("authorization") && value.as_str() == "Bearer token"
         }));
     }
 
     #[tokio::test]
     async fn http_fallback_keeps_the_base_path_for_bidi() {
-        let server = http_server(
-            None,
-            None,
-            vec![("/proxy/session", FakeWire::Bidi { bound: false })],
+        let server = spawn_http_ws(
+            |_request: RecordedRequest| not_found(),
+            handler_at("/proxy/session", bidi_reply(false)),
         )
         .await;
         let target = format!("http://127.0.0.1:{}/proxy", server.port);
@@ -1359,10 +1166,12 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_root_falls_back_to_the_session_url() {
-        let server = http_server(
-            None,
-            None,
-            vec![("/session", FakeWire::Bidi { bound: false })],
+        let server = spawn_http_ws(
+            |_request: RecordedRequest| not_found(),
+            |request: &RecordedRequest| match route(request) {
+                "/session" => Some(Box::new(bidi_reply(false)) as WsHandler),
+                _ => None,
+            },
         )
         .await;
         let target = format!("ws://127.0.0.1:{}", server.port);
@@ -1382,7 +1191,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_websocket_path_can_be_bound_bidi() {
-        let server = ws_server(FakeWire::Bidi { bound: true }).await;
+        let server = spawn_ws(bidi_reply(true)).await;
         let target = format!("ws://127.0.0.1:{}/custom/proxy/path", server.port);
         let probe = probe(&endpoint(&target)).await.unwrap();
         match &probe {
@@ -1391,14 +1200,14 @@ mod tests {
         }
         assert_eq!(paths(&server), vec!["/custom/proxy/path".to_string()]);
         probe.close().await;
-        assert!(!messages(&server)
-            .iter()
-            .any(|(method, _)| method == "session.end"));
+        assert!(!server.messages().iter().any(|message| {
+            message.get("method").and_then(Value::as_str) == Some("session.end")
+        }));
     }
 
     #[tokio::test]
     async fn direct_websocket_path_can_be_cdp() {
-        let server = ws_server(FakeWire::Cdp).await;
+        let server = spawn_ws(cdp_reply).await;
         let target = format!("ws://127.0.0.1:{}/custom/cdp", server.port);
         let Probe::Cdp(prepared) = probe(&endpoint(&target)).await.unwrap() else {
             panic!("expected a CDP probe");
@@ -1410,18 +1219,15 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_errors_do_not_echo_endpoint_secrets() {
-        let server = http_server(
-            None,
-            Some((
-                "/status",
-                200,
+        let server = spawn_http(status_server("/status", || {
+            HttpReply::json(
                 json!({"value": {
                     "ready": false,
                     "message": "rejected token=topsecret pass=hunter2"
-                }}),
-            )),
-            vec![],
-        )
+                }})
+                .to_string(),
+            )
+        }))
         .await;
         let target = format!(
             "http://user:hunter2@127.0.0.1:{}/?token=topsecret",
@@ -1438,11 +1244,7 @@ mod tests {
 
     #[tokio::test]
     async fn bidi_probe_errors_do_not_echo_endpoint_secrets() {
-        let server = ws_server(FakeWire::BidiError {
-            code: "unknown command".to_string(),
-            message: "echo topsecret".to_string(),
-        })
-        .await;
+        let server = spawn_ws(bidi_error_reply("unknown command", "echo topsecret")).await;
         let target = format!("ws://127.0.0.1:{}/custom/path?token=topsecret", server.port);
         let error = match probe(&endpoint(&target)).await {
             Ok(_) => panic!("an unrecognized BiDi error must fail the probe"),
@@ -1454,11 +1256,7 @@ mod tests {
 
     #[tokio::test]
     async fn bidi_probe_reports_a_malformed_error_code_as_a_protocol_error() {
-        let server = ws_server(FakeWire::BidiError {
-            code: "x token=topsecret".to_string(),
-            message: String::new(),
-        })
-        .await;
+        let server = spawn_ws(bidi_error_reply("x token=topsecret", "")).await;
         let target = format!("ws://127.0.0.1:{}/custom/path", server.port);
         let error = match probe(&endpoint(&target)).await {
             Ok(_) => panic!("a malformed BiDi error code must fail the probe"),
@@ -1466,6 +1264,45 @@ mod tests {
         };
         assert!(error.contains("protocol error"), "{error}");
         assert!(!error.contains("topsecret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bounded_body_accepts_the_exact_limit_and_rejects_one_more_byte() {
+        let server = spawn_http(|_request: RecordedRequest| {
+            HttpReply::CloseDelimited("12345678".to_string())
+        })
+        .await;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let response = client.get(format!("{base}/exact")).send().await.unwrap();
+        assert!(response.content_length().is_none());
+        let body = read_bounded_body(response, 8, "test body").await.unwrap();
+        assert_eq!(body, b"12345678".to_vec());
+
+        let response = client.get(format!("{base}/over")).send().await.unwrap();
+        assert!(response.content_length().is_none());
+        let error = read_bounded_body(response, 7, "test body")
+            .await
+            .unwrap_err();
+        assert_eq!(error, "test body exceeded 7 bytes");
+    }
+
+    #[tokio::test]
+    async fn transport_failures_do_not_echo_request_url_secrets() {
+        let server = spawn_http(|_| HttpReply::status("invalid", "")).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = client
+            .get(format!("http://127.0.0.1:{}/?token=topsecret", server.port))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error
+            .url()
+            .is_some_and(|url| url.query() == Some("token=topsecret")));
+        let message = format_transport_error(&error, "CDP");
+        assert!(message.starts_with("CDP failed"), "{message}");
+        assert!(!message.contains("topsecret"), "{message}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::types::BrowserVersionInfo;
+use crate::native::connect::{format_transport_error, is_tls_failure, read_bounded_body};
 
 /// Default timeout for CDP discovery HTTP requests.
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -13,6 +14,14 @@ const MAX_DISCOVERY_BODY: usize = 2 * 1024 * 1024;
 
 /// Redirects a discovery request follows before the chain is cut.
 const MAX_DISCOVERY_REDIRECTS: usize = 5;
+
+/// Transport target for discovery send failures, so TLS errors carry the
+/// `CDP TLS error:` prefix that marks them terminal.
+const DISCOVERY_TARGET: &str = "CDP";
+
+/// Label for bounded discovery body reads, kept so an oversized response keeps
+/// its own `CDP discovery response exceeded … bytes` text.
+const DISCOVERY_BODY_LABEL: &str = "CDP discovery response";
 
 /// Discover the CDP WebSocket URL for the given host and port.
 ///
@@ -416,9 +425,13 @@ async fn discover_cdp_ws(
         while let Some(msg) = ws_stream.next().await {
             match msg {
                 Ok(Message::Text(text)) => {
-                    if serde_json::from_str::<CdpReply>(&text).is_ok_and(|r| r.id == 1) {
-                        result = Ok(());
-                        break;
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if value.get("id").and_then(|v| v.as_u64()) == Some(1)
+                            && value.get("type").is_none()
+                        {
+                            result = Ok(());
+                            break;
+                        }
                     }
                 }
                 Ok(Message::Close(_)) | Err(_) => break,
@@ -435,18 +448,7 @@ async fn discover_cdp_ws(
 }
 
 fn is_terminal_error(error: &str) -> bool {
-    error.starts_with("CDP authentication failed (") || error.starts_with("CDP TLS error:")
-}
-
-fn request_error(error: reqwest::Error) -> String {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    while let Some(current) = cause {
-        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
-            return format!("CDP TLS error: {tls}");
-        }
-        cause = current.source();
-    }
-    format!("CDP request failed: {}", error.without_url())
+    error.starts_with("CDP authentication failed (") || is_tls_failure(error)
 }
 
 async fn reqwest_get_string(
@@ -461,7 +463,16 @@ async fn reqwest_get_string(
     for (key, value) in headers {
         request = request.header(key, value);
     }
-    let resp = request.send().await.map_err(request_error)?;
+    let resp = request.send().await.map_err(|error| {
+        let formatted = format_transport_error(&error, DISCOVERY_TARGET);
+        if is_tls_failure(&formatted) {
+            formatted
+        } else if error.is_timeout() {
+            format!("Timeout connecting to CDP: {formatted}")
+        } else {
+            format!("Failed to connect to CDP: {formatted}")
+        }
+    })?;
     let status = resp.status().as_u16();
     if matches!(status, 401 | 403) {
         return Err(format!("CDP authentication failed (HTTP {status})"));
@@ -469,7 +480,8 @@ async fn reqwest_get_string(
     if (300..400).contains(&status) {
         return Err(format!("CDP discovery redirect refused (HTTP {status})"));
     }
-    read_discovery_body(resp).await
+    let body = read_bounded_body(resp, MAX_DISCOVERY_BODY, DISCOVERY_BODY_LABEL).await?;
+    String::from_utf8(body).map_err(|_| "CDP discovery response was not UTF-8".to_string())
 }
 
 /// Keeps a discovery redirect only on the original origin and within the limit.
@@ -490,61 +502,41 @@ fn redirects_to_origin(previous: &[url::Url], next: &url::Url) -> bool {
             .is_some_and(|origin| origin.origin() == next.origin())
 }
 
-/// Reads a discovery body up to [`MAX_DISCOVERY_BODY`] bytes.
-async fn read_discovery_body(mut response: reqwest::Response) -> Result<String, String> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-        if body.len() + chunk.len() > MAX_DISCOVERY_BODY {
-            return Err(format!(
-                "CDP discovery response exceeded {MAX_DISCOVERY_BODY} bytes"
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    String::from_utf8(body).map_err(|_| "CDP discovery response was not UTF-8".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::native::test_wire::{
+        spawn_http, spawn_http_ws, spawn_scripted_http, HttpReply, WsHandler, WsReply,
+    };
+    use serde_json::{json, Value};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    const HTTP_404: &str =
-        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-
-    fn http_200(body: &str) -> String {
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",
-            body.len(), body
-        )
+    fn version_info() -> HttpReply {
+        HttpReply::json(r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:1234/"}"#)
     }
 
-    async fn accept_http(listener: &TcpListener, response: &str) {
-        let (mut s, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let _ = s.read(&mut buf).await;
-        s.write_all(response.as_bytes()).await.unwrap();
+    fn version_reply() -> WsHandler {
+        Box::new(|message: Value| -> WsReply {
+            let id = message.get("id").cloned()?;
+            Some(json!({
+                "id": id,
+                "result": {"protocolVersion": "1.3", "product": "Chrome/136"}
+            }))
+        })
     }
 
     #[tokio::test]
     async fn authentication_failure_stops_discovery() {
-        for status in [401, 403] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let server = tokio::spawn(async move {
-                let response = format!(
-                    "HTTP/1.1 {status} Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                accept_http(&listener, &response).await;
-                tokio::time::timeout(Duration::from_millis(300), listener.accept())
-                    .await
-                    .is_err()
-            });
-            let error = discover_cdp_url("127.0.0.1", port, None).await.unwrap_err();
+        for (denied, status) in [("401 Unauthorized", 401), ("403 Forbidden", 403)] {
+            let server = spawn_http(move |_| HttpReply::status(denied, "")).await;
+            let error = discover_cdp_url("127.0.0.1", server.port, None)
+                .await
+                .unwrap_err();
             assert!(error.contains(&format!("HTTP {status}")), "{error}");
-            assert!(
-                server.await.unwrap(),
+            assert_eq!(
+                server.requests().len(),
+                1,
                 "discovery retried after HTTP {status}"
             );
         }
@@ -552,142 +544,96 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_sends_cdp_headers_on_json_version() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = s.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-            s.write_all(http_200(r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:1234/"}"#).as_bytes())
-                .await
-                .unwrap();
-            request
-        });
+        let server = spawn_http(|_| version_info()).await;
 
         let headers = vec![("Authorization".to_string(), "Bearer t".to_string())];
-        discover_cdp_url_with_headers("127.0.0.1", port, None, &headers, false)
+        discover_cdp_url_with_headers("127.0.0.1", server.port, None, &headers, false)
             .await
             .unwrap();
-        let request = server.await.unwrap();
-        assert!(request.starts_with("get /json/version"), "{request}");
-        assert!(request.contains("authorization: bearer t"), "{request}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "discovery made extra requests");
+        assert_eq!(requests[0].path, "/json/version");
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer t"));
     }
 
     #[tokio::test]
     async fn discovery_does_not_forward_cdp_headers_across_origins() {
-        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let other_port = other.local_addr().unwrap().port();
-        let other_server = tokio::spawn(async move {
-            let Ok(Ok((mut s, _))) =
-                tokio::time::timeout(Duration::from_secs(2), other.accept()).await
-            else {
-                return String::new();
-            };
-            let mut buf = [0u8; 2048];
-            let n = s.read(&mut buf).await.unwrap_or(0);
-            let _ = s.write_all(HTTP_404.as_bytes()).await;
-            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
-        });
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let redirect = format!(
-            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{other_port}/json/version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf).await;
-                let _ = s.write_all(redirect.as_bytes()).await;
-            }
-        });
+        let other = spawn_http(|_| HttpReply::status("404 Not Found", "")).await;
+        let other_port = other.port;
+        let redirect = spawn_http(move |_| {
+            HttpReply::redirect(format!("http://localhost:{other_port}/json/version"))
+        })
+        .await;
 
         let headers = vec![("X-API-Key".to_string(), "secret".to_string())];
-        let _ = discover_cdp_url_with_headers("127.0.0.1", port, None, &headers, false).await;
-        let request = other_server.await.unwrap();
-        assert!(!request.contains("x-api-key"), "{request}");
+        let _ =
+            discover_cdp_url_with_headers("127.0.0.1", redirect.port, None, &headers, false).await;
+        assert!(
+            other.requests().is_empty(),
+            "discovery followed a cross-origin redirect with CDP headers"
+        );
     }
 
     #[tokio::test]
     async fn discovers_ws_url_from_json_version() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            accept_http(
-                &listener,
-                &http_200(r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:1234/"}"#),
-            )
-            .await;
-        });
+        let server = spawn_http(|_| version_info()).await;
 
-        let ws_url = discover_cdp_url("127.0.0.1", port, None).await.unwrap();
-        assert_eq!(ws_url, format!("ws://127.0.0.1:{}/", port));
-        server.await.unwrap();
+        let ws_url = discover_cdp_url("127.0.0.1", server.port, None)
+            .await
+            .unwrap();
+        assert_eq!(ws_url, format!("ws://127.0.0.1:{}/", server.port));
     }
 
     #[tokio::test]
     async fn returns_error_when_version_returns_invalid_json() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            accept_http(&listener, &http_200("not-json")).await;
-            // /json/list and ws fallback both fail (server closes)
-        });
+        let server = spawn_http(|_| HttpReply::json("not-json")).await;
 
-        let err = discover_cdp_url("127.0.0.1", port, None).await.unwrap_err();
-        assert!(err.contains("Invalid /json/version response"));
-        server.await.unwrap();
+        let err = discover_cdp_url("127.0.0.1", server.port, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Invalid /json/version response"), "{err}");
     }
 
     #[tokio::test]
     async fn falls_back_to_json_list_on_version_404() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            accept_http(&listener, HTTP_404).await;
-            accept_http(
-                &listener,
-                &http_200(r#"[{"type":"browser","webSocketDebuggerUrl":"ws://127.0.0.1:1234/devtools/browser/abc"}]"#),
-            ).await;
-        });
+        let server = spawn_scripted_http([
+            HttpReply::status("404 Not Found", ""),
+            HttpReply::json(
+                r#"[{"type":"browser","webSocketDebuggerUrl":"ws://127.0.0.1:1234/devtools/browser/abc"}]"#,
+            ),
+        ])
+        .await;
 
-        let ws_url = discover_cdp_url("127.0.0.1", port, None).await.unwrap();
-        assert!(ws_url.contains("/devtools/browser/abc"));
-        assert!(ws_url.contains(&port.to_string()));
-        server.await.unwrap();
+        let ws_url = discover_cdp_url("127.0.0.1", server.port, None)
+            .await
+            .unwrap();
+        assert!(ws_url.contains("/devtools/browser/abc"), "{ws_url}");
+        assert!(ws_url.contains(&server.port.to_string()), "{ws_url}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "discovery made extra requests");
+        assert_eq!(requests[0].path, "/json/version");
+        assert_eq!(requests[1].path, "/json/list");
     }
 
     #[tokio::test]
     async fn falls_back_to_ws_when_http_returns_404() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            // /json/version -> 404, /json/list -> 404
-            accept_http(&listener, HTTP_404).await;
-            accept_http(&listener, HTTP_404).await;
+        let server = spawn_http_ws(
+            |_| HttpReply::status("404 Not Found", ""),
+            |_| Some(version_reply()),
+        )
+        .await;
 
-            // WebSocket handshake + respond to Browser.getVersion
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            if let Some(Ok(Message::Text(text))) = ws.next().await {
-                let req: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let id = req.get("id").unwrap();
-                let reply = format!(
-                    r#"{{"id":{},"result":{{"protocolVersion":"1.3","product":"Chrome/136"}}}}"#,
-                    id
-                );
-                ws.send(Message::Text(reply)).await.unwrap();
-            }
-            let _ = ws.close(None).await;
-        });
-
-        let ws_url = discover_cdp_url("127.0.0.1", port, None).await.unwrap();
-        assert_eq!(ws_url, format!("ws://127.0.0.1:{}/devtools/browser", port));
-        server.await.unwrap();
+        let ws_url = discover_cdp_url("127.0.0.1", server.port, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_url,
+            format!("ws://127.0.0.1:{}/devtools/browser", server.port)
+        );
+        let messages = server.messages();
+        assert_eq!(messages.len(), 1, "discovery sent extra commands");
+        assert_eq!(messages[0]["method"], "Browser.getVersion");
     }
 
     #[tokio::test]
@@ -822,45 +768,36 @@ mod tests {
 
     #[tokio::test]
     async fn discover_preserves_query_params() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            accept_http(
-                &listener,
-                &http_200(r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:1234/"}"#),
-            )
-            .await;
-        });
+        let server = spawn_http(|_| version_info()).await;
 
-        let ws_url = discover_cdp_url("127.0.0.1", port, Some("mode=Hello"))
-            .await
-            .unwrap();
-        assert_eq!(ws_url, format!("ws://127.0.0.1:{}/?mode=Hello", port));
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn discovery_pins_the_dial_to_the_requested_target() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            accept_http(
-                &listener,
-                &http_200(
-                    r#"{"webSocketDebuggerUrl":"wss://elsewhere.example:443/devtools/browser/abc"}"#,
-                ),
-            )
-            .await;
-        });
-
-        let ws_url = discover_cdp_url("127.0.0.1", port, Some("mode=Hello"))
+        let ws_url = discover_cdp_url("127.0.0.1", server.port, Some("mode=Hello"))
             .await
             .unwrap();
         assert_eq!(
             ws_url,
-            format!("ws://127.0.0.1:{}/devtools/browser/abc?mode=Hello", port)
+            format!("ws://127.0.0.1:{}/?mode=Hello", server.port)
         );
-        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_pins_the_dial_to_the_requested_target() {
+        let server = spawn_http(|_| {
+            HttpReply::json(
+                r#"{"webSocketDebuggerUrl":"wss://elsewhere.example:443/devtools/browser/abc"}"#,
+            )
+        })
+        .await;
+
+        let ws_url = discover_cdp_url("127.0.0.1", server.port, Some("mode=Hello"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_url,
+            format!(
+                "ws://127.0.0.1:{}/devtools/browser/abc?mode=Hello",
+                server.port
+            )
+        );
     }
 
     #[test]
@@ -895,35 +832,20 @@ mod tests {
 
     #[tokio::test]
     async fn headerless_discovery_refuses_cross_origin_redirects() {
-        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let other_port = other.local_addr().unwrap().port();
-        let other_server = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_millis(500), other.accept())
-                .await
-                .is_ok()
-        });
+        let other = spawn_http(|_| HttpReply::status("404 Not Found", "")).await;
+        let other_port = other.port;
+        let redirect = spawn_http(move |_| {
+            HttpReply::redirect(format!("http://127.0.0.1:{other_port}/json/version"))
+        })
+        .await;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let redirect = format!(
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/json/version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let _ = s.write_all(redirect.as_bytes()).await;
-            }
-        });
-
-        let error = discover_cdp_url("127.0.0.1", port, None).await.unwrap_err();
+        let error = discover_cdp_url("127.0.0.1", redirect.port, None)
+            .await
+            .unwrap_err();
         assert!(error.contains("redirect refused"), "{error}");
         assert!(
-            !other_server.await.unwrap(),
-            "a headerless https discovery followed a cross-origin redirect"
+            other.requests().is_empty(),
+            "a headerless discovery followed a cross-origin redirect"
         );
     }
 }

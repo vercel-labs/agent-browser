@@ -1336,6 +1336,19 @@ impl BrowserManager {
         )
         .await;
         match probe {
+            Ok(Ok(value))
+                if value.get("ready").and_then(|v| v.as_bool()).is_some()
+                    && value.get("protocolVersion").is_none()
+                    && value.get("product").is_none() =>
+            {
+                prepared.close().await;
+                Err(match &address {
+                    Some(address) => {
+                        format!("Target {address} returned a non-CDP reply to Browser.getVersion")
+                    }
+                    None => "Target returned a non-CDP reply to Browser.getVersion".to_string(),
+                })
+            }
             Ok(Ok(_)) => Ok(prepared),
             // A rejected or unanswered probe leaves nothing to reuse, so the
             // candidate socket is closed here.

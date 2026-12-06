@@ -21,7 +21,7 @@ impl WebDriverSession {
         options: &SnapshotOptions,
         ref_map: &mut RefMap,
     ) -> Result<(SnapshotOutput, String), String> {
-        WebDriverSession::enter(&self.client, &self.active_frames).await?;
+        self.restore_active_frames().await?;
         let start_frames = self.active_frames.clone();
         let (mut walked, document, scoped) = self
             .walk_frame(&start_frames, options.selector.as_deref(), options)
@@ -31,7 +31,7 @@ impl WebDriverSession {
             .walk_child_frames(&mut walked, 0, 0, &mut frames, options)
             .await;
         if frames > 0 {
-            let _ = WebDriverSession::enter(&self.client, &start_frames).await;
+            let _ = self.restore_active_frames().await;
         }
         result?;
         dom_walk::validate_walked_graph(&walked)?;
@@ -122,7 +122,7 @@ impl WebDriverSession {
         )
         .await;
         if !start_frames.is_empty() {
-            WebDriverSession::enter(&self.client, &start_frames).await?;
+            self.restore_active_frames().await?;
         }
         let root = self
             .client

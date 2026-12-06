@@ -1,4 +1,4 @@
-//! Page-level Firefox commands: navigation, history, reading page state, evaluate and wait.
+//! Page-level Firefox commands: navigation, history, reading page state, and evaluate.
 
 use std::time::Duration;
 
@@ -8,9 +8,7 @@ use super::daemon::session;
 use super::navigation::{self, Load, Wait};
 use super::network;
 use super::session::BidiSession;
-use crate::native::actions::{
-    eval_data, route_url_matches, selector_state_expression, DaemonState,
-};
+use crate::native::actions::{eval_data, DaemonState};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -82,16 +80,6 @@ pub async fn reload(_cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     Ok(landing_json(landing))
 }
 
-/// Current URL as `{url}`.
-pub async fn url(state: &mut DaemonState) -> Result<Value, String> {
-    Ok(json!({ "url": session(state)?.url().await? }))
-}
-
-/// Document title as `{title}`.
-pub async fn title(state: &mut DaemonState) -> Result<Value, String> {
-    Ok(json!({ "title": session(state)?.eval_top("document.title").await? }))
-}
-
 /// Page HTML. Must return `{html, origin}` like Chrome's `handle_content`.
 pub async fn content(state: &mut DaemonState) -> Result<Value, String> {
     let ff = session(state)?;
@@ -112,171 +100,23 @@ pub async fn evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     Ok(eval_data(result, origin, unserializable))
 }
 
-/// The expression Chrome polls for a `--load` state, or `None` when the state is `none`.
-fn load_state_check(load_state: &str) -> Option<&'static str> {
-    match load_state {
-        "none" => None,
-        "domcontentloaded" => Some("document.readyState !== 'loading'"),
-        _ => Some("document.readyState === 'complete'"),
-    }
-}
-
-/// Polls `check` until it is true, failing with `timeout_error` when the deadline passes.
-async fn poll_until<F, Fut>(
-    timeout_ms: u64,
-    timeout_error: &str,
-    mut check: F,
-) -> Result<(), String>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<bool, String>>,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        if check().await? {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(timeout_error.to_string());
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// Polls `expression` until truthy, failing with `timeout_error` when the deadline passes.
-async fn poll_expression(
-    ff: &BidiSession,
-    expression: &str,
-    timeout_ms: u64,
-    timeout_error: &str,
-) -> Result<(), String> {
-    poll_until(timeout_ms, timeout_error, || async {
-        Ok(ff.eval_lenient(expression).await?.as_bool() == Some(true))
-    })
-    .await
-}
-
-/// Polls `expression` in the active context until it is truthy or the timeout expires.
+/// Polls `expression` in the active context until it is true, failing with
+/// `Wait timed out after {timeout_ms}ms` at the deadline.
 pub(super) async fn poll_until_true(
     ff: &BidiSession,
     expression: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let error = format!("Wait timed out after {timeout_ms}ms");
-    poll_expression(ff, expression, timeout_ms, &error).await
-}
-
-/// Polls the active URL until it matches a glob, with Chrome's `route_url_matches` semantics.
-async fn poll_url(ff: &BidiSession, pattern: &str, timeout_ms: u64) -> Result<(), String> {
-    let error = format!("Wait timed out after {timeout_ms}ms");
-    poll_until(timeout_ms, &error, || async {
-        Ok(route_url_matches(pattern, &ff.url().await?))
-    })
-    .await
-}
-
-/// Waits for ms, selector, text, load state, function or URL. Must return the same
-/// `{waited: ...}` shapes as Chrome's `handle_wait`, honouring `state.timeout_ms(cmd)`.
-pub async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let timeout_ms = state.timeout_ms(cmd);
-    let ff = session(state)?;
-
-    if let Some(text) = cmd.get("text").and_then(Value::as_str) {
-        let check = format!(
-            "(document.body.innerText || '').includes({})",
-            serde_json::to_string(text).unwrap_or_default()
-        );
-        poll_until_true(ff, &check, timeout_ms).await?;
-        return Ok(json!({ "waited": "text", "text": text }));
-    }
-
-    if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
-        let state_str = cmd
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("visible");
-        poll_until_true(
-            ff,
-            &selector_state_expression(selector, state_str),
-            timeout_ms,
-        )
-        .await?;
-        return Ok(json!({ "waited": "selector", "selector": selector }));
-    }
-
-    if let Some(url_pattern) = cmd.get("url").and_then(Value::as_str) {
-        poll_url(ff, url_pattern, timeout_ms).await?;
-        return Ok(json!({ "waited": "url", "url": url_pattern }));
-    }
-
-    if let Some(fn_str) = cmd.get("function").and_then(Value::as_str) {
-        poll_until_true(ff, &format!("!!({fn_str})"), timeout_ms).await?;
-        return Ok(json!({ "waited": "function" }));
-    }
-
-    if let Some(load_state) = cmd.get("loadState").and_then(Value::as_str) {
-        if load_state == "networkidle" {
-            network::wait_idle(state, timeout_ms)
-                .await
-                .map_err(|_| format!("Wait timed out after {timeout_ms}ms"))?;
-        } else if let Some(check) = load_state_check(load_state) {
-            poll_until_true(ff, check, timeout_ms).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if ff.eval_lenient(expression).await?.as_bool() == Some(true) {
+            return Ok(());
         }
-        return Ok(json!({ "waited": "load", "state": load_state }));
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {timeout_ms}ms"));
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
-
-    tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-    Ok(json!({ "waited": "timeout", "ms": timeout_ms }))
-}
-
-/// Waits for the active URL to match `url` and returns `{url}` like Chrome's
-/// `handle_waitforurl`.
-pub async fn waitforurl(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let url_pattern = cmd
-        .get("url")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'url' parameter")?;
-    let timeout_ms = state.timeout_ms(cmd);
-    let ff = session(state)?;
-    poll_url(ff, url_pattern, timeout_ms).await?;
-    let url = ff.url().await.unwrap_or_default();
-    Ok(json!({ "url": url }))
-}
-
-/// Waits for a load state and returns `{state}` like Chrome's
-/// `handle_waitforloadstate`.
-pub async fn waitforloadstate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let load_state = cmd.get("state").and_then(Value::as_str).unwrap_or("load");
-    let timeout_ms = state.timeout_ms(cmd);
-    if load_state == "networkidle" {
-        network::wait_idle(state, timeout_ms)
-            .await
-            .map_err(|_| "Timeout waiting for networkidle".to_string())?;
-    } else if let Some(check) = load_state_check(load_state) {
-        let ff = session(state)?;
-        poll_expression(
-            ff,
-            check,
-            timeout_ms,
-            &format!("Timeout waiting for load state: {load_state}"),
-        )
-        .await?;
-    }
-    Ok(json!({ "state": load_state }))
-}
-
-/// Waits for `expression` to be truthy and returns `{result}` like Chrome's
-/// `handle_waitforfunction`.
-pub async fn waitforfunction(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let expression = cmd
-        .get("expression")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'expression' parameter")?;
-    let timeout_ms = state.timeout_ms(cmd);
-    let ff = session(state)?;
-    poll_until_true(ff, &format!("!!({expression})"), timeout_ms).await?;
-    let result = ff.eval(&format!("({expression})")).await?;
-    Ok(json!({ "result": result }))
 }
 
 #[cfg(test)]
@@ -353,147 +193,6 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error, "Navigation failed: net::ERR_FAILED");
-    }
-
-    #[tokio::test]
-    async fn bare_wait_sleeps_and_returns_the_timeout_shape() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, _) = fake_session().await;
-        state.bidi = Some(ff);
-        let result = wait(&json!({"timeout": 5}), &mut state).await.unwrap();
-        assert_eq!(result, json!({ "waited": "timeout", "ms": 5 }));
-    }
-
-    #[tokio::test]
-    async fn title_uses_the_top_context_when_a_frame_is_active() {
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        let (mut ff, _tx, _) = fake_session_with(move |request| {
-            seen.lock().unwrap().push(request.clone());
-            json!({"type": "success", "result": {"type": "string", "value": "Page title"}})
-        })
-        .await;
-        ff.contexts
-            .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
-        ff.contexts.activate("ctx-frame");
-        let mut state = DaemonState::new();
-        state.bidi = Some(ff);
-
-        assert_eq!(
-            title(&mut state).await.unwrap(),
-            json!({"title": "Page title"})
-        );
-        assert_eq!(
-            requests.lock().unwrap()[0]["params"]["target"]["context"],
-            "ctx-active"
-        );
-    }
-
-    #[tokio::test]
-    async fn wait_variants_poll_then_report_the_timeout() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, calls) = fake_session().await;
-        state.bidi = Some(ff);
-        let err = wait(&json!({"text": "Missing", "timeout": 50}), &mut state)
-            .await
-            .unwrap_err();
-        assert_eq!(err, "Wait timed out after 50ms");
-        let err = wait(
-            &json!({"selector": "#missing", "state": "hidden", "timeout": 50}),
-            &mut state,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err, "Wait timed out after 50ms");
-        let call_count = calls.lock().unwrap().len();
-        let err = waitforfunction(&json!({"expression": "true", "timeout": 30}), &mut state)
-            .await
-            .unwrap_err();
-        assert_eq!(err, "Wait timed out after 30ms");
-        assert!(calls.lock().unwrap()[call_count..]
-            .iter()
-            .any(|call| call == "script.evaluate"));
-    }
-
-    #[tokio::test]
-    async fn url_wait_resolves_when_the_current_url_already_matches() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, _) = fake_session().await;
-        state.bidi = Some(ff);
-        let result = wait(&json!({"url": "*", "timeout": 50}), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(result, json!({ "waited": "url", "url": "*" }));
-    }
-
-    #[tokio::test]
-    async fn load_state_none_returns_without_polling() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, _) = fake_session().await;
-        state.bidi = Some(ff);
-        let result = wait(&json!({"loadState": "none", "timeout": 50}), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(result, json!({ "waited": "load", "state": "none" }));
-    }
-
-    #[tokio::test]
-    async fn waitforurl_resolves_when_the_current_url_already_matches() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, calls) = fake_session().await;
-        state.bidi = Some(ff);
-        let result = waitforurl(&json!({"url": "*", "timeout": 50}), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(result, json!({ "url": "" }));
-        assert_eq!(
-            calls.lock().unwrap().clone(),
-            vec!["browsingContext.getTree", "browsingContext.getTree"]
-        );
-    }
-
-    #[tokio::test]
-    async fn waitforloadstate_none_returns_without_touching_the_page() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, calls) = fake_session().await;
-        state.bidi = Some(ff);
-        let result = waitforloadstate(&json!({"state": "none", "timeout": 50}), &mut state)
-            .await
-            .unwrap();
-        assert_eq!(result, json!({ "state": "none" }));
-        assert!(calls.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn waitforloadstate_defaults_to_load_and_reports_chrome_timeout_wording() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, _) = fake_session().await;
-        state.bidi = Some(ff);
-        let err = waitforloadstate(&json!({"timeout": 30}), &mut state)
-            .await
-            .unwrap_err();
-        assert_eq!(err, "Timeout waiting for load state: load");
-    }
-
-    #[tokio::test]
-    async fn waitforfunction_polls_then_reports_the_timeout() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, calls) = fake_session().await;
-        state.bidi = Some(ff);
-        let err = waitforfunction(&json!({"expression": "true", "timeout": 30}), &mut state)
-            .await
-            .unwrap_err();
-        assert_eq!(err, "Wait timed out after 30ms");
-        assert!(calls.lock().unwrap().iter().any(|c| c == "script.evaluate"));
-    }
-
-    #[tokio::test]
-    async fn waitforfunction_requires_an_expression() {
-        let mut state = DaemonState::new();
-        let (ff, _tx, _) = fake_session().await;
-        state.bidi = Some(ff);
-        let err = waitforfunction(&json!({}), &mut state).await.unwrap_err();
-        assert_eq!(err, "Missing 'expression' parameter");
     }
 
     #[tokio::test]

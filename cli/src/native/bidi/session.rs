@@ -516,7 +516,17 @@ impl BidiSession {
         }
         match std::mem::replace(&mut self.end, SessionEnd::SocketOnly).into_classic() {
             Ok(classic) => {
-                self.release_network().await;
+                if let Err(cleanup) = self.release_network().await {
+                    self.bidi.close().await;
+                    let end =
+                        SessionEnd::HttpDelete(Box::new(classic.client), classic.owned_driver);
+                    let delete_err = end.run(self.bidi.clone()).await.err();
+                    let detail = match delete_err {
+                        Some(del) => format!("{error}; {cleanup}; {del}"),
+                        None => format!("{error}; {cleanup}"),
+                    };
+                    return OpenFallbackError::Failed(detail);
+                }
                 self.bidi.close().await;
                 OpenFallbackError::Fallback {
                     message: error,
@@ -925,14 +935,14 @@ impl BidiSession {
 
     /// Removes this session's intercepts and releases the requests they hold, for a BiDi session
     /// that outlives this socket.
-    async fn release_network(&mut self) {
+    async fn release_network(&mut self) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + INTERCEPT_RELEASE_TIMEOUT;
         let intercepts = self.intercepts.take_ids();
         let dispatcher = self.dispatcher.take();
         super::network::release_interception(
             &self.bidi, &self.net, intercepts, dispatcher, deadline,
         )
-        .await;
+        .await
     }
 
     /// Undoes what it changed, releases the requests it holds for a socket that outlives this
@@ -942,9 +952,11 @@ impl BidiSession {
         if self.started {
             self.undo_attached_changes().await;
         }
-        if matches!(self.end, SessionEnd::SocketOnly) {
-            self.release_network().await;
-        }
+        let release_err = if matches!(self.end, SessionEnd::SocketOnly) {
+            self.release_network().await.err()
+        } else {
+            None
+        };
         let Self {
             end,
             bidi,
@@ -952,7 +964,13 @@ impl BidiSession {
             ..
         } = self;
         drop(dispatcher);
-        end.run(bidi).await
+        let end_result = end.run(bidi).await;
+        match (release_err, end_result) {
+            (None, Ok(())) => Ok(()),
+            (Some(release), Ok(())) => Err(release),
+            (None, Err(end)) => Err(end),
+            (Some(release), Err(end)) => Err(format!("{release}; {end}")),
+        }
     }
 
     /// Undoes what it changed, then runs the teardown its link owes the browser.
@@ -2561,13 +2579,13 @@ pub(crate) mod tests {
             .paused
             .lock()
             .await
-            .insert("req-1".to_string(), InterceptPhase::BeforeRequestSent);
+            .record("req-1".to_string(), InterceptPhase::BeforeRequestSent);
         session
             .net
             .paused
             .lock()
             .await
-            .insert("req-2".to_string(), InterceptPhase::AuthRequired);
+            .record("req-2".to_string(), InterceptPhase::AuthRequired);
 
         session.close_checked().await.unwrap();
 

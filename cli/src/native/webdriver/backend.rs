@@ -51,21 +51,12 @@ pub struct WebDriverSession {
     pub(super) generation: u64,
     /// The document root the retained ids belong to.
     pub(super) document: Option<String>,
-    /// The last snapshot on this session, the implicit baseline of `diff snapshot`.
-    pub(super) baseline: Option<SnapshotBaseline>,
     /// The frames the caller selected, which every element lookup and action starts from.
     pub(super) active_frames: Vec<String>,
     /// The stable `tN` id of each open window handle, kept across reordering by the driver.
     pub(super) tab_ids: Vec<(String, String)>,
     /// The next tab number to hand out. Ids are never reused, so a closed tab stays recognizable.
     pub(super) next_tab_id: u64,
-}
-
-/// A rendered snapshot kept as the implicit baseline for `diff snapshot`.
-pub(super) struct SnapshotBaseline {
-    pub(super) tree: String,
-    pub(super) frame: Option<String>,
-    pub(super) scope: String,
 }
 
 /// An element kept for id stability, with the snapshot that last saw it.
@@ -92,7 +83,6 @@ impl WebDriverSession {
             next_id: 1,
             generation: 0,
             document: None,
-            baseline: None,
             active_frames: Vec::new(),
             tab_ids: Vec::new(),
             next_tab_id: 1,
@@ -223,16 +213,21 @@ impl WebDriverSession {
     pub(super) async fn enter(client: &WebDriverClient, frames: &[String]) -> Result<(), String> {
         client.switch_to_frame(None).await?;
         for frame in frames {
-            client.switch_to_frame(Some(frame)).await?;
+            if let Err(err) = client.switch_to_frame(Some(frame)).await {
+                if client.switch_to_frame(None).await.is_err() {
+                    client.mark_dead();
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
     /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector in the caller's frame chain to an element.
-    async fn resolve(&self, ref_map: &RefMap, selector: &str) -> Result<ElementHandle, String> {
+    async fn resolve(&mut self, ref_map: &RefMap, selector: &str) -> Result<ElementHandle, String> {
         let Some(ref_id) = parse_ref(selector) else {
             if !self.active_frames.is_empty() {
-                Self::enter(&self.client, &self.active_frames).await?;
+                self.restore_active_frames().await?;
             }
             let id = self.client.find_element("css selector", selector).await?;
             return Ok(ElementHandle {
@@ -256,11 +251,21 @@ impl WebDriverSession {
 
     /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector to the element and its frame chain.
     pub(super) async fn element_handle(
-        &self,
+        &mut self,
         ref_map: &RefMap,
         selector: &str,
     ) -> Result<ElementHandle, String> {
         self.resolve(ref_map, selector).await
+    }
+
+    /// Enters `frames`, clearing `active_frames` when entering the caller's own frame chain fails
+    /// (since `Self::enter` has already reset the driver to top level or marked it dead).
+    async fn enter_frame(&mut self, frames: &[String]) -> Result<(), String> {
+        let result = Self::enter(&self.client, frames).await;
+        if result.is_err() && frames == self.active_frames.as_slice() {
+            self.active_frames.clear();
+        }
+        result
     }
 
     /// Switches the session back to the caller's frame chain after an action ran in an element's
@@ -306,7 +311,7 @@ impl WebDriverSession {
         call_args.push(json!({ ELEMENT_KEY: handle.id }));
         call_args.extend(args);
         let result = async {
-            Self::enter(&self.client, &handle.frames).await?;
+            self.enter_frame(&handle.frames).await?;
             self.client.execute_script(script, call_args).await
         }
         .await;
@@ -345,7 +350,7 @@ impl WebDriverSession {
         text: &str,
     ) -> Result<(), String> {
         let result = async {
-            Self::enter(&self.client, &handle.frames).await?;
+            self.enter_frame(&handle.frames).await?;
             self.client.send_keys(&handle.id, text).await
         }
         .await;
@@ -362,7 +367,7 @@ impl WebDriverSession {
 
     /// Inserts `text` at the caret of the focused element, refusing a target that cannot take it.
     pub async fn insert_text(&mut self, text: &str) -> Result<Value, String> {
-        Self::enter(&self.client, &self.active_frames).await?;
+        self.restore_active_frames().await?;
         self.client
             .execute_script(insert_text_js(), vec![json!(text)])
             .await
@@ -386,8 +391,9 @@ impl WebDriverSession {
         selector: &str,
         action: Action<'_>,
     ) -> Result<(), String> {
+        let mut frame_dirty = false;
         let result = async {
-            Self::enter(&self.client, &handle.frames).await?;
+            self.enter_frame(&handle.frames).await?;
             if let Action::Fill(value) = action {
                 self.client.clear_element(&handle.id).await?;
                 return self.client.send_keys(&handle.id, value).await;
@@ -416,8 +422,10 @@ impl WebDriverSession {
                         preflight["vw"].as_f64(),
                         preflight["vh"].as_f64(),
                     ) {
+                        frame_dirty = true;
                         self.check_ancestor_blockers(&handle.frames, selector, x, y, vw, vh)
                             .await?;
+                        frame_dirty = false;
                     }
                 }
             } else {
@@ -443,7 +451,11 @@ impl WebDriverSession {
             self.client.execute_actions(&pointer).await
         }
         .await;
-        self.restore_frames(&handle.frames).await?;
+        if frame_dirty {
+            self.restore_active_frames().await?;
+        } else {
+            self.restore_frames(&handle.frames).await?;
+        }
         result.map_err(|error| match parse_ref(selector) {
             Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
             _ => error,
@@ -522,7 +534,7 @@ impl WebDriverSession {
     ) -> Result<String, String> {
         let handle = self.element_handle(ref_map, selector).await?;
         let result = async {
-            Self::enter(&self.client, &handle.frames).await?;
+            self.enter_frame(&handle.frames).await?;
             self.client.element_screenshot(&handle.id).await
         }
         .await;
@@ -734,7 +746,7 @@ impl WebDriverSession {
         sources: Value,
     ) -> Result<(), String> {
         let result = async {
-            Self::enter(&self.client, frames).await?;
+            self.enter_frame(frames).await?;
             self.run_actions(sources).await
         }
         .await;
@@ -746,6 +758,9 @@ impl WebDriverSession {
     pub(super) async fn restore_active_frames(&mut self) -> Result<(), String> {
         let result = Self::enter(&self.client, &self.active_frames).await;
         if result.is_err() {
+            if self.client.switch_to_frame(None).await.is_err() {
+                self.client.mark_dead();
+            }
             self.active_frames.clear();
         }
         result
@@ -996,7 +1011,7 @@ enum Action<'a> {
 }
 
 /// Rounds a coordinate to the integer a W3C action requires.
-pub(super) fn whole(value: f64) -> Result<i64, String> {
+pub(crate) fn whole(value: f64) -> Result<i64, String> {
     let rounded = value.round();
     if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
         return Err(format!("{value} is not a usable integer coordinate"));
@@ -1005,7 +1020,7 @@ pub(super) fn whole(value: f64) -> Result<i64, String> {
 }
 
 /// Serializes a W3C pointer move with integer coordinates.
-pub(super) fn pointer_move(x: f64, y: f64, origin: Value, duration: u64) -> Result<Value, String> {
+pub(crate) fn pointer_move(x: f64, y: f64, origin: Value, duration: u64) -> Result<Value, String> {
     Ok(json!({
         "type": "pointerMove",
         "x": whole(x)?,
@@ -1038,6 +1053,9 @@ fn stale_ref(ref_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::test_wire::{
+        spawn_http, spawn_http_ws, spawn_scripted_http, spawn_ws, HttpReply, WsHandler,
+    };
 
     /// An element or frame that left the page must report a stale ref, while an ordinary
     /// interaction failure keeps its own message.
@@ -1139,253 +1157,45 @@ mod tests {
         assert_eq!(backend.durable_id(&second), second_id);
     }
 
-    async fn mock_webdriver_server(
-        expected: Vec<(&'static str, &'static str)>,
-    ) -> (u16, tokio::task::JoinHandle<Vec<(String, Value)>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for (status, resp_body) in expected {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut tmp = [0_u8; 4096];
-                loop {
-                    let n = stream.read(&mut tmp).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    let text = String::from_utf8_lossy(&buf);
-                    if let Some(hdr_end) = text.find("\r\n\r\n") {
-                        let content_len = text[..hdr_end]
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= hdr_end + 4 + content_len {
-                            break;
-                        }
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf);
-                let (headers, body) = text.split_once("\r\n\r\n").unwrap();
-                let req_line = headers.lines().next().unwrap().to_string();
-                let payload: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-                requests.push((req_line, payload));
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
-            requests
-        });
-        (port, handle)
-    }
-
-    use futures_util::{SinkExt, StreamExt};
-    use std::sync::{Arc, Mutex as StdMutex};
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::task::JoinHandle;
-    use tokio_tungstenite::accept_hdr_async;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-    use tokio_tungstenite::tungstenite::Message;
-
-    struct CapturedRequest {
-        method: String,
-        path: String,
-        headers: Vec<(String, String)>,
-        body: Value,
-    }
-
-    impl CapturedRequest {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        }
-    }
-
-    async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
-        let mut buf = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        loop {
-            let read = stream.read(&mut chunk).await.unwrap();
-            if read == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..read]);
-            let text = String::from_utf8_lossy(&buf);
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                if buf.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
-        let text = String::from_utf8_lossy(&buf);
-        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-        let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
-        let method = request_line.next().unwrap_or("").to_string();
-        let path = request_line.next().unwrap_or("").to_string();
-        let headers = head
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                Some((name.trim().to_string(), value.trim().to_string()))
-            })
-            .collect();
-        let body = serde_json::from_str(body).unwrap_or(Value::Null);
-        CapturedRequest {
-            method,
-            path,
-            headers,
-            body,
-        }
-    }
-
-    async fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-    }
-
-    async fn scripted_http(
-        replies: Vec<(&'static str, String)>,
-    ) -> (u16, JoinHandle<Vec<CapturedRequest>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for (status, body) in replies {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                requests.push(read_request(&mut stream).await);
-                write_response(&mut stream, status, &body).await;
-            }
-            requests
-        });
-        (port, handle)
-    }
-
-    async fn finish(handle: JoinHandle<Vec<CapturedRequest>>) -> Vec<CapturedRequest> {
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("the mock WebDriver server did not finish")
-            .expect("the mock WebDriver server task failed")
-    }
-
     fn endpoint(port: u16, headers: Vec<(String, String)>) -> Endpoint {
         Endpoint::parse(&port.to_string(), headers, Default::default()).unwrap()
     }
 
-    fn session_body(session_id: &str, capabilities: Value) -> String {
-        json!({ "value": { "sessionId": session_id, "capabilities": capabilities } }).to_string()
+    fn session_reply(session_id: &str, capabilities: Value) -> HttpReply {
+        HttpReply::json(
+            json!({ "value": { "sessionId": session_id, "capabilities": capabilities } })
+                .to_string(),
+        )
     }
 
-    async fn accept_websocket(stream: TcpStream) -> (Vec<(String, String)>, Vec<Value>) {
-        let captured = Arc::new(StdMutex::new(Vec::new()));
-        let headers = captured.clone();
-        let Ok(mut websocket) =
-            accept_hdr_async(stream, move |request: &Request, response: Response| {
-                *headers.lock().unwrap() = request
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect();
-                Ok(response)
-            })
-            .await
-        else {
-            return (Vec::new(), Vec::new());
+    fn safari_socket(url: String) -> HttpReply {
+        session_reply(
+            "s1",
+            json!({ "browserName": "safari", "webSocketUrl": url }),
+        )
+    }
+
+    fn bidi_reply(message: Value) -> Option<Value> {
+        let result = match message["method"].as_str()? {
+            "browsingContext.getTree" => json!({ "contexts": [] }),
+            "session.subscribe" => json!({}),
+            _ => return None,
         };
-
-        let mut messages = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_millis(500), websocket.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                        continue;
-                    };
-                    let method = value["method"].as_str().unwrap_or_default();
-                    if matches!(method, "browsingContext.getTree" | "session.subscribe") {
-                        let result = if method == "browsingContext.getTree" {
-                            json!({ "contexts": [] })
-                        } else {
-                            json!({})
-                        };
-                        let reply = json!({
-                            "type": "success",
-                            "id": value["id"].clone(),
-                            "result": result,
-                        });
-                        let _ = websocket.send(Message::Text(reply.to_string())).await;
-                    }
-                    messages.push(value);
-                }
-                Ok(Some(Ok(_))) => {}
-                _ => break,
-            }
-        }
-        let headers = captured.lock().unwrap().clone();
-        (headers, messages)
-    }
-
-    fn authorization(headers: &[(String, String)]) -> Option<&str> {
-        headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.as_str())
+        Some(json!({ "type": "success", "id": message["id"], "result": result }))
     }
 
     /// The driver's answer decides the protocol: no socket capability keeps the HTTP session, and a
     /// driver that refuses the capability gets one retry and then a working HTTP session.
     #[tokio::test]
     async fn test_open_keeps_http_and_retries_a_rejected_bidi_capability() {
-        let (port, server) = scripted_http(vec![
-            (
-                "400 Bad Request",
-                r#"{"value":{"error":"invalid argument","message":"unknown capability webSocketUrl"}}"#
-                    .to_string(),
+        let server = spawn_scripted_http([
+            HttpReply::status("400 Bad Request", r#"{"value":{"error":"invalid argument","message":"unknown capability webSocketUrl"}}"#,
             ),
-            (
-                "200 OK",
-                session_body("s2", json!({ "browserName": "safari" })),
-            ),
-        ])
-        .await;
+            session_reply("s2", json!({ "browserName": "safari" })),
+        ]).await;
 
         let opened = open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({ "browserName": "safari" }),
             None,
         )
@@ -1396,7 +1206,7 @@ mod tests {
         };
         assert_eq!(session.session_key().unwrap(), "s2");
 
-        let requests = finish(server).await;
+        let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].path, "/session");
         assert_eq!(
@@ -1414,21 +1224,14 @@ mod tests {
     /// argument, so that refusal is classified the same way and gets the same single retry.
     #[tokio::test]
     async fn test_open_retries_a_socket_refused_as_session_not_created() {
-        let (port, server) = scripted_http(vec![
-            (
-                "500 Internal Server Error",
-                r#"{"value":{"error":"session not created","message":"unknown capability: webSocketUrl"}}"#
-                    .to_string(),
+        let server = spawn_scripted_http([
+            HttpReply::status("500 Internal Server Error", r#"{"value":{"error":"session not created","message":"unknown capability: webSocketUrl"}}"#,
             ),
-            (
-                "200 OK",
-                session_body("s2", json!({ "browserName": "safari" })),
-            ),
-        ])
-        .await;
+            session_reply("s2", json!({ "browserName": "safari" })),
+        ]).await;
 
         let opened = open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({ "browserName": "safari" }),
             None,
         )
@@ -1439,7 +1242,7 @@ mod tests {
         };
         assert_eq!(session.session_key().unwrap(), "s2");
 
-        let requests = finish(server).await;
+        let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[1].body,
@@ -1451,15 +1254,14 @@ mod tests {
     /// only repeat the requirement the driver just refused.
     #[tokio::test]
     async fn test_open_does_not_retry_a_caller_required_socket() {
-        let (port, server) = scripted_http(vec![(
+        let server = spawn_scripted_http([HttpReply::status(
             "400 Bad Request",
-            r#"{"value":{"error":"invalid argument","message":"unknown capability webSocketUrl"}}"#
-                .to_string(),
+            r#"{"value":{"error":"invalid argument","message":"unknown capability webSocketUrl"}}"#,
         )])
         .await;
 
         let error = match open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({ "alwaysMatch": { "browserName": "safari", "webSocketUrl": true } }),
             None,
         )
@@ -1469,21 +1271,18 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("invalid argument"), "got: {error}");
-        assert_eq!(finish(server).await.len(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     /// Every caller arm reaches the driver in one request, in the caller's order with its own socket
     /// arm ahead of it, and an answer without a socket still opens a usable session.
     #[tokio::test]
     async fn test_open_keeps_every_arm_in_the_callers_order() {
-        let (port, server) = scripted_http(vec![(
-            "200 OK",
-            session_body("s1", json!({ "browserName": "safari" })),
-        )])
-        .await;
+        let server =
+            spawn_scripted_http([session_reply("s1", json!({ "browserName": "safari" }))]).await;
 
         let opened = open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({
                 "alwaysMatch": { "acceptInsecureCerts": false },
                 "firstMatch": [{ "platformName": "mac" }, { "browserName": "chrome" }],
@@ -1497,7 +1296,7 @@ mod tests {
         };
         assert_eq!(session.session_key().unwrap(), "s1");
 
-        let requests = finish(server).await;
+        let requests = server.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].body["capabilities"]["firstMatch"],
@@ -1513,14 +1312,14 @@ mod tests {
     /// An ordinary session failure must surface instead of being retried as a capability problem.
     #[tokio::test]
     async fn test_open_does_not_retry_a_real_session_failure() {
-        let (port, server) = scripted_http(vec![(
+        let server = spawn_scripted_http([HttpReply::status(
             "500 Internal Server Error",
-            r#"{"value":{"error":"session not created","message":"browser crashed"}}"#.to_string(),
+            r#"{"value":{"error":"session not created","message":"browser crashed"}}"#,
         )])
         .await;
 
         let error = match open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({ "browserName": "safari" }),
             None,
         )
@@ -1530,34 +1329,25 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("session not created"), "got: {error}");
-        assert_eq!(finish(server).await.len(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     /// A negotiated socket on the endpoint's own origin carries the endpoint headers, is marked
     /// bound so no `session.new` is sent, and hands its teardown the HTTP session.
     #[tokio::test]
     async fn test_open_upgrades_to_a_bound_same_origin_bidi_socket() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut http, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut http).await;
-            let body = session_body(
-                "s1",
-                json!({
-                    "browserName": "safari",
-                    "webSocketUrl": format!("ws://127.0.0.1:{port}/session"),
-                }),
-            );
-            write_response(&mut http, "200 OK", &body).await;
-            let (stream, _) = listener.accept().await.unwrap();
-            let (headers, messages) = accept_websocket(stream).await;
-            (request, headers, messages)
-        });
+        let server = spawn_http_ws(
+            |request| {
+                let host = request.header("host").unwrap();
+                safari_socket(format!("ws://{host}/session"))
+            },
+            |request| (request.path == "/session").then(|| Box::new(bidi_reply) as WsHandler),
+        )
+        .await;
 
         let opened = open(
             &endpoint(
-                port,
+                server.port,
                 vec![("authorization".to_string(), "Bearer secret".to_string())],
             ),
             json!({ "browserName": "safari" }),
@@ -1575,13 +1365,15 @@ mod tests {
         assert_eq!(client.session_id().unwrap(), "s1");
         assert!(driver.is_none());
 
-        let (request, headers, messages) = tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(request.path, "/session");
-        assert_eq!(request.header("authorization"), Some("Bearer secret"));
-        assert_eq!(authorization(&headers), Some("Bearer secret"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/session");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer secret"));
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].path, "/session");
+        assert_eq!(requests[1].header("authorization"), Some("Bearer secret"));
+        let messages = server.messages();
         let methods: Vec<&str> = messages
             .iter()
             .filter_map(|message| message["method"].as_str())
@@ -1597,27 +1389,16 @@ mod tests {
     /// A socket on another port is another origin, so the endpoint's credentials stay off it.
     #[tokio::test]
     async fn test_open_withholds_headers_from_a_cross_origin_bidi_socket() {
-        let websocket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let websocket_port = websocket.local_addr().unwrap().port();
-        let websocket_server = tokio::spawn(async move {
-            let (stream, _) = websocket.accept().await.unwrap();
-            accept_websocket(stream).await
-        });
-        let (port, server) = scripted_http(vec![(
-            "200 OK",
-            session_body(
-                "s1",
-                json!({
-                    "browserName": "safari",
-                    "webSocketUrl": format!("ws://127.0.0.1:{websocket_port}/session"),
-                }),
-            ),
-        )])
+        let websocket = spawn_ws(bidi_reply).await;
+        let server = spawn_scripted_http([safari_socket(format!(
+            "ws://127.0.0.1:{}/session",
+            websocket.port
+        ))])
         .await;
 
         let opened = open(
             &endpoint(
-                port,
+                server.port,
                 vec![("authorization".to_string(), "Bearer secret".to_string())],
             ),
             json!({ "browserName": "safari" }),
@@ -1627,65 +1408,56 @@ mod tests {
         .unwrap();
         assert!(matches!(opened, Opened::Bidi { .. }));
 
-        let requests = finish(server).await;
+        let requests = server.requests();
         assert_eq!(requests[0].header("authorization"), Some("Bearer secret"));
-        let (headers, _) = tokio::time::timeout(Duration::from_secs(2), websocket_server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(authorization(&headers), None);
+        let handshakes = websocket.requests();
+        assert_eq!(handshakes.len(), 1);
+        assert_eq!(handshakes[0].path, "/session");
+        assert_eq!(handshakes[0].header("authorization"), None);
     }
 
     /// A failed socket keeps the session the endpoint already created, so later commands still work.
     #[tokio::test]
     async fn test_open_falls_back_to_the_same_client_when_the_socket_fails() {
-        let dead_port = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let (port, server) = scripted_http(vec![
-            (
-                "200 OK",
-                session_body(
-                    "s1",
-                    json!({
-                        "browserName": "safari",
-                        "webSocketUrl": format!("ws://127.0.0.1:{dead_port}/session"),
-                    }),
-                ),
-            ),
-            ("200 OK", r#"{"value":"Example"}"#.to_string()),
-        ])
+        let server = spawn_http(|request| match request.path.as_str() {
+            "/session" => {
+                let host = request.header("host").unwrap();
+                safari_socket(format!("ws://{host}/socket"))
+            }
+            "/session/s1/title" => HttpReply::json(r#"{"value":"Example"}"#),
+            _ => HttpReply::status("404 Not Found", ""),
+        })
         .await;
 
         let opened = open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({ "browserName": "safari" }),
             None,
         )
         .await
         .unwrap();
         let Opened::Classic(session) = opened else {
-            panic!("an unreachable socket must fall back to HTTP");
+            panic!("a rejected socket must fall back to HTTP");
         };
         assert_eq!(session.get_title().await.unwrap(), "Example");
 
-        let requests = finish(server).await;
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].path, "/session/s1/title");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].path, "/socket");
+        assert_eq!(requests[2].path, "/session/s1/title");
     }
 
     /// Close deletes the session it opened exactly once, then forgets it.
     #[tokio::test]
     async fn test_close_deletes_the_opened_session_once() {
-        let (port, server) = scripted_http(vec![
-            ("200 OK", session_body("s1", json!({}))),
-            ("200 OK", r#"{"value":null}"#.to_string()),
+        let server = spawn_scripted_http([
+            session_reply("s1", json!({})),
+            HttpReply::json(r#"{"value":null}"#),
         ])
         .await;
 
         let opened = open(
-            &endpoint(port, Vec::new()),
+            &endpoint(server.port, Vec::new()),
             json!({ "browserName": "safari" }),
             None,
         )
@@ -1696,7 +1468,7 @@ mod tests {
         };
         session.close().await.unwrap();
 
-        let requests = finish(server).await;
+        let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].method, "DELETE");
         assert_eq!(requests[1].path, "/session/s1");
@@ -1725,12 +1497,9 @@ mod tests {
         )
         .expect("a secure socket is allowed");
         assert_eq!(
-            authorization(&crate::native::connect::headers_on_origin(
-                endpoint.url(),
-                &target,
-                endpoint.headers()
-            )),
-            Some("Bearer secret")
+            crate::native::connect::headers_on_origin(endpoint.url(), &target, endpoint.headers())
+                .as_slice(),
+            endpoint.headers()
         );
         assert!(crate::native::connect::headers_on_origin(
             endpoint.url(),
@@ -1751,27 +1520,24 @@ mod tests {
     /// error from a real expression is returned instead of being retried.
     #[tokio::test]
     async fn test_evaluate_probes_the_script_before_choosing_a_form() {
-        let (port, server) = mock_webdriver_server(vec![
-            ("200 OK", r#"{"value":true}"#),
-            ("200 OK", r#"{"value":2}"#),
-            ("200 OK", r#"{"value":"Title"}"#),
-            ("200 OK", r#"{"value":null}"#),
-            ("200 OK", r#"{"value":42}"#),
-            (
-                "500 Internal Server Error",
-                r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":true}"#),
+            HttpReply::json(r#"{"value":2}"#),
+            HttpReply::json(r#"{"value":"Title"}"#),
+            HttpReply::json(r#"{"value":null}"#),
+            HttpReply::json(r#"{"value":42}"#),
+            HttpReply::status("500 Internal Server Error", r#"{"value":{"error":"javascript error","message":"Unexpected keyword 'const'"}}"#,
             ),
-            ("200 OK", r#"{"value":1}"#),
-            ("200 OK", r#"{"value":true}"#),
-            (
-                "500 Internal Server Error",
-                r#"{"value":{"error":"javascript error","message":"ReferenceError: missing is not defined"}}"#,
+            HttpReply::json(r#"{"value":1}"#),
+            HttpReply::json(r#"{"value":true}"#),
+            HttpReply::status("500 Internal Server Error", r#"{"value":{"error":"javascript error","message":"ReferenceError: missing is not defined"}}"#,
             ),
-        ])
-        .await;
+        ]).await;
 
-        let backend =
-            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
+        let backend = WebDriverSession::new(WebDriverClient::new_stub_with_session(
+            server.port,
+            "s1".into(),
+        ));
 
         assert_eq!(backend.evaluate("1 + 1").await.unwrap(), json!(2));
         assert_eq!(
@@ -1789,9 +1555,9 @@ mod tests {
         let runtime_err = backend.evaluate("missing()").await.unwrap_err();
         assert!(runtime_err.contains("ReferenceError"));
 
-        let reqs = server.await.unwrap();
+        let reqs = server.requests();
         assert_eq!(reqs.len(), 9);
-        let script = |index: usize| reqs[index].1["script"].as_str().unwrap().to_string();
+        let script = |index: usize| reqs[index].body["script"].as_str().unwrap().to_string();
         assert!(script(0).starts_with("void (function () {\nreturn (\n1 + 1\n);\n});"));
         assert_eq!(script(1), "return (\n1 + 1\n);");
         assert!(!script(1).contains("eval"));
@@ -1809,19 +1575,20 @@ mod tests {
     #[tokio::test]
     async fn test_snapshot_walks_a_child_frame_without_returning_to_the_top() {
         const KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
-        let (port, server) = mock_webdriver_server(vec![
-            ("200 OK", r#"{"value":null}"#),
-            ("200 OK", r#"{"value":{"nodes":[[-1,"RootWebArea","",{"element-6066-11e4-a52e-4f735466cecf":"doc-top"}],[0,"Iframe","",{"element-6066-11e4-a52e-4f735466cecf":"frame-1"}]],"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-top"}}}"#),
-            ("200 OK", r#"{"value":null}"#),
-            ("200 OK", r#"{"value":{"nodes":[[-1,"RootWebArea","",{"element-6066-11e4-a52e-4f735466cecf":"doc-child"}],[0,"button","Go",{"element-6066-11e4-a52e-4f735466cecf":"btn-1"}]],"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-child"}}}"#),
-            ("200 OK", r#"{"value":null}"#),
-            ("200 OK", r#"{"value":null}"#),
-            ("200 OK", r#"{"value":{"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-top"},"url":"https://example.test/"}}"#),
-        ])
-        .await;
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":null}"#),
+            HttpReply::json(r#"{"value":{"nodes":[[-1,"RootWebArea","",{"element-6066-11e4-a52e-4f735466cecf":"doc-top"}],[0,"Iframe","",{"element-6066-11e4-a52e-4f735466cecf":"frame-1"}]],"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-top"}}}"#),
+            HttpReply::json(r#"{"value":null}"#),
+            HttpReply::json(r#"{"value":{"nodes":[[-1,"RootWebArea","",{"element-6066-11e4-a52e-4f735466cecf":"doc-child"}],[0,"button","Go",{"element-6066-11e4-a52e-4f735466cecf":"btn-1"}]],"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-child"}}}"#),
+            HttpReply::json(r#"{"value":null}"#),
+            HttpReply::json(r#"{"value":null}"#),
+            HttpReply::json(r#"{"value":{"doc":{"element-6066-11e4-a52e-4f735466cecf":"doc-top"},"url":"https://example.test/"}}"#),
+        ]).await;
 
-        let mut backend =
-            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
+        let mut backend = WebDriverSession::new(WebDriverClient::new_stub_with_session(
+            server.port,
+            "s1".into(),
+        ));
         let options = crate::native::snapshot::SnapshotOptions {
             selector: None,
             interactive: false,
@@ -1837,19 +1604,19 @@ mod tests {
         assert_eq!(url, "https://example.test/");
         assert!(tree.tree.contains("Go"), "got: {}", tree.tree);
 
-        let reqs = server.await.unwrap();
+        let reqs = server.requests();
         assert_eq!(reqs.len(), 7);
-        assert!(reqs[0].0.contains("/frame"));
-        assert_eq!(reqs[0].1["id"], Value::Null);
-        assert!(reqs[2].0.contains("/frame"));
-        assert_eq!(reqs[2].1["id"][KEY], "frame-1");
+        assert_eq!(reqs[0].path, "/session/s1/frame");
+        assert_eq!(reqs[0].body["id"], Value::Null);
+        assert_eq!(reqs[2].path, "/session/s1/frame");
+        assert_eq!(reqs[2].body["id"][KEY], "frame-1");
         assert!(
-            reqs[3].0.contains("/execute/sync"),
+            reqs[3].path.contains("/execute/sync"),
             "the walker must run in the frame the driver entered, not after a reset: {:?}",
-            reqs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>()
+            reqs.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
         );
-        assert!(reqs[4].0.contains("/frame/parent"));
-        assert!(reqs[6].1["script"]
+        assert_eq!(reqs[4].path, "/session/s1/frame/parent");
+        assert!(reqs[6].body["script"]
             .as_str()
             .unwrap()
             .contains("location.href"));
@@ -1858,31 +1625,30 @@ mod tests {
     /// Covered elements return an intercepted-click error instead of dispatching pointer actions.
     #[tokio::test]
     async fn test_click_rejects_covered_element_before_actions() {
-        let (port, server) = mock_webdriver_server(vec![
-            (
-                "200 OK",
-                r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"el-1"}}"#,
-            ),
-            ("200 OK", r#"{"value":null}"#),
-            ("200 OK", r#"{"value":{"blocker":"div#modal"}}"#),
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"el-1"}}"#),
+            HttpReply::json(r#"{"value":null}"#),
+            HttpReply::json(r#"{"value":{"blocker":"div#modal"}}"#),
         ])
         .await;
 
-        let mut backend =
-            WebDriverSession::new(WebDriverClient::new_stub_with_session(port, "s1".into()));
+        let mut backend = WebDriverSession::new(WebDriverClient::new_stub_with_session(
+            server.port,
+            "s1".into(),
+        ));
         let err = backend
             .click(&RefMap::new(), "#btn")
             .await
             .expect_err("covered element click must fail");
         assert!(err.contains("covered by <div#modal>"), "got: {err}");
 
-        let reqs = server.await.unwrap();
+        let reqs = server.requests();
         assert_eq!(reqs.len(), 3);
         assert!(
-            reqs[1].0.contains("/frame"),
+            reqs[1].path.contains("/frame"),
             "enter must start from the top"
         );
-        assert!(reqs[2].0.contains("/execute/sync"));
+        assert!(reqs[2].path.contains("/execute/sync"));
     }
 
     /// Each caller arm keeps its rank: the socket request is a copy of that arm placed ahead of it,
