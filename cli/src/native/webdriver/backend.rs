@@ -460,7 +460,6 @@ pub const WEBDRIVER_UNSUPPORTED_ACTIONS: &[&str] = &[
     "expose",
     "addscript",
     "addinitscript",
-    "network",
     "har_start",
     "har_stop",
     "tab_keep",
