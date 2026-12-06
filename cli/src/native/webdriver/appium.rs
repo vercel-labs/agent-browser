@@ -8,7 +8,7 @@ const APPIUM_DEFAULT_PORT: u16 = 4723;
 const APPIUM_STARTUP_TIMEOUT_SECS: u64 = 30;
 
 pub struct AppiumManager {
-    pub client: WebDriverClient,
+    client: Option<WebDriverClient>,
     appium_process: Option<Child>,
     pub device_udid: Option<String>,
 }
@@ -21,7 +21,7 @@ impl AppiumManager {
         // Check if Appium is already running
         if is_appium_running(port).await {
             return Ok(Self {
-                client,
+                client: Some(client),
                 appium_process: None,
                 device_udid: device_udid.map(String::from),
             });
@@ -34,7 +34,7 @@ impl AppiumManager {
         wait_for_appium(port, APPIUM_STARTUP_TIMEOUT_SECS).await?;
 
         Ok(Self {
-            client,
+            client: Some(client),
             appium_process: Some(appium_process),
             device_udid: device_udid.map(String::from),
         })
@@ -79,12 +79,19 @@ impl AppiumManager {
             device_name,
             platform_version,
         );
-        self.client.create_session(caps).await
+        self.client
+            .as_mut()
+            .ok_or("No active WebDriver client")?
+            .create_session(caps)
+            .await
     }
 
-    pub async fn tap(&self, x: f64, y: f64) -> Result<(), String> {
-        let sid = self
-            .client
+    pub fn take_client(&mut self) -> Option<WebDriverClient> {
+        self.client.take()
+    }
+
+    pub async fn tap(client: &WebDriverClient, x: f64, y: f64) -> Result<(), String> {
+        let sid = client
             .session_id_pub()
             .ok_or("No active session")?
             .to_string();
@@ -101,19 +108,18 @@ impl AppiumManager {
                 ]
             }]
         });
-        self.client.execute_actions(&sid, &actions).await
+        client.execute_actions(&sid, &actions).await
     }
 
     pub async fn swipe(
-        &self,
+        client: &WebDriverClient,
         start_x: f64,
         start_y: f64,
         end_x: f64,
         end_y: f64,
         duration_ms: u64,
     ) -> Result<(), String> {
-        let sid = self
-            .client
+        let sid = client
             .session_id_pub()
             .ok_or("No active session")?
             .to_string();
@@ -130,25 +136,28 @@ impl AppiumManager {
                 ]
             }]
         });
-        self.client.execute_actions(&sid, &actions).await
+        client.execute_actions(&sid, &actions).await
     }
 
     pub async fn close(&mut self) -> Result<(), String> {
-        let _ = self.client.delete_session().await;
-        if let Some(ref mut child) = self.appium_process {
+        if let Some(client) = self.client.as_mut() {
+            let _ = client.delete_session().await;
+        }
+        self.kill_process();
+        Ok(())
+    }
+
+    fn kill_process(&mut self) {
+        if let Some(mut child) = self.appium_process.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        Ok(())
     }
 }
 
 impl Drop for AppiumManager {
     fn drop(&mut self) {
-        if let Some(ref mut child) = self.appium_process {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.kill_process();
     }
 }
 
