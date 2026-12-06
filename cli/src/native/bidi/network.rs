@@ -296,7 +296,7 @@ impl NetContext {
         }
     }
 
-    pub(super) async fn needs_request_intercept(&self) -> bool {
+    pub(crate) async fn needs_request_intercept(&self) -> bool {
         self.domain_filter.read().await.is_some()
             || self.proxy_credentials.read().await.is_some()
             || !self.routes.read().await.is_empty()

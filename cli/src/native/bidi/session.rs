@@ -122,7 +122,6 @@ impl BidiLink {
 
     /// Closes the socket and runs the teardown the link owes the browser. The result only reports
     /// a failed WebDriver session deletion.
-    #[allow(dead_code)]
     pub async fn close(self) -> Result<(), String> {
         self.end.run(self.client).await
     }
@@ -161,7 +160,6 @@ impl SessionEnd {
 
     /// The WebDriver client and owned driver of an `HttpDelete` end, so a session that never adopted
     /// the browser can hand its classic session back intact.
-    #[allow(dead_code)]
     fn into_classic(self) -> Result<FallbackClassic, SessionEnd> {
         match self {
             SessionEnd::HttpDelete(client, owned_driver) => Ok(FallbackClassic {
@@ -174,14 +172,12 @@ impl SessionEnd {
 }
 
 /// An intact WebDriver Classic session returned when BiDi startup fails on an upgraded endpoint.
-#[allow(dead_code)]
 pub struct FallbackClassic {
     pub client: WebDriverClient,
     pub owned_driver: Option<OwnedDriver>,
 }
 
 /// Startup outcome of `BidiSession::open_with_fallback`.
-#[allow(dead_code)]
 pub enum OpenFallbackError {
     /// Startup failed and the session was closed.
     Failed(String),
@@ -412,7 +408,6 @@ impl BidiSession {
 
     /// Opens a session through a probe's link, returning the classic session it upgraded from when
     /// BiDi startup fails and no Firefox engine is required.
-    #[allow(dead_code)]
     pub async fn open_with_fallback(
         link: BidiLink,
         options: &LaunchOptions,
@@ -515,7 +510,6 @@ impl BidiSession {
 
     /// Hands back the classic session behind a link that never committed to BiDi, closing the
     /// session instead when it already owns the browser.
-    #[allow(dead_code)]
     async fn fall_back(mut self, error: String) -> OpenFallbackError {
         if self.started {
             return OpenFallbackError::Failed(self.abandon(error).await);
