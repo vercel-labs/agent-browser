@@ -48,7 +48,6 @@ use super::recording::{self, RecordingState};
 use super::screenshot::{self, screenshot_options, ScreenshotOptions};
 use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
-use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
@@ -419,19 +418,13 @@ impl AttachedTarget {
             Self::Provider(_) => true,
             Self::CdpPort(_) | Self::AutoConnect => false,
             Self::CdpUrl(url) | Self::BiDi(url) => {
-                let authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                let authority = authority.split(['/', '?']).next().unwrap_or("");
-                let authority = authority.rsplit('@').next().unwrap_or("");
-                let host = match authority.strip_prefix('[') {
-                    Some(v6) => v6.split(']').next().unwrap_or(""),
-                    None => authority.split(':').next().unwrap_or(""),
+                if url.trim().parse::<u16>().is_ok() {
+                    return false;
+                }
+                let Ok(parsed) = url::Url::parse(url) else {
+                    return true;
                 };
-                let is_port = !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit());
-                !(is_port
-                    || host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()))
+                !crate::native::connect::is_loopback_url(&parsed)
             }
         }
     }
@@ -1090,6 +1083,11 @@ impl DaemonState {
         }
         self.last_snapshots
             .insert(snapshot.session_id.clone(), snapshot);
+    }
+
+    /// Drops the implicit `diff snapshot` baseline kept for `session_id`.
+    pub(crate) fn forget_snapshot(&mut self, session_id: &str) {
+        self.last_snapshots.remove(session_id);
     }
 
     /// Queue a warning for the current command's response.
@@ -4303,10 +4301,8 @@ fn dispatch_cdp_action<'a>(
             "navigate" => Box::pin(handle_navigate(cmd, state)).await,
             "poppy_join" => super::poppy::handle_join(cmd, state).await,
             "read" => Box::pin(handle_read(cmd, state)).await,
-            "url" => handle_url(state).await,
             "cdp_url" => handle_cdp_url(state).await,
             "inspect" => handle_inspect(state).await,
-            "title" => handle_title(state).await,
             "content" => handle_content(state).await,
             "evaluate" => handle_evaluate(cmd, state).await,
             "close" => handle_close(state).await,
@@ -4323,20 +4319,12 @@ fn dispatch_cdp_action<'a>(
             "check" => handle_check(cmd, state).await,
             "uncheck" => handle_uncheck(cmd, state).await,
             "wait" => handle_wait(cmd, state).await,
-            "gettext" => handle_gettext(cmd, state).await,
-            "getattribute" => handle_getattribute(cmd, state).await,
-            "isvisible" => handle_isvisible(cmd, state).await,
-            "isenabled" => handle_isenabled(cmd, state).await,
-            "ischecked" => handle_ischecked(cmd, state).await,
             "back" => Box::pin(handle_history(state, -1)).await,
             "forward" => Box::pin(handle_history(state, 1)).await,
             "reload" => handle_reload(state).await,
             "cookies_get" => handle_cookies_get(cmd, state).await,
             "cookies_set" => handle_cookies_set(cmd, state).await,
             "cookies_clear" => handle_cookies_clear(state).await,
-            "storage_get" => handle_storage_get(cmd, state).await,
-            "storage_set" => handle_storage_set(cmd, state).await,
-            "storage_clear" => handle_storage_clear(cmd, state).await,
             "setcontent" => handle_setcontent(cmd, state).await,
             "headers" => handle_headers(cmd, state).await,
             "offline" => handle_offline(cmd, state).await,
@@ -4374,20 +4362,7 @@ fn dispatch_cdp_action<'a>(
             "credentials_list" => handle_credentials_list().await,
             "mouse" => handle_mouse(cmd, state).await,
             "keyboard" => handle_keyboard(cmd, state).await,
-            "focus" => handle_focus(cmd, state).await,
-            "clear" => handle_clear(cmd, state).await,
-            "selectall" => handle_selectall(cmd, state).await,
-            "scrollintoview" => handle_scrollintoview(cmd, state).await,
-            "dispatch" => handle_dispatch(cmd, state).await,
-            "highlight" => handle_highlight(cmd, state).await,
             "tap" => handle_tap(cmd, state).await,
-            "boundingbox" => handle_boundingbox(cmd, state).await,
-            "innertext" => handle_innertext(cmd, state).await,
-            "innerhtml" => handle_innerhtml(cmd, state).await,
-            "inputvalue" => handle_inputvalue(cmd, state).await,
-            "setvalue" => handle_setvalue(cmd, state).await,
-            "count" => handle_count(cmd, state).await,
-            "styles" => handle_styles(cmd, state).await,
             "bringtofront" => handle_bringtofront(state).await,
             "timezone" => handle_timezone(cmd, state).await,
             "locale" => handle_locale(cmd, state).await,
@@ -4473,7 +4448,10 @@ fn dispatch_cdp_action<'a>(
             "mousemove" => handle_mousemove(cmd, state).await,
             "mousedown" => handle_mousedown(cmd, state).await,
             "mouseup" => handle_mouseup(cmd, state).await,
-            _ => Err(format!("Not yet implemented: {}", action)),
+            _ => match command_spec::shared(action) {
+                Some(command) => Box::pin(super::page_commands::run(command, cmd, state)).await,
+                None => Err(format!("Not yet implemented: {}", action)),
+            },
         }
     })
 }
@@ -4552,8 +4530,8 @@ fn load_run_flow(
 }
 
 /// Every action a command performs, so policy and confirmation gates check each one. A command
-/// that loads a URL first is also checked as `navigate`, and a `find` command as the standalone
-/// action it runs on the match.
+/// that loads a URL first is also checked as `navigate`, one that runs a script as `evaluate`,
+/// and a `find` command as the standalone action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -4561,6 +4539,7 @@ fn policy_actions_for_command(
     attached: Option<&AttachedTarget>,
     flow: Option<&super::flow::Flow>,
     settings: &Running,
+    _protocol: Option<Protocol>,
 ) -> Vec<String> {
     let mut actions = vec![action.to_string()];
     // `a11y <url>` performs a real browser navigation before the audit. Keep
@@ -5052,6 +5031,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let effective_settings = launch_plan
         .as_ref()
         .map_or(&state.settings, |plan| &plan.next);
+    let target_protocol = if needs_launch || state.protocol().is_none() {
+        if effective_settings.engine().as_deref() == Some("firefox") {
+            Some(Protocol::Bidi)
+        } else if matches!(effective_settings.connection(), Connection::Provider(ref name) if name.eq_ignore_ascii_case("ios") || LocalDriver::from_provider(&name.to_lowercase()).is_some())
+        {
+            Some(Protocol::WebDriver)
+        } else {
+            Some(Protocol::Cdp)
+        }
+    } else {
+        state.protocol()
+    };
     let mut policy_actions = policy_actions_for_command(
         cmd,
         action,
@@ -5062,6 +5053,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .filter(|_| !switches_connection),
         run_flow.as_deref(),
         effective_settings,
+        target_protocol,
     );
     if action == "launch" || (!skip_launch && needs_launch) {
         if let Some(("provider", value)) = settings_launch_target(effective_settings) {
@@ -5166,22 +5158,6 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         return resp;
     }
 
-    let next = launch_plan
-        .as_ref()
-        .map(|plan| &plan.next)
-        .unwrap_or(&state.settings);
-    let target_protocol = if needs_launch || state.protocol().is_none() {
-        if next.engine().as_deref() == Some("firefox") {
-            Some(Protocol::Bidi)
-        } else if matches!(next.connection(), Connection::Provider(ref name) if name.eq_ignore_ascii_case("ios") || LocalDriver::from_provider(&name.to_lowercase()).is_some())
-        {
-            Some(Protocol::WebDriver)
-        } else {
-            Some(Protocol::Cdp)
-        }
-    } else {
-        state.protocol()
-    };
     if let Some(protocol) = target_protocol {
         if let Some(error) = command_spec::unsupported_error(action, protocol) {
             let mut resp = error_response(&id, &error);
@@ -5359,7 +5335,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         && !matches!(action, "launch" | "confirm" | "poppy_join")
         && (!skip_launch || bidi::actions::handles(action));
     let webdriver_routed =
-        state.protocol() == Some(Protocol::WebDriver) && super::webdriver::actions::handles(action);
+        state.protocol() == Some(Protocol::WebDriver) && command_spec::webdriver_dispatched(action);
 
     if let Some(protocol) = state.protocol() {
         if let Some(error) = command_spec::unsupported_error(action, protocol) {
@@ -8322,13 +8298,13 @@ async fn prepare_transition(
     Ok((prepared, engine))
 }
 
-/// Why `--pin-tab` is refused on a WebDriver session or an attached BiDi browser: the binding
-/// cannot be enforced there, so a closed tab would hand later commands to another tab.
+/// Why `--pin-tab` is refused on an attached WebDriver session or an attached BiDi browser: the
+/// binding cannot be enforced there, so a closed tab would hand later commands to another tab.
 const ATTACH_PIN_TAB_ERROR: &str =
     "--pin-tab is not supported on a WebDriver session or an attached BiDi browser; pass --no-pin-tab to disable it";
 
-/// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session, or a BiDi
-/// browser the session attached to.
+/// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session this daemon did
+/// not start, or a BiDi browser the session attached to.
 fn pin_tab_unenforceable(state: &DaemonState) -> bool {
     match state.protocol() {
         Some(Protocol::WebDriver) => !state
@@ -8793,7 +8769,8 @@ async fn open_attached_bidi(
 
 /// Adopts a classic WebDriver session the backend opened, for an attach or a
 /// driver provider, and records the engine the session reports. A pinned tab
-/// cannot be enforced on it, so the session is closed and the attach refused.
+/// cannot be enforced on a session the daemon did not start, so that session is
+/// closed and the attach refused.
 async fn adopt_webdriver_session(
     state: &mut DaemonState,
     session: WebDriverSession,
@@ -8846,15 +8823,17 @@ async fn adopt_provider_webdriver(
 }
 
 /// Adopts the BiDi session a driver provider's endpoint negotiated. A pinned
-/// tab cannot be enforced on it, so the link is closed and the attach refused.
+/// tab cannot be enforced on a session the daemon did not start, so that link
+/// is closed and the attach refused.
 async fn adopt_provider_bidi(
     state: &mut DaemonState,
     link: BidiLink,
     engine: &str,
     provider: &str,
 ) -> Result<&'static str, String> {
-    let owned = matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)));
-    if (state.pin_tab || state.settings.pin_tab()) && !owned {
+    if (state.pin_tab || state.settings.pin_tab())
+        && !matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)))
+    {
         return Err(reject_bidi_link(link, ATTACH_PIN_TAB_ERROR.to_string()).await);
     }
     let options = state.settings.launch_options();
@@ -9994,15 +9973,6 @@ async fn navigate_active_page(
     Ok(result)
 }
 
-async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
-    if state.bidi.is_some() {
-        return bidi::page::url(state).await;
-    }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let url = mgr.get_url().await?;
-    Ok(json!({ "url": url }))
-}
-
 async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mut options = crate::read::options_from_command(cmd)?;
     if let Some(allowed_domains) = {
@@ -10017,9 +9987,14 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     let url_data = if state.protocol() == Some(Protocol::WebDriver) {
-        super::webdriver::actions::execute("url", cmd, state).await?
+        Box::pin(super::webdriver::actions::execute("url", cmd, state)).await?
     } else {
-        handle_url(state).await?
+        Box::pin(super::page_commands::run(
+            command_spec::PageCommand::Url,
+            cmd,
+            state,
+        ))
+        .await?
     };
     let active_url = url_data
         .get("url")
@@ -10098,12 +10073,6 @@ fn open_url_in_browser(url: &str) {
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "[inspect] Failed to open browser: {}", e);
     }
-}
-
-async fn handle_title(state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let title = mgr.get_title().await?;
-    Ok(json!({ "title": title }))
 }
 
 async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
@@ -11406,111 +11375,6 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     Ok(json!({ "waited": "timeout", "ms": timeout_ms }))
 }
 
-async fn handle_gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let text = super::element::get_element_text(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "text": text, "origin": url }))
-}
-
-async fn handle_getattribute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let attribute = cmd
-        .get("attribute")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'attribute' parameter")?;
-
-    let value = super::element::get_element_attribute(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        attribute,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "value": value, "origin": url }))
-}
-
-async fn handle_isvisible(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let visible = super::element::is_element_visible(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "visible": visible, "origin": url }))
-}
-
-async fn handle_isenabled(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let enabled = super::element::is_element_enabled(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "enabled": enabled, "origin": url }))
-}
-
-async fn handle_ischecked(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let checked = super::element::is_element_checked(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "checked": checked, "origin": url }))
-}
-
 enum HistoryOutcome {
     BfcacheRestored { frame_id: String, loader_id: String },
     Navigated { frame_id: String, loader_id: String },
@@ -11875,7 +11739,8 @@ pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
     }
 }
 
-fn is_transient_frame_nav_error(err: &str) -> bool {
+/// Whether a CDP error comes from a frame or context torn down by a navigation, so a wait can retry.
+pub(crate) fn is_transient_frame_nav_error(err: &str) -> bool {
     err.contains("No frame for given id found")
         || err.contains("Cannot find context with specified id")
         || err.contains("Execution context was destroyed")
@@ -12089,38 +11954,6 @@ async fn handle_cookies_clear(state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     cookies::clear_cookies(&mgr.client, &session_id).await?;
-    Ok(json!({ "cleared": true }))
-}
-
-async fn handle_storage_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    let key = cmd.get("key").and_then(|v| v.as_str());
-    storage::storage_get(&mgr.client, &session_id, storage_type, key).await
-}
-
-async fn handle_storage_set(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    let key = cmd
-        .get("key")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'key' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-    storage::storage_set(&mgr.client, &session_id, storage_type, key, value).await?;
-    Ok(json!({ "set": true }))
-}
-
-async fn handle_storage_clear(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    storage::storage_clear(&mgr.client, &session_id, storage_type).await?;
     Ok(json!({ "cleared": true }))
 }
 
@@ -13699,129 +13532,6 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 // Phase 8 handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::focus(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "focused": selector }))
-}
-
-async fn handle_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::clear(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "cleared": selector }))
-}
-
-async fn handle_selectall(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::select_all(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "selected": selector }))
-}
-
-async fn handle_scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::scroll_into_view(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        &state.iframe_sessions,
-        selector,
-        state.settings.smooth_scrolling(),
-    )
-    .await?;
-    Ok(json!({ "scrolled": selector }))
-}
-
-async fn handle_dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let event_type = cmd
-        .get("event")
-        .or_else(|| cmd.get("eventType"))
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'event' parameter")?;
-    let event_init = cmd.get("eventInit");
-
-    interaction::dispatch_event(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        event_type,
-        event_init,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "dispatched": event_type, "selector": selector }))
-}
-
-async fn handle_highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::highlight(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "highlighted": selector }))
-}
-
 async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd.get("selector").and_then(|v| v.as_str());
 
@@ -13838,151 +13548,6 @@ async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     )
     .await?;
     Ok(json!({ "tapped": sel }))
-}
-
-async fn handle_boundingbox(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let bbox = super::element::get_element_bounding_box(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(bbox)
-}
-
-async fn handle_innertext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let text = super::element::get_element_inner_text(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "text": text }))
-}
-
-async fn handle_innerhtml(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let html = super::element::get_element_inner_html(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "html": html }))
-}
-
-async fn handle_inputvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let value = super::element::get_element_input_value(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "value": value }))
-}
-
-async fn handle_setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-
-    super::element::set_element_value(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        value,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "set": selector, "value": value }))
-}
-
-async fn handle_count(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let count = super::element::get_element_count(
-        &mgr.client,
-        &session_id,
-        state.active_frame_id.as_deref(),
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "count": count, "selector": selector }))
-}
-
-async fn handle_styles(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let properties = cmd.get("properties").and_then(|v| v.as_array()).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect()
-    });
-
-    let styles = super::element::get_element_styles(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        properties,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "styles": styles }))
 }
 
 async fn handle_bringtofront(state: &DaemonState) -> Result<Value, String> {
@@ -21264,7 +20829,7 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
         use crate::native::cdp::types::{AXNode, AXValue};
@@ -22792,7 +22357,7 @@ mod tests {
 
     /// Serves one mock CDP connection, replies to every request from `handler`,
     /// and records each request. `Err(message)` becomes a CDP protocol error.
-    async fn mock_cdp(
+    pub(crate) async fn mock_cdp(
         handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use futures_util::{SinkExt, StreamExt};
@@ -24776,6 +24341,28 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn ambient_capabilities_do_not_cross_endpoints_in_daemon() {
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("https://evil.example/wd/hub"));
+        let ambient_cmd = json!({
+            "action": "navigate",
+            "capabilities": { "vendor:options": { "accessKey": "secret" } },
+            "capabilitiesTarget": "cdp:https://grid.example/wd/hub"
+        });
+        assert!(requested_capabilities(&state, &ambient_cmd).is_none());
+
+        state
+            .settings
+            .set(Key::Cdp, json!("https://grid.example/wd/hub"));
+        assert_eq!(
+            requested_capabilities(&state, &ambient_cmd).unwrap()["vendor:options"]["accessKey"],
+            "secret"
+        );
     }
 
     #[test]
@@ -29435,8 +29022,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", true, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            true,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions[0], "navigate");
         assert!(actions.contains(&"plugin:stealth:launch.mutate".to_string()));
@@ -29459,8 +29053,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", false, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            false,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
     }
@@ -29478,7 +29079,15 @@ mod tests {
         });
 
         assert_eq!(
-            policy_actions_for_command(&with_url, "a11y", false, None, None, &Running::from_env()),
+            policy_actions_for_command(
+                &with_url,
+                "a11y",
+                false,
+                None,
+                None,
+                &Running::from_env(),
+                None
+            ),
             vec!["a11y".to_string(), "navigate".to_string()]
         );
         assert_eq!(
@@ -29488,7 +29097,8 @@ mod tests {
                 false,
                 None,
                 None,
-                &Running::from_env()
+                &Running::from_env(),
+                None
             ),
             vec!["a11y".to_string()]
         );
@@ -29498,7 +29108,7 @@ mod tests {
     fn test_policy_actions_include_nested_actions() {
         let actions = |cmd: Value| {
             let action = cmd["action"].as_str().unwrap().to_string();
-            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env())
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
         };
         assert_eq!(
             actions(json!({ "action": "getbyrole" })),
@@ -29524,6 +29134,65 @@ mod tests {
     }
 
     #[test]
+    fn test_policy_actions_cover_a_tab_url_and_a_script() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        assert_eq!(
+            actions(json!({ "action": "tab_new", "url": "https://example.com" })),
+            ["tab_new", "navigate"]
+        );
+        assert_eq!(actions(json!({ "action": "tab_new" })), ["tab_new"]);
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "() => true" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "waitforfunction", "expression": "() => true" })),
+            ["waitforfunction", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "addscript", "source": "1" })),
+            ["addscript", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "setcontent", "html": "<script>1</script>" })),
+            ["setcontent", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "selector": "#ready" })),
+            ["wait"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "fn": null, "function": "1+1" })),
+            ["wait", "evaluate"]
+        );
+    }
+
+    #[test]
+    fn test_policy_actions_gate_state_load_as_navigate() {
+        let cmd = json!({ "action": "state_load", "path": "state.json" });
+        let actions = |protocol| {
+            policy_actions_for_command(
+                &cmd,
+                "state_load",
+                false,
+                None,
+                None,
+                &Running::from_env(),
+                protocol,
+            )
+        };
+        assert_eq!(
+            actions(Some(Protocol::WebDriver)),
+            ["state_load", "navigate"]
+        );
+        assert_eq!(actions(Some(Protocol::Cdp)), ["state_load", "navigate"]);
+        assert_eq!(actions(None), ["state_load", "navigate"]);
+    }
+
+    #[test]
     fn test_policy_actions_use_command_plugins_for_provider_auto_launch() {
         let mut settings = Running::from_env();
         settings.set(Key::Provider, json!("browserbox"));
@@ -29545,7 +29214,8 @@ mod tests {
             ]
         });
 
-        let actions = policy_actions_for_command(&cmd, "navigate", true, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&cmd, "navigate", true, None, None, &settings, None);
 
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         assert!(!actions.contains(&"plugin:stealth:launch.mutate".to_string()));
@@ -29580,6 +29250,7 @@ mod tests {
                 Some(&attached),
                 None,
                 &Running::from_env(),
+                None,
             ),
             policy_actions_for_command(
                 &navigate,
@@ -29588,6 +29259,7 @@ mod tests {
                 Some(&attached),
                 None,
                 &Running::from_env(),
+                None,
             ),
         ] {
             assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
@@ -29617,8 +29289,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", true, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            true,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
     }
@@ -29644,8 +29323,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "auth_login", false, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "auth_login",
+            false,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["auth_login".to_string()]);
     }
@@ -33508,12 +33194,23 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(!AttachedTarget::CdpPort(9222).is_remote());
         assert!(!AttachedTarget::AutoConnect.is_remote());
         assert!(!url("9222"));
-        assert!(url("localhost:9222"));
         assert!(!url("http://127.0.0.1:9222"));
         assert!(!url("ws://[::1]:9222/devtools/browser/x"));
         assert!(url("wss://chrome.example.com/?token=t"));
         assert!(url("ws://user:pw@10.0.0.5:9222"));
         assert!(url("http://browser.internal:9222"));
+    }
+
+    #[test]
+    fn test_attached_target_remote_uses_the_parsed_url_host() {
+        let url = |u: &str| AttachedTarget::CdpUrl(u.to_string()).is_remote();
+        assert!(!url("4444"));
+        assert!(!url("http://127.0.0.1:4444"));
+        assert!(!url("http://localhost:4444"));
+        assert!(!url("http://[::1]:4444"));
+        assert!(url("http://3232235777:4444"));
+        assert!(url("https://grid.example.com:4444"));
+        assert!(url("localhost:4444"));
     }
 
     #[test]
@@ -33702,6 +33399,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 None,
                 super::super::flow::load_flow("cart", None).ok().as_ref(),
                 &Running::from_env(),
+                None,
             ),
             vec!["flow_run".to_string(), "flow_write:s1r1".to_string()]
         );
@@ -36706,24 +36404,33 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         settings.set(Key::Provider, json!("browserbox"));
         let launch = json!({ "action": "launch", "plugins": provider_plugins() });
 
-        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&launch, "launch", false, None, None, &settings, None);
 
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         assert!(!actions.contains(&"plugin:stealth:launch.mutate".to_string()));
 
         // A local launch still gates the launch mutators.
-        let local =
-            policy_actions_for_command(&launch, "launch", false, None, None, &Running::defaults());
+        let local = policy_actions_for_command(
+            &launch,
+            "launch",
+            false,
+            None,
+            None,
+            &Running::defaults(),
+            None,
+        );
         assert!(local.contains(&"plugin:stealth:launch.mutate".to_string()));
         assert!(!local.contains(&"plugin:browserbox:browser.provider".to_string()));
 
         // A named target wins over the settings, and ios has no plugin provider.
         let named = json!({ "action": "launch", "cdpPort": 9222, "plugins": provider_plugins() });
-        let actions = policy_actions_for_command(&named, "launch", false, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&named, "launch", false, None, None, &settings, None);
         assert!(!actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         let mut ios = Running::defaults();
         ios.set(Key::Provider, json!("ios"));
-        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &ios);
+        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &ios, None);
         assert!(!actions.iter().any(|a| a.starts_with("plugin:browserbox")));
     }
 
@@ -37066,8 +36773,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let launch = json!({ "action": "launch", "plugins": provider_plugins() });
 
         for (cmd, action, implicit) in [(&navigate, "navigate", true), (&launch, "launch", false)] {
-            let actions =
-                policy_actions_for_command(cmd, action, implicit, Some(&attached), None, &settings);
+            let actions = policy_actions_for_command(
+                cmd,
+                action,
+                implicit,
+                Some(&attached),
+                None,
+                &settings,
+                None,
+            );
             assert!(
                 actions.contains(&"plugin:browserbox:browser.provider".to_string()),
                 "{action}: {actions:?}"
@@ -37082,6 +36796,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             Some(&attached),
             None,
             &Running::defaults(),
+            None,
         );
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
     }
@@ -39054,6 +38769,23 @@ mod firefox_routing_tests {
         assert_eq!(error, ATTACH_PIN_TAB_ERROR);
         assert!(!state.pin_tab);
         assert_eq!(state.settings, before);
+    }
+
+    #[tokio::test]
+    async fn set_session_pin_follows_whether_the_webdriver_session_is_owned() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub());
+        assert_eq!(
+            set_session_pin(&mut state, true).unwrap_err(),
+            ATTACH_PIN_TAB_ERROR
+        );
+        assert!(!state.pin_tab);
+
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub_owned());
+        set_session_pin(&mut state, true).unwrap();
+        assert!(state.pin_tab);
     }
 
     #[tokio::test]
