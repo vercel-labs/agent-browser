@@ -25,8 +25,6 @@ pub mod dom_walk;
 pub mod downloads;
 #[allow(dead_code)]
 pub mod element;
-#[cfg(test)]
-pub(crate) mod test_wire;
 
 pub mod bidi;
 #[allow(dead_code)]
@@ -38,6 +36,8 @@ pub mod inspect_server;
 pub mod interaction;
 #[allow(dead_code)]
 pub mod network;
+pub(crate) mod page;
+pub(crate) mod page_commands;
 #[allow(dead_code)]
 pub mod pointer;
 #[allow(dead_code)]
@@ -58,8 +58,6 @@ pub mod snapshot;
 #[allow(dead_code)]
 pub mod state;
 #[allow(dead_code)]
-pub mod storage;
-#[allow(dead_code)]
 pub mod stream;
 #[allow(dead_code)]
 pub mod tab_binding;
@@ -74,3 +72,5 @@ pub mod webmcp;
 mod e2e_tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+pub(crate) mod test_wire;

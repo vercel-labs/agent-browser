@@ -17,135 +17,44 @@ use super::client::ELEMENT_KEY;
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::bidi::input;
 use crate::native::browser::{format_tab_id, TabRef};
+use crate::native::command_spec;
 use crate::native::cookies::Cookie;
 use crate::native::diff;
 use crate::native::element::{self, parse_ref, RefMap};
 use crate::native::forms;
 use crate::native::interaction;
+use crate::native::page::Page;
+use crate::native::page_commands;
 use crate::native::pointer::{ClickPlan, MouseButton};
 use crate::native::screenshot::{self, screenshot_options};
 use crate::native::state as saved_state;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Actions this backend answers.
-pub fn handles(action: &str) -> bool {
-    matches!(
-        action,
-        "navigate"
-            | "url"
-            | "title"
-            | "content"
-            | "evaluate"
-            | "snapshot"
-            | "screenshot"
-            | "click"
-            | "dblclick"
-            | "fill"
-            | "hover"
-            | "back"
-            | "forward"
-            | "reload"
-            | "cookies_get"
-            | "cookies_set"
-            | "cookies_clear"
-            | "gettext"
-            | "innertext"
-            | "innerhtml"
-            | "getattribute"
-            | "inputvalue"
-            | "isvisible"
-            | "isenabled"
-            | "ischecked"
-            | "boundingbox"
-            | "count"
-            | "styles"
-            | "type"
-            | "press"
-            | "keydown"
-            | "keyup"
-            | "keyboard"
-            | "inserttext"
-            | "clear"
-            | "selectall"
-            | "setvalue"
-            | "select"
-            | "multiselect"
-            | "check"
-            | "uncheck"
-            | "focus"
-            | "dispatch"
-            | "highlight"
-            | "scrollintoview"
-            | "scroll"
-            | "mouse"
-            | "mousemove"
-            | "mousedown"
-            | "mouseup"
-            | "wheel"
-            | "drag"
-            | "tap"
-            | "swipe"
-            | "upload"
-            | "tab_list"
-            | "tab_new"
-            | "tab_switch"
-            | "tab_close"
-            | "window_new"
-            | "bringtofront"
-            | "frame"
-            | "mainframe"
-            | "viewport"
-            | "dialog"
-            | "storage_get"
-            | "storage_set"
-            | "storage_clear"
-            | "setcontent"
-            | "addscript"
-            | "addstyle"
-            | "pdf"
-            | "wait"
-            | "waitforurl"
-            | "waitforloadstate"
-            | "waitforfunction"
-            | "diff_snapshot"
-            | "diff_url"
-            | "diff_screenshot"
-            | "state_save"
-            | "state_load"
-    )
-}
-
-/// Runs one action against the WebDriver session in `state`.
 const TAB_GONE: &str =
     "tab_gone: the pinned tab was closed; run tab_new or tab_switch to select another tab";
 
+/// Runs one action against the WebDriver session in `state`.
 pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let pinned = state.pin_tab || state.settings.pin_tab();
-    if !pinned {
-        if let Some(wb) = state.webdriver.as_mut() {
-            wb.set_pin_off();
-        }
-    } else if !matches!(
+    let skips_pin = matches!(
         action,
         "tab_list" | "tab_new" | "tab_switch" | "window_new" | "close"
-    ) {
-        if let Some(wb) = state.webdriver.as_mut() {
+    );
+    let skips_frames = skips_pin || matches!(action, "tab_close" | "dialog");
+    let pinned = state.pin_tab || state.settings.pin_tab();
+    if let Some(wb) = state.webdriver.as_mut() {
+        if !pinned {
+            wb.set_pin_off();
+        } else if !skips_pin {
             enforce_pin(wb).await?;
         }
-    }
-    if !matches!(
-        action,
-        "tab_list" | "tab_new" | "tab_switch" | "tab_close" | "window_new" | "dialog" | "close"
-    ) {
-        if let Some(wb) = state.webdriver.as_mut() {
+        if !skips_frames {
             wb.ensure_active_frames().await?;
         }
     }
+    if let Some(command) = command_spec::shared(action) {
+        return page_commands::run(command, cmd, state).await;
+    }
     match action {
         "navigate" => navigate(cmd, state).await,
-        "url" => url(state).await,
-        "title" => title(state).await,
         "content" => content(state).await,
         "evaluate" => evaluate(cmd, state).await,
         "snapshot" => snapshot(cmd, state).await,
@@ -160,34 +69,16 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
         "cookies_get" => cookies_get(cmd, state).await,
         "cookies_set" => cookies_set(cmd, state).await,
         "cookies_clear" => cookies_clear(state).await,
-        "gettext" => gettext(cmd, state).await,
-        "innertext" => read_text(cmd, state, element::ELEMENT_INNER_TEXT_JS, "text").await,
-        "innerhtml" => read_text(cmd, state, element::ELEMENT_INNER_HTML_JS, "html").await,
-        "getattribute" => getattribute(cmd, state).await,
-        "inputvalue" => read_text(cmd, state, element::ELEMENT_INPUT_VALUE_JS, "value").await,
-        "isvisible" => read_flag(cmd, state, element::ELEMENT_VISIBLE_JS, "visible", false).await,
-        "isenabled" => read_flag(cmd, state, element::ELEMENT_ENABLED_JS, "enabled", true).await,
-        "ischecked" => read_flag(cmd, state, element::ELEMENT_CHECKED_JS, "checked", false).await,
-        "boundingbox" => boundingbox(cmd, state).await,
-        "count" => count(cmd, state).await,
-        "styles" => styles(cmd, state).await,
         "type" => type_text(cmd, state).await,
         "press" => press(cmd, state).await,
         "keydown" => key_event(cmd, state, "keyDown").await,
         "keyup" => key_event(cmd, state, "keyUp").await,
         "keyboard" => keyboard(cmd, state).await,
         "inserttext" => insert_text(cmd, state).await,
-        "clear" => run_element(cmd, state, interaction::CLEAR_VALUE_JS, "cleared").await,
-        "selectall" => run_element(cmd, state, interaction::SELECT_ALL_JS, "selected").await,
-        "setvalue" => setvalue(cmd, state).await,
         "select" => select(cmd, state, false).await,
         "multiselect" => select(cmd, state, true).await,
         "check" => set_checked(cmd, state, true).await,
         "uncheck" => set_checked(cmd, state, false).await,
-        "focus" => focus(cmd, state).await,
-        "dispatch" => dispatch(cmd, state).await,
-        "highlight" => run_element(cmd, state, interaction::HIGHLIGHT_JS, "highlighted").await,
-        "scrollintoview" => scroll_into_view(cmd, state).await,
         "scroll" => scroll(cmd, state).await,
         "mouse" => mouse(cmd, state).await,
         "mousemove" => mousemove(cmd, state).await,
@@ -208,17 +99,10 @@ pub async fn execute(action: &str, cmd: &Value, state: &mut DaemonState) -> Resu
         "mainframe" => main_frame(state).await,
         "viewport" => viewport(cmd, state).await,
         "dialog" => dialog(cmd, state).await,
-        "storage_get" => storage_get(cmd, state).await,
-        "storage_set" => storage_set(cmd, state).await,
-        "storage_clear" => storage_clear(cmd, state).await,
         "setcontent" => set_content(cmd, state).await,
         "addscript" => add_asset(cmd, state, "script").await,
         "addstyle" => add_asset(cmd, state, "style").await,
         "pdf" => pdf(cmd, state).await,
-        "wait" => wait(cmd, state).await,
-        "waitforurl" => wait_for_url_action(cmd, state).await,
-        "waitforloadstate" => wait_for_load_state(cmd, state).await,
-        "waitforfunction" => wait_for_function(cmd, state).await,
         "diff_snapshot" => diff_snapshot(cmd, state).await,
         "diff_url" => diff_url(cmd, state).await,
         "diff_screenshot" => diff_screenshot(cmd, state).await,
@@ -273,6 +157,28 @@ fn call_fn(source: &str, extra_args: usize) -> String {
     script
 }
 
+/// Calls the `function() {}` source `function` with `target` as `this` and `args` as its arguments.
+pub(crate) async fn call_on(
+    wb: &mut WebDriverSession,
+    refs: &RefMap,
+    target: &str,
+    function: &str,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let script = call_fn(function, args.len());
+    wb.call_on_element(refs, target, &script, args).await
+}
+
+/// Evaluates `expression` in the top-level document, then returns to the caller's frame chain.
+pub(crate) async fn eval_top(wb: &mut WebDriverSession, expression: &str) -> Result<Value, String> {
+    if wb.active_frames.is_empty() {
+        return wb.evaluate(expression).await;
+    }
+    WebDriverSession::enter(wb.client(), &[]).await?;
+    let result = wb.evaluate(expression).await;
+    finish_after_restore(result, wb.restore_active_frames().await)
+}
+
 fn pointer_source(kind: &str, actions: Vec<Value>) -> Value {
     json!([{
         "type": "pointer",
@@ -314,16 +220,6 @@ async fn navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     let title = wb.get_title().await.unwrap_or_default();
     state.active_frame_id = None;
     Ok(json!({ "url": new_url, "title": title }))
-}
-
-async fn url(state: &DaemonState) -> Result<Value, String> {
-    let url = session(state)?.get_url().await?;
-    Ok(json!({ "url": url }))
-}
-
-async fn title(state: &DaemonState) -> Result<Value, String> {
-    let title = session(state)?.get_title().await?;
-    Ok(json!({ "title": title }))
 }
 
 async fn content(state: &DaemonState) -> Result<Value, String> {
@@ -541,129 +437,6 @@ async fn reload(state: &mut DaemonState) -> Result<Value, String> {
     Ok(json!({ "url": url }))
 }
 
-async fn gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ref_map = &state.ref_map;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let text = wb
-        .call_on_element(ref_map, sel, &call_fn(element::ELEMENT_TEXT_JS, 0), vec![])
-        .await?;
-    let url = wb.get_url().await.unwrap_or_default();
-    Ok(json!({ "text": text.as_str().unwrap_or(""), "origin": url }))
-}
-
-async fn read_text(
-    cmd: &Value,
-    state: &mut DaemonState,
-    js: &str,
-    key: &str,
-) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ref_map = &state.ref_map;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let value = wb
-        .call_on_element(ref_map, sel, &call_fn(js, 0), vec![])
-        .await?;
-    Ok(json!({ key: value.as_str().unwrap_or("") }))
-}
-
-async fn getattribute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let attribute = arg(cmd, "attribute")?;
-    let ref_map = &state.ref_map;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let value = wb
-        .call_on_element(
-            ref_map,
-            sel,
-            "return arguments[0].getAttribute(arguments[1]);",
-            vec![json!(attribute)],
-        )
-        .await?;
-    let url = wb.get_url().await.unwrap_or_default();
-    Ok(json!({ "value": value, "origin": url }))
-}
-
-async fn read_flag(
-    cmd: &Value,
-    state: &mut DaemonState,
-    js: &str,
-    key: &str,
-    default: bool,
-) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ref_map = &state.ref_map;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let value = wb
-        .call_on_element(ref_map, sel, &call_fn(js, 0), vec![])
-        .await?;
-    let url = wb.get_url().await.unwrap_or_default();
-    Ok(json!({ key: value.as_bool().unwrap_or(default), "origin": url }))
-}
-
-async fn boundingbox(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ref_map = &state.ref_map;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let value = wb
-        .call_on_element(
-            ref_map,
-            sel,
-            &call_fn(element::ELEMENT_BOUNDING_BOX_JS, 0),
-            vec![],
-        )
-        .await?;
-    if value.is_null() {
-        return Err(format!("Could not get bounding box for: {sel}"));
-    }
-    Ok(value)
-}
-
-async fn count(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let value = session(state)?
-        .evaluate(&element::build_count_elements_js(sel))
-        .await?;
-    Ok(json!({ "count": value.as_i64().unwrap_or(0), "selector": sel }))
-}
-
-async fn styles(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let properties = cmd.get("properties").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect::<Vec<_>>()
-    });
-    let js = match &properties {
-        Some(props) => element::styles_js(props),
-        None => element::ELEMENT_STYLES_ALL_JS.to_string(),
-    };
-    let ref_map = &state.ref_map;
-    let wb = state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?;
-    let value = wb
-        .call_on_element(ref_map, sel, &call_fn(&js, 0), vec![])
-        .await?;
-    Ok(json!({ "styles": value }))
-}
-
 async fn type_text(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let sel = selector(cmd)?;
     let text = arg(cmd, "text")?;
@@ -736,39 +509,6 @@ async fn insert_text(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         return Err(error.to_string());
     }
     Ok(json!({ "inserted": true }))
-}
-
-async fn run_element(
-    cmd: &Value,
-    state: &mut DaemonState,
-    js: &str,
-    key: &str,
-) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ref_map = &state.ref_map;
-    state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?
-        .call_on_element(ref_map, sel, &call_fn(js, 0), vec![])
-        .await?;
-    Ok(json!({ key: sel }))
-}
-
-async fn setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let value = arg(cmd, "value")?;
-    let script = "arguments[0].value = arguments[1]; \
-                  arguments[0].dispatchEvent(new Event('input', { bubbles: true })); \
-                  arguments[0].dispatchEvent(new Event('change', { bubbles: true }));";
-    let ref_map = &state.ref_map;
-    state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?
-        .call_on_element(ref_map, sel, script, vec![json!(value)])
-        .await?;
-    Ok(json!({ "set": sel, "value": value }))
 }
 
 /// Selects values in a native select, reporting the same failure kinds as the shared form code.
@@ -914,54 +654,6 @@ async fn set_checked(cmd: &Value, state: &mut DaemonState, want: bool) -> Result
     }
     let key = if want { "checked" } else { "unchecked" };
     Ok(json!({ key: sel }))
-}
-
-async fn focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ref_map = &state.ref_map;
-    state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?
-        .call_on_element(ref_map, sel, "arguments[0].focus();", vec![])
-        .await?;
-    Ok(json!({ "focused": sel }))
-}
-
-async fn dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let event_type = cmd
-        .get("event")
-        .or_else(|| cmd.get("eventType"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'event' parameter".to_string())?;
-    let js = interaction::dispatch_event_js(event_type, cmd.get("eventInit"));
-    let ref_map = &state.ref_map;
-    state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?
-        .call_on_element(ref_map, sel, &call_fn(&js, 0), vec![])
-        .await?;
-    Ok(json!({ "dispatched": event_type, "selector": sel }))
-}
-
-async fn scroll_into_view(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let smooth = state.settings.smooth_scrolling();
-    let ref_map = &state.ref_map;
-    state
-        .webdriver
-        .as_mut()
-        .ok_or_else(|| "Browser not launched".to_string())?
-        .call_on_element(
-            ref_map,
-            sel,
-            &call_fn(interaction::SCROLL_INTO_VIEW_JS, 1),
-            vec![json!(smooth)],
-        )
-        .await?;
-    Ok(json!({ "scrolled": sel }))
 }
 
 async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -1286,8 +978,6 @@ async fn active_handle(wb: &WebDriverSession) -> Result<String, String> {
         .ok_or_else(|| "The driver did not return the current window handle".to_string())
 }
 
-/// Maps a caller's tab reference to a position in the stable `(tabId, handle)` list. An id that
-/// is not open is an error, so a closed tab never resolves to whichever tab took its place.
 /// Keeps the driver on the pinned window, latching it on first use and switching back after drift.
 /// Fails with `tab_gone` once the pinned window is closed.
 async fn enforce_pin(wb: &mut WebDriverSession) -> Result<(), String> {
@@ -1494,7 +1184,7 @@ async fn tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 
 async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let pinned = state.pin_tab || state.settings.pin_tab();
-    let (tab_id, closed, tab_gone, closing_active) = {
+    let (tab_id, closed, tab_gone, closing_active, closed_snapshot_key) = {
         let wb = state
             .webdriver
             .as_mut()
@@ -1513,6 +1203,7 @@ async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
                 .ok_or_else(|| "No active tab".to_string())?,
         };
         let (tab_id, target) = tabs[index].clone();
+        let closed_snapshot_key = wb.session_key().ok().map(|sid| format!("{sid}:{target}"));
         let closing_active = target == active;
         let mut tab_gone = false;
         if closing_active {
@@ -1552,12 +1243,26 @@ async fn tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
                 Ok(())
             }
             .await;
+            if deleted.is_ok() {
+                if let Some(key) = closed_snapshot_key.as_deref() {
+                    state.forget_snapshot(key);
+                }
+            }
             finish_after_restore(deleted, restored)?;
         }
-        (tab_id, target, tab_gone, closing_active)
+        (
+            tab_id,
+            target,
+            tab_gone,
+            closing_active,
+            closed_snapshot_key,
+        )
     };
     if closing_active {
         reset_active_tab(state);
+    }
+    if let Some(key) = closed_snapshot_key {
+        state.forget_snapshot(&key);
     }
     Ok(json!({
         "tabId": tab_id,
@@ -1621,11 +1326,10 @@ async fn window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
             .unwrap_or_default();
         (tab_id, total)
     };
-
     Ok(json!({ "tabId": tab_id, "total": total }))
 }
 
-/// Drops refs, the frame selection and the `diff snapshot` baseline once the active tab changed.
+/// Drops refs and the frame selection once the active tab changed.
 fn reset_active_tab(state: &mut DaemonState) {
     state.ref_map.invalidate_all_documents();
     state.active_frame_id = None;
@@ -1672,7 +1376,7 @@ async fn frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
         .as_mut()
         .ok_or_else(|| "Browser not launched".to_string())?;
     if !wb.active_frames.is_empty() {
-        WebDriverSession::enter(wb.client(), &wb.active_frames).await?;
+        wb.restore_active_frames().await?;
     }
     let (frame_id, label, chain) = match (selector, frame_selector(name, url)) {
         (Some(sel), _) if parse_ref(sel).is_some() => {
@@ -1696,7 +1400,12 @@ async fn frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
         }
         (None, None) => unreachable!("one of selector, name, or url is present"),
     };
-    WebDriverSession::enter(wb.client(), &chain).await?;
+    if let Err(err) = WebDriverSession::enter(wb.client(), &chain).await {
+        if !wb.active_frames.is_empty() {
+            let _ = wb.restore_active_frames().await;
+        }
+        return Err(err);
+    }
     wb.active_frames = chain;
     state.active_frame_id = Some(frame_id);
     Ok(json!({ "frame": label }))
@@ -2281,70 +1990,6 @@ async fn cookies_clear(state: &mut DaemonState) -> Result<Value, String> {
     Ok(json!({ "cleared": true }))
 }
 
-fn storage_name(cmd: &Value) -> &'static str {
-    if cmd.get("type").and_then(Value::as_str) == Some("session") {
-        "sessionStorage"
-    } else {
-        "localStorage"
-    }
-}
-
-async fn storage_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let wb = session(state)?;
-    let store = storage_name(cmd);
-    match cmd.get("key").and_then(Value::as_str) {
-        Some(key) => {
-            let value = wb
-                .evaluate(&format!("{store}.getItem({})", json!(key)))
-                .await?;
-            Ok(json!({ "key": key, "value": value }))
-        }
-        None => {
-            let entries = wb
-                .evaluate(&format!(
-                    "(() => {{ const s = {store}; const out = []; \
-                     for (let i = 0; i < s.length; i++) {{ const key = s.key(i); out.push([key, s.getItem(key)]); }} \
-                     return out; }})()"
-                ))
-                .await?;
-            let mut map = serde_json::Map::new();
-            if let Some(list) = entries.as_array() {
-                for pair in list {
-                    if let (Some(key), Some(val)) = (
-                        pair.get(0).and_then(Value::as_str),
-                        pair.get(1).and_then(Value::as_str),
-                    ) {
-                        map.insert(key.to_string(), json!(val));
-                    }
-                }
-            }
-            Ok(json!({ "data": Value::Object(map) }))
-        }
-    }
-}
-
-async fn storage_set(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let key = arg(cmd, "key")?;
-    let value = arg(cmd, "value")?;
-    let store = storage_name(cmd);
-    session(state)?
-        .evaluate(&format!(
-            "{store}.setItem({}, {})",
-            json!(key),
-            json!(value)
-        ))
-        .await?;
-    Ok(json!({ "set": true }))
-}
-
-async fn storage_clear(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let store = storage_name(cmd);
-    session(state)?
-        .evaluate(&format!("{store}.clear()"))
-        .await?;
-    Ok(json!({ "cleared": true }))
-}
-
 async fn set_content(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let html = arg(cmd, "html")?;
     session(state)?
@@ -2358,6 +2003,8 @@ async fn set_content(cmd: &Value, state: &DaemonState) -> Result<Value, String> 
     Ok(json!({ "set": true }))
 }
 
+/// The script that adds an asset. A URL variant reports through the async callback once the
+/// element loads or fails, so a caller never reports a broken asset as added.
 fn asset_script(kind: &str, by_url: bool) -> &'static str {
     match (kind, by_url) {
         ("style", true) => {
@@ -2447,270 +2094,8 @@ async fn pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 }
 
 /// Whether a WebDriver error says the element or its frame left the page.
-fn element_is_gone(error: &str) -> bool {
+pub(crate) fn element_is_gone(error: &str) -> bool {
     is_stale(error) || error.starts_with("Stale ref @")
-}
-
-/// Whether a gone element already satisfies the wait. An element that left the page is both
-/// hidden and detached, so those states match without another poll.
-fn gone_satisfies_wait(state_name: &str) -> bool {
-    matches!(state_name, "hidden" | "detached")
-}
-
-/// Whether a wait poll failed in a way that no further polling can fix.
-fn is_permanent_wait_error(error: &str) -> bool {
-    element_is_gone(error)
-        || ["invalid selector", "invalid argument"]
-            .iter()
-            .any(|code| error.starts_with(code))
-        || (error.starts_with("javascript error") && error.contains("SyntaxError"))
-}
-
-/// Polls `probe` until it returns `{ matched: true }`, returning `value` (or `null` when
-/// `probe` only checks truthiness). A runtime throw counts as not matched yet.
-async fn poll_script_probe(
-    wb: &WebDriverSession,
-    probe: &str,
-    timeout_ms: u64,
-) -> Result<Value, String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {timeout_ms}ms"));
-        }
-        match tokio::time::timeout_at(deadline, wb.client().execute_script(probe, vec![])).await {
-            Ok(Ok(value)) => {
-                if let Some(invalid) = value
-                    .get(chrome::INVALID_SELECTOR_KEY)
-                    .or_else(|| {
-                        value
-                            .get("value")
-                            .and_then(|v| v.get(chrome::INVALID_SELECTOR_KEY))
-                    })
-                    .and_then(Value::as_str)
-                {
-                    return Err(invalid.to_string());
-                }
-                if value["matched"].as_bool() == Some(true) {
-                    return Ok(value.get("value").cloned().unwrap_or(Value::Null));
-                }
-            }
-            Ok(Err(error)) if is_permanent_wait_error(&error) => return Err(error),
-            Ok(Err(_)) | Err(_) => {}
-        }
-        tokio::time::sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
-    }
-}
-
-/// Polls `expression` until JavaScript reports it truthy and returns its JSON-serializable value
-/// (falling back to `null` for cyclic or otherwise non-JSON objects).
-async fn wait_for_value(
-    wb: &WebDriverSession,
-    expression: &str,
-    timeout_ms: u64,
-) -> Result<Value, String> {
-    let probe = format!(
-        "return (async () => {{ try {{ const value = await (\n{expression}\n); if (!value) return {{ matched: false }}; if (typeof value !== 'boolean' && typeof value !== 'number' && typeof value !== 'string') {{ try {{ const cloned = JSON.parse(JSON.stringify(value)); return {{ matched: true, value: cloned }}; }} catch (_) {{ return {{ matched: true, value: null }}; }} }} return {{ matched: true, value }}; }} catch (e) {{ return {{ matched: false }}; }} }})();"
-    );
-    poll_script_probe(wb, &probe, timeout_ms).await
-}
-
-/// Polls `expression` until JavaScript reports it truthy without serializing the result value,
-/// so cyclic objects such as `window` or `window.app` resolve cleanly.
-async fn wait_for_expression(
-    wb: &WebDriverSession,
-    expression: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let probe = format!(
-        "return (async () => {{ try {{ const value = await (\n{expression}\n); if (value && typeof value === 'object' && value.{key}) return {{ {key}: value.{key} }}; return {{ matched: !!value }}; }} catch (e) {{ return {{ matched: false }}; }} }})();",
-        key = chrome::INVALID_SELECTOR_KEY
-    );
-    poll_script_probe(wb, &probe, timeout_ms).await.map(|_| ())
-}
-
-/// The expression a load state maps to. `networkidle` has no WebDriver Classic equivalent.
-fn ready_state_expression(state: &str) -> Result<&'static str, String> {
-    match state {
-        "domcontentloaded" => Ok("document.readyState !== 'loading'"),
-        "networkidle" => {
-            Err("wait --load networkidle is not supported over WebDriver Classic".to_string())
-        }
-        _ => Ok("document.readyState === 'complete'"),
-    }
-}
-
-/// Polls the session URL and returns the URL that matched `pattern`.
-async fn wait_for_url(
-    wb: &WebDriverSession,
-    pattern: &str,
-    timeout_ms: u64,
-) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {timeout_ms}ms"));
-        }
-        if let Ok(Ok(url)) = tokio::time::timeout_at(deadline, wb.get_url()).await {
-            if chrome::route_url_matches(pattern, &url) {
-                return Ok(url);
-            }
-        }
-        tokio::time::sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await;
-    }
-}
-
-/// Polls one ref through the session instead of handing `@eN` to a CSS query. An element that
-/// is gone from the page already satisfies a hidden or detached wait.
-async fn ref_state(
-    wb: &mut WebDriverSession,
-    ref_map: &RefMap,
-    selector: &str,
-    state_name: &str,
-) -> Result<bool, String> {
-    let handle = match wb.element_handle(ref_map, selector).await {
-        Ok(handle) => handle,
-        Err(error) if gone_satisfies_wait(state_name) && element_is_gone(&error) => {
-            return Ok(true)
-        }
-        Err(error) => return Err(error),
-    };
-    let script = match state_name {
-        "attached" => "return !!arguments[0].isConnected;".to_string(),
-        "detached" => "return !arguments[0].isConnected;".to_string(),
-        "hidden" => format!(
-            "if (!arguments[0] || !arguments[0].isConnected) return true; return ({}).call(arguments[0]);",
-            chrome::ref_state_function("hidden")
-        ),
-        _ => format!(
-            "if (!arguments[0] || !arguments[0].isConnected) return false; return ({}).call(arguments[0]);",
-            chrome::ref_state_function(state_name)
-        ),
-    };
-    let value = match wb.check_on_element(&handle, &script, vec![]).await {
-        Ok(value) => value,
-        Err(error) if gone_satisfies_wait(state_name) && element_is_gone(&error) => {
-            return Ok(true)
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(value.as_bool() == Some(true))
-}
-
-async fn wait_for_ref(
-    wb: &mut WebDriverSession,
-    ref_map: &RefMap,
-    selector: &str,
-    state_name: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!("Wait timed out after {timeout_ms}ms"));
-        }
-        match tokio::time::timeout(remaining, ref_state(wb, ref_map, selector, state_name)).await {
-            Ok(Ok(true)) => return Ok(()),
-            Ok(Err(error)) if is_permanent_wait_error(&error) => return Err(error),
-            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {}
-        }
-        sleep(POLL_INTERVAL).await;
-    }
-}
-
-async fn wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let timeout_ms = state.timeout_ms(cmd);
-
-    if let Some(text) = cmd.get("text").and_then(Value::as_str) {
-        let expression = format!("(document.body.innerText || '').includes({})", json!(text));
-        wait_for_expression(session(state)?, &expression, timeout_ms).await?;
-        return Ok(json!({ "waited": "text", "text": text }));
-    }
-
-    if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
-        let state_name = cmd
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("visible")
-            .to_string();
-        if parse_ref(selector).is_some() {
-            let ref_map = &state.ref_map;
-            let wb = state
-                .webdriver
-                .as_mut()
-                .ok_or_else(|| "Browser not launched".to_string())?;
-            wait_for_ref(wb, ref_map, selector, &state_name, timeout_ms).await?;
-        } else {
-            let probe = chrome::selector_probe_expression(selector, &state_name);
-            let sel_json = serde_json::to_string(selector).unwrap_or_default();
-            let expression = format!(
-                "(() => {{ const r = {probe}; if (r && r.{key}) return {{ {key}: 'Invalid selector ' + {sel_json} + ': ' + r.{key} }}; return !!r.matched; }})()",
-                key = chrome::INVALID_SELECTOR_KEY
-            );
-            wait_for_expression(session(state)?, &expression, timeout_ms).await?;
-        }
-        return Ok(json!({ "waited": "selector", "selector": selector }));
-    }
-
-    if let Some(pattern) = cmd.get("url").and_then(Value::as_str) {
-        wait_for_url(session(state)?, pattern, timeout_ms).await?;
-        return Ok(json!({ "waited": "url", "url": pattern }));
-    }
-
-    if let Some(function) = cmd.get("function").and_then(Value::as_str) {
-        wait_for_expression(session(state)?, &format!("({function})"), timeout_ms).await?;
-        return Ok(json!({ "waited": "function" }));
-    }
-
-    if let Some(load_state) = cmd.get("loadState").and_then(Value::as_str) {
-        let expression = ready_state_expression(load_state)?;
-        wait_for_expression(session(state)?, expression, timeout_ms).await?;
-        return Ok(json!({ "waited": "load", "state": load_state }));
-    }
-
-    sleep(Duration::from_millis(timeout_ms)).await;
-    Ok(json!({ "waited": "timeout", "ms": timeout_ms }))
-}
-
-async fn wait_for_url_action(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let pattern = arg(cmd, "url")?;
-    let url = wait_for_url(session(state)?, pattern, state.timeout_ms(cmd)).await?;
-    Ok(json!({ "url": url }))
-}
-
-async fn wait_for_load_state(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let load_state = cmd.get("state").and_then(Value::as_str).unwrap_or("load");
-    let expression = ready_state_expression(load_state)?;
-    wait_for_expression(session(state)?, expression, state.timeout_ms(cmd)).await?;
-    Ok(json!({ "state": load_state }))
-}
-
-async fn wait_for_function(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let expression = arg(cmd, "expression")?;
-    let value = wait_for_value(
-        session(state)?,
-        &format!("({expression})"),
-        state.timeout_ms(cmd),
-    )
-    .await?;
-    Ok(json!({ "result": value }))
-}
-
-fn baseline_text(cmd: &Value) -> Result<String, String> {
-    let path = arg(cmd, "baseline")?;
-    if !std::path::Path::new(path).exists() {
-        return Err(format!("file_not_found: baseline {path} does not exist"));
-    }
-    let mut contents = std::fs::read_to_string(path)
-        .map_err(|error| format!("Failed to read baseline: {error}"))?;
-    if contents.ends_with('\n') {
-        contents.pop();
-        if contents.ends_with('\r') {
-            contents.pop();
-        }
-    }
-    Ok(contents)
 }
 
 async fn diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -2740,9 +2125,7 @@ async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     let load_state = cmd
         .get("waitUntil")
         .and_then(Value::as_str)
-        .unwrap_or("load")
-        .to_string();
-    let expression = ready_state_expression(&load_state)?;
+        .unwrap_or("load");
     let timeout_ms = state.timeout_ms(cmd);
     let mut snapshot_cmd = cmd.clone();
     if let Some(object) = snapshot_cmd.as_object_mut() {
@@ -2755,7 +2138,7 @@ async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     let options = chrome::snapshot_options(&snapshot_cmd);
 
     navigate(&json!({ "url": url1 }), state).await?;
-    wait_for_expression(session(state)?, expression, timeout_ms).await?;
+    Page::of(state)?.wait_load(load_state, timeout_ms).await?;
     let first = {
         let mut staged = state.ref_map.for_snapshot();
         let tree = {
@@ -2769,7 +2152,7 @@ async fn diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
         tree
     };
     navigate(&json!({ "url": url2 }), state).await?;
-    wait_for_expression(session(state)?, expression, timeout_ms).await?;
+    Page::of(state)?.wait_load(load_state, timeout_ms).await?;
     let second = {
         let mut staged = state.ref_map.for_snapshot();
         let tree = {
@@ -3338,19 +2721,31 @@ async fn state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::super::client::WebDriverClient;
-    use super::*;
+    use super::{
+        call_on, cookie_matches_url, cookie_payload, cookie_url_filter, drag_steps,
+        element_is_gone, eval_top, execute, outer_dimension, path_matches, pointer_move,
+        resolve_tab_index, whole, DaemonState, WebDriverSession,
+    };
+    use crate::native::connect::Endpoint;
+    use crate::native::element::RefMap;
     use crate::native::test_wire::{spawn_http, HttpReply};
+    use crate::native::webdriver::client::WebDriverClient;
+    use serde_json::{json, Value};
+    use url::Url;
 
+    /// A Classic session whose driver answers from `port` and already has a session id.
     fn classic_state(port: u16) -> DaemonState {
         let mut state = DaemonState::new();
-        state.webdriver = Some(WebDriverSession::new(
-            WebDriverClient::new_stub_with_session(port, "classic".to_string()),
-        ));
+        state.webdriver = Some(classic_session(port));
         state
     }
-    use serde_json::json;
-    use url::Url;
+
+    fn classic_session(port: u16) -> WebDriverSession {
+        WebDriverSession::new(WebDriverClient::new_stub_with_session(
+            port,
+            "classic".to_string(),
+        ))
+    }
 
     /// WebDriver handles are UUID shaped, so the stable `tN` ids and raw handles both resolve.
     #[test]
@@ -3495,9 +2890,9 @@ mod tests {
         assert!(cookie_url_filter(&json!({ "urls": ["about:blank"] })).is_err());
     }
 
-    /// A probe that finds the element gone already satisfies a hidden or detached wait.
+    /// A page that loses an element or its frame reports that as a gone element.
     #[test]
-    fn a_gone_probe_satisfies_hidden_and_detached() {
+    fn a_gone_probe_is_recognized() {
         for code in [
             "stale element reference: gone",
             "no such element: gone",
@@ -3506,10 +2901,758 @@ mod tests {
             assert!(element_is_gone(code));
         }
         assert!(!element_is_gone("javascript error: boom"));
-        assert!(gone_satisfies_wait("hidden"));
-        assert!(gone_satisfies_wait("detached"));
-        assert!(!gone_satisfies_wait("visible"));
-        assert!(!gone_satisfies_wait("attached"));
+    }
+
+    /// Classic has no network-idle signal, and both spellings of the wait say so.
+    #[tokio::test]
+    async fn classic_load_state_networkidle_stays_unsupported() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":"complete"}"#)).await;
+        let mut state = classic_state(server.port);
+        let error = execute(
+            "waitforloadstate",
+            &json!({ "state": "networkidle", "timeout": 150 }),
+            &mut state,
+        )
+        .await
+        .expect_err("networkidle has no Classic signal");
+        assert_eq!(
+            error,
+            "wait --load networkidle is not supported over WebDriver Classic"
+        );
+
+        let error = execute(
+            "wait",
+            &json!({ "loadState": "networkidle", "timeout": 150 }),
+            &mut state,
+        )
+        .await
+        .expect_err("networkidle has no Classic signal");
+        assert_eq!(
+            error,
+            "wait --load networkidle is not supported over WebDriver Classic"
+        );
+    }
+
+    /// A load-state wait that never sees the document finish names the state it waited for.
+    #[tokio::test]
+    async fn classic_load_state_timeout_names_the_state() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/execute/sync") {
+                HttpReply::json(r#"{"value": false}"#)
+            } else {
+                HttpReply::json(r#"{"value": null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let error = execute(
+            "waitforloadstate",
+            &json!({ "state": "load", "timeout": 150 }),
+            &mut state,
+        )
+        .await
+        .expect_err("the document never finishes loading");
+        assert_eq!(error, "Timed out after 150ms waiting for load state 'load'");
+    }
+
+    /// A bare `diff snapshot` reads the shared baseline store, so Classic reports the same
+    /// missing-baseline error as the other protocols.
+    #[tokio::test]
+    async fn classic_diff_snapshot_without_a_baseline_uses_the_shared_store() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":"w1"}"#)).await;
+        let mut state = classic_state(server.port);
+        let error = execute("diff_snapshot", &json!({}), &mut state)
+            .await
+            .expect_err("no snapshot has been taken yet");
+        assert!(error.starts_with("no_baseline:"), "{error}");
+    }
+
+    /// An element call passes the element as `this` and every argument after it.
+    #[tokio::test]
+    async fn call_on_runs_the_function_with_the_element_as_this() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/element") {
+                HttpReply::json(r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"e1"}}"#)
+            } else if request.path.ends_with("/execute/sync") {
+                HttpReply::json(r#"{"value":"read"}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut wb = classic_session(server.port);
+        let value = call_on(
+            &mut wb,
+            &RefMap::new(),
+            "#name",
+            "function () { return 1; }",
+            vec![json!("x")],
+        )
+        .await
+        .expect("the mock driver answers");
+        assert_eq!(value, json!("read"));
+        let call = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path.ends_with("/execute/sync"))
+            .expect("the script reaches the driver");
+        assert_eq!(
+            call.body["script"],
+            json!("return (function () { return 1; }).call(arguments[0], arguments[1]);")
+        );
+        assert_eq!(
+            call.body["args"],
+            json!([{ "element-6066-11e4-a52e-4f735466cecf": "e1" }, "x"])
+        );
+    }
+
+    /// Evaluating in the top-level document gives the caller's frame chain back.
+    #[tokio::test]
+    async fn eval_top_returns_to_the_callers_frames() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/execute/sync") {
+                HttpReply::json(r#"{"value":7}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut wb = classic_session(server.port);
+        wb.active_frames = vec!["f1".to_string()];
+        assert_eq!(eval_top(&mut wb, "return 7;").await.unwrap(), json!(7));
+        let frames = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/frame"))
+            .map(|request| request.body["id"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            frames,
+            vec![
+                Value::Null,
+                Value::Null,
+                json!({ "element-6066-11e4-a52e-4f735466cecf": "f1" }),
+            ]
+        );
+    }
+
+    /// A tap given coordinates becomes a touch pointer gesture, with supplied points winning
+    /// over a selector so a caller can aim at the viewport directly.
+    #[tokio::test]
+    async fn tap_at_coordinates_sends_a_touch_gesture() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":null}"#)).await;
+        let mut state = classic_state(server.port);
+        let result = execute(
+            "tap",
+            &json!({ "selector": "#ignored", "x": 10.6, "y": 20.4 }),
+            &mut state,
+        )
+        .await
+        .expect("the mock driver accepts the gesture");
+        assert_eq!(result, json!({ "tapped": true, "x": 10.6, "y": 20.4 }));
+
+        let requests = server.requests();
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.ends_with("/element")));
+        let gesture = requests
+            .iter()
+            .find(|request| request.path.ends_with("/actions"))
+            .expect("the gesture reaches the driver");
+        assert_eq!(
+            gesture.body["actions"][0]["parameters"]["pointerType"],
+            json!("touch")
+        );
+        assert_eq!(gesture.body["actions"][0]["actions"][0]["x"], json!(11));
+        assert_eq!(gesture.body["actions"][0]["actions"][0]["y"], json!(20));
+    }
+
+    /// A tap with only a selector dispatches an element-origin touch gesture in the element's frame.
+    #[tokio::test]
+    async fn tap_on_a_selector_targets_the_element_in_its_frame() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/element") {
+                HttpReply::json(r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"e1"}}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let result = execute("tap", &json!({ "selector": "#go" }), &mut state)
+            .await
+            .expect("the mock driver accepts the gesture");
+        assert_eq!(result, json!({ "tapped": "#go" }));
+
+        let gesture = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path.ends_with("/actions"))
+            .expect("the gesture reaches the driver");
+        assert_eq!(
+            gesture.body["actions"][0]["parameters"]["pointerType"],
+            json!("touch")
+        );
+        assert_eq!(
+            gesture.body["actions"][0]["actions"][0]["origin"],
+            json!({ super::ELEMENT_KEY: "e1" })
+        );
+        assert_eq!(gesture.body["actions"][0]["actions"][0]["x"], json!(0));
+        assert_eq!(gesture.body["actions"][0]["actions"][0]["y"], json!(0));
+    }
+
+    /// Closing the active Classic tab while `--pin-tab` is enabled leaves the session in
+    /// `tab_gone` instead of switching to a remaining neighbor until an explicit `tab_switch`.
+    #[tokio::test]
+    async fn closing_pinned_active_tab_enters_tab_gone_instead_of_switching() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/window/handles") {
+                HttpReply::json(r#"{"value":["w1","w2"]}"#)
+            } else if request.method == "GET" && request.path.ends_with("/window") {
+                HttpReply::json(r#"{"value":"w1"}"#)
+            } else if request.path.ends_with("/url") {
+                HttpReply::json(r#"{"value":"https://neighbor.test"}"#)
+            } else if request.path.ends_with("/title") {
+                HttpReply::json(r#"{"value":"Neighbor"}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        state.pin_tab = true;
+
+        let closed = execute("tab_close", &json!({}), &mut state)
+            .await
+            .expect("closing the active pinned tab succeeds");
+        assert_eq!(closed["tabGone"], json!(true));
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|r| r.method == "POST" && r.path.ends_with("/window")),
+            "pinned tab_close must not switch to a neighbor window"
+        );
+
+        let blocked = execute(
+            "fill",
+            &json!({ "selector": "#secret", "value": "tok" }),
+            &mut state,
+        )
+        .await
+        .expect_err("subsequent page commands must fail with tab_gone");
+        assert!(blocked.contains("tab_gone"), "unexpected error: {blocked}");
+
+        let switched = execute("tab_switch", &json!({ "tabId": "t2" }), &mut state)
+            .await
+            .expect("explicit tab_switch rebinds the session");
+        assert_eq!(switched["targetId"], json!("w2"));
+        assert!(!state.webdriver.as_ref().unwrap().is_pinned_tab_gone());
+    }
+
+    /// After closing an active pinned tab, `tab_new` transiently selects a live handle before
+    /// `POST /window/new` and clears `tab_gone` as soon as the new handle is selected even if
+    /// optional navigation fails.
+    #[tokio::test]
+    async fn tab_new_recovers_from_pinned_tab_gone_and_clears_before_navigation() {
+        let live_window = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&live_window);
+        let server = spawn_http(move |request| {
+            if request.path.ends_with("/window/handles") {
+                HttpReply::json(r#"{"value":["w2","w3"]}"#)
+            } else if request.method == "POST" && request.path.ends_with("/window") {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                HttpReply::json(r#"{"value":null}"#)
+            } else if request.path.ends_with("/window/new") {
+                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    HttpReply::status(
+                        "404 Not Found",
+                        r#"{"value":{"error":"no such window","message":"closed"}}"#,
+                    )
+                } else {
+                    HttpReply::json(r#"{"value":{"handle":"w3"}}"#)
+                }
+            } else if request.method == "POST" && request.path.ends_with("/url") {
+                HttpReply::status(
+                    "500 Internal Server Error",
+                    r#"{"value":{"error":"unknown error","message":"nav failed"}}"#,
+                )
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        state.pin_tab = true;
+        state.webdriver.as_mut().unwrap().mark_pinned_tab_gone();
+
+        let err = execute(
+            "tab_new",
+            &json!({ "url": "https://unreachable.invalid" }),
+            &mut state,
+        )
+        .await
+        .expect_err("mock navigation fails");
+        assert!(err.contains("nav failed"), "unexpected error: {err}");
+        assert!(
+            !state.webdriver.as_ref().unwrap().is_pinned_tab_gone(),
+            "tab_gone must clear as soon as the new handle is selected"
+        );
+    }
+
+    /// A page command returns the driver to the bound window, and fails with `tab_gone` once that
+    /// window is closed.
+    #[tokio::test]
+    async fn pinned_command_reselects_drifted_window_or_fails_tab_gone() {
+        let handles = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            "w1".to_string(),
+            "w2".to_string(),
+        ]));
+        let active = std::sync::Arc::new(std::sync::Mutex::new("w2".to_string()));
+        let server = {
+            let handles = std::sync::Arc::clone(&handles);
+            let active = std::sync::Arc::clone(&active);
+            spawn_http(move |request| {
+                if request.path.ends_with("/window/handles") {
+                    let open = handles.lock().unwrap().clone();
+                    HttpReply::json(json!({ "value": open }).to_string())
+                } else if request.method == "GET" && request.path.ends_with("/window") {
+                    HttpReply::json(json!({ "value": active.lock().unwrap().clone() }).to_string())
+                } else if request.method == "POST" && request.path.ends_with("/window") {
+                    *active.lock().unwrap() = request.body["handle"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    HttpReply::json(r#"{"value":null}"#)
+                } else if request.path.ends_with("/url") {
+                    HttpReply::json(r#"{"value":"https://a.test/"}"#)
+                } else {
+                    HttpReply::json(r#"{"value":null}"#)
+                }
+            })
+            .await
+        };
+        let mut state = classic_state(server.port);
+        state.pin_tab = true;
+        state.webdriver.as_mut().unwrap().bind_pin("w1".to_string());
+
+        execute("evaluate", &json!({ "script": "1" }), &mut state)
+            .await
+            .expect("the pinned command reselects the bound window");
+        assert_eq!(active.lock().unwrap().as_str(), "w1");
+        let requests = server.requests();
+        let selected = requests
+            .iter()
+            .position(|request| {
+                request.method == "POST"
+                    && request.path.ends_with("/window")
+                    && request.body == json!({ "handle": "w1" })
+            })
+            .expect("the pin switches back to the bound window");
+        assert!(requests[selected + 1..]
+            .iter()
+            .any(|request| request.path.ends_with("/execute/sync")));
+
+        handles.lock().unwrap().retain(|handle| handle != "w1");
+        *active.lock().unwrap() = "w2".to_string();
+        let error = execute("evaluate", &json!({ "script": "1" }), &mut state)
+            .await
+            .expect_err("a closed pinned window fails the command");
+        assert!(error.contains("tab_gone"), "unexpected error: {error}");
+        assert!(state.webdriver.as_ref().unwrap().is_pinned_tab_gone());
+    }
+
+    /// A directional swipe starts at the given point and moves the requested distance.
+    #[tokio::test]
+    async fn swipe_direction_moves_from_the_start_point() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":null}"#)).await;
+        let mut state = classic_state(server.port);
+        let result = execute(
+            "swipe",
+            &json!({ "direction": "up", "distance": 120.0 }),
+            &mut state,
+        )
+        .await
+        .expect("the mock driver accepts the gesture");
+        assert_eq!(result, json!({ "swiped": "up" }));
+
+        let gesture = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path.ends_with("/actions"))
+            .expect("the gesture reaches the driver");
+        let moves = &gesture.body["actions"][0]["actions"];
+        assert_eq!(
+            moves[0],
+            json!({ "type": "pointerMove", "duration": 0, "x": 200, "y": 400 })
+        );
+        assert_eq!(
+            moves[2],
+            json!({ "type": "pointerMove", "duration": 800, "x": 200, "y": 280 })
+        );
+    }
+
+    /// An explicit swipe spans the two given points, and the wire carries whole numbers.
+    #[tokio::test]
+    async fn swipe_between_coordinates_rounds_the_pointer_moves() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":null}"#)).await;
+        let mut state = classic_state(server.port);
+        let command = json!({
+            "startX": 10.4,
+            "startY": 20.6,
+            "endX": 30.4,
+            "endY": 40.6,
+            "duration": 400,
+        });
+        let result = execute("swipe", &command, &mut state)
+            .await
+            .expect("the mock driver accepts the gesture");
+        assert_eq!(
+            result,
+            json!({ "swiped": true, "from": [10.4, 20.6], "to": [30.4, 40.6] })
+        );
+
+        let gesture = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path.ends_with("/actions"))
+            .expect("the gesture reaches the driver");
+        let moves = &gesture.body["actions"][0]["actions"];
+        assert_eq!(
+            moves[0],
+            json!({ "type": "pointerMove", "duration": 0, "x": 10, "y": 21 })
+        );
+        assert_eq!(
+            moves[2],
+            json!({ "type": "pointerMove", "duration": 400, "x": 30, "y": 41 })
+        );
+    }
+
+    /// A cookie without a path takes the directory of the page URL, as RFC 6265 defines it.
+    #[test]
+    fn cookie_default_path_is_the_current_directory() {
+        let cookie = json!({ "name": "a", "value": "b" });
+        let page = Url::parse("https://example.com/dir/page.html").unwrap();
+        assert_eq!(cookie_payload(&cookie, Some(&page))["path"], json!("/dir"));
+
+        let root = Url::parse("https://example.com/page.html").unwrap();
+        assert_eq!(cookie_payload(&cookie, Some(&root))["path"], json!("/"));
+
+        let explicit = json!({ "name": "a", "value": "b", "path": "/custom" });
+        assert_eq!(
+            cookie_payload(&explicit, Some(&page))["path"],
+            json!("/custom")
+        );
+    }
+
+    /// A script added by URL waits for its load event through an async script.
+    #[tokio::test]
+    async fn add_script_by_url_waits_for_the_load_event() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/execute/async") {
+                HttpReply::json(r#"{"value":{"ok":true}}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let result = execute(
+            "addscript",
+            &json!({ "url": "https://cdn.example.test/a.js" }),
+            &mut state,
+        )
+        .await
+        .expect("the mock driver reports the load");
+        assert_eq!(result, json!({ "added": true }));
+
+        let requests = server.requests();
+        let call = requests
+            .iter()
+            .find(|request| request.path.ends_with("/execute/async"))
+            .expect("the URL is added with an async script");
+        assert_eq!(call.body["args"], json!(["https://cdn.example.test/a.js"]));
+        assert!(call.body["script"].as_str().unwrap().contains("onload"));
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.ends_with("/execute/sync")));
+    }
+
+    /// A stylesheet that never loads is reported instead of being called added.
+    #[tokio::test]
+    async fn add_style_by_url_reports_a_failed_load() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/execute/async") {
+                HttpReply::json(r#"{"value":{"ok":false,"error":"network down"}}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        let error = execute(
+            "addstyle",
+            &json!({ "url": "https://cdn.example.test/a.css" }),
+            &mut state,
+        )
+        .await
+        .expect_err("a failed load is an error");
+        assert_eq!(
+            error,
+            "Failed to load https://cdn.example.test/a.css: network down"
+        );
+    }
+
+    /// Inline content needs no load event, so it stays a synchronous script.
+    #[tokio::test]
+    async fn add_script_inline_content_stays_synchronous() {
+        let server = spawn_http(|request| {
+            if request.path.ends_with("/execute/sync") {
+                HttpReply::json(r#"{"value":true}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        execute(
+            "addscript",
+            &json!({ "content": "window.x = 1;" }),
+            &mut state,
+        )
+        .await
+        .expect("the mock driver runs the script");
+
+        let requests = server.requests();
+        assert!(requests
+            .iter()
+            .any(|request| request.path.ends_with("/execute/sync")));
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.ends_with("/execute/async")));
+    }
+
+    /// A blocked URL is refused before `tab_new` creates a window or touches the driver.
+    #[tokio::test]
+    async fn tab_new_refuses_a_blocked_url_before_creating_a_window() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":null}"#)).await;
+        let mut state = classic_state(server.port);
+        *state.domain_filter.write().await =
+            Some(crate::native::network::DomainFilter::new("example.com"));
+
+        let error = execute(
+            "tab_new",
+            &json!({ "url": "https://blocked.test/" }),
+            &mut state,
+        )
+        .await
+        .expect_err("the domain filter rejects the new tab URL");
+        assert!(error.contains("blocked.test"), "{error}");
+        assert!(server.requests().is_empty());
+    }
+
+    /// A frame reset behind the session is repaired once before the next non-tab action.
+    #[tokio::test]
+    async fn a_dirty_frame_chain_is_restored_once_before_the_next_action() {
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":null}"#)).await;
+        let mut state = classic_state(server.port);
+        {
+            let wb = state.webdriver.as_mut().unwrap();
+            wb.active_frames = vec!["f1".to_string()];
+            wb.client().set_frames_dirty(true);
+        }
+
+        execute("evaluate", &json!({ "script": "1" }), &mut state)
+            .await
+            .expect("the mock driver runs the script");
+
+        let requests = server.requests();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/session/classic/frame");
+        assert_eq!(requests[0].body, json!({ "id": null }));
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/session/classic/frame");
+        assert_eq!(
+            requests[1].body,
+            json!({ "id": { super::ELEMENT_KEY: "f1" } })
+        );
+
+        execute("evaluate", &json!({ "script": "1" }), &mut state)
+            .await
+            .expect("the second action runs without another frame reset");
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.path.ends_with("/frame"))
+                .count(),
+            2
+        );
+    }
+
+    /// An iOS Appium session clicks a selector target and refuses wheel input.
+    #[tokio::test]
+    async fn ios_appium_taps_a_selector_by_clicking_the_element() {
+        let server = spawn_http(|request| {
+            if request.method == "POST" && request.path.ends_with("/session") {
+                HttpReply::json(
+                    r#"{"value":{"sessionId":"ios","capabilities":{"platformName":"iOS"}}}"#,
+                )
+            } else if request.path.ends_with("/element") {
+                HttpReply::json(r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"e1"}}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let endpoint = Endpoint::parse(&server.port.to_string(), Vec::new(), Default::default())
+            .expect("the mock driver endpoint parses");
+        let client = WebDriverClient::new_session(&endpoint, json!({}))
+            .await
+            .expect("the mock driver opens an iOS session");
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::new(client));
+
+        let created = server.requests().len();
+        let error = execute("wheel", &json!({ "deltaY": 10 }), &mut state)
+            .await
+            .expect_err("wheel is not supported on iOS Appium sessions");
+        assert_eq!(
+            error,
+            "`wheel` is not supported on iOS Appium sessions; use `scroll` or `swipe`"
+        );
+        assert_eq!(
+            server.requests().len(),
+            created,
+            "wheel must not reach the driver"
+        );
+
+        let result = execute("tap", &json!({ "selector": "#go" }), &mut state)
+            .await
+            .expect("the mock driver accepts the click");
+        assert_eq!(result, json!({ "tapped": "#go" }));
+
+        let requests = server.requests();
+        assert!(requests
+            .iter()
+            .any(|request| request.path.ends_with("/element/e1/click")));
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.ends_with("/actions")));
+    }
+
+    /// A cookie saved for another origin navigates there once the current page refuses it.
+    #[tokio::test]
+    async fn state_load_navigates_to_a_cookie_origin() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new("about:blank".to_string()));
+        let server = spawn_http(move |request| {
+            if request.method == "GET" && request.path.ends_with("/url") {
+                HttpReply::json(json!({ "value": shared.lock().unwrap().clone() }).to_string())
+            } else if request.method == "POST" && request.path.ends_with("/url") {
+                *shared.lock().unwrap() =
+                    request.body["url"].as_str().unwrap_or_default().to_string();
+                HttpReply::json(r#"{"value":null}"#)
+            } else if request.method == "POST" && request.path.ends_with("/cookie") {
+                if shared.lock().unwrap().as_str() == "about:blank" {
+                    HttpReply::status(
+                        "404 Not Found",
+                        r#"{"value":{"error":"invalid cookie domain","message":"x"}}"#,
+                    )
+                } else {
+                    HttpReply::json(r#"{"value":null}"#)
+                }
+            } else if request.path.ends_with("/execute/sync") {
+                HttpReply::json(r#"{"value":true}"#)
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        std::fs::write(
+            file.as_path(),
+            r#"{"cookies":[{"name":"a","value":"b","domain":"127.0.0.1","path":"/"}],"origins":[]}"#,
+        )
+        .unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut state = classic_state(server.port);
+
+        let result = execute("state_load", &json!({ "path": path }), &mut state)
+            .await
+            .expect("the cookie applies after navigating to its origin");
+        assert_eq!(result["loaded"], json!(true));
+
+        let requests = server.requests();
+        let navigated = requests
+            .iter()
+            .position(|request| {
+                request.method == "POST"
+                    && request.path.ends_with("/url")
+                    && request.body == json!({ "url": "http://127.0.0.1/" })
+            })
+            .expect("state_load navigates to the cookie's origin");
+        assert!(requests[navigated + 1..]
+            .iter()
+            .any(|request| request.method == "POST" && request.path.ends_with("/cookie")));
+    }
+
+    /// An http cookie origin still applies once the driver upgrades the page to https on that host.
+    #[tokio::test]
+    async fn state_load_accepts_an_http_to_https_upgrade() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new("about:blank".to_string()));
+        let server = spawn_http(move |request| {
+            if request.method == "GET" && request.path.ends_with("/url") {
+                HttpReply::json(json!({ "value": shared.lock().unwrap().clone() }).to_string())
+            } else if request.method == "POST" && request.path.ends_with("/url") {
+                let url = request.body["url"].as_str().unwrap_or_default();
+                *shared.lock().unwrap() = match url.strip_prefix("http://") {
+                    Some(rest) => format!("https://{rest}"),
+                    None => url.to_string(),
+                };
+                HttpReply::json(r#"{"value":null}"#)
+            } else if request.method == "POST" && request.path.ends_with("/cookie") {
+                if shared.lock().unwrap().as_str() == "about:blank" {
+                    HttpReply::status(
+                        "404 Not Found",
+                        r#"{"value":{"error":"invalid cookie domain","message":"x"}}"#,
+                    )
+                } else {
+                    HttpReply::json(r#"{"value":null}"#)
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        std::fs::write(
+            file.as_path(),
+            r#"{"cookies":[{"name":"a","value":"b","domain":"127.0.0.1","path":"/"}],"origins":[]}"#,
+        )
+        .unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut state = classic_state(server.port);
+
+        let result = execute("state_load", &json!({ "path": path }), &mut state)
+            .await
+            .expect("the cookie applies after the driver upgrades to https");
+        assert_eq!(result["loaded"], json!(true));
+        assert_eq!(result["skippedCookies"], json!([]));
+
+        let requests = server.requests();
+        let navigated = requests
+            .iter()
+            .position(|request| {
+                request.method == "POST"
+                    && request.path.ends_with("/url")
+                    && request.body == json!({ "url": "http://127.0.0.1/" })
+            })
+            .expect("state_load navigates to the cookie's origin");
+        assert!(requests[navigated + 1..]
+            .iter()
+            .any(|request| request.method == "POST" && request.path.ends_with("/cookie")));
     }
 
     /// Rejects upload paths containing embedded newlines before touching the driver,
@@ -3640,32 +3783,173 @@ mod tests {
         assert!(script.contains("normalize(o.label) === wanted"));
     }
 
-    /// A wait predicate that throws transiently keeps polling until it returns truthy.
+    /// `diff url` reads both URLs without overwriting the tab's implicit `diff snapshot` baseline.
     #[tokio::test]
-    async fn wait_for_value_retries_transient_javascript_error() {
-        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = attempts.clone();
+    async fn diff_url_preserves_the_tabs_diff_snapshot_baseline() {
+        use crate::native::webdriver::client::ELEMENT_KEY;
+
+        let url_now = std::sync::Arc::new(std::sync::Mutex::new("https://orig.test/".to_string()));
+        let u = url_now.clone();
         let server = spawn_http(move |req| {
-            if req.method == "POST" && req.path.ends_with("/execute/sync") {
-                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    HttpReply::status(
-                        "500 Internal Server Error",
-                        r#"{"value":{"error":"javascript error","message":"TypeError: Cannot read properties of undefined"}}"#,
+            if req.method == "GET" && req.path.ends_with("/window") {
+                HttpReply::json(r#"{"value":"w1"}"#)
+            } else if req.method == "POST" && req.path.ends_with("/url") {
+                if let Some(next) = req.body.get("url").and_then(Value::as_str) {
+                    *u.lock().unwrap() = next.to_string();
+                }
+                HttpReply::json(r#"{"value":null}"#)
+            } else if req.method == "GET" && req.path.ends_with("/url") {
+                HttpReply::json(json!({ "value": u.lock().unwrap().clone() }).to_string())
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                if script.contains("readyState") {
+                    HttpReply::json(r#"{"value":{"matched":true,"value":true}}"#)
+                } else if script.starts_with("return { doc:") {
+                    HttpReply::json(
+                        json!({ "value": { "doc": { ELEMENT_KEY: "doc1" }, "url": u.lock().unwrap().clone() } })
+                            .to_string(),
                     )
                 } else {
-                    HttpReply::json(r#"{"value":{"matched":true,"value":"ready"}}"#)
+                    let cur = u.lock().unwrap().clone();
+                    let label = if cur.contains("orig") {
+                        "Original"
+                    } else if cur.contains("first") {
+                        "First"
+                    } else {
+                        "Second"
+                    };
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "url": cur,
+                                "doc": { ELEMENT_KEY: "doc1" },
+                                "nodes": [[-1, "button", label]]
+                            }
+                        })
+                        .to_string(),
+                    )
                 }
             } else {
                 HttpReply::json(r#"{"value":null}"#)
             }
         })
         .await;
-        let state = classic_state(server.port);
-        let value = wait_for_value(state.webdriver.as_ref().unwrap(), "window.x.y", 1_000)
+        let mut state = classic_state(server.port);
+
+        execute("snapshot", &json!({}), &mut state)
             .await
-            .expect("transient runtime throw must keep polling");
-        assert_eq!(value, json!("ready"));
-        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+            .expect("initial baseline snapshot");
+        let res = execute(
+            "diff_url",
+            &json!({ "url1": "https://first.test/", "url2": "https://second.test/" }),
+            &mut state,
+        )
+        .await
+        .expect("diff_url");
+        let s1 = res["snapshot1"].as_str().unwrap_or("");
+        let s2 = res["snapshot2"].as_str().unwrap_or("");
+        assert!(s1.contains("ref=e2"), "snapshot1 should advance refs: {s1}");
+        assert!(s2.contains("ref=e3"), "snapshot2 should advance refs: {s2}");
+        assert!(
+            state.ref_map.get("e3").is_some(),
+            "snapshot2 ref e3 must remain live"
+        );
+        assert!(
+            state.ref_map.get("e2").is_none(),
+            "snapshot1 ref e2 must be invalidated after navigating to url2"
+        );
+
+        let diff = execute("diff_snapshot", &json!({}), &mut state)
+            .await
+            .expect("diff_snapshot should compare against Original, not Second");
+        assert!(
+            diff["changed"].as_bool() == Some(true)
+                && diff["diff"].as_str().unwrap_or("").contains("Original"),
+            "diff_url overwrote the baseline: {diff}"
+        );
+    }
+
+    /// `tab_close` skips restoring a gone frame chain and forgets the closed tab's
+    /// `{session}:{handle}` baseline from `last_snapshots`.
+    #[tokio::test]
+    async fn tab_close_skips_gone_frame_restore_and_forgets_its_snapshot_baseline() {
+        use crate::native::webdriver::client::ELEMENT_KEY;
+
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_flag = closed.clone();
+        let server = spawn_http(move |req| {
+            if req.method == "POST"
+                && req.path.ends_with("/frame")
+                && req.body.get("id").is_some_and(|v| !v.is_null())
+            {
+                HttpReply::status(
+                    "404 Not Found",
+                    r#"{"value":{"error":"no such frame","message":"frame gone"}}"#,
+                )
+            } else if req.method == "GET" && req.path.ends_with("/window") {
+                let h = if closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    "w2"
+                } else {
+                    "w1"
+                };
+                HttpReply::json(json!({ "value": h }).to_string())
+            } else if req.method == "GET" && req.path.ends_with("/window/handles") {
+                let handles = if closed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    json!(["w2"])
+                } else {
+                    json!(["w1", "w2"])
+                };
+                HttpReply::json(json!({ "value": handles }).to_string())
+            } else if req.method == "DELETE" && req.path.ends_with("/window") {
+                closed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                HttpReply::json(r#"{"value":["w2"]}"#)
+            } else if req.method == "POST" && req.path.ends_with("/execute/sync") {
+                let script = req.body["script"].as_str().unwrap_or("");
+                if script.starts_with("return { doc:") {
+                    HttpReply::json(
+                        json!({ "value": { "doc": { ELEMENT_KEY: "doc1" }, "url": "https://example.test/" } })
+                            .to_string(),
+                    )
+                } else {
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "url": "https://example.test/",
+                                "doc": { ELEMENT_KEY: "doc1" },
+                                "nodes": [[-1, "button", "Save"]]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+
+        execute("snapshot", &json!({}), &mut state)
+            .await
+            .expect("tab 1 snapshot");
+        assert_eq!(state.tracked_snapshot_tabs(), 1);
+
+        {
+            let wb = state.webdriver.as_mut().unwrap();
+            wb.active_frames.push("gone-frame".to_string());
+            wb.client().set_frames_dirty(true);
+        }
+
+        let res = execute("tab_close", &json!({}), &mut state)
+            .await
+            .expect("tab_close must succeed even when the frame chain is gone");
+        assert_eq!(res["closed"], json!(true));
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            state.tracked_snapshot_tabs(),
+            0,
+            "closing w1 must remove classic:w1 from last_snapshots"
+        );
     }
 
     /// A failed Classic `select` exposes `data.options` through `state.error_data`, matching Chrome.
@@ -3800,6 +4084,41 @@ mod tests {
         assert!(
             restored_frame.load(std::sync::atomic::Ordering::SeqCst),
             "closing background tab must restore the active tab's iframe context"
+        );
+        assert_eq!(state.tracked_snapshot_tabs(), 1);
+    }
+
+    /// `dialog` skips restoring dirty frames so an open JS alert is not dismissed or rejected
+    /// by a preceding `POST /frame` request.
+    #[tokio::test]
+    async fn dialog_skips_dirty_frame_restore() {
+        let server = spawn_http(|req| {
+            if req.method == "POST" && req.path.ends_with("/frame") {
+                HttpReply::status(
+                    "500 Internal Server Error",
+                    r#"{"value":{"error":"unexpected alert open","message":"alert open"}}"#,
+                )
+            } else {
+                HttpReply::json(r#"{"value":null}"#)
+            }
+        })
+        .await;
+        let mut state = classic_state(server.port);
+        {
+            let wb = state.webdriver.as_mut().unwrap();
+            wb.active_frames.push("f1".to_string());
+            wb.client().set_frames_dirty(true);
+        }
+        let res = execute("dialog", &json!({ "response": "accept" }), &mut state)
+            .await
+            .expect("dialog accept must not restore dirty frames first");
+        assert_eq!(res["accepted"], json!(true));
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|r| !r.path.ends_with("/frame")),
+            "dialog must never send POST /frame"
         );
     }
 

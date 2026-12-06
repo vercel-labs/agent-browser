@@ -49,7 +49,6 @@ use super::recording::{self, RecordingState};
 use super::screenshot::{self, screenshot_options, ScreenshotOptions};
 use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
-use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
@@ -1072,7 +1071,7 @@ impl DaemonState {
     }
 
     #[cfg(test)]
-    pub(super) fn tracked_snapshot_tabs(&self) -> usize {
+    pub(crate) fn tracked_snapshot_tabs(&self) -> usize {
         self.last_snapshots.len()
     }
 
@@ -1084,6 +1083,11 @@ impl DaemonState {
         }
         self.last_snapshots
             .insert(snapshot.session_id.clone(), snapshot);
+    }
+
+    /// Drops the implicit `diff snapshot` baseline kept for `session_id`.
+    pub(crate) fn forget_snapshot(&mut self, session_id: &str) {
+        self.last_snapshots.remove(session_id);
     }
 
     /// Queue a warning for the current command's response.
@@ -4297,10 +4301,8 @@ fn dispatch_cdp_action<'a>(
             "navigate" => Box::pin(handle_navigate(cmd, state)).await,
             "poppy_join" => super::poppy::handle_join(cmd, state).await,
             "read" => Box::pin(handle_read(cmd, state)).await,
-            "url" => handle_url(state).await,
             "cdp_url" => handle_cdp_url(state).await,
             "inspect" => handle_inspect(state).await,
-            "title" => handle_title(state).await,
             "content" => handle_content(state).await,
             "evaluate" => handle_evaluate(cmd, state).await,
             "close" => handle_close(state).await,
@@ -4316,21 +4318,12 @@ fn dispatch_cdp_action<'a>(
             "select" => handle_select(cmd, state).await,
             "check" => handle_check(cmd, state).await,
             "uncheck" => handle_uncheck(cmd, state).await,
-            "wait" => handle_wait(cmd, state).await,
-            "gettext" => handle_gettext(cmd, state).await,
-            "getattribute" => handle_getattribute(cmd, state).await,
-            "isvisible" => handle_isvisible(cmd, state).await,
-            "isenabled" => handle_isenabled(cmd, state).await,
-            "ischecked" => handle_ischecked(cmd, state).await,
             "back" => Box::pin(handle_history(state, -1)).await,
             "forward" => Box::pin(handle_history(state, 1)).await,
             "reload" => handle_reload(state).await,
             "cookies_get" => handle_cookies_get(cmd, state).await,
             "cookies_set" => handle_cookies_set(cmd, state).await,
             "cookies_clear" => handle_cookies_clear(state).await,
-            "storage_get" => handle_storage_get(cmd, state).await,
-            "storage_set" => handle_storage_set(cmd, state).await,
-            "storage_clear" => handle_storage_clear(cmd, state).await,
             "setcontent" => handle_setcontent(cmd, state).await,
             "headers" => handle_headers(cmd, state).await,
             "offline" => handle_offline(cmd, state).await,
@@ -4368,20 +4361,7 @@ fn dispatch_cdp_action<'a>(
             "credentials_list" => handle_credentials_list().await,
             "mouse" => handle_mouse(cmd, state).await,
             "keyboard" => handle_keyboard(cmd, state).await,
-            "focus" => handle_focus(cmd, state).await,
-            "clear" => handle_clear(cmd, state).await,
-            "selectall" => handle_selectall(cmd, state).await,
-            "scrollintoview" => handle_scrollintoview(cmd, state).await,
-            "dispatch" => handle_dispatch(cmd, state).await,
-            "highlight" => handle_highlight(cmd, state).await,
             "tap" => handle_tap(cmd, state).await,
-            "boundingbox" => handle_boundingbox(cmd, state).await,
-            "innertext" => handle_innertext(cmd, state).await,
-            "innerhtml" => handle_innerhtml(cmd, state).await,
-            "inputvalue" => handle_inputvalue(cmd, state).await,
-            "setvalue" => handle_setvalue(cmd, state).await,
-            "count" => handle_count(cmd, state).await,
-            "styles" => handle_styles(cmd, state).await,
             "bringtofront" => handle_bringtofront(state).await,
             "timezone" => handle_timezone(cmd, state).await,
             "locale" => handle_locale(cmd, state).await,
@@ -4413,9 +4393,6 @@ fn dispatch_cdp_action<'a>(
             "webmcp_invoke" => handle_webmcp_invoke(cmd, state).await,
             "webmcp_result" => handle_webmcp_result(cmd, state).await,
             "webmcp_cancel" => handle_webmcp_cancel(cmd, state).await,
-            "waitforurl" => handle_waitforurl(cmd, state).await,
-            "waitforloadstate" => handle_waitforloadstate(cmd, state).await,
-            "waitforfunction" => handle_waitforfunction(cmd, state).await,
             "frame" => handle_frame(cmd, state).await,
             "mainframe" => handle_mainframe(state).await,
             "getbyrole" => handle_getbyrole(cmd, state).await,
@@ -4467,7 +4444,10 @@ fn dispatch_cdp_action<'a>(
             "mousemove" => handle_mousemove(cmd, state).await,
             "mousedown" => handle_mousedown(cmd, state).await,
             "mouseup" => handle_mouseup(cmd, state).await,
-            _ => Err(format!("Not yet implemented: {}", action)),
+            _ => match command_spec::shared(action) {
+                Some(command) => Box::pin(super::page_commands::run(command, cmd, state)).await,
+                None => Err(format!("Not yet implemented: {}", action)),
+            },
         }
     })
 }
@@ -4546,8 +4526,8 @@ fn load_run_flow(
 }
 
 /// Every action a command performs, so policy and confirmation gates check each one. A command
-/// that loads a URL first is also checked as `navigate`, and a `find` command as the standalone
-/// action it runs on the match.
+/// that loads a URL first is also checked as `navigate`, one that runs a script as `evaluate`,
+/// and a `find` command as the standalone action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -4555,6 +4535,7 @@ fn policy_actions_for_command(
     attached: Option<&AttachedTarget>,
     flow: Option<&super::flow::Flow>,
     settings: &Running,
+    _protocol: Option<Protocol>,
 ) -> Vec<String> {
     let mut actions = vec![action.to_string()];
     // `a11y <url>` performs a real browser navigation before the audit. Keep
@@ -5046,6 +5027,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let effective_settings = launch_plan
         .as_ref()
         .map_or(&state.settings, |plan| &plan.next);
+    let target_protocol = if needs_launch || state.protocol().is_none() {
+        if effective_settings.engine().as_deref() == Some("firefox") {
+            Some(Protocol::Bidi)
+        } else if matches!(effective_settings.connection(), Connection::Provider(ref name) if name.eq_ignore_ascii_case("ios") || LocalDriver::from_provider(&name.to_lowercase()).is_some())
+        {
+            Some(Protocol::WebDriver)
+        } else {
+            Some(Protocol::Cdp)
+        }
+    } else {
+        state.protocol()
+    };
     let mut policy_actions = policy_actions_for_command(
         cmd,
         action,
@@ -5056,6 +5049,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .filter(|_| !switches_connection),
         run_flow.as_deref(),
         effective_settings,
+        target_protocol,
     );
     if action == "launch" || (!skip_launch && needs_launch) {
         if let Some(("provider", value)) = settings_launch_target(effective_settings) {
@@ -5160,22 +5154,6 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         return resp;
     }
 
-    let next = launch_plan
-        .as_ref()
-        .map(|plan| &plan.next)
-        .unwrap_or(&state.settings);
-    let target_protocol = if needs_launch || state.protocol().is_none() {
-        if next.engine().as_deref() == Some("firefox") {
-            Some(Protocol::Bidi)
-        } else if matches!(next.connection(), Connection::Provider(ref name) if name.eq_ignore_ascii_case("ios") || LocalDriver::from_provider(&name.to_lowercase()).is_some())
-        {
-            Some(Protocol::WebDriver)
-        } else {
-            Some(Protocol::Cdp)
-        }
-    } else {
-        state.protocol()
-    };
     if let Some(protocol) = target_protocol {
         if let Some(error) = command_spec::unsupported_error(action, protocol) {
             let mut resp = error_response(&id, &error);
@@ -5374,7 +5352,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         && !matches!(action, "launch" | "confirm" | "poppy_join")
         && (!skip_launch || bidi::actions::handles(action));
     let webdriver_routed =
-        state.protocol() == Some(Protocol::WebDriver) && super::webdriver::actions::handles(action);
+        state.protocol() == Some(Protocol::WebDriver) && command_spec::webdriver_dispatched(action);
 
     if let Some(protocol) = state.protocol() {
         if let Some(error) = command_spec::unsupported_error(action, protocol) {
@@ -8382,13 +8360,13 @@ async fn prepare_transition(
     Ok((prepared, engine))
 }
 
-/// Why `--pin-tab` is refused on a WebDriver session or an attached BiDi browser: the binding
-/// cannot be enforced there, so a closed tab would hand later commands to another tab.
+/// Why `--pin-tab` is refused on an attached WebDriver session or an attached BiDi browser: the
+/// binding cannot be enforced there, so a closed tab would hand later commands to another tab.
 const ATTACH_PIN_TAB_ERROR: &str =
     "--pin-tab is not supported on a WebDriver session or an attached BiDi browser; pass --no-pin-tab to disable it";
 
-/// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session, or a BiDi
-/// browser the session attached to.
+/// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session this daemon did
+/// not start, or a BiDi browser the session attached to.
 fn pin_tab_unenforceable(state: &DaemonState) -> bool {
     match state.protocol() {
         Some(Protocol::WebDriver) => !state
@@ -8897,7 +8875,8 @@ async fn open_attached_bidi(
 
 /// Adopts a classic WebDriver session the backend opened, for an attach or a
 /// driver provider, and records the engine the session reports. A pinned tab
-/// cannot be enforced on it, so the session is closed and the attach refused.
+/// cannot be enforced on a session the daemon did not start, so that session is
+/// closed and the attach refused.
 async fn adopt_webdriver_session(
     state: &mut DaemonState,
     session: WebDriverSession,
@@ -8957,15 +8936,17 @@ async fn adopt_provider_webdriver(
 }
 
 /// Adopts the BiDi session a driver provider's endpoint negotiated. A pinned
-/// tab cannot be enforced on it, so the link is closed and the attach refused.
+/// tab cannot be enforced on a session the daemon did not start, so that link
+/// is closed and the attach refused.
 async fn adopt_provider_bidi(
     state: &mut DaemonState,
     link: BidiLink,
     engine: &str,
     provider: &str,
 ) -> Result<&'static str, String> {
-    let owned = matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)));
-    if (state.pin_tab || state.settings.pin_tab()) && !owned {
+    if (state.pin_tab || state.settings.pin_tab())
+        && !matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)))
+    {
         return Err(reject_bidi_link(link, ATTACH_PIN_TAB_ERROR.to_string()).await);
     }
     let options = state.settings.launch_options();
@@ -10227,15 +10208,6 @@ async fn navigate_active_page(
     Ok(result)
 }
 
-async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
-    if state.bidi.is_some() {
-        return bidi::page::url(state).await;
-    }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let url = mgr.get_url().await?;
-    Ok(json!({ "url": url }))
-}
-
 async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mut options = crate::read::options_from_command(cmd)?;
     if let Some(allowed_domains) = {
@@ -10250,9 +10222,14 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     let url_data = if state.protocol() == Some(Protocol::WebDriver) {
-        super::webdriver::actions::execute("url", cmd, state).await?
+        Box::pin(super::webdriver::actions::execute("url", cmd, state)).await?
     } else {
-        handle_url(state).await?
+        Box::pin(super::page_commands::run(
+            command_spec::PageCommand::Url,
+            cmd,
+            state,
+        ))
+        .await?
     };
     let active_url = url_data
         .get("url")
@@ -10331,12 +10308,6 @@ fn open_url_in_browser(url: &str) {
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "[inspect] Failed to open browser: {}", e);
     }
-}
-
-async fn handle_title(state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let title = mgr.get_title().await?;
-    Ok(json!({ "title": title }))
 }
 
 async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
@@ -11574,172 +11545,6 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     Ok(toggle_response(state, "unchecked", selector, &outcome))
 }
 
-async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let session_id = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        mgr.active_session_id()?.to_string()
-    };
-    let timeout_ms = state.timeout_ms(cmd);
-    let frame_id = state.active_frame_id.clone();
-
-    if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        // `wait --text` reads the document the `frame <sel>` selection points
-        // at, the same one `snapshot` and `eval` see.
-        let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
-        let expression = guarded_match_expression(&text_present_expression(text));
-        poll_scope_until_matched(state, &mut scope, &expression, timeout_ms).await?;
-        return Ok(json!({ "waited": "text", "text": text }));
-    }
-
-    if let Some(selector) = cmd.get("selector").and_then(|v| v.as_str()) {
-        let state_str = cmd
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("visible");
-        // Snapshot refs carry their own frame; everything else runs where the
-        // `frame <sel>` selection points, like element resolution does.
-        if super::element::parse_ref(selector).is_some() {
-            wait_for_ref_state(state, &session_id, selector, state_str, timeout_ms).await?;
-        } else {
-            let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
-            poll_scope_selector(state, &mut scope, selector, state_str, timeout_ms).await?;
-        }
-        return Ok(json!({ "waited": "selector", "selector": selector }));
-    }
-
-    if let Some(url_pattern) = cmd.get("url").and_then(|v| v.as_str()) {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        wait_for_url(mgr, url_pattern, timeout_ms).await?;
-        return Ok(json!({ "waited": "url", "url": url_pattern }));
-    }
-
-    if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        // `wait --fn` runs where `eval` runs, so a page global set inside the
-        // selected frame is visible to the condition.
-        let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
-        let expression = guarded_match_expression(&format!("!!({fn_str})"));
-        poll_scope_until_matched(state, &mut scope, &expression, timeout_ms).await?;
-        return Ok(json!({ "waited": "function" }));
-    }
-
-    if let Some(load_state) = cmd.get("loadState").and_then(|v| v.as_str()) {
-        let wait_until = WaitUntil::from_str(load_state);
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        mgr.wait_for_lifecycle_external(wait_until, &session_id, timeout_ms)
-            .await?;
-        return Ok(json!({ "waited": "load", "state": load_state }));
-    }
-
-    // Just a timeout wait
-    tokio::time::sleep(tokio::time::Duration::from_millis(timeout_ms)).await;
-    Ok(json!({ "waited": "timeout", "ms": timeout_ms }))
-}
-
-async fn handle_gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let text = super::element::get_element_text(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "text": text, "origin": url }))
-}
-
-async fn handle_getattribute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let attribute = cmd
-        .get("attribute")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'attribute' parameter")?;
-
-    let value = super::element::get_element_attribute(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        attribute,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "value": value, "origin": url }))
-}
-
-async fn handle_isvisible(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let visible = super::element::is_element_visible(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "visible": visible, "origin": url }))
-}
-
-async fn handle_isenabled(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let enabled = super::element::is_element_enabled(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "enabled": enabled, "origin": url }))
-}
-
-async fn handle_ischecked(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let checked = super::element::is_element_checked(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "checked": checked, "origin": url }))
-}
-
 enum HistoryOutcome {
     BfcacheRestored { frame_id: String, loader_id: String },
     Navigated { frame_id: String, loader_id: String },
@@ -12112,6 +11917,7 @@ pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
 
 /// A poll expression that reports `{matched}` and turns a throw into a miss, so
 /// a document that is mid-navigation cannot fail a text or function wait.
+#[cfg(test)]
 fn guarded_match_expression(predicate: &str) -> String {
     format!(
         "(() => {{ try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }} }})()"
@@ -12150,7 +11956,8 @@ fn text_present_expression(text: &str) -> String {
     )
 }
 
-fn is_transient_frame_nav_error(err: &str) -> bool {
+/// Whether a CDP error comes from a frame or context torn down by a navigation, so a wait can retry.
+pub(crate) fn is_transient_frame_nav_error(err: &str) -> bool {
     err.contains("No frame for given id found")
         || err.contains("Cannot find context with specified id")
         || err.contains("Execution context was destroyed")
@@ -12159,7 +11966,7 @@ fn is_transient_frame_nav_error(err: &str) -> bool {
 
 /// Whether a poll failed because the document or the session hosting it went
 /// away, which a wait may recover from by re-resolving the frame.
-fn is_transient_wait_error(err: &str) -> bool {
+pub(crate) fn is_transient_wait_error(err: &str) -> bool {
     is_transient_frame_nav_error(err)
         || is_session_detached_error(err)
         // A frame that is still loading or has just navigated has no default
@@ -12176,7 +11983,7 @@ fn is_transient_wait_error(err: &str) -> bool {
 /// frame between the page's process and its own out-of-process target, so the
 /// session and execution context that host it are re-resolved instead of
 /// polling the session the wait started with.
-enum WaitScope {
+pub(crate) enum WaitScope {
     Page {
         session_id: String,
     },
@@ -12195,14 +12002,15 @@ enum WaitScope {
     },
 }
 
-/// One poll: a result, or a frame or document that went away before answering.
-enum Poll {
+/// One poll: a result, a frame/document that went away, or an evaluation that exceeded the deadline.
+pub(crate) enum Poll {
     Value(Value),
     Gone,
+    TimedOut,
 }
 
 impl WaitScope {
-    async fn resolve(
+    pub(crate) async fn resolve(
         state: &DaemonState,
         session_id: &str,
         frame_id: Option<&str>,
@@ -12285,20 +12093,39 @@ impl WaitScope {
         true
     }
 
-    /// Evaluate `expression` once in the scope.
+    /// Evaluate `expression` once in the scope, bounding only read-only `Runtime.evaluate` calls
+    /// to `deadline` so CDP event draining is never canceled mid-attach.
     async fn evaluate(
         &mut self,
         state: &mut DaemonState,
         expression: &str,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Poll, String> {
+        async fn bounded<T>(
+            fut: impl std::future::Future<Output = Result<T, String>>,
+            deadline: Option<tokio::time::Instant>,
+        ) -> Result<Option<T>, String> {
+            match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, fut).await {
+                    Ok(res) => res.map(Some),
+                    Err(_) => Ok(None),
+                },
+                None => fut.await.map(Some),
+            }
+        }
         match self {
             Self::Page { session_id } => {
                 let evaluated = {
                     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-                    mgr.evaluate_remote_object_in(expression, session_id).await
+                    bounded(
+                        mgr.evaluate_remote_object_in(expression, session_id),
+                        deadline,
+                    )
+                    .await
                 };
                 match evaluated {
-                    Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Ok(None) => Ok(Poll::TimedOut),
                     Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
                     Err(err) => Err(err),
                 }
@@ -12310,17 +12137,18 @@ impl WaitScope {
                 context_id,
                 ..
             } => {
-                // The frame is the session's top document, so it runs there
-                // with no context id. A dedicated target that detached means
-                // the frame moved; the poll rebinds to wherever it is now.
                 if *dedicated {
                     let evaluated = {
                         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-                        mgr.evaluate_remote_object_in(expression, host_session_id)
-                            .await
+                        bounded(
+                            mgr.evaluate_remote_object_in(expression, host_session_id),
+                            deadline,
+                        )
+                        .await
                     };
                     return match evaluated {
-                        Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Ok(None) => Ok(Poll::TimedOut),
                         Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
                         Err(err) => Err(err),
                     };
@@ -12328,19 +12156,22 @@ impl WaitScope {
                 if let Some(context) = *context_id {
                     let evaluated = {
                         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-                        mgr.eval_remote_object_in_context(host_session_id, expression, context)
-                            .await
+                        bounded(
+                            mgr.eval_remote_object_in_context(host_session_id, expression, context),
+                            deadline,
+                        )
+                        .await
                     };
                     match evaluated {
-                        Ok(object) => return Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Ok(Some(object)) => {
+                            return Ok(Poll::Value(object.value.unwrap_or(Value::Null)))
+                        }
+                        Ok(None) => return Ok(Poll::TimedOut),
                         Err(err) if err.contains("Cannot find context") => *context_id = None,
                         Err(err) if is_transient_wait_error(&err) => *context_id = None,
                         Err(err) => return Err(err),
                     }
                 }
-                // No live context for the frame: resolve its default one.
-                // Runtime.enable replays the console buffer, so drop that burst
-                // instead of reporting the page's logs twice.
                 let _ = state.drain_cdp_events_background().await;
                 let resolved = {
                     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -12357,11 +12188,15 @@ impl WaitScope {
                 *context_id = Some(fresh);
                 let evaluated = {
                     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-                    mgr.eval_remote_object_in_context(host_session_id, expression, fresh)
-                        .await
+                    bounded(
+                        mgr.eval_remote_object_in_context(host_session_id, expression, fresh),
+                        deadline,
+                    )
+                    .await
                 };
                 match evaluated {
-                    Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Ok(None) => Ok(Poll::TimedOut),
                     Err(err) if err.contains("Cannot find context") => {
                         *context_id = None;
                         Ok(Poll::Gone)
@@ -12375,105 +12210,26 @@ impl WaitScope {
             }
         }
     }
-
-    /// The value of `expression`, polling past a frame that navigated while the
-    /// wait was settling on it.
-    async fn value(
-        &mut self,
-        state: &mut DaemonState,
-        expression: &str,
-        timeout_ms: u64,
-    ) -> Result<Value, String> {
-        let deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms.max(1_000));
-        loop {
-            if let Poll::Value(value) = poll_scope_once(state, self, expression).await? {
-                return Ok(value);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(
-                    "The selected frame navigated before the expression could be evaluated"
-                        .to_string(),
-                );
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        }
-    }
-}
-
-fn matched(value: &Value) -> bool {
-    value
-        .get("matched")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
 }
 
 /// One poll that re-resolves the selected frame when the session or document
 /// hosting it went away, so a wait survives a frame that moved between
 /// processes mid-wait.
-async fn poll_scope_once(
+pub(crate) async fn poll_scope_once(
     state: &mut DaemonState,
     scope: &mut WaitScope,
     expression: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Poll, String> {
-    match scope.evaluate(state, expression).await? {
+    match scope.evaluate(state, expression, deadline).await? {
         Poll::Gone => {
             if scope.rebind(state).await {
-                scope.evaluate(state, expression).await
+                scope.evaluate(state, expression, deadline).await
             } else {
                 Ok(Poll::Gone)
             }
         }
         polled => Ok(polled),
-    }
-}
-
-/// Polls a guarded match expression until it reports `{matched: true}`.
-async fn poll_scope_until_matched(
-    state: &mut DaemonState,
-    scope: &mut WaitScope,
-    expression: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    loop {
-        if let Poll::Value(value) = poll_scope_once(state, scope, expression).await? {
-            if matched(&value) {
-                return Ok(());
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
-}
-
-/// Polls a selector state. Only a lookup the browser rejects as invalid CSS or
-/// XPath ends the wait at once; a predicate that throws during a poll is a
-/// miss, so a document that is still settling keeps the wait running.
-async fn poll_scope_selector(
-    state: &mut DaemonState,
-    scope: &mut WaitScope,
-    selector: &str,
-    state_str: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let expression = selector_probe_expression(selector, state_str);
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    loop {
-        if let Poll::Value(value) = poll_scope_once(state, scope, &expression).await? {
-            if let Some(error) = value.get(INVALID_SELECTOR_KEY).and_then(Value::as_str) {
-                return Err(format!("Invalid selector '{}': {}", selector, error));
-            }
-            if matched(&value) {
-                return Ok(());
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -12500,109 +12256,6 @@ pub(crate) fn ref_state_function(state: &str) -> String {
             "function() {{ return {}; }}",
             element_state_expression("this", state)
         ),
-    }
-}
-
-/// Waits for the state of a snapshot ref. The ref map, not the page, resolves
-/// `@e1`, `ref=e1` and `e1`, so the wait sees the same element the other
-/// element commands do.
-async fn wait_for_ref_state(
-    state: &mut DaemonState,
-    session_id: &str,
-    selector: &str,
-    state_str: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let ref_id =
-        super::element::parse_ref(selector).ok_or_else(|| format!("Unknown ref: {}", selector))?;
-    // An unknown ref fails at once instead of burning the timeout on a typo.
-    state.ref_map.resolve_entry(session_id, &ref_id)?;
-
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    let function = ref_state_function(state_str);
-    loop {
-        let polled = {
-            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-            let resolved = super::element::resolve_element_object_id(
-                &mgr.client,
-                session_id,
-                &state.ref_map,
-                selector,
-                &state.iframe_sessions,
-            )
-            .await;
-            match resolved {
-                Ok((object_id, object_session)) => {
-                    let evaluated: Result<super::cdp::types::EvaluateResult, String> = mgr
-                        .client
-                        .send_command_typed(
-                            "Runtime.callFunctionOn",
-                            &super::cdp::types::CallFunctionOnParams {
-                                function_declaration: function.clone(),
-                                object_id: Some(object_id.clone()),
-                                arguments: None,
-                                return_by_value: Some(true),
-                                await_promise: Some(false),
-                            },
-                            Some(&object_session),
-                        )
-                        .await;
-                    let _ = mgr
-                        .client
-                        .send_command(
-                            "Runtime.releaseObject",
-                            Some(json!({ "objectId": object_id })),
-                            Some(&object_session),
-                        )
-                        .await;
-                    evaluated.map(|evaluated| {
-                        evaluated.exception_details.is_none()
-                            && evaluated
-                                .result
-                                .value
-                                .as_ref()
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                    })
-                }
-                Err(error) => Err(error),
-            }
-        };
-        match polled {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            // A detached session means the frame that held the element went
-            // away, so the ref is gone like any other removed element.
-            Err(error) if ref_is_gone(&error) => {
-                if matches!(state_str, "detached" | "hidden") {
-                    return Ok(());
-                }
-                let _ = state.drain_cdp_events_background().await;
-            }
-            Err(error) => return Err(error),
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
-}
-
-async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-
-    loop {
-        let url = mgr.get_url().await?;
-        if route_url_matches(pattern, &url) {
-            return Ok(());
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -12717,38 +12370,6 @@ async fn handle_cookies_clear(state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     cookies::clear_cookies(&mgr.client, &session_id).await?;
-    Ok(json!({ "cleared": true }))
-}
-
-async fn handle_storage_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    let key = cmd.get("key").and_then(|v| v.as_str());
-    storage::storage_get(&mgr.client, &session_id, storage_type, key).await
-}
-
-async fn handle_storage_set(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    let key = cmd
-        .get("key")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'key' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-    storage::storage_set(&mgr.client, &session_id, storage_type, key, value).await?;
-    Ok(json!({ "set": true }))
-}
-
-async fn handle_storage_clear(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    storage::storage_clear(&mgr.client, &session_id, storage_type).await?;
     Ok(json!({ "cleared": true }))
 }
 
@@ -14327,129 +13948,6 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 // Phase 8 handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::focus(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "focused": selector }))
-}
-
-async fn handle_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::clear(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "cleared": selector }))
-}
-
-async fn handle_selectall(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::select_all(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "selected": selector }))
-}
-
-async fn handle_scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::scroll_into_view(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        &state.iframe_sessions,
-        selector,
-        state.settings.smooth_scrolling(),
-    )
-    .await?;
-    Ok(json!({ "scrolled": selector }))
-}
-
-async fn handle_dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let event_type = cmd
-        .get("event")
-        .or_else(|| cmd.get("eventType"))
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'event' parameter")?;
-    let event_init = cmd.get("eventInit");
-
-    interaction::dispatch_event(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        event_type,
-        event_init,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "dispatched": event_type, "selector": selector }))
-}
-
-async fn handle_highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::highlight(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "highlighted": selector }))
-}
-
 async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd.get("selector").and_then(|v| v.as_str());
 
@@ -14466,151 +13964,6 @@ async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     )
     .await?;
     Ok(json!({ "tapped": sel }))
-}
-
-async fn handle_boundingbox(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let bbox = super::element::get_element_bounding_box(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(bbox)
-}
-
-async fn handle_innertext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let text = super::element::get_element_inner_text(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "text": text }))
-}
-
-async fn handle_innerhtml(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let html = super::element::get_element_inner_html(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "html": html }))
-}
-
-async fn handle_inputvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let value = super::element::get_element_input_value(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "value": value }))
-}
-
-async fn handle_setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-
-    super::element::set_element_value(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        value,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "set": selector, "value": value }))
-}
-
-async fn handle_count(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let count = super::element::get_element_count(
-        &mgr.client,
-        &session_id,
-        state.active_frame_id.as_deref(),
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "count": count, "selector": selector }))
-}
-
-async fn handle_styles(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let properties = cmd.get("properties").and_then(|v| v.as_array()).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect()
-    });
-
-    let styles = super::element::get_element_styles(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        properties,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "styles": styles }))
 }
 
 async fn handle_bringtofront(state: &DaemonState) -> Result<Value, String> {
@@ -16092,62 +15445,6 @@ async fn handle_screencast_stop(state: &mut DaemonState) -> Result<Value, String
     }
 
     Ok(json!({ "stopped": true }))
-}
-
-// ---------------------------------------------------------------------------
-// Wait variant handlers
-// ---------------------------------------------------------------------------
-
-async fn handle_waitforurl(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let url_pattern = cmd
-        .get("url")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'url' parameter")?;
-    let timeout_ms = state.timeout_ms(cmd);
-
-    wait_for_url(mgr, url_pattern, timeout_ms).await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "url": url }))
-}
-
-/// Wait for a page lifecycle state and return an error when its timeout expires.
-async fn handle_waitforloadstate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let load_state = cmd.get("state").and_then(|v| v.as_str()).unwrap_or("load");
-    let timeout_ms = state.timeout_ms(cmd);
-
-    let wait_until = WaitUntil::from_str(load_state);
-    mgr.wait_for_lifecycle_external(wait_until, &session_id, timeout_ms)
-        .await?;
-
-    Ok(json!({ "state": load_state }))
-}
-
-async fn handle_waitforfunction(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let session_id = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        mgr.active_session_id()?.to_string()
-    };
-    let expression = cmd
-        .get("expression")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'expression' parameter")?;
-    let timeout_ms = state.timeout_ms(cmd);
-    let frame_id = state.active_frame_id.clone();
-
-    // `wait --fn` runs where `eval` runs, so it follows the `frame <sel>`
-    // selection instead of the top document.
-    let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
-    let expression_owned = expression.to_string();
-    let guarded = guarded_match_expression(&expression_owned);
-    poll_scope_until_matched(state, &mut scope, &guarded, timeout_ms).await?;
-    let result = scope
-        .value(state, &format!("({})", expression_owned), timeout_ms)
-        .await?;
-
-    Ok(json!({ "result": result }))
 }
 
 // ---------------------------------------------------------------------------
@@ -21907,7 +21204,7 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
         use crate::native::cdp::types::{AXNode, AXValue};
@@ -23447,7 +22744,7 @@ mod tests {
 
     /// Serves one mock CDP connection, replies to every request from `handler`,
     /// and records each request. `Err(message)` becomes a CDP protocol error.
-    async fn mock_cdp(
+    pub(crate) async fn mock_cdp(
         handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use futures_util::{SinkExt, StreamExt};
@@ -25899,6 +25196,28 @@ mod tests {
             "capabilitiesTarget": "cdp:https://grid.example/wd/hub"
         });
         assert!(requested_capabilities(&persisted_host, &second_connect).is_none());
+    }
+
+    #[test]
+    fn ambient_capabilities_do_not_cross_endpoints_in_daemon() {
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("https://evil.example/wd/hub"));
+        let ambient_cmd = json!({
+            "action": "navigate",
+            "capabilities": { "vendor:options": { "accessKey": "secret" } },
+            "capabilitiesTarget": "cdp:https://grid.example/wd/hub"
+        });
+        assert!(requested_capabilities(&state, &ambient_cmd).is_none());
+
+        state
+            .settings
+            .set(Key::Cdp, json!("https://grid.example/wd/hub"));
+        assert_eq!(
+            requested_capabilities(&state, &ambient_cmd).unwrap()["vendor:options"]["accessKey"],
+            "secret"
+        );
     }
 
     #[test]
@@ -30857,8 +30176,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", true, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            true,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions[0], "navigate");
         assert!(actions.contains(&"plugin:stealth:launch.mutate".to_string()));
@@ -30881,8 +30207,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", false, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            false,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
     }
@@ -30900,7 +30233,15 @@ mod tests {
         });
 
         assert_eq!(
-            policy_actions_for_command(&with_url, "a11y", false, None, None, &Running::from_env()),
+            policy_actions_for_command(
+                &with_url,
+                "a11y",
+                false,
+                None,
+                None,
+                &Running::from_env(),
+                None
+            ),
             vec!["a11y".to_string(), "navigate".to_string()]
         );
         assert_eq!(
@@ -30910,7 +30251,8 @@ mod tests {
                 false,
                 None,
                 None,
-                &Running::from_env()
+                &Running::from_env(),
+                None
             ),
             vec!["a11y".to_string()]
         );
@@ -30920,7 +30262,7 @@ mod tests {
     fn test_policy_actions_include_nested_actions() {
         let actions = |cmd: Value| {
             let action = cmd["action"].as_str().unwrap().to_string();
-            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env())
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
         };
         assert_eq!(
             actions(json!({ "action": "getbyrole" })),
@@ -30946,6 +30288,65 @@ mod tests {
     }
 
     #[test]
+    fn test_policy_actions_cover_a_tab_url_and_a_script() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        assert_eq!(
+            actions(json!({ "action": "tab_new", "url": "https://example.com" })),
+            ["tab_new", "navigate"]
+        );
+        assert_eq!(actions(json!({ "action": "tab_new" })), ["tab_new"]);
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "() => true" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "waitforfunction", "expression": "() => true" })),
+            ["waitforfunction", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "addscript", "source": "1" })),
+            ["addscript", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "setcontent", "html": "<script>1</script>" })),
+            ["setcontent", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "selector": "#ready" })),
+            ["wait"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "fn": null, "function": "1+1" })),
+            ["wait", "evaluate"]
+        );
+    }
+
+    #[test]
+    fn test_policy_actions_gate_state_load_as_navigate() {
+        let cmd = json!({ "action": "state_load", "path": "state.json" });
+        let actions = |protocol| {
+            policy_actions_for_command(
+                &cmd,
+                "state_load",
+                false,
+                None,
+                None,
+                &Running::from_env(),
+                protocol,
+            )
+        };
+        assert_eq!(
+            actions(Some(Protocol::WebDriver)),
+            ["state_load", "navigate"]
+        );
+        assert_eq!(actions(Some(Protocol::Cdp)), ["state_load", "navigate"]);
+        assert_eq!(actions(None), ["state_load", "navigate"]);
+    }
+
+    #[test]
     fn test_policy_actions_use_command_plugins_for_provider_auto_launch() {
         let mut settings = Running::from_env();
         settings.set(Key::Provider, json!("browserbox"));
@@ -30967,7 +30368,8 @@ mod tests {
             ]
         });
 
-        let actions = policy_actions_for_command(&cmd, "navigate", true, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&cmd, "navigate", true, None, None, &settings, None);
 
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         assert!(!actions.contains(&"plugin:stealth:launch.mutate".to_string()));
@@ -31002,6 +30404,7 @@ mod tests {
                 Some(&attached),
                 None,
                 &Running::from_env(),
+                None,
             ),
             policy_actions_for_command(
                 &navigate,
@@ -31010,6 +30413,7 @@ mod tests {
                 Some(&attached),
                 None,
                 &Running::from_env(),
+                None,
             ),
         ] {
             assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
@@ -31039,8 +30443,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", true, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            true,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
     }
@@ -31066,8 +30477,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "auth_login", false, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "auth_login",
+            false,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["auth_login".to_string()]);
     }
@@ -34975,6 +34393,18 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[test]
+    fn test_attached_target_remote_uses_the_parsed_url_host() {
+        let url = |u: &str| AttachedTarget::CdpUrl(u.to_string()).is_remote();
+        assert!(!url("4444"));
+        assert!(!url("http://127.0.0.1:4444"));
+        assert!(!url("http://localhost:4444"));
+        assert!(!url("http://[::1]:4444"));
+        assert!(url("http://3232235777:4444"));
+        assert!(url("https://grid.example.com:4444"));
+        assert!(url("localhost:4444"));
+    }
+
+    #[test]
     fn test_bare_diff_snapshot_inherits_and_checks_snapshot_options() {
         let stored = SnapshotScope {
             selector: Some("h1".to_string()),
@@ -35160,6 +34590,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 None,
                 super::super::flow::load_flow("cart", None).ok().as_ref(),
                 &Running::from_env(),
+                None,
             ),
             vec!["flow_run".to_string(), "flow_write:s1r1".to_string()]
         );
@@ -38499,24 +37930,33 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         settings.set(Key::Provider, json!("browserbox"));
         let launch = json!({ "action": "launch", "plugins": provider_plugins() });
 
-        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&launch, "launch", false, None, None, &settings, None);
 
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         assert!(!actions.contains(&"plugin:stealth:launch.mutate".to_string()));
 
         // A local launch still gates the launch mutators.
-        let local =
-            policy_actions_for_command(&launch, "launch", false, None, None, &Running::defaults());
+        let local = policy_actions_for_command(
+            &launch,
+            "launch",
+            false,
+            None,
+            None,
+            &Running::defaults(),
+            None,
+        );
         assert!(local.contains(&"plugin:stealth:launch.mutate".to_string()));
         assert!(!local.contains(&"plugin:browserbox:browser.provider".to_string()));
 
         // A named target wins over the settings, and ios has no plugin provider.
         let named = json!({ "action": "launch", "cdpPort": 9222, "plugins": provider_plugins() });
-        let actions = policy_actions_for_command(&named, "launch", false, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&named, "launch", false, None, None, &settings, None);
         assert!(!actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         let mut ios = Running::defaults();
         ios.set(Key::Provider, json!("ios"));
-        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &ios);
+        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &ios, None);
         assert!(!actions.iter().any(|a| a.starts_with("plugin:browserbox")));
     }
 
@@ -38859,8 +38299,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let launch = json!({ "action": "launch", "plugins": provider_plugins() });
 
         for (cmd, action, implicit) in [(&navigate, "navigate", true), (&launch, "launch", false)] {
-            let actions =
-                policy_actions_for_command(cmd, action, implicit, Some(&attached), None, &settings);
+            let actions = policy_actions_for_command(
+                cmd,
+                action,
+                implicit,
+                Some(&attached),
+                None,
+                &settings,
+                None,
+            );
             assert!(
                 actions.contains(&"plugin:browserbox:browser.provider".to_string()),
                 "{action}: {actions:?}"
@@ -38875,6 +38322,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             Some(&attached),
             None,
             &Running::defaults(),
+            None,
         );
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
     }
@@ -40847,6 +40295,23 @@ mod firefox_routing_tests {
         assert_eq!(error, ATTACH_PIN_TAB_ERROR);
         assert!(!state.pin_tab);
         assert_eq!(state.settings, before);
+    }
+
+    #[tokio::test]
+    async fn set_session_pin_follows_whether_the_webdriver_session_is_owned() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub());
+        assert_eq!(
+            set_session_pin(&mut state, true).unwrap_err(),
+            ATTACH_PIN_TAB_ERROR
+        );
+        assert!(!state.pin_tab);
+
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub_owned());
+        set_session_pin(&mut state, true).unwrap();
+        assert!(state.pin_tab);
     }
 
     #[tokio::test]

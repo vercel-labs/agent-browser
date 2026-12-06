@@ -2125,43 +2125,6 @@ pub async fn get_element_text(
         .unwrap_or_default())
 }
 
-pub async fn get_element_attribute(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    attribute: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<Value, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: format!(
-                    "function() {{ return this.getAttribute({}); }}",
-                    serde_json::to_string(attribute).unwrap_or_default()
-                ),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result.result.value.unwrap_or(Value::Null))
-}
-
 pub(crate) const ELEMENT_VISIBLE_JS: &str = r#"function() {
                     const rect = this.getBoundingClientRect();
                     const style = window.getComputedStyle(this);
@@ -2215,85 +2178,11 @@ pub async fn get_field_traits(
     Ok(result.result.value.unwrap_or(Value::Null))
 }
 
-pub async fn is_element_visible(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<bool, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_VISIBLE_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result
-        .result
-        .value
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false))
-}
-
 /// Whether `this` is enabled. Native `disabled` and `:disabled` are checked on
 /// the element, plus an element-local `aria-disabled="true"` (ASCII
 /// case-insensitive) for controls such as menu items that the page disables
 /// only through ARIA.
 pub(crate) const ELEMENT_ENABLED_JS: &str = "function() { const ariaDisabled = ((this.getAttribute && this.getAttribute('aria-disabled')) || '').trim(); return !this.disabled && !(this.matches && this.matches(':disabled')) && ariaDisabled.toLowerCase() !== 'true'; }";
-
-pub async fn is_element_enabled(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<bool, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_ENABLED_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result
-        .result
-        .value
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true))
-}
 
 /// Reads whether `this` is checked: a checkbox or radio, an element with a
 /// checkbox-like role, a label's control, or a nested checkbox or radio.
@@ -2329,43 +2218,6 @@ pub(crate) const ELEMENT_CHECKED_JS: &str = r#"function() {
                     if (input) return input.checked;
                     return false;
                 }"#;
-
-pub async fn is_element_checked(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<bool, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_CHECKED_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result
-        .result
-        .value
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false))
-}
 
 pub(crate) fn target_frame_id(ref_map: &RefMap, selector_or_ref: &str) -> Option<String> {
     if let Some(ref_id) = parse_ref(selector_or_ref) {
@@ -2405,241 +2257,15 @@ pub(crate) async fn place_object_click_point(
 
 pub(crate) const ELEMENT_INNER_TEXT_JS: &str = "function() { return this.innerText || ''; }";
 
-pub async fn get_element_inner_text(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<String, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_INNER_TEXT_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result
-        .result
-        .value
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default())
-}
-
 pub(crate) const ELEMENT_INNER_HTML_JS: &str = "function() { return this.innerHTML || ''; }";
-
-pub async fn get_element_inner_html(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<String, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_INNER_HTML_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result
-        .result
-        .value
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default())
-}
 
 pub(crate) const ELEMENT_INPUT_VALUE_JS: &str =
     "function() { return typeof this.value === 'string' ? this.value : ''; }";
-
-pub async fn get_element_input_value(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<String, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_INPUT_VALUE_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result
-        .result
-        .value
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default())
-}
-
-pub async fn set_element_value(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    value: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let js = format!(
-        "function() {{ this.value = {}; this.dispatchEvent(new Event('input', {{bubbles: true}})); this.dispatchEvent(new Event('change', {{bubbles: true}})); }}",
-        serde_json::to_string(value).unwrap_or_default()
-    );
-
-    client
-        .send_command_typed::<_, EvaluateResult>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: js,
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(())
-}
 
 pub(crate) const ELEMENT_BOUNDING_BOX_JS: &str = r#"function() {
                     const r = this.getBoundingClientRect();
                     return { x: r.x, y: r.y, width: r.width, height: r.height };
                 }"#;
-
-pub async fn get_element_bounding_box(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<Value, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: ELEMENT_BOUNDING_BOX_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    result
-        .result
-        .value
-        .ok_or_else(|| format!("Could not get bounding box for: {}", selector_or_ref))
-}
-
-/// Counts elements matching a selector in the selected frame, the same way
-/// lookup and wait do: the frame's own document, or an isolated world for a
-/// same-process child frame.
-pub(super) async fn get_element_count(
-    client: &CdpClient,
-    top_session: &str,
-    active_frame_id: Option<&str>,
-    selector: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<i64, String> {
-    let js = build_count_elements_js(selector);
-    let (host_session, context_id) = match active_frame_id {
-        Some(fid) => {
-            let host = find_frame_host_session(client, top_session, fid, iframe_sessions).await?;
-            if iframe_sessions.get(fid).map(String::as_str) == Some(host.as_str()) {
-                (host, None)
-            } else {
-                let context_id = create_frame_isolated_world(client, &host, fid).await?;
-                (host, Some(context_id))
-            }
-        }
-        None => (top_session.to_string(), None),
-    };
-    let mut params = serde_json::json!({
-        "expression": js,
-        "returnByValue": true,
-        "awaitPromise": false,
-    });
-    if let Some(context_id) = context_id {
-        params["contextId"] = serde_json::json!(context_id);
-    }
-    let result = client
-        .send_command("Runtime.evaluate", Some(params), Some(&host_session))
-        .await?;
-    Ok(result
-        .pointer("/result/value")
-        .and_then(Value::as_i64)
-        .unwrap_or(0))
-}
 
 pub(crate) const ELEMENT_STYLES_ALL_JS: &str = r#"function() {
                     const s = window.getComputedStyle(this);
@@ -2664,45 +2290,6 @@ pub(crate) fn styles_js(properties: &[String]) -> String {
                 }}"#,
         props_json
     )
-}
-
-pub async fn get_element_styles(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    properties: Option<Vec<String>>,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<Value, String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let js = match properties {
-        Some(props) => styles_js(&props),
-        None => ELEMENT_STYLES_ALL_JS.to_string(),
-    };
-
-    let result: EvaluateResult = client
-        .send_command_typed(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: js,
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(result.result.value.unwrap_or(Value::Null))
 }
 
 #[cfg(test)]
