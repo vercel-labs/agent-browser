@@ -4438,13 +4438,12 @@ Examples:
         // === Connect ===
         "connect" => {
             r##"
-agent-browser connect - Connect to browser via CDP or Firefox WebDriver BiDi
+agent-browser connect - Connect to a browser or WebDriver server via CDP, WebDriver BiDi, or WebDriver Classic
 
 Usage: agent-browser connect <port|url>
 
-Connects to a running browser instance via Chrome DevTools Protocol (CDP) or
-Firefox WebDriver BiDi. This allows controlling browsers, Electron apps, or
-remote browser services.
+Connects to a running browser or WebDriver server. This allows controlling
+browsers, Electron apps, or remote browser services.
 
 Arguments:
   <port>               Local port number (e.g., 9222)
@@ -4455,15 +4454,18 @@ Supported URL formats:
   - WebSocket URL: ws://localhost:9222/devtools/browser/...
   - Remote service: wss://remote-browser.example.com/cdp?token=...
   - Root endpoint: wss://remote-browser.example.com?token=... (slash optional)
-  - Firefox BiDi: ws://localhost:9222/session?devtools=6080
+  - WebDriver BiDi: ws://localhost:9333/session
+  - WebDriver server: http://grid.example.com:4444
 
-A WebSocket URL with a /session path is treated as Firefox BiDi. Other targets
-try CDP first, then probe for Firefox. Firefox uses DevTools port 6000 unless
-the URL sets ?devtools=<port>. Remote Firefox requires forwarding both ports
-through an encrypted tunnel because its DevTools connection is unencrypted.
+The protocol is detected by probing the endpoint, so you do not name it. A port
+or http(s) URL is probed as CDP first, then as a WebDriver server. A ws:// or
+wss:// URL is probed as CDP or BiDi. A WebDriver server that offers BiDi gets a
+BiDi session, and any other gets WebDriver Classic.
 
 Options:
-  --cdp-headers <json>  Headers for CDP discovery and handshake, e.g. Authorization
+  --cdp-headers <json>   Headers for CDP discovery and handshake, e.g. Authorization
+  --capabilities <json>  W3C WebDriver capabilities for a WebDriver server, such as
+                         Selenium Grid or Appium
 
 Global Options:
   --json               Output as JSON
@@ -4475,8 +4477,11 @@ Examples:
   agent-browser connect 9222
 
   # Connect to Firefox 150 or newer over WebDriver BiDi
-  # Start Firefox with --remote-debugging-port 9333 --start-debugger-server 6000
+  # Start Firefox with --remote-debugging-port 9333
   agent-browser connect 9333
+
+  # Connect to a Selenium Grid with W3C capabilities
+  agent-browser connect "http://grid.example.com:4444" --capabilities '{"browserName":"firefox"}'
 
   # Connect using WebSocket URL from /json/version endpoint
   agent-browser connect "ws://localhost:9222/devtools/browser/abc123"
@@ -5094,7 +5099,7 @@ Core Commands:
   pdf <path>                 Save as PDF
   snapshot                   Accessibility tree with refs (for AI)
   eval <js>                  Run JavaScript
-  connect <port|url>         Connect to browser via CDP
+  connect <port|url>         Connect via CDP, WebDriver BiDi, or WebDriver Classic
   close [--all]              Close browser (--all closes every session)
 
 Navigation:
@@ -5356,10 +5361,12 @@ Options:
                              (or AGENT_BROWSER_NO_WEBMCP env)
   --no-auto-connect          Return a session attached with --auto-connect to a local launch
                              (or --auto-connect false; overrides AGENT_BROWSER_AUTO_CONNECT)
-  --cdp <port|url>           Connect via CDP or Firefox WebDriver BiDi; root query
-                             slash is optional, Firefox accepts ?devtools=<port>
+  --cdp <port|url>           Connect via CDP, WebDriver BiDi, or WebDriver Classic; root query
+                             slash is optional
   --cdp-headers <json>       Headers for --cdp discovery and handshake, e.g. Authorization
                              (or AGENT_BROWSER_CDP_HEADERS env)
+  --capabilities <json>      W3C WebDriver capabilities for a WebDriver server, such as
+                             Selenium Grid or Appium
   --pin-tab                  Pin the session to its bound tab (CDP only; Firefox
                              attach rejects it) (or AGENT_BROWSER_PIN_TAB env)
                              Commands fail with a tab_gone error instead of falling back
@@ -5393,9 +5400,6 @@ Options:
                              Explicit Obscura launches validate this invocation's resolved
                              bypass settings, even with an existing daemon; stale daemon
                              environment values are not reused when bypass is cleared.
-                             Owned Firefox launches are disabled on Windows because DevTools cannot
-                             be isolated from other local accounts. Use Chrome on Windows, or
-                             launch Firefox on macOS or Linux.
                              A Firefox agent-browser launches rejects --auto-connect, --provider,
                              profiles, extensions, --args, --allow-file-access, --webgpu, --ca-cert,
                              --enable, --init-script, and --capture flow. An attached Firefox

@@ -36,7 +36,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::OpenProcess;
 
-use commands::{gen_id, parse_cdp_headers, parse_command, ParseError};
+use commands::{gen_id, parse_capabilities, parse_cdp_headers, parse_command, ParseError};
 use connection::{
     cleanup_stale_files, daemon_unreachable, ensure_daemon, get_socket_dir,
     is_agent_browser_process, is_pid_alive, send_command, walk_daemons, DaemonOptions, Response,
@@ -83,6 +83,17 @@ fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
 
 fn attach_plugins_to_command(cmd: &mut serde_json::Value, plugins: &[plugins::PluginConfig]) {
     cmd["plugins"] = json!(plugins);
+}
+
+/// Adds the `--capabilities` object to a command's launch envelope.
+/// An invalid value is reported by the validation pass before the command runs.
+fn attach_capabilities_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    let Some(raw) = flags.capabilities.as_deref() else {
+        return;
+    };
+    if let Ok(capabilities) = parse_capabilities(raw) {
+        cmd["capabilities"] = capabilities;
+    }
 }
 
 fn attach_tls_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
@@ -229,6 +240,19 @@ fn validate_cdp_flags(flags: &Flags, cmd: &serde_json::Value) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// Checks the `--capabilities` object this invocation will send: always when
+/// given on the command line, and from the environment or config only when the
+/// command can launch a browser.
+fn validate_capabilities_flag(flags: &Flags, cmd: &serde_json::Value) -> Result<(), String> {
+    let Some(raw) = flags.capabilities.as_deref() else {
+        return Ok(());
+    };
+    if !flags.cli_capabilities && !native::actions::command_launches_browser(cmd) {
+        return Ok(());
+    }
+    parse_capabilities(raw).map(|_| ())
 }
 
 fn validate_cdp_value(cdp_value: &str) -> Result<(), String> {
@@ -1861,6 +1885,7 @@ fn main() {
     // current config without a restart. The daemon strips this from stream
     // broadcasts before observers see the command payload.
     attach_plugins_to_command(&mut cmd, &flags.plugins);
+    attach_capabilities_to_command(&mut cmd, &flags);
 
     // Validate the settings before a daemon starts: a bad restore key or save
     // policy must not leave one behind.
@@ -2004,9 +2029,11 @@ fn main() {
         );
     }
 
-    // Reject a bad CDP target before the command runs, even when the daemon
-    // is already up, so the user gets an immediate error.
-    if let Err(msg) = validate_cdp_flags(&flags, &cmd) {
+    // Reject a bad CDP target or capabilities object before the command runs,
+    // even when the daemon is already up, so the user gets an immediate error.
+    let launch_flags =
+        validate_cdp_flags(&flags, &cmd).and_then(|()| validate_capabilities_flag(&flags, &cmd));
+    if let Err(msg) = launch_flags {
         if flags.json {
             print_json_error(&msg);
         } else {
@@ -2205,6 +2232,7 @@ fn run_batch(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         attach_plugins_to_command(&mut parsed, &flags.plugins);
+        attach_capabilities_to_command(&mut parsed, flags);
         let settings = batch_item_settings(flags, &parsed, relaunch_applied);
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;

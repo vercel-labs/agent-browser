@@ -404,10 +404,10 @@ impl AttachedTarget {
             .filter(|target| !matches!(target, Self::Provider(p) if is_webdriver_provider(p)))
     }
 
-    fn from_successful_launch(cmd: &Value, engine: &str) -> Option<Self> {
+    fn from_successful_launch(cmd: &Value, is_bidi: bool) -> Option<Self> {
         Some(match Self::from_launch_command(cmd)? {
-            Self::CdpUrl(url) if engine == "firefox" => Self::BiDi(url),
-            Self::CdpPort(port) if engine == "firefox" => Self::BiDi(port.to_string()),
+            Self::CdpUrl(url) if is_bidi => Self::BiDi(url),
+            Self::CdpPort(port) if is_bidi => Self::BiDi(port.to_string()),
             target => target,
         })
     }
@@ -3845,6 +3845,92 @@ async fn attach_provider_cdp(
     }
 }
 
+/// The backend a provider connection attached to.
+#[allow(clippy::large_enum_variant)]
+enum ProviderAttach {
+    Cdp(BrowserManager),
+    Session,
+}
+
+/// Attaches a provider connection to whichever protocol its endpoint speaks,
+/// keeping its session for release on close.
+async fn attach_provider_connection(
+    provider: &str,
+    conn: &providers::ProviderConnection,
+    ws_headers: Option<Vec<(String, String)>>,
+    capabilities: Option<&Value>,
+    state: &mut DaemonState,
+    plugins: &[crate::plugins::PluginConfig],
+) -> Result<ProviderAttach, String> {
+    if crate::plugins::find_plugin(plugins, provider).is_none()
+        || providers::is_builtin_provider(provider)
+        || conn.direct_page
+    {
+        return attach_provider_cdp(provider, conn, ws_headers, state, plugins)
+            .await
+            .map(ProviderAttach::Cdp);
+    }
+    let trust = state.trust.clone();
+    remember_active_provider_session(state, conn.session.clone(), plugins, trust);
+    attach_probed_provider(provider, conn, capabilities, state).await
+}
+
+/// Attaches a plugin provider whose endpoint speaks CDP, WebDriver BiDi, or
+/// WebDriver, reusing the transport the probe or the backend opened.
+async fn attach_probed_provider(
+    provider: &str,
+    conn: &providers::ProviderConnection,
+    capabilities: Option<&Value>,
+    state: &mut DaemonState,
+) -> Result<ProviderAttach, String> {
+    let endpoint = connect::Endpoint::parse(
+        &conn.ws_url,
+        conn.headers.clone().unwrap_or_default(),
+        state.trust.clone(),
+    )
+    .map_err(|error| {
+        format!(
+            "Provider '{}' returned an invalid endpoint: {}",
+            provider, error
+        )
+    })?;
+    let requested_engine = state.settings.engine();
+    let engine = requested_engine.as_deref().unwrap_or("webdriver");
+    let probe = connect::probe(&endpoint).await?;
+    if !matches!(&probe, Probe::Cdp(_)) && state.domain_filter.read().await.is_some() {
+        return Err(format!(
+            "--allowed-domains is not supported with browser provider '{}' because its endpoint is not CDP and containment cannot be enforced",
+            provider
+        ));
+    }
+    match probe {
+        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared)
+            .await
+            .map(ProviderAttach::Cdp),
+        Probe::Bidi { client, bound, .. } => {
+            adopt_provider_bidi(state, BidiLink::probed(client, bound), engine, provider).await?;
+            Ok(ProviderAttach::Session)
+        }
+        Probe::WebDriver => {
+            let opened = open_webdriver(
+                &endpoint,
+                webdriver_capabilities(requested_engine.as_deref(), capabilities),
+                None,
+            )
+            .await?;
+            match opened {
+                Opened::Bidi { link, .. } => {
+                    adopt_provider_bidi(state, link, engine, provider).await?;
+                }
+                Opened::Classic(session) => {
+                    adopt_webdriver_session(state, session, engine, Some(provider)).await;
+                }
+            }
+            Ok(ProviderAttach::Session)
+        }
+    }
+}
+
 fn combine_provider_failure(context: String, cleanup_error: Option<String>) -> String {
     match cleanup_error {
         Some(cleanup_error) => format!(
@@ -6712,7 +6798,9 @@ async fn auto_launch_with(
     ))
     .await;
     if result.is_ok() && !resumed {
-        state.attached_target = attached_target_for(&state.settings.connection(), &state.engine);
+        let is_bidi = state.protocol() == Some(Protocol::Bidi) || state.engine == "firefox";
+        let engine = if is_bidi { "firefox" } else { &state.engine };
+        state.attached_target = attached_target_for(&state.settings.connection(), engine);
     }
     result
 }
@@ -6725,7 +6813,7 @@ fn attached_target_for(connection: &Connection, engine: &str) -> Option<Attached
         Connection::AutoConnect => json!({ "autoConnect": true }),
         Connection::Provider(provider) => json!({ "provider": provider }),
     };
-    AttachedTarget::from_successful_launch(&named, engine)
+    AttachedTarget::from_successful_launch(&named, engine == "firefox")
 }
 
 async fn auto_launch_with_settings(
@@ -6904,7 +6992,7 @@ async fn launch_browser_from_settings(
             let requested_engine = state.settings.engine();
             let opened = open_webdriver(
                 &endpoint,
-                webdriver_capabilities(requested_engine.as_deref()),
+                webdriver_capabilities(requested_engine.as_deref(), cmd.get("capabilities")),
                 None,
             )
             .await?;
@@ -7123,8 +7211,17 @@ async fn launch_browser_from_settings(
             } else {
                 None
             };
-            match attach_provider_cdp(&p, &conn, ws_headers, state, &plugins).await {
-                Ok(mgr) => {
+            match attach_provider_connection(
+                &p,
+                &conn,
+                ws_headers,
+                cmd.get("capabilities"),
+                state,
+                &plugins,
+            )
+            .await
+            {
+                Ok(ProviderAttach::Cdp(mgr)) => {
                     state.reset_input_state();
                     state.browser = Some(mgr);
                     state.launch_identity = Some(state.settings.launch_identity());
@@ -7143,6 +7240,16 @@ async fn launch_browser_from_settings(
                         extras["agentCoreSessionId"] = json!(info.session_id);
                         extras["agentCoreLiveViewUrl"] = json!(info.live_view_url);
                     } else if let Some(metadata) = provider_metadata {
+                        extras["providerMetadata"] = metadata;
+                    }
+                    return Ok(extras);
+                }
+                Ok(ProviderAttach::Session) => {
+                    write_provider_file(&state.session_id, &p);
+                    try_auto_restore_state(state).await;
+                    state.effective_ca_cert = effective_ca_cert;
+                    let mut extras = json!({ "provider": provider });
+                    if let Some(metadata) = provider_metadata {
                         extras["providerMetadata"] = metadata;
                     }
                     return Ok(extras);
@@ -7865,7 +7972,8 @@ async fn handle_launch_with_deadline_prepared(
     let cmd = resolved.as_ref().unwrap_or(cmd);
     let result = handle_launch_for_target(cmd, state, deadline, request).await;
     if result.is_ok() {
-        if let Some(target) = AttachedTarget::from_successful_launch(cmd, &state.engine) {
+        let is_bidi = state.protocol() == Some(Protocol::Bidi) || state.engine == "firefox";
+        if let Some(target) = AttachedTarget::from_successful_launch(cmd, is_bidi) {
             state.attached_target = Some(target);
         } else if AttachedTarget::named_by(cmd).is_some() {
             state.attached_target = None;
@@ -8312,14 +8420,19 @@ async fn launch_bidi_session(
     Ok(json!({}))
 }
 
-/// `alwaysMatch` capabilities for a WebDriver endpoint. Only an engine the
-/// session names becomes a `browserName`, so a generic endpoint keeps the
-/// browser it would otherwise start.
-fn webdriver_capabilities(engine: Option<&str>) -> Value {
-    match engine {
-        Some(engine) => json!({ "browserName": engine }),
-        None => json!({}),
+/// `alwaysMatch` capabilities for a WebDriver endpoint. Explicit capabilities
+/// win over the engine name, which fills `browserName` only when they omit it.
+fn webdriver_capabilities(engine: Option<&str>, explicit: Option<&Value>) -> Value {
+    let mut capabilities = explicit
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if capabilities.get("browserName").is_none() {
+        if let Some(engine) = engine {
+            capabilities["browserName"] = json!(engine);
+        }
     }
+    capabilities
 }
 
 /// Adopts a classic WebDriver session the backend opened, for an attach or a
@@ -9292,7 +9405,7 @@ async fn launch_local_driver(
     let (driver, endpoint) = local.launch(actual_port, headless).await?;
     let opened = open_webdriver(
         &endpoint,
-        webdriver_capabilities(Some(local.name())),
+        webdriver_capabilities(Some(local.name()), cmd.get("capabilities")),
         Some(OwnedDriver::Local(driver)),
     )
     .await?;
@@ -24223,10 +24336,18 @@ mod tests {
 
     #[test]
     fn webdriver_capabilities_only_name_an_explicit_engine() {
-        assert_eq!(webdriver_capabilities(None), json!({}));
+        assert_eq!(webdriver_capabilities(None, None), json!({}));
         assert_eq!(
-            webdriver_capabilities(Some("safari")),
+            webdriver_capabilities(Some("safari"), None),
             json!({ "browserName": "safari" })
+        );
+        assert_eq!(
+            webdriver_capabilities(Some("safari"), Some(&json!({ "platformName": "linux" }))),
+            json!({ "platformName": "linux", "browserName": "safari" })
+        );
+        assert_eq!(
+            webdriver_capabilities(Some("safari"), Some(&json!({ "browserName": "firefox" }))),
+            json!({ "browserName": "firefox" })
         );
     }
 
@@ -30019,6 +30140,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 ws_url: endpoint.to_string(),
                 session: Some(session.clone()),
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             };
             let error = attach_provider_cdp("browser-use", &conn, None, &mut state, &[])

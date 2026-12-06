@@ -63,15 +63,15 @@
       },
       {
         "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--auto-connect",
-        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for --cdp discovery and WebSocket handshake (or AGENT_BROWSER_CDP_HEADERS env)\n--auto-connect"
+        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for --cdp discovery and WebSocket handshake (or AGENT_BROWSER_CDP_HEADERS env)\n--capabilities <json>    # W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium\n--auto-connect"
       },
       {
         "from": "agent-browser connect <port|url>      # Connect to browser via CDP",
-        "to": "agent-browser connect <port|url>      # Connect to a browser via CDP or Firefox BiDi"
+        "to": "agent-browser connect <port|url>      # Connect via CDP, WebDriver BiDi, or WebDriver Classic"
       },
       {
         "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional",
-        "to": "--cdp <port|url>         # Connect via CDP or Firefox WebDriver BiDi; Firefox accepts ?devtools=<port>"
+        "to": "--cdp <port|url>         # Connect via CDP, WebDriver BiDi, or WebDriver Classic"
       },
       {
         "from": "agent-browser network route <url> --body <json>  # Mock response",
@@ -300,6 +300,14 @@
       {
         "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic plugin run keeps plugin error text because it is a developer-facing command.",
         "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers success: false may opt in to one public message with userMessage: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw error text and plugin stderr stay redacted. Generic plugin run keeps plugin error text because it is a developer-facing command."
+      },
+      {
+        "from": "A browser provider plugin receives `browser.launch` and returns a CDP URL:",
+        "to": "A browser provider plugin receives `browser.launch` and returns a browser endpoint:"
+      },
+      {
+        "from": "A browser provider plugin receives browser.launch and returns a CDP URL:",
+        "to": "A browser provider plugin receives browser.launch and returns a browser endpoint:"
       }
     ],
     "/security": [
@@ -389,11 +397,11 @@
       },
       {
         "from": "    <tr><td><code>{\"--cdp <port|url>\"}</code></td><td>CDP connection (port or WebSocket URL)</td></tr>",
-        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts <code>?devtools=&lt;port&gt;</code>)</td></tr>"
+        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP, WebDriver BiDi, or WebDriver Classic connection (port or WebSocket URL)</td></tr>"
       },
       {
         "from": "CDP connection (port or WebSocket URL)",
-        "to": "CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts ?devtools=<port>)"
+        "to": "CDP, WebDriver BiDi, or WebDriver Classic connection (port or WebSocket URL)"
       },
       {
         "from": "Pin the session to its bound tab (strict tab binding)",

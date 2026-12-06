@@ -294,6 +294,7 @@ pub struct Config {
     pub allow_file_access: Option<bool>,
     pub cdp: Option<String>,
     pub cdp_headers: Option<String>,
+    pub capabilities: Option<String>,
     pub auto_connect: Option<bool>,
     pub pin_tab: Option<bool>,
     pub headers: Option<String>,
@@ -381,6 +382,7 @@ impl Config {
             allow_file_access: other.allow_file_access.or(self.allow_file_access),
             cdp: other.cdp.or(self.cdp),
             cdp_headers: other.cdp_headers.or(self.cdp_headers),
+            capabilities: other.capabilities.or(self.capabilities),
             auto_connect: other.auto_connect.or(self.auto_connect),
             pin_tab: other.pin_tab.or(self.pin_tab),
             headers: other.headers.or(self.headers),
@@ -653,6 +655,8 @@ pub struct Flags {
     /// JSON object of WebSocket headers for `--cdp` connect (e.g. Authorization).
     /// Distinct from page/origin `--headers`.
     pub cdp_headers: Option<String>,
+    /// JSON object of protocol capabilities for an attached endpoint.
+    pub capabilities: Option<String>,
     pub extensions: Vec<String>,
     pub init_scripts: Vec<String>,
     pub enable: Vec<String>,
@@ -731,6 +735,8 @@ pub struct Flags {
     /// session default.
     pub cli_cdp: bool,
     pub cli_cdp_headers: bool,
+    /// True when `--capabilities` was passed on the command line.
+    pub cli_capabilities: bool,
     /// The endpoint the environment or config names, kept when `--cdp`
     /// replaces `cdp`. Headers from the same sources belong to it.
     pub default_cdp: Option<String>,
@@ -928,6 +934,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cdp_headers: env::var("AGENT_BROWSER_CDP_HEADERS")
             .ok()
             .or(config.cdp_headers),
+        capabilities: env::var("AGENT_BROWSER_CAPABILITIES")
+            .ok()
+            .or(config.capabilities),
         extensions,
         init_scripts,
         enable,
@@ -1051,6 +1060,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_auto_connect: false,
         cli_cdp: false,
         cli_cdp_headers: false,
+        cli_capabilities: false,
         default_cdp: None,
         cli_provider: false,
         no_auto_connect: false,
@@ -1247,6 +1257,13 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 if let Some(h) = args.get(i + 1) {
                     flags.cdp_headers = Some(h.clone());
                     flags.cli_cdp_headers = true;
+                    i += 1;
+                }
+            }
+            "--capabilities" => {
+                if let Some(c) = args.get(i + 1) {
+                    flags.capabilities = Some(c.clone());
+                    flags.cli_capabilities = true;
                     i += 1;
                 }
             }
@@ -1640,6 +1657,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--executable-path",
     "--cdp",
     "--cdp-headers",
+    "--capabilities",
     "--extension",
     "--init-script",
     "--enable",
@@ -1926,6 +1944,21 @@ mod tests {
             flags.cdp_headers.as_deref(),
             Some(r#"{"Authorization":"Bearer t"}"#)
         );
+    }
+
+    #[test]
+    fn test_parse_capabilities_flag() {
+        let flags = parse_flags(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            "--capabilities".to_string(),
+            r#"{"browserName":"firefox"}"#.to_string(),
+        ]);
+        assert_eq!(
+            flags.capabilities.as_deref(),
+            Some(r#"{"browserName":"firefox"}"#)
+        );
+        assert!(flags.cli_capabilities);
     }
 
     #[test]
