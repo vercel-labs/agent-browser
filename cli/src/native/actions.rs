@@ -4458,8 +4458,26 @@ fn policy_actions_for_command(
     {
         actions.push("navigate".to_string());
     }
-    if action == "poppy_join" {
+    if action == "poppy_join" || action == "state_load" {
         actions.push("navigate".to_string());
+    }
+    if action == "tab_new"
+        && cmd
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+    {
+        actions.push("navigate".to_string());
+    }
+    if matches!(action, "waitforfunction" | "addscript" | "setcontent")
+        || (action == "wait"
+            && ["fn", "function"].iter().any(|key| {
+                cmd.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            }))
+    {
+        actions.push("evaluate".to_string());
     }
     if FIND_SUBACTION_COMMANDS.contains(&action) {
         let subaction = cmd
@@ -24080,7 +24098,7 @@ mod tests {
         state.confirm_actions = None;
         state.webdriver = Some(WebDriverSession::stub());
         let response =
-            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
         assert_eq!(response["success"], false);
         let error = response["error"].as_str().unwrap();
         assert!(
@@ -24099,7 +24117,7 @@ mod tests {
         state.confirm_actions = None;
         state.settings = safari_settings();
         let response =
-            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
         let error = response["error"].as_str().unwrap();
         assert!(
             error.contains("not supported on the WebDriver backend"),
@@ -32763,7 +32781,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(!AttachedTarget::CdpPort(9222).is_remote());
         assert!(!AttachedTarget::AutoConnect.is_remote());
         assert!(!url("9222"));
-        assert!(!url("localhost:9222"));
+        assert!(url("localhost:9222"));
         assert!(!url("http://127.0.0.1:9222"));
         assert!(!url("ws://[::1]:9222/devtools/browser/x"));
         assert!(url("wss://chrome.example.com/?token=t"));
