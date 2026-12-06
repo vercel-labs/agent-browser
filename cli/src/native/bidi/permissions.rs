@@ -171,9 +171,9 @@ mod tests {
             .collect()
     }
 
-    fn state_with(ff: crate::native::bidi::session::FirefoxSession) -> DaemonState {
+    fn state_with(ff: crate::native::bidi::session::BidiSession) -> DaemonState {
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
     }
 
@@ -324,8 +324,8 @@ mod tests {
         assert!(error.contains("Unsupported permission"), "{error}");
 
         let before = calls.lock().unwrap().len();
-        let bidi = state.firefox.as_ref().unwrap().bidi.clone();
-        let mut grants = state.firefox.as_ref().unwrap().permissions.lock().await;
+        let bidi = state.bidi.as_ref().unwrap().bidi.clone();
+        let mut grants = state.bidi.as_ref().unwrap().permissions.lock().await;
         grants
             .cover(&bidi, "https://new.example/doc")
             .await
@@ -366,7 +366,7 @@ mod tests {
             .await
             .unwrap();
 
-        let ff = state.firefox.as_ref().unwrap();
+        let ff = state.bidi.as_ref().unwrap();
         let _dispatcher = spawn_dispatcher(
             bidi.clone(),
             crate::native::bidi::network::NetContext::default(),

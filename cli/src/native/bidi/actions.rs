@@ -22,7 +22,7 @@ const SAFE_DURING_DIALOG: &[&str] = &[
 
 /// Fails when a dialog on the active tab would block `action`; a dialog on a background tab does not.
 fn dialog_guard(action: &str, state: &DaemonState) -> Result<(), String> {
-    let (Some(dialog), Some(ff)) = (&state.pending_dialog, &state.firefox) else {
+    let (Some(dialog), Some(ff)) = (&state.pending_dialog, &state.bidi) else {
         return Ok(());
     };
     if dialog_blocks_tab(dialog.owner_context.as_deref(), ff.contexts.active_tab())
@@ -39,7 +39,7 @@ fn dialog_guard(action: &str, state: &DaemonState) -> Result<(), String> {
 /// The `tab_gone` error for a page command once the pinned tab is gone, or `None` when the action
 /// may run. Recovery actions mirror Chrome so the caller can list tabs or rebind explicitly.
 fn pin_gone_error(action: &str, cmd: &Value, state: &DaemonState) -> Option<String> {
-    let (context, last_url) = state.firefox.as_ref()?.contexts.pinned_gone()?;
+    let (context, last_url) = state.bidi.as_ref()?.contexts.pinned_gone()?;
     let recovery = matches!(
         action,
         "tab_list" | "tab_new" | "tab_switch" | "window_new" | "close" | "deny"
@@ -58,7 +58,7 @@ macro_rules! firefox_actions {
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
         pub fn unsupported_error(action: &str) -> Option<String> {
             command_spec::unsupported_error(action, command_spec::Protocol::Bidi)
-                .or_else(|| (!handles(action)).then(|| format!("`{action}` is not supported on Firefox")))
+                .or_else(|| (!handles(action)).then(|| format!("`{action}` is not supported on BiDi")))
         }
 
         /// Runs a Firefox command after capability, pin, and dialog checks.
@@ -78,7 +78,7 @@ macro_rules! firefox_actions {
                     dialog_guard($action, $state)?;
                     $handler
                 },)+
-                _ => Err(format!("`{}` is not supported on Firefox", $action)),
+                _ => Err(format!("`{}` is not supported on BiDi", $action)),
             }
         }
     };
@@ -232,9 +232,9 @@ mod tests {
         let e = execute("vitals", &json!({}), &mut state).await.unwrap_err();
         assert_eq!(
             e,
-            "`vitals` requires Chrome (CDP) and is not supported on Firefox"
+            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
         );
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
@@ -287,7 +287,7 @@ mod tests {
         }
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = execute(
             "waitforloadstate",
             &json!({"state": "none", "timeout": 50}),
@@ -303,7 +303,7 @@ mod tests {
         let mut state = DaemonState::new();
         let (mut ff, _tx, calls) = fake_session().await;
         ff.contexts.record(&json!({"context": "ctx-background"}));
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_dialog = Some(dialog("ctx-active", Some("ctx-active")));
         let e = execute("navigate", &json!({}), &mut state)
             .await
@@ -318,7 +318,7 @@ mod tests {
                     .await
                     .unwrap_err(),
                 format!(
-                    "`{}` requires Chrome (CDP) and is not supported on Firefox",
+                    "`{}` requires Chrome (CDP) and is not supported on BiDi",
                     spec.action
                 )
             );
@@ -327,7 +327,7 @@ mod tests {
             execute("unknown_action", &json!({}), &mut state)
                 .await
                 .unwrap_err(),
-            "`unknown_action` is not supported on Firefox"
+            "`unknown_action` is not supported on BiDi"
         );
         assert!(calls.lock().unwrap().is_empty());
         assert!(dialog_guard("tab_list", &state).is_ok());
@@ -345,13 +345,13 @@ mod tests {
     async fn user_agent_aliases_dispatch_and_update_session() {
         let mut state = DaemonState::new();
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         for action in ["useragent", "user_agent"] {
             let cmd = json!({"userAgent": action});
             assert_eq!(execute(action, &cmd, &mut state).await.unwrap(), cmd);
             assert_eq!(
                 state
-                    .firefox
+                    .bidi
                     .as_ref()
                     .unwrap()
                     .emulation
@@ -380,7 +380,7 @@ mod tests {
             .set_url("ctx-active", "https://example.com/timeout");
         ff.set_pin(true);
         ff.contexts.remove("ctx-active");
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         for (action, cmd) in [
             ("url", json!({})),
