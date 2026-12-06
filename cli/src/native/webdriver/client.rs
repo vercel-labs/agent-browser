@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 use url::Url;
 
-use crate::native::connect::Endpoint;
+use crate::native::connect::{
+    body_limit_error, format_transport_error, read_bounded_body, Endpoint,
+};
 use crate::tls::{apply_to_reqwest, TrustOptions};
 
 /// The key a W3C WebDriver payload uses for an element reference.
@@ -18,6 +20,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REDIRECTS: usize = 10;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// The target named in transport failures, including body reads.
+const TRANSPORT_TARGET: &str = "WebDriver request";
 const MAX_SMALL_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_LARGE_RESPONSE: usize = 64 * 1024 * 1024;
 const MAX_DETAIL_CHARS: usize = 512;
@@ -441,6 +445,11 @@ impl WebDriverClient {
         self.dead.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Marks the session unusable when frame/context state can no longer be synchronized safely.
+    pub(crate) fn mark_dead(&self) {
+        self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Sends a W3C command for the active session.
     pub async fn call(
         &self,
@@ -474,9 +483,28 @@ impl WebDriverClient {
             request = request.json(body);
         }
 
-        let resp = request.send().await.map_err(send_error)?;
+        let resp = request.send().await.map_err(|error| {
+            ProtocolError::transport(format_transport_error(&error, TRANSPORT_TARGET))
+        })?;
         let status = resp.status();
-        let json_body = match read_body(resp, response_limit(path)).await {
+        let limit = response_limit(path);
+        let body = read_bounded_body(resp, limit, TRANSPORT_TARGET)
+            .await
+            .map_err(|message| {
+                if message == body_limit_error(TRANSPORT_TARGET, limit) {
+                    ProtocolError::new(format!(
+                        "WebDriver response exceeded the {} MiB limit",
+                        limit / (1024 * 1024)
+                    ))
+                } else {
+                    ProtocolError::transport(message)
+                }
+            })
+            .and_then(|body| {
+                String::from_utf8(body)
+                    .map_err(|_| ProtocolError::new("WebDriver response was not valid UTF-8"))
+            });
+        let json_body = match body {
             Ok(body) => body,
             Err(error) if !status.is_success() => {
                 return Err(ProtocolError {
@@ -633,22 +661,6 @@ fn http_client(
     })
 }
 
-fn send_error(error: reqwest::Error) -> ProtocolError {
-    if error.is_timeout() {
-        ProtocolError::transport("WebDriver request timed out")
-    } else {
-        ProtocolError::transport(format!("Connection failed: {}", error.without_url()))
-    }
-}
-
-fn read_error(error: reqwest::Error) -> ProtocolError {
-    if error.is_timeout() {
-        ProtocolError::transport("WebDriver request timed out")
-    } else {
-        ProtocolError::transport(format!("Read failed: {}", error.without_url()))
-    }
-}
-
 /// The largest body a command may return, which is generous only where the payload is an image,
 /// a PDF, or the page source.
 fn response_limit(path: &str) -> usize {
@@ -658,32 +670,6 @@ fn response_limit(path: &str) -> usize {
     } else {
         MAX_SMALL_RESPONSE
     }
-}
-
-/// Reads a response body in chunks, failing once it passes `limit` instead of buffering it all.
-async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<String, ProtocolError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(oversized(limit));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(read_error)? {
-        if body.len() + chunk.len() > limit {
-            return Err(oversized(limit));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    String::from_utf8(body)
-        .map_err(|_| ProtocolError::new("WebDriver response was not valid UTF-8"))
-}
-
-fn oversized(limit: usize) -> ProtocolError {
-    ProtocolError::new(format!(
-        "WebDriver response exceeded the {} MiB limit",
-        limit / (1024 * 1024)
-    ))
 }
 
 /// One line of driver or proxy text with credentials, query strings, and secret values removed,
@@ -781,58 +767,8 @@ fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    struct Reply {
-        status: &'static str,
-        headers: Vec<(&'static str, String)>,
-        body: String,
-    }
-
-    impl Reply {
-        fn json(body: &str) -> Self {
-            Self {
-                status: "200 OK",
-                headers: Vec::new(),
-                body: body.to_string(),
-            }
-        }
-
-        fn status(status: &'static str, body: &str) -> Self {
-            Self {
-                status,
-                headers: Vec::new(),
-                body: body.to_string(),
-            }
-        }
-
-        fn empty() -> Self {
-            Self::status("200 OK", "")
-        }
-
-        fn redirect(location: String) -> Self {
-            Self {
-                status: "302 Found",
-                headers: vec![("location", location)],
-                body: String::new(),
-            }
-        }
-    }
-
-    struct Request {
-        method: String,
-        path: String,
-        headers: HashMap<String, String>,
-        body: Value,
-    }
-
-    impl Request {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers.get(name).map(String::as_str)
-        }
-    }
+    use crate::native::test_wire::{spawn_http, spawn_scripted_http, HttpReply};
+    use tokio::net::TcpListener;
 
     fn endpoint(port: u16, path: &str, headers: Vec<(String, String)>) -> Endpoint {
         Endpoint::parse(
@@ -841,106 +777,6 @@ mod tests {
             TrustOptions::default(),
         )
         .unwrap()
-    }
-
-    fn headers_end(buffer: &[u8]) -> Option<usize> {
-        buffer
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n".as_slice())
-    }
-
-    async fn read_request(stream: &mut TcpStream) -> Request {
-        let mut buffer = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        loop {
-            let read = stream.read(&mut chunk).await.unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            let Some(end) = headers_end(&buffer) else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&buffer[..end]).to_string();
-            let length = head
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if buffer.len() >= end + 4 + length {
-                break;
-            }
-        }
-
-        let text = String::from_utf8_lossy(&buffer);
-        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
-        let mut lines = head.lines();
-        let request_line = lines.next().unwrap_or_default();
-        let (method, path) = request_line
-            .split_once(' ')
-            .map(|(method, rest)| {
-                (
-                    method.to_string(),
-                    rest.split(' ').next().unwrap_or(rest).to_string(),
-                )
-            })
-            .unwrap_or_default();
-        let headers: HashMap<String, String> = lines
-            .filter_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
-            })
-            .collect();
-        Request {
-            method,
-            path,
-            headers,
-            body: serde_json::from_str(body).unwrap_or(Value::Null),
-        }
-    }
-
-    fn spawn_server(
-        listener: TcpListener,
-        replies: Vec<Reply>,
-    ) -> tokio::task::JoinHandle<Vec<Request>> {
-        tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for reply in replies {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let request = read_request(&mut stream).await;
-                let mut response = format!(
-                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    reply.status,
-                    reply.body.len()
-                );
-                for (name, value) in &reply.headers {
-                    response.push_str(&format!("{}: {}\r\n", name, value));
-                }
-                response.push_str("\r\n");
-                response.push_str(&reply.body);
-                stream.write_all(response.as_bytes()).await.unwrap();
-                requests.push(request);
-            }
-            requests
-        })
-    }
-
-    async fn mock_server(replies: Vec<Reply>) -> (u16, tokio::task::JoinHandle<Vec<Request>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        (port, spawn_server(listener, replies))
-    }
-
-    async fn hang_accepting_one_request() -> (u16, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = read_request(&mut stream).await;
-            std::future::pending::<()>().await;
-        });
-        (port, server)
     }
 
     #[test]
@@ -988,16 +824,16 @@ mod tests {
     /// WebDriver error payload is an error.
     #[tokio::test]
     async fn test_http_200_error_property_is_value_while_non_2xx_is_error() {
-        let (port, server) = mock_server(vec![
-            Reply::json(r#"{"value":{"error":"boom"}}"#),
-            Reply::status(
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":{"error":"boom"}}"#),
+            HttpReply::status(
                 "404 Not Found",
                 r#"{"value":{"error":"no such element","message":"Missing"}}"#,
             ),
         ])
         .await;
 
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
         let val = client
             .execute_script("return ({error: 'boom'})", vec![])
             .await
@@ -1009,19 +845,20 @@ mod tests {
             .await
             .expect_err("404 WebDriver error should fail");
         assert_eq!(err, "No element found by css selector '.missing'");
-        server.await.unwrap();
     }
 
     /// Session creation must keep the endpoint's base path, send its headers, and
     /// name the capabilities as `alwaysMatch`.
     #[tokio::test]
     async fn new_session_posts_capabilities_below_the_endpoint_path() {
-        let (port, server) = mock_server(vec![Reply::json(
-            r#"{"value":{"sessionId":"abc","capabilities":{"browserName":"safari"}}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::json(
+                r#"{"value":{"sessionId":"abc","capabilities":{"browserName":"safari"}}}"#,
+            )
+        })
         .await;
         let endpoint = endpoint(
-            port,
+            server.port,
             "/wd/hub",
             vec![("authorization".to_string(), "Bearer token".to_string())],
         );
@@ -1033,7 +870,7 @@ mod tests {
         assert_eq!(client.session_id_pub(), Some("abc"));
         assert_eq!(client.negotiated_capabilities()["browserName"], "safari");
 
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/wd/hub/session");
@@ -1046,23 +883,22 @@ mod tests {
 
     #[tokio::test]
     async fn new_session_preserves_a_capabilities_wrapper() {
-        let (port, server) = mock_server(vec![Reply::json(
-            r#"{"value":{"sessionId":"abc","capabilities":{}}}"#,
-        )])
-        .await;
-        let endpoint = endpoint(port, "/wd/hub", Vec::new());
+        let server =
+            spawn_http(|_| HttpReply::json(r#"{"value":{"sessionId":"abc","capabilities":{}}}"#))
+                .await;
+        let endpoint = endpoint(server.port, "/wd/hub", Vec::new());
         let capabilities = json!({"alwaysMatch": {"browserName": "firefox"}, "firstMatch": [{}]});
         WebDriverClient::new_session(&endpoint, capabilities.clone())
             .await
             .unwrap();
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests[0].body["capabilities"], capabilities);
     }
 
     #[tokio::test]
     async fn a_session_response_without_an_id_fails() {
-        let (port, server) = mock_server(vec![Reply::json(r#"{"value":{}}"#)]).await;
-        let endpoint = endpoint(port, "", Vec::new());
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":{}}"#)).await;
+        let endpoint = endpoint(server.port, "", Vec::new());
 
         let error = match WebDriverClient::new_session(&endpoint, json!({})).await {
             Ok(_) => panic!("a session without an id must fail"),
@@ -1071,26 +907,25 @@ mod tests {
 
         assert_eq!(error.to_string(), "No sessionId in response");
         assert!(error.error.is_none());
-        server.await.unwrap();
     }
 
     /// A trailing slash and a query on the endpoint survive, so grid tokens and
     /// `/wd/hub` prefixes reach every command, including the session-scoped ones.
     #[tokio::test]
     async fn session_commands_keep_the_endpoint_path_and_query() {
-        let (port, server) = mock_server(vec![
-            Reply::json(r#"{"value":{"sessionId":"abc"}}"#),
-            Reply::json(r#"{"value":null}"#),
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":{"sessionId":"abc"}}"#),
+            HttpReply::json(r#"{"value":null}"#),
         ])
         .await;
-        let endpoint = endpoint(port, "/wd/hub/?token=secret", Vec::new());
+        let endpoint = endpoint(server.port, "/wd/hub/?token=secret", Vec::new());
 
         let client = WebDriverClient::new_session(&endpoint, json!({}))
             .await
             .unwrap();
         client.navigate("https://example.test/").await.unwrap();
 
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests[0].path, "/wd/hub/session?token=secret");
         assert_eq!(requests[1].path, "/wd/hub/session/abc/url?token=secret");
         assert_eq!(requests[1].body["url"], "https://example.test/");
@@ -1098,12 +933,14 @@ mod tests {
 
     #[tokio::test]
     async fn w3c_error_payload_becomes_a_typed_command_error() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "404 Not Found",
-            r#"{"value":{"error":"no such element","message":"Missing"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "404 Not Found",
+                r#"{"value":{"error":"no such element","message":"Missing"}}"#,
+            )
+        })
         .await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .request(Method::GET, "/url", None)
@@ -1112,7 +949,6 @@ mod tests {
 
         assert_eq!(error.error.as_deref(), Some("no such element"));
         assert_eq!(error.to_string(), "no such element: Missing");
-        server.await.unwrap();
     }
 
     /// A driver error code is only trusted when it has the W3C shape, so stray text
@@ -1120,23 +956,22 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_error_code_becomes_unknown_error() {
         let long_code = "a".repeat(MAX_ERROR_CODE_CHARS + 1);
-        let (port, server) = mock_server(vec![
-            Reply::status(
+        let server = spawn_scripted_http([
+            HttpReply::status(
                 "500 Internal Server Error",
                 r#"{"value":{"error":"Session Not Created","message":"boom"}}"#,
             ),
-            Reply::status(
+            HttpReply::status(
                 "500 Internal Server Error",
                 r#"{"value":{"error":"","message":"boom"}}"#,
             ),
-            Reply {
-                status: "500 Internal Server Error",
-                headers: Vec::new(),
-                body: format!(r#"{{"value":{{"error":"{long_code}","message":"boom"}}}}"#),
-            },
+            HttpReply::status(
+                "500 Internal Server Error",
+                format!(r#"{{"value":{{"error":"{long_code}","message":"boom"}}}}"#),
+            ),
         ])
         .await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         for _ in 0..3 {
             let error = client
@@ -1145,19 +980,20 @@ mod tests {
                 .expect_err("a 500 must fail");
             assert_eq!(error, "unknown error: boom");
         }
-        server.await.unwrap();
     }
 
     /// Session creation and status can echo the request in their text, so only the
     /// validated code is shown, while the capability flag still reads the raw text.
     #[tokio::test]
     async fn session_errors_suppress_the_driver_message_and_keep_the_classification() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "500 Internal Server Error",
-            r#"{"value":{"error":"session not created","message":"Unable to find a matching set of capabilities token=abc123"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"session not created","message":"Unable to find a matching set of capabilities token=abc123"}}"#,
+            )
+        })
         .await;
-        let endpoint = endpoint(port, "", Vec::new());
+        let endpoint = endpoint(server.port, "", Vec::new());
 
         let error = match WebDriverClient::new_session(&endpoint, json!({})).await {
             Ok(_) => panic!("a 500 must fail session creation"),
@@ -1168,17 +1004,18 @@ mod tests {
         assert_eq!(error.to_string(), "session not created");
         assert!(!error.to_string().contains("abc123"));
         assert!(error.rejects_bidi_capability());
-        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn status_errors_suppress_the_driver_message() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "500 Internal Server Error",
-            r#"{"value":{"error":"unknown error","message":"leaked upstream detail"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"leaked upstream detail"}}"#,
+            )
+        })
         .await;
-        let endpoint = endpoint(port, "", Vec::new());
+        let endpoint = endpoint(server.port, "", Vec::new());
 
         let error = WebDriverClient::status(&endpoint)
             .await
@@ -1186,7 +1023,6 @@ mod tests {
 
         assert_eq!(error, "unknown error");
         assert!(!error.contains("upstream"));
-        server.await.unwrap();
     }
 
     /// Session creation is retried without BiDi only for a capability refusal, never
@@ -1229,9 +1065,8 @@ mod tests {
     /// A driver can echo the request body in a non-JSON failure, so only the status is shown.
     #[tokio::test]
     async fn a_non_json_error_body_shows_only_the_http_status() {
-        let (port, server) =
-            mock_server(vec![Reply::status("502 Bad Gateway", "upstream said no")]).await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let server = spawn_http(|_| HttpReply::status("502 Bad Gateway", "upstream said no")).await;
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .call(Method::GET, "/url", None)
@@ -1240,13 +1075,12 @@ mod tests {
 
         assert_eq!(error, "WebDriver request failed with HTTP 502");
         assert!(!error.contains("upstream"));
-        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn a_non_json_success_body_is_an_invalid_body_error() {
-        let (port, server) = mock_server(vec![Reply::status("200 OK", "not json")]).await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let server = spawn_http(|_| HttpReply::status("200 OK", "not json")).await;
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .request(Method::GET, "/status", None)
@@ -1260,19 +1094,17 @@ mod tests {
             error
         );
         assert!(!error.to_string().contains("not json"), "got: {error}");
-        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn an_empty_success_body_is_an_empty_object() {
-        let (port, server) = mock_server(vec![Reply::empty()]).await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let server = spawn_http(|_| HttpReply::empty()).await;
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         assert_eq!(
             client.request(Method::GET, "/status", None).await.unwrap(),
             json!({})
         );
-        server.await.unwrap();
     }
 
     /// Endpoint headers carry credentials, so a redirect to another origin is
@@ -1281,13 +1113,10 @@ mod tests {
     async fn a_cross_origin_redirect_is_not_followed() {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target.local_addr().unwrap().port();
-        let (port, server) = mock_server(vec![Reply::redirect(format!(
-            "http://127.0.0.1:{}/wd/hub/session",
-            target_port
-        ))])
-        .await;
+        let location = format!("http://127.0.0.1:{}/wd/hub/session", target_port);
+        let server = spawn_http(move |_| HttpReply::redirect(location.clone())).await;
         let endpoint = endpoint(
-            port,
+            server.port,
             "/wd/hub",
             vec![("authorization".to_string(), "Bearer token".to_string())],
         );
@@ -1298,7 +1127,7 @@ mod tests {
         };
 
         assert!(error.to_string().contains("HTTP 302"), "got: {}", error);
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests[0].header("authorization"), Some("Bearer token"));
         let leaked = tokio::time::timeout(Duration::from_millis(250), target.accept()).await;
         assert!(
@@ -1309,18 +1138,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_same_origin_redirect_keeps_the_endpoint_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = spawn_server(
-            listener,
-            vec![
-                Reply::json(r#"{"value":{"sessionId":"abc"}}"#),
-                Reply::redirect(format!("http://127.0.0.1:{}/wd/hub/status", port)),
-                Reply::json(r#"{"value":{"ready":true}}"#),
-            ],
-        );
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":{"sessionId":"abc"}}"#),
+            HttpReply::redirect("status"),
+            HttpReply::json(r#"{"value":{"ready":true}}"#),
+        ])
+        .await;
         let endpoint = endpoint(
-            port,
+            server.port,
             "/wd/hub",
             vec![("authorization".to_string(), "Bearer token".to_string())],
         );
@@ -1331,33 +1156,33 @@ mod tests {
         let status = WebDriverClient::status(&endpoint).await.unwrap();
 
         assert!(status);
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[2].path, "/wd/hub/status");
         assert_eq!(requests[2].header("authorization"), Some("Bearer token"));
     }
 
-    /// A driver that accepts the connection and never answers must not hang the command.
+    /// An oversized reply is a protocol failure, so the session is not marked dead.
     #[tokio::test]
-    async fn a_hung_endpoint_times_out() {
-        let (port, server) = hang_accepting_one_request().await;
-        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
-        client.timeout = Duration::from_millis(100);
+    async fn an_oversized_reply_is_a_protocol_error_and_keeps_the_session_alive() {
+        let server =
+            spawn_http(|_| HttpReply::status("200 OK", "x".repeat(MAX_SMALL_RESPONSE + 1))).await;
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
-            .request(Method::GET, "/status", None)
+            .call(Method::GET, "/url", None)
             .await
-            .expect_err("a hung endpoint must time out");
+            .expect_err("an oversized reply must fail");
 
-        assert_eq!(error.to_string(), "WebDriver request timed out");
-        server.abort();
+        assert_eq!(error, "WebDriver response exceeded the 2 MiB limit");
+        assert!(!client.is_dead());
     }
 
     /// The wait deadline must cover the status request itself, not only the pauses between polls.
     #[tokio::test]
     async fn wait_until_ready_is_bounded_by_its_deadline() {
-        let (port, server) = hang_accepting_one_request().await;
-        let endpoint = endpoint(port, "/wd/hub", Vec::new());
+        let server = spawn_http(|_| HttpReply::Hang).await;
+        let endpoint = endpoint(server.port, "/wd/hub", Vec::new());
         let started = std::time::Instant::now();
 
         let error = WebDriverClient::wait_until_ready(&endpoint, Duration::from_millis(200))
@@ -1373,23 +1198,22 @@ mod tests {
             error,
             "Timed out waiting for the WebDriver endpoint to become ready"
         );
-        server.abort();
     }
 
     #[tokio::test]
     async fn wait_until_ready_polls_until_the_endpoint_reports_ready() {
-        let (port, server) = mock_server(vec![
-            Reply::json(r#"{"value":{"ready":false}}"#),
-            Reply::json(r#"{"value":{"ready":true}}"#),
+        let server = spawn_scripted_http([
+            HttpReply::json(r#"{"value":{"ready":false}}"#),
+            HttpReply::json(r#"{"value":{"ready":true}}"#),
         ])
         .await;
-        let endpoint = endpoint(port, "/wd/hub", Vec::new());
+        let endpoint = endpoint(server.port, "/wd/hub", Vec::new());
 
         WebDriverClient::wait_until_ready(&endpoint, Duration::from_secs(2))
             .await
             .unwrap();
 
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert!(requests
             .iter()
@@ -1398,13 +1222,13 @@ mod tests {
 
     #[tokio::test]
     async fn execute_actions_targets_the_stored_session() {
-        let (port, server) = mock_server(vec![Reply::json(r#"{"value":null}"#)]).await;
-        let client = WebDriverClient::new_stub_with_session(port, "abc".to_string());
+        let server = spawn_http(|_| HttpReply::json(r#"{"value":null}"#)).await;
+        let client = WebDriverClient::new_stub_with_session(server.port, "abc".to_string());
         let actions = json!({"actions":[{"type":"pointer","id":"mouse","actions":[{"type":"pointerDown","button":0}]}]});
 
         client.execute_actions(&actions).await.unwrap();
 
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/session/abc/actions");
         assert_eq!(requests[0].body, actions);
@@ -1414,8 +1238,8 @@ mod tests {
     /// and later commands do not keep using a connection that is gone.
     #[tokio::test]
     async fn a_transport_failure_marks_the_session_dead() {
-        let (port, server) = hang_accepting_one_request().await;
-        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let server = spawn_http(|_| HttpReply::Hang).await;
+        let mut client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
         client.timeout = Duration::from_millis(100);
 
         let error = client
@@ -1425,17 +1249,18 @@ mod tests {
 
         assert_eq!(error, "WebDriver request timed out");
         assert!(client.is_dead());
-        server.abort();
     }
 
     #[tokio::test]
     async fn an_invalid_session_id_marks_the_session_dead() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "404 Not Found",
-            r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "404 Not Found",
+                r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
+            )
+        })
         .await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .call(Method::GET, "/url", None)
@@ -1444,17 +1269,18 @@ mod tests {
 
         assert_eq!(error, "invalid session id: no such session");
         assert!(client.is_dead());
-        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn a_command_error_leaves_the_session_alive() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "500 Internal Server Error",
-            r#"{"value":{"error":"unknown error","message":"boom"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"boom"}}"#,
+            )
+        })
         .await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         client
             .call(Method::GET, "/url", None)
@@ -1462,7 +1288,6 @@ mod tests {
             .expect_err("a 500 must fail");
 
         assert!(!client.is_dead());
-        server.await.unwrap();
     }
 
     /// An error message reaches the CLI, so URLs lose their userinfo and query and secret
@@ -1508,12 +1333,14 @@ mod tests {
     /// The driver's own message is the part a proxy or a capability echo leaks through.
     #[tokio::test]
     async fn a_w3c_error_message_is_sanitized() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "500 Internal Server Error",
-            r#"{"value":{"error":"unknown error","message":"failed at https://user:secret@grid.test/wd?token=abc123 Authorization: Bearer tok123"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"failed at https://user:secret@grid.test/wd?token=abc123 Authorization: Bearer tok123"}}"#,
+            )
+        })
         .await;
-        let client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .request(Method::GET, "/url", None)
@@ -1526,22 +1353,23 @@ mod tests {
         for secret in ["secret", "abc123", "tok123"] {
             assert!(!message.contains(secret), "{secret} leaked: {message}");
         }
-        server.await.unwrap();
     }
 
     /// A driver that already dropped the session needs no teardown, so close succeeds.
     #[tokio::test]
     async fn deleting_a_gone_session_counts_as_closed() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "404 Not Found",
-            r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "404 Not Found",
+                r#"{"value":{"error":"invalid session id","message":"no such session"}}"#,
+            )
+        })
         .await;
-        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let mut client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         assert_eq!(client.delete_session().await, Ok(()));
         assert!(client.session_id_pub().is_none());
-        let requests = server.await.unwrap();
+        let requests = server.requests();
         assert_eq!(requests[0].method, "DELETE");
         assert_eq!(requests[0].path, "/session/s1");
     }
@@ -1549,12 +1377,14 @@ mod tests {
     /// A real teardown failure must surface instead of looking like a clean close.
     #[tokio::test]
     async fn deleting_a_session_reports_a_server_error() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "500 Internal Server Error",
-            r#"{"value":{"error":"unknown error","message":"driver crashed"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"driver crashed"}}"#,
+            )
+        })
         .await;
-        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let mut client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .delete_session()
@@ -1562,39 +1392,38 @@ mod tests {
             .expect_err("a 500 must fail teardown");
         assert!(error.contains("driver crashed"), "got: {error}");
         assert!(client.session_id_pub().is_none());
-        server.await.unwrap();
     }
 
     /// A 404 that names a different WebDriver error is a real teardown failure, not a
     /// closed session, so it must surface.
     #[tokio::test]
     async fn deleting_a_session_reports_a_404_unknown_command() {
-        let (port, server) = mock_server(vec![Reply::status(
-            "404 Not Found",
-            r#"{"value":{"error":"unknown command","message":"no such link"}}"#,
-        )])
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "404 Not Found",
+                r#"{"value":{"error":"unknown command","message":"no such link"}}"#,
+            )
+        })
         .await;
-        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let mut client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .delete_session()
             .await
             .expect_err("a 404 unknown command must fail teardown");
         assert!(error.contains("unknown command"), "got: {error}");
-        server.await.unwrap();
     }
 
     /// A bodyless 404 is unconfirmed, so it must not count as a closed session either.
     #[tokio::test]
     async fn deleting_a_session_reports_a_404_without_a_session_error() {
-        let (port, server) = mock_server(vec![Reply::status("404 Not Found", "")]).await;
-        let mut client = WebDriverClient::new_stub_with_session(port, "s1".to_string());
+        let server = spawn_http(|_| HttpReply::status("404 Not Found", "")).await;
+        let mut client = WebDriverClient::new_stub_with_session(server.port, "s1".to_string());
 
         let error = client
             .delete_session()
             .await
             .expect_err("an unconfirmed 404 must fail teardown");
         assert_eq!(error, "WebDriver request failed with HTTP 404");
-        server.await.unwrap();
     }
 }

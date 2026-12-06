@@ -52,7 +52,7 @@ macro_rules! firefox_actions {
     ($action:ident, $cmd:ident, $state:ident; $($($name:literal)|+ => $handler:expr),+ $(,)?) => {
         /// True when Firefox handles the action.
         pub fn handles(action: &str) -> bool {
-            matches!(action, $($($name)|+)|+)
+            command_spec::shared(action).is_some() || matches!(action, $($($name)|+)|+)
         }
 
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
@@ -73,11 +73,12 @@ macro_rules! firefox_actions {
             if let Some(error) = pin_gone_error($action, $cmd, $state) {
                 return Err(error);
             }
+            dialog_guard($action, $state)?;
+            if let Some(command) = command_spec::shared($action) {
+                return crate::native::page_commands::run(command, $cmd, $state).await;
+            }
             match $action {
-                $($($name)|+ => {
-                    dialog_guard($action, $state)?;
-                    $handler
-                },)+
+                $($($name)|+ => $handler,)+
                 _ => Err(format!("`{}` is not supported on BiDi", $action)),
             }
         }
@@ -89,14 +90,8 @@ firefox_actions! { action, cmd, state;
     "back" => page::back(cmd, state).await,
     "forward" => page::forward(cmd, state).await,
     "reload" => page::reload(cmd, state).await,
-    "url" => page::url(state).await,
-    "title" => page::title(state).await,
     "content" => page::content(state).await,
     "evaluate" => page::evaluate(cmd, state).await,
-    "wait" => page::wait(cmd, state).await,
-    "waitforurl" => page::waitforurl(cmd, state).await,
-    "waitforloadstate" => page::waitforloadstate(cmd, state).await,
-    "waitforfunction" => page::waitforfunction(cmd, state).await,
     "tab_new" => tabs::tab_new(cmd, state).await,
     "tab_list" => tabs::tab_list(state).await,
     "tab_switch" => tabs::tab_switch(cmd, state).await,
@@ -105,9 +100,6 @@ firefox_actions! { action, cmd, state;
     "cookies_get" => storage::cookies_get(cmd, state).await,
     "cookies_set" => storage::cookies_set(cmd, state).await,
     "cookies_clear" => storage::cookies_clear(cmd, state).await,
-    "storage_get" => storage::storage_get(cmd, state).await,
-    "storage_set" => storage::storage_set(cmd, state).await,
-    "storage_clear" => storage::storage_clear(cmd, state).await,
     "state_save" => storage::state_save(cmd, state).await,
     "state_load" => storage::state_load(cmd, state).await,
     "screenshot" => capture::screenshot(cmd, state).await,
@@ -117,7 +109,6 @@ firefox_actions! { action, cmd, state;
     "click" => interact::click(cmd, state).await,
     "dblclick" => interact::dblclick(cmd, state).await,
     "hover" => interact::hover(cmd, state).await,
-    "focus" => interact::focus(cmd, state).await,
     "tap" => interact::tap(cmd, state).await,
     "swipe" => interact::swipe(cmd, state).await,
     "drag" => interact::drag(cmd, state).await,
@@ -129,9 +120,6 @@ firefox_actions! { action, cmd, state;
     "input_mouse" => interact::input_mouse(cmd, state).await,
     "input_touch" => interact::input_touch(cmd, state).await,
     "scroll" => interact::scroll(cmd, state).await,
-    "scrollintoview" => interact::scrollintoview(cmd, state).await,
-    "highlight" => interact::highlight(cmd, state).await,
-    "dispatch" => interact::dispatch(cmd, state).await,
     "dialog" => interact::dialog(cmd, state).await,
     "fill" => forms::fill(cmd, state).await,
     "type" => forms::type_text(cmd, state).await,
@@ -141,24 +129,10 @@ firefox_actions! { action, cmd, state;
     "keyboard" => forms::keyboard(cmd, state).await,
     "input_keyboard" => forms::input_keyboard(cmd, state).await,
     "inserttext" => forms::inserttext(cmd, state).await,
-    "clear" => forms::clear(cmd, state).await,
-    "selectall" => forms::selectall(cmd, state).await,
     "select" => forms::select(cmd, state).await,
     "check" => forms::check(cmd, state).await,
     "uncheck" => forms::uncheck(cmd, state).await,
-    "setvalue" => forms::setvalue(cmd, state).await,
     "upload" => forms::upload(cmd, state).await,
-    "gettext" => query::gettext(cmd, state).await,
-    "getattribute" => query::getattribute(cmd, state).await,
-    "innertext" => query::innertext(cmd, state).await,
-    "innerhtml" => query::innerhtml(cmd, state).await,
-    "inputvalue" => query::inputvalue(cmd, state).await,
-    "count" => query::count(cmd, state).await,
-    "boundingbox" => query::boundingbox(cmd, state).await,
-    "styles" => query::styles(cmd, state).await,
-    "isvisible" => query::isvisible(cmd, state).await,
-    "isenabled" => query::isenabled(cmd, state).await,
-    "ischecked" => query::ischecked(cmd, state).await,
     "find" => query::find(cmd, state).await,
     "frame" => query::frame(cmd, state).await,
     "mainframe" => query::mainframe(state).await,
@@ -201,7 +175,10 @@ firefox_actions! { action, cmd, state;
 mod tests {
     use super::*;
     use crate::native::actions::PendingDialog;
-    use crate::native::bidi::session::tests::fake_session;
+    use crate::native::bidi::session::tests::{
+        fake_session, fake_session_with, fake_session_with_replies, FakeReply,
+    };
+    use crate::native::interaction::FOCUS_JS;
     use serde_json::json;
 
     fn dialog(context: &str, owner_context: Option<&str>) -> PendingDialog {
@@ -249,6 +226,15 @@ mod tests {
             "isvisible",
             "isenabled",
             "ischecked",
+        ] {
+            assert!(handles(action), "{action}");
+            assert_eq!(
+                execute(action, &json!({}), &mut state).await.unwrap_err(),
+                "Browser not launched",
+                "{action} did not reach the shared page command"
+            );
+        }
+        for action in [
             "find",
             "frame",
             "nth",
@@ -283,7 +269,7 @@ mod tests {
             assert!(handles(action), "{action}");
         }
         let mut state = DaemonState::new();
-        let (ff, _tx, _) = fake_session().await;
+        let (ff, _tx, calls) = fake_session().await;
         state.bidi = Some(ff);
         let result = execute(
             "waitforloadstate",
@@ -293,6 +279,173 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, json!({ "state": "none" }));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bare_wait_sleeps_and_returns_the_timeout_shape() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _) = fake_session().await;
+        state.bidi = Some(ff);
+        let result = execute("wait", &json!({"timeout": 5}), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "waited": "timeout", "ms": 5 }));
+    }
+
+    #[tokio::test]
+    async fn title_uses_the_top_context_when_a_frame_is_active() {
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (mut ff, _tx, _) = fake_session_with(move |request| {
+            seen.lock().unwrap().push(request.clone());
+            json!({"type": "success", "result": {"type": "string", "value": "Page title"}})
+        })
+        .await;
+        ff.contexts
+            .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
+        ff.contexts.activate("ctx-frame");
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+
+        assert_eq!(
+            execute("title", &json!({}), &mut state).await.unwrap(),
+            json!({"title": "Page title"})
+        );
+        assert_eq!(
+            requests.lock().unwrap()[0]["params"]["target"]["context"],
+            "ctx-active"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_variants_poll_then_report_the_timeout() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, calls) = fake_session().await;
+        state.bidi = Some(ff);
+        let error = execute(
+            "wait",
+            &json!({"text": "Missing", "timeout": 50}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Wait timed out after 50ms");
+        let error = execute(
+            "wait",
+            &json!({"selector": "#missing", "state": "hidden", "timeout": 50}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Wait timed out after 50ms");
+        let call_count = calls.lock().unwrap().len();
+        let error = execute(
+            "waitforfunction",
+            &json!({"expression": "true", "timeout": 30}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Wait timed out after 30ms");
+        assert!(calls.lock().unwrap()[call_count..]
+            .iter()
+            .any(|call| call == "script.evaluate"));
+    }
+
+    #[tokio::test]
+    async fn load_state_none_returns_without_polling() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _) = fake_session().await;
+        state.bidi = Some(ff);
+        let result = execute(
+            "wait",
+            &json!({"loadState": "none", "timeout": 50}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({ "waited": "load", "state": "none" }));
+    }
+
+    #[tokio::test]
+    async fn waitforurl_resolves_when_the_current_url_already_matches() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _) = fake_session().await;
+        state.bidi = Some(ff);
+        let result = execute(
+            "waitforurl",
+            &json!({"url": "*", "timeout": 50}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({ "url": "" }));
+    }
+
+    #[tokio::test]
+    async fn waitforloadstate_reports_the_load_state_timeout() {
+        let mut state = DaemonState::new();
+        let (ff, _tx, _) = fake_session().await;
+        state.bidi = Some(ff);
+        let error = execute("waitforloadstate", &json!({"timeout": 30}), &mut state)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Timed out after 30ms waiting for load state 'load'");
+    }
+
+    #[tokio::test]
+    async fn focus_reports_dialog_opened_when_onfocus_opens_a_prompt() {
+        let prompt = json!({
+            "type": "event",
+            "method": "browsingContext.userPromptOpened",
+            "params": { "context": "ctx-active", "type": "alert", "message": "focus" },
+        });
+        let events: std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sender = events.clone();
+        let (mut ff, tx, _) = fake_session_with_replies(move |request| {
+            if request["method"] == "script.callFunction"
+                && request["params"]["functionDeclaration"] == FOCUS_JS
+            {
+                if let Some(tx) = sender.lock().unwrap().as_ref() {
+                    tx.send(prompt.clone()).unwrap();
+                }
+                return FakeReply::Silent;
+            }
+            if request["method"] == "script.callFunction"
+                && request["params"]["functionDeclaration"] == "() => document"
+            {
+                return FakeReply::Result(
+                    json!({ "type": "success", "result": { "type": "node", "sharedId": "doc" } }),
+                );
+            }
+            FakeReply::Result(
+                json!({ "type": "success", "result": { "type": "boolean", "value": true } }),
+            )
+        })
+        .await;
+        *events.lock().unwrap() = Some(tx);
+        ff.auto_dialog
+            .store(false, std::sync::atomic::Ordering::Release);
+        ff.refs
+            .insert(("ctx-active".into(), "sid-1".into(), "doc".into()), 7);
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        state
+            .ref_map
+            .add_with_frame("e1".into(), Some(7), "textbox", "Name", None, None);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute("focus", &json!({ "selector": "@e1" }), &mut state),
+        )
+        .await
+        .expect("focus must not stall when onfocus opens a prompt")
+        .unwrap();
+        assert_eq!(result["focused"], "@e1");
+        assert_eq!(result["dialogOpened"], true);
     }
 
     #[tokio::test]

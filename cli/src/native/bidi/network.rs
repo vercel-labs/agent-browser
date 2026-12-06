@@ -208,6 +208,63 @@ pub const LOG_EVENTS: &[&str] = &["log.entryAdded"];
 const IDLE_WINDOW: Duration = Duration::from_millis(500);
 const DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
 
+/// Generation-tracked paused requests so an older resolver completing late never erases a newer
+/// pause phase recorded for the same request id.
+#[derive(Default)]
+pub struct PausedRequests {
+    entries: HashMap<String, (u64, InterceptPhase)>,
+    next_gen: u64,
+}
+
+impl PausedRequests {
+    /// Records a blocked request pause and returns its unique generation token.
+    pub(crate) fn record(&mut self, id: String, phase: InterceptPhase) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.entries.insert(id, (generation, phase));
+        generation
+    }
+
+    /// Removes `id` only when the tracked entry still has `generation`.
+    pub(crate) fn remove_if_gen(&mut self, id: &str, generation: u64) {
+        if self
+            .entries
+            .get(id)
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            self.entries.remove(id);
+        }
+    }
+
+    /// Removes `id` unconditionally when the browser reports the request finished.
+    pub(crate) fn remove_any(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    /// Snapshots all currently tracked paused requests with their generation and phase.
+    pub(crate) fn snapshot(&self) -> Vec<(String, u64, InterceptPhase)> {
+        self.entries
+            .iter()
+            .map(|(id, (generation, phase))| (id.clone(), *generation, *phase))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase_of(&self, id: &str) -> Option<InterceptPhase> {
+        self.entries.get(id).map(|(_, phase)| *phase)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Shared state the dispatcher reads for every request; most `Arc`s are the daemon's own.
 #[derive(Clone, Default)]
 pub struct NetContext {
@@ -222,8 +279,8 @@ pub struct NetContext {
     /// finished before the command arrived.
     pub downloads: Arc<Mutex<DownloadLedger>>,
     pub blank_contexts: Arc<RwLock<HashSet<String>>>,
-    /// Requests an intercept is holding, kept until a release is acknowledged.
-    pub paused: Arc<Mutex<HashMap<String, InterceptPhase>>>,
+    /// Requests an intercept is holding, kept until the matching pause generation is acknowledged.
+    pub paused: Arc<Mutex<PausedRequests>>,
 }
 
 impl NetContext {
@@ -407,23 +464,23 @@ pub struct Dispatcher {
 
 impl Dispatcher {
     /// Asks the dispatcher to record every blocked request still queued, then waits for it to exit
-    /// until `deadline`.
-    pub(super) async fn drain_and_stop(self, deadline: tokio::time::Instant) {
+    /// until `deadline`. Returns `false` if draining timed out or the dispatcher task panicked.
+    pub(super) async fn drain_and_stop(self, deadline: tokio::time::Instant) -> bool {
         let Self { mut task, stop } = self;
         let _ = stop.send(());
-        let _ = tokio::time::timeout_at(deadline, &mut task.0).await;
+        matches!(
+            tokio::time::timeout_at(deadline, &mut task.0).await,
+            Ok(Ok(()))
+        )
     }
 }
 
 /// Records every blocked request still queued in `control` without releasing it, so a stopping
 /// dispatcher leaves no paused request untracked.
-async fn record_queued(
-    control: &mut super::client::Events,
-    paused: &Mutex<HashMap<String, InterceptPhase>>,
-) {
+async fn record_queued(control: &mut super::client::Events, paused: &Mutex<PausedRequests>) {
     while let Ok(event) = control.try_recv() {
         if let Some((id, phase)) = blocked_request(&event) {
-            paused.lock().await.insert(id.to_string(), phase);
+            paused.lock().await.record(id.to_string(), phase);
         }
     }
 }
@@ -465,7 +522,7 @@ pub fn spawn_dispatcher(
                         Some(event) => {
                             if let Some(id) = event["params"]["request"]["request"].as_str() {
                                 net.proxy_auth_requests.write().await.remove(id);
-                                net.paused.lock().await.remove(id);
+                                net.paused.lock().await.remove_any(id);
                             }
                         }
                         None if events.completed.has_lost_events() => {
@@ -515,8 +572,8 @@ pub fn spawn_dispatcher(
             }
             let blocked = blocked_request(&e).map(|(id, phase)| (id.to_string(), phase));
             if let Some((id, phase)) = blocked {
-                net.paused.lock().await.insert(id.clone(), phase);
-                tokio::spawn(resolve(bidi.clone(), net.clone(), id, phase, e));
+                let generation = net.paused.lock().await.record(id.clone(), phase);
+                tokio::spawn(resolve(bidi.clone(), net.clone(), id, generation, phase, e));
             }
         }
     }));
@@ -527,6 +584,7 @@ async fn resolve(
     bidi: Arc<BidiClient>,
     net: NetContext,
     id: String,
+    generation: u64,
     phase: InterceptPhase,
     event: Value,
 ) {
@@ -554,7 +612,7 @@ async fn resolve(
             return;
         }
     }
-    net.paused.lock().await.remove(&id);
+    net.paused.lock().await.remove_if_gen(&id, generation);
 }
 
 /// True when the browser released the request, or reported it is no longer blocked.
@@ -565,18 +623,31 @@ fn acknowledged<T>(result: &Result<T, BidiError>) -> bool {
     }
 }
 
+/// True when removing an intercept succeeded or the intercept was already gone.
+fn intercept_removed<T>(result: &Result<T, BidiError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => error.code.as_deref() == Some("no such intercept"),
+    }
+}
+
 /// Removes `intercepts`, records the blocked requests still queued for `dispatcher`, and releases
-/// every paused request, all before `deadline`.
+/// every paused request before `deadline`, reserving budget for request release and reporting
+/// any cleanup failures.
 pub(super) async fn release_interception(
     bidi: &BidiClient,
     net: &NetContext,
     intercepts: Vec<String>,
     dispatcher: Option<Dispatcher>,
     deadline: tokio::time::Instant,
-) {
-    futures_util::future::join_all(intercepts.into_iter().map(|intercept| {
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let now = tokio::time::Instant::now();
+    let total = deadline.saturating_duration_since(now);
+    let remove_deadline = now + total / 2;
+    let remove_results = futures_util::future::join_all(intercepts.into_iter().map(|intercept| {
         tokio::time::timeout_at(
-            deadline,
+            remove_deadline,
             bidi.send_without_deadline_raw(
                 "network.removeIntercept",
                 json!({"intercept": intercept}),
@@ -584,32 +655,56 @@ pub(super) async fn release_interception(
         )
     }))
     .await;
-    if let Some(dispatcher) = dispatcher {
-        dispatcher.drain_and_stop(deadline).await;
+    let failed_intercepts = remove_results
+        .into_iter()
+        .filter(|reply| !matches!(reply, Ok(result) if intercept_removed(result)))
+        .count();
+    if failed_intercepts > 0 {
+        errors.push(format!("failed to remove {failed_intercepts} intercept(s)"));
     }
-    let paused: Vec<(String, InterceptPhase)> = net
-        .paused
-        .lock()
-        .await
-        .iter()
-        .map(|(id, phase)| (id.clone(), *phase))
-        .collect();
-    let released = futures_util::future::join_all(paused.iter().map(|(id, phase)| async move {
-        let (method, params) = phase.release(id);
-        let done = acknowledged_before(bidi, deadline, method, params).await
-            || acknowledged_before(
-                bidi,
-                deadline,
-                "network.failRequest",
-                json!({"request": id}),
-            )
-            .await;
-        done.then_some(id.as_str())
-    }))
-    .await;
+    if let Some(dispatcher) = dispatcher {
+        let drain_deadline = tokio::time::Instant::now()
+            + deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+        if !dispatcher.drain_and_stop(drain_deadline).await {
+            errors.push("timed out draining queued network events".to_string());
+        }
+    }
+    let paused = net.paused.lock().await.snapshot();
+    let released =
+        futures_util::future::join_all(paused.iter().map(|(id, generation, phase)| async move {
+            let (method, params) = phase.release(id);
+            let done = acknowledged_before(bidi, deadline, method, params).await
+                || acknowledged_before(
+                    bidi,
+                    deadline,
+                    "network.failRequest",
+                    json!({"request": id}),
+                )
+                .await;
+            (id.as_str(), *generation, done)
+        }))
+        .await;
     let mut queued = net.paused.lock().await;
-    for id in released.into_iter().flatten() {
-        queued.remove(id);
+    let mut failed_releases = 0usize;
+    for (id, generation, done) in released {
+        if done {
+            queued.remove_if_gen(id, generation);
+        } else {
+            failed_releases += 1;
+        }
+    }
+    if failed_releases > 0 {
+        errors.push(format!(
+            "failed to release {failed_releases} paused request(s)"
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "BiDi interception cleanup incomplete: {}",
+            errors.join("; ")
+        ))
     }
 }
 
@@ -1998,9 +2093,17 @@ mod tests {
         .await;
         let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
         let net = NetContext::default();
-        net.paused.lock().await.insert("req-1".to_string(), phase);
+        let generation = net.paused.lock().await.record("req-1".to_string(), phase);
         let event = request_event(phase.event(), "req-1", "https://example.com/", true);
-        resolve(bidi, net.clone(), "req-1".to_string(), phase, event).await;
+        resolve(
+            bidi,
+            net.clone(),
+            "req-1".to_string(),
+            generation,
+            phase,
+            event,
+        )
+        .await;
         let calls = calls.lock().unwrap().clone();
         (net, calls)
     }
@@ -2042,8 +2145,8 @@ mod tests {
 
         assert_eq!(calls, ["network.continueRequest", "network.failRequest"]);
         assert_eq!(
-            net.paused.lock().await.get("req-1"),
-            Some(&InterceptPhase::BeforeRequestSent)
+            net.paused.lock().await.phase_of("req-1"),
+            Some(InterceptPhase::BeforeRequestSent)
         );
     }
 
@@ -2093,12 +2196,23 @@ mod tests {
 
         let paused = net.paused.lock().await;
         assert_eq!(
-            paused.get("queued"),
-            Some(&InterceptPhase::BeforeRequestSent)
+            paused.phase_of("queued"),
+            Some(InterceptPhase::BeforeRequestSent)
         );
-        assert_eq!(paused.get("auth"), Some(&InterceptPhase::AuthRequired));
-        assert!(!paused.contains_key("open"));
+        assert_eq!(paused.phase_of("auth"), Some(InterceptPhase::AuthRequired));
+        assert_eq!(paused.phase_of("open"), None);
         assert_eq!(paused.len(), 2);
+    }
+
+    #[test]
+    fn a_stale_pause_generation_never_erases_a_newer_phase() {
+        let mut paused = PausedRequests::default();
+        let first = paused.record("req-1".to_string(), InterceptPhase::BeforeRequestSent);
+        let second = paused.record("req-1".to_string(), InterceptPhase::AuthRequired);
+        paused.remove_if_gen("req-1", first);
+        assert_eq!(paused.phase_of("req-1"), Some(InterceptPhase::AuthRequired));
+        paused.remove_if_gen("req-1", second);
+        assert!(paused.is_empty());
     }
 
     #[tokio::test]

@@ -20,7 +20,6 @@ use crate::native::actions::{
 };
 use crate::native::browser::ensure_file_input_shape;
 use crate::native::forms::{self, CallError, FormControl};
-use crate::native::interaction::{CLEAR_VALUE_JS, SELECT_ALL_JS};
 use crate::native::pointer::MouseButton;
 
 /// Inserts or replaces literal text in the target or active editable element inside the BiDi sandbox.
@@ -98,20 +97,6 @@ fn require<'a>(cmd: &'a Value, key: &str) -> Result<&'a str, String> {
     cmd.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Missing '{key}' parameter"))
-}
-
-pub(super) async fn run(
-    ff: &BidiSession,
-    target: &Target,
-    js: &str,
-    args: Vec<Value>,
-) -> Result<Option<Value>, String> {
-    ff.race_prompt(
-        &target.context,
-        ff.bidi
-            .call_function(&target.context, js, Some(target.node_ref()), args),
-    )
-    .await
 }
 
 /// Walks focused child frames from `start` inside the BiDi sandbox and fails closed
@@ -508,24 +493,6 @@ pub async fn inserttext(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     Ok(json!({ "inserted": true }))
 }
 
-/// Clears an input through the shared page JS.
-pub async fn clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = require(cmd, "selector")?;
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    run(ff, &target, CLEAR_VALUE_JS, vec![]).await?;
-    Ok(json!({ "cleared": selector }))
-}
-
-/// Selects all text in an input or the contents of an element.
-pub async fn selectall(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = require(cmd, "selector")?;
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    run(ff, &target, SELECT_ALL_JS, vec![]).await?;
-    Ok(json!({ "selected": selector }))
-}
-
 /// Selects one or more options in a select, combobox or listbox.
 pub async fn select(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = require(cmd, "selector")?;
@@ -552,20 +519,6 @@ async fn set_checked(cmd: &Value, state: &mut DaemonState, want: bool) -> Result
     let outcome = Box::pin(forms::set_checked(&mut control, want)).await?;
     let key = if want { "checked" } else { "unchecked" };
     Ok(chrome::toggle_response(state, key, selector, &outcome))
-}
-
-/// Sets an input's value and dispatches `input` and `change`, as Chrome does.
-pub async fn setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = require(cmd, "selector")?;
-    let value = require(cmd, "value")?;
-    let js = format!(
-        "function() {{ this.value = {}; this.dispatchEvent(new Event('input', {{bubbles: true}})); this.dispatchEvent(new Event('change', {{bubbles: true}})); }}",
-        serde_json::to_string(value).unwrap_or_default()
-    );
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    run(ff, &target, &js, vec![]).await?;
-    Ok(json!({ "set": selector, "value": value }))
 }
 
 /// Uploads files to a file input with `input.setFiles`.
@@ -951,30 +904,6 @@ mod tests {
             .lock()
             .unwrap()
             .contains(&"input.performActions".to_string()));
-    }
-
-    #[tokio::test]
-    async fn clear_selectall_and_setvalue_run_the_shared_page_js() {
-        let (ff, _tx, calls) = fake_session_with(node_responder).await;
-        let mut state = state_with(ff);
-
-        assert_eq!(
-            clear(&json!({"selector": "#a"}), &mut state).await.unwrap(),
-            json!({"cleared": "#a"})
-        );
-        assert_eq!(
-            selectall(&json!({"selector": "#a"}), &mut state)
-                .await
-                .unwrap(),
-            json!({"selected": "#a"})
-        );
-        assert_eq!(
-            setvalue(&json!({"selector": "#a", "value": "v"}), &mut state)
-                .await
-                .unwrap(),
-            json!({"set": "#a", "value": "v"})
-        );
-        assert_eq!(calls.lock().unwrap().len(), 6);
     }
 
     #[tokio::test]

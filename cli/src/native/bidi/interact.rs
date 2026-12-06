@@ -19,10 +19,7 @@ use crate::native::element::{
     intercepted_error, not_actionable_error, ACTIONABILITY_JS, BLOCKER_AT_JS,
 };
 use crate::native::interaction::PendingRelease;
-use crate::native::interaction::{
-    dispatch_event_js, page_scroll_js, ScrollOutcome, CLICK_HREF_JS, FOCUS_JS, HIGHLIGHT_JS,
-    SCROLL_BY_JS, SCROLL_INTO_VIEW_JS,
-};
+use crate::native::interaction::{page_scroll_js, ScrollOutcome, CLICK_HREF_JS, SCROLL_BY_JS};
 use crate::native::pointer::{ClickPlan, Modifiers, MouseButton};
 
 /// Reports BiDi's in-view center plus the shared actionability and blocker verdicts, after any
@@ -846,32 +843,6 @@ pub async fn hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
     .value)
 }
 
-/// Focuses a ref or selector.
-pub async fn focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    let completed = ff
-        .race_prompt(
-            &target.context,
-            ff.bidi.call_function(
-                &target.context,
-                FOCUS_JS,
-                Some(target.node_ref()),
-                Vec::new(),
-            ),
-        )
-        .await?;
-    let mut value = json!({ "focused": selector });
-    if completed.is_none() {
-        value["dialogOpened"] = json!(true);
-    }
-    Ok(value)
-}
-
 /// Taps a ref or selector with a touch pointer.
 pub async fn tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
@@ -1150,62 +1121,6 @@ pub async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         "x": outcome.x,
         "y": outcome.y,
     }))
-}
-
-/// Scrolls a ref or selector into view.
-pub async fn scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let target = resolve_target(state, selector).await?;
-    let smooth = state.settings.smooth_scrolling();
-    session(state)?
-        .bidi
-        .call_function(
-            &target.context,
-            SCROLL_INTO_VIEW_JS,
-            Some(target.node_ref()),
-            vec![json!(smooth)],
-        )
-        .await?;
-    Ok(json!({ "scrolled": selector }))
-}
-
-/// Dispatches a DOM event on a ref or selector.
-pub async fn dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let event_type = cmd
-        .get("event")
-        .or_else(|| cmd.get("eventType"))
-        .and_then(Value::as_str)
-        .ok_or("Missing 'event' parameter")?;
-    let js = dispatch_event_js(event_type, cmd.get("eventInit"));
-    let target = resolve_target(state, selector).await?;
-    super::forms::run(session(state)?, &target, &js, vec![]).await?;
-    Ok(json!({ "dispatched": event_type, "selector": selector }))
-}
-
-/// Highlights a ref or selector with a temporary red outline.
-pub async fn highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let target = resolve_target(state, selector).await?;
-    session(state)?
-        .bidi
-        .call_function(
-            &target.context,
-            HIGHLIGHT_JS,
-            Some(target.node_ref()),
-            Vec::new(),
-        )
-        .await?;
-    Ok(json!({ "highlighted": selector }))
 }
 
 fn validate_raw_mouse(cmd: &Value) -> Result<(), String> {
@@ -2551,36 +2466,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn element_and_raw_pointer_commands_return_chrome_shapes() {
+    async fn raw_pointer_commands_return_chrome_shapes() {
         let (mut state, _calls) = state_with_refs(connected).await;
 
-        assert_eq!(
-            focus(&json!({ "selector": "@e1" }), &mut state)
-                .await
-                .unwrap(),
-            json!({ "focused": "@e1" })
-        );
-        assert_eq!(
-            scrollintoview(&json!({ "selector": "@e1" }), &mut state)
-                .await
-                .unwrap(),
-            json!({ "scrolled": "@e1" })
-        );
-        assert_eq!(
-            highlight(&json!({ "selector": "@e1" }), &mut state)
-                .await
-                .unwrap(),
-            json!({ "highlighted": "@e1" })
-        );
-        assert_eq!(
-            dispatch(
-                &json!({ "selector": "@e1", "event": "click", "eventInit": { "bubbles": true } }),
-                &mut state
-            )
-            .await
-            .unwrap(),
-            json!({ "dispatched": "click", "selector": "@e1" })
-        );
         assert_eq!(
             wheel(&json!({ "x": 5, "y": 6, "deltaY": 100 }), &mut state)
                 .await
@@ -4218,58 +4106,5 @@ mod tests {
             .unwrap();
             assert!(!release.as_ref().unwrap().blocked, "{tracked:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn focus_returns_when_onfocus_opens_a_prompt() {
-        let prompt = json!({
-            "type": "event",
-            "method": "browsingContext.userPromptOpened",
-            "params": { "context": "ctx-active", "type": "alert", "message": "focus" },
-        });
-        let events: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>> =
-            Arc::new(Mutex::new(None));
-        let sender = events.clone();
-        let (mut ff, tx, _) = fake_session_with_replies(move |request| {
-            if request["method"] == "script.callFunction"
-                && request["params"]["functionDeclaration"] == FOCUS_JS
-            {
-                if let Some(tx) = sender.lock().unwrap().as_ref() {
-                    tx.send(prompt.clone()).unwrap();
-                }
-                return FakeReply::Silent;
-            }
-            if request["method"] == "script.callFunction"
-                && request["params"]["functionDeclaration"] == "() => document"
-            {
-                return FakeReply::Result(
-                    json!({ "type": "success", "result": { "type": "node", "sharedId": "doc" } }),
-                );
-            }
-            FakeReply::Result(
-                json!({ "type": "success", "result": { "type": "boolean", "value": true } }),
-            )
-        })
-        .await;
-        *events.lock().unwrap() = Some(tx);
-        ff.auto_dialog
-            .store(false, std::sync::atomic::Ordering::Release);
-        ff.refs
-            .insert(("ctx-active".into(), "sid-1".into(), "doc".into()), 7);
-        let mut state = DaemonState::new();
-        state.bidi = Some(ff);
-        state
-            .ref_map
-            .add_with_frame("e1".into(), Some(7), "textbox", "Name", None, None);
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            focus(&json!({ "selector": "@e1" }), &mut state),
-        )
-        .await
-        .expect("focus must not stall when onfocus opens a prompt")
-        .unwrap();
-        assert_eq!(result["focused"], "@e1");
-        assert_eq!(result["dialogOpened"], true);
     }
 }
