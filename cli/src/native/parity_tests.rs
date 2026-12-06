@@ -186,6 +186,60 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "mouseup",
 ];
 
+#[test]
+fn command_specs_cover_documented_actions_and_protocol_handlers() {
+    use super::command_spec::{self, Protocol};
+
+    for action in DOCUMENTED_ACTIONS {
+        assert!(
+            command_spec::spec(action).is_some(),
+            "missing spec for {action}"
+        );
+    }
+    let mut actions = std::collections::HashSet::new();
+    for entry in command_spec::SPECS {
+        assert!(
+            actions.insert(entry.action),
+            "duplicate spec for {}",
+            entry.action
+        );
+        assert!(
+            entry.on.contains(Protocol::Cdp),
+            "{} has no CDP handler",
+            entry.action
+        );
+        let direct = !entry.launches || matches!(entry.action, "launch" | "poppy_join");
+        if entry.on.contains(Protocol::Bidi) {
+            assert!(
+                direct || super::bidi::actions::handles(entry.action),
+                "{} has no BiDi handler",
+                entry.action
+            );
+        }
+        if entry.on.contains(Protocol::WebDriver) {
+            assert!(
+                direct || super::webdriver::actions::handles(entry.action),
+                "{} has no WebDriver handler",
+                entry.action
+            );
+        }
+        if super::webdriver::actions::handles(entry.action) {
+            assert!(
+                entry.on.contains(Protocol::WebDriver),
+                "{} is missing WebDriver support",
+                entry.action
+            );
+        }
+        if super::bidi::actions::handles(entry.action) {
+            assert!(
+                entry.on.contains(Protocol::Bidi),
+                "{} is missing BiDi support",
+                entry.action
+            );
+        }
+    }
+}
+
 fn minimal_command(action: &str, id: &str) -> Value {
     let mut cmd = json!({ "action": action, "id": id });
     let obj = cmd.as_object_mut().unwrap();
@@ -559,7 +613,7 @@ async fn test_daemon_state_new_defaults() {
     assert!(state.active_frame_id.is_none());
     assert!(state.iframe_sessions.is_empty());
     assert!(state.active_iframe_sessions.is_empty());
-    assert!(state.webdriver_backend.is_none());
+    assert!(state.webdriver.is_none());
     assert!(state.stream_client.is_none());
 }
 

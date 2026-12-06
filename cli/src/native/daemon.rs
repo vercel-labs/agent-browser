@@ -925,7 +925,7 @@ mod tests {
         let mut state = DaemonState::new();
         assert!(!state.blocks_default_idle_shutdown());
 
-        state.backend_type = crate::native::actions::BackendType::WebDriver;
+        state.webdriver = Some(crate::native::webdriver::backend::WebDriverSession::stub());
         assert!(state.blocks_default_idle_shutdown());
     }
 

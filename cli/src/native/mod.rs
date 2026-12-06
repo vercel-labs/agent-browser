@@ -10,6 +10,7 @@ pub mod browser;
 pub mod cdp;
 #[allow(dead_code)]
 pub mod click_point;
+pub mod command_spec;
 #[allow(dead_code)]
 pub mod cookies;
 #[allow(dead_code)]
