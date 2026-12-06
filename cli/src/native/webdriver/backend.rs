@@ -49,6 +49,15 @@ pub struct WebDriverSession {
     pub(super) generation: u64,
     /// The document root the retained ids belong to.
     pub(super) document: Option<String>,
+    /// The last snapshot on this session, the implicit baseline of `diff snapshot`.
+    pub(super) baseline: Option<SnapshotBaseline>,
+}
+
+/// A rendered snapshot kept as the implicit baseline for `diff snapshot`.
+pub(super) struct SnapshotBaseline {
+    pub(super) tree: String,
+    pub(super) frame: Option<String>,
+    pub(super) scope: String,
 }
 
 /// An element kept for id stability, with the snapshot that last saw it.
@@ -75,6 +84,7 @@ impl WebDriverSession {
             next_id: 1,
             generation: 0,
             document: None,
+            baseline: None,
         }
     }
 
@@ -188,6 +198,76 @@ impl WebDriverSession {
             .ok_or_else(|| stale_ref(&ref_id))
     }
 
+    /// The client behind the session, for commands that are one plain W3C call.
+    pub(super) fn client(&self) -> &WebDriverClient {
+        &self.client
+    }
+
+    /// Resolves `@eN`, `eN`, `ref=eN` or a CSS selector to the element and its frame chain.
+    pub(super) async fn element_handle(
+        &self,
+        ref_map: &RefMap,
+        selector: &str,
+    ) -> Result<ElementHandle, String> {
+        self.resolve(ref_map, selector).await
+    }
+
+    /// Runs `script` in the element's frame with the element as `arguments[0]`, then returns to
+    /// the top-level frame. A gone element or frame in a ref reports that the page changed.
+    pub(super) async fn call_on_element(
+        &self,
+        ref_map: &RefMap,
+        selector: &str,
+        script: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let handle = self.resolve(ref_map, selector).await?;
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(json!({ ELEMENT_KEY: handle.id }));
+        call_args.extend(args);
+        let result = async {
+            Self::enter(&self.client, &handle.frames).await?;
+            self.client.execute_script(script, call_args).await
+        }
+        .await;
+        if !handle.frames.is_empty() {
+            let _ = self.client.switch_to_frame(None).await;
+        }
+        result.map_err(|error| match parse_ref(selector) {
+            Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
+            _ => error,
+        })
+    }
+
+    /// Types `text` into the element after switching to its frame.
+    pub(super) async fn send_keys_to(
+        &self,
+        ref_map: &RefMap,
+        selector: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let handle = self.resolve(ref_map, selector).await?;
+        let result = async {
+            Self::enter(&self.client, &handle.frames).await?;
+            self.client.send_keys(&handle.id, text).await
+        }
+        .await;
+        if !handle.frames.is_empty() {
+            let _ = self.client.switch_to_frame(None).await;
+        }
+        result.map_err(|error| match parse_ref(selector) {
+            Some(ref_id) if is_stale(&error) => stale_ref(&ref_id),
+            _ => error,
+        })
+    }
+
+    /// Dispatches W3C action sources to the session.
+    pub(super) async fn run_actions(&self, sources: Value) -> Result<(), String> {
+        self.client
+            .execute_actions(&json!({ "actions": sources }))
+            .await
+    }
+
     /// Performs `action` on the element inside its frame, then returns to the top-level frame.
     /// A ref whose element or frame left the page reports that the page changed.
     async fn perform(
@@ -204,13 +284,15 @@ impl WebDriverSession {
                 return self.client.send_keys(&handle.id, value).await;
             }
             let element = json!({ ELEMENT_KEY: handle.id });
-            if let Action::Click = action {
+            if matches!(action, Action::Click(_)) {
                 let preflight = self
                     .client
                     .execute_script(&click_preflight_js(), vec![element.clone()])
                     .await?;
-                if preflight["elementClick"].as_bool() == Some(true) {
-                    return self.client.click_element(&handle.id).await;
+                if let Action::Click(1) = action {
+                    if preflight["elementClick"].as_bool() == Some(true) {
+                        return self.client.click_element(&handle.id).await;
+                    }
                 }
                 if let Some(reason) = preflight["reason"].as_str() {
                     return Err(not_actionable_error(selector, reason));
@@ -240,9 +322,11 @@ impl WebDriverSession {
             let mut steps = vec![json!({
                 "type": "pointerMove", "duration": 0, "origin": element, "x": 0, "y": 0
             })];
-            if let Action::Click = action {
-                steps.push(json!({ "type": "pointerDown", "button": 0 }));
-                steps.push(json!({ "type": "pointerUp", "button": 0 }));
+            if let Action::Click(count) = action {
+                for _ in 0..count.max(1) {
+                    steps.push(json!({ "type": "pointerDown", "button": 0 }));
+                    steps.push(json!({ "type": "pointerUp", "button": 0 }));
+                }
             }
             let pointer = json!({ "actions": [{
                 "type": "pointer", "id": "mouse",
@@ -328,7 +412,17 @@ impl WebDriverSession {
     /// Scrolls the element into view and clicks its center with a pointer action, which also
     /// reaches elements in open shadow roots, where WebDriver Element Click fails.
     pub async fn click(&self, ref_map: &RefMap, selector: &str) -> Result<(), String> {
-        self.perform(ref_map, selector, Action::Click).await
+        self.perform(ref_map, selector, Action::Click(1)).await
+    }
+
+    /// Clicks the element's center `count` times, so a double click is two pointer pairs.
+    pub async fn click_count(
+        &self,
+        ref_map: &RefMap,
+        selector: &str,
+        count: u8,
+    ) -> Result<(), String> {
+        self.perform(ref_map, selector, Action::Click(count)).await
     }
 
     /// Scrolls the element into view and moves the pointer to its center.
@@ -621,7 +715,7 @@ return {{ blocker, x: px, y: py, vw: pvw, vh: pvh }};
 /// An interaction with one element.
 #[derive(Clone, Copy)]
 enum Action<'a> {
-    Click,
+    Click(u8),
     Hover,
     Fill(&'a str),
 }

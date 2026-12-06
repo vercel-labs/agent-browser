@@ -24034,7 +24034,7 @@ mod tests {
         state.confirm_actions = None;
         state.webdriver = Some(WebDriverSession::stub());
         let response =
-            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
         assert_eq!(response["success"], false);
         let error = response["error"].as_str().unwrap();
         assert!(
@@ -24053,7 +24053,7 @@ mod tests {
         state.confirm_actions = None;
         state.settings = safari_settings();
         let response =
-            execute_command(&json!({ "id": "focus", "action": "focus" }), &mut state).await;
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
         let error = response["error"].as_str().unwrap();
         assert!(
             error.contains("not supported on the WebDriver backend"),
