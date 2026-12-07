@@ -8,6 +8,7 @@ Multiple isolated browser sessions with state persistence and concurrent browsin
 
 - [Named Sessions](#named-sessions)
 - [Session Isolation Properties](#session-isolation-properties)
+- [Limiting concurrent sessions](#limiting-concurrent-sessions)
 - [Attaching to a Running Firefox](#attaching-to-a-running-firefox)
 - [Tab Pinning in a Shared Browser](#tab-pinning-in-a-shared-browser)
 - [Changing settings on a running session](#changing-settings-on-a-running-session)
@@ -51,6 +52,12 @@ Each session has independent:
 - Cache
 - Browsing history
 - Open tabs
+
+## Limiting concurrent sessions
+
+Set `AGENT_BROWSER_MAX_SESSIONS` to a positive integer in the launch environment for all CLI and MCP callers sharing a socket directory. The limit counts live session daemons in that directory, including sessions attached to a shared browser. Each namespace has its own limit.
+
+When a new daemon is refused, reuse a running session or run `agent-browser session list` in the same namespace. Close a session you no longer need with `agent-browser --session <name> close`, then retry. A stopped session that requires its stored action policy to evaluate `close` needs a free slot first.
 
 ## Attaching to a Running Firefox
 

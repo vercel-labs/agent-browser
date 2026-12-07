@@ -1037,13 +1037,49 @@ fn dashboard_config_issue(
     ))
 }
 
+/// The dashboard and a session named `dashboard` share legacy filenames.
+/// Coordinate their start and stop operations with the session's spawn lock.
+fn dashboard_spawn_lock(json_mode: bool) -> connection::SpawnLock {
+    connection::SpawnLock::acquire("dashboard")
+        .unwrap_or_else(|error| dashboard_command_error(error, json_mode))
+}
+
+fn dashboard_command_error(error: String, json_mode: bool) -> ! {
+    if json_mode {
+        print_json_error(error);
+    } else {
+        eprintln!("{} {}", color::error_indicator(), error);
+    }
+    exit(1);
+}
+
 /// Start the dashboard with an explicit proxy-origin allowlist and a unique
 /// access token. Both are kept separate from the request Host so DNS rebinding
 /// cannot grant access to an attacker-controlled origin. Persist the effective
 /// settings beside the PID so repeated starts cannot silently claim that a live
 /// process adopted different settings.
 fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool) {
+    let _lock = dashboard_spawn_lock(json_mode);
+    let socket_dir = get_socket_dir();
     let pid_path = get_dashboard_pid_path();
+
+    let is_standalone = connection::is_standalone_dashboard_record(&socket_dir, "dashboard")
+        .unwrap_or_else(|error| dashboard_command_error(error.to_string(), json_mode));
+    if !is_standalone {
+        if connection::daemon_ready("dashboard")
+            || fs::read_to_string(&pid_path)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+                .filter(|pid| *pid != 0)
+                .is_some_and(is_pid_alive)
+        {
+            dashboard_command_error(
+                "The dashboard shares its files with the running session 'dashboard'. Close that session or use a different namespace.".to_string(),
+                json_mode,
+            );
+        }
+        cleanup_stale_files("dashboard");
+    }
 
     // Check if already running
     if let Ok(pid_str) = fs::read_to_string(&pid_path) {
@@ -1100,11 +1136,6 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
             exit(1);
         }
     };
-
-    let socket_dir = get_socket_dir();
-    if !socket_dir.exists() {
-        let _ = fs::create_dir_all(&socket_dir);
-    }
 
     let exe_path = match env::current_exe() {
         Ok(p) => p.canonicalize().unwrap_or(p),
@@ -1238,21 +1269,27 @@ fn print_dashboard_access_urls(config: &DashboardConfig) {
 }
 
 fn run_dashboard_stop(json_mode: bool) {
+    let _lock = dashboard_spawn_lock(json_mode);
+    let socket_dir = get_socket_dir();
     let pid_path = get_dashboard_pid_path();
 
-    let pid_str = match fs::read_to_string(&pid_path) {
-        Ok(s) => s,
-        Err(_) => {
+    let is_standalone = connection::is_standalone_dashboard_record(&socket_dir, "dashboard")
+        .unwrap_or_else(|error| dashboard_command_error(error.to_string(), json_mode));
+    let pid_str = is_standalone
+        .then(|| fs::read_to_string(&pid_path).ok())
+        .flatten();
+    let Some(pid_str) = pid_str else {
+        if is_standalone {
             remove_dashboard_sidecars();
-            if json_mode {
-                print_json_value(
-                    json!({ "success": true, "data": { "stopped": false, "reason": "not running" } }),
-                );
-            } else {
-                println!("Dashboard is not running");
-            }
-            return;
         }
+        if json_mode {
+            print_json_value(
+                json!({ "success": true, "data": { "stopped": false, "reason": "not running" } }),
+            );
+        } else {
+            println!("Dashboard is not running");
+        }
+        return;
     };
 
     let pid: u32 = match pid_str.trim().parse() {

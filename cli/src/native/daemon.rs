@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,8 +18,11 @@ use super::actions::{
 use super::cdp::client::CdpClient;
 use super::state;
 use super::stream::{IdleActivity, StreamServer};
-use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
-use crate::session_files::{owns_session, remove_daemon_files, SessionFile};
+use crate::connection::{
+    cleanup_finished_session, ensure_no_dashboard_conflict, lock_session_capacity,
+    INTERNAL_DAEMON_SHUTDOWN_ACTION,
+};
+use crate::session_files::{owns_session, SessionFile};
 use crate::session_settings::{FsStore, Running, SecurityView, Store, DEFAULT_IDLE_TIMEOUT_MS};
 use crate::validation::{is_valid_session_name, session_name_error};
 
@@ -40,6 +43,20 @@ pub async fn run_daemon(session: &str) {
     if !socket_dir.exists() {
         let _ = fs::create_dir_all(&socket_dir);
     }
+    if let Err(e) = ensure_no_dashboard_conflict(&socket_dir, session) {
+        eprintln!("{e}");
+        process::exit(1);
+    }
+
+    // Refuse an over-capacity startup while the parent can still read stderr
+    // and before boot can write the session's stored security settings.
+    let capacity_lock = match lock_session_capacity(&socket_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1);
+        }
+    };
 
     // Settings are read before stderr goes away and before any file marks this
     // daemon as running: a stored security setting that cannot be used must
@@ -56,43 +73,6 @@ pub async fn run_daemon(session: &str) {
             process::exit(1);
         }
     };
-
-    // When debug mode is on, redirect stderr to a log file so daemon
-    // output can be inspected (the daemon normally has stderr piped to its
-    // parent which drops the read end after startup).
-    #[cfg(unix)]
-    if env::var("AGENT_BROWSER_DEBUG").is_ok() {
-        let log_path = SessionFile::Log.path_in(&socket_dir, session);
-        if let Ok(file) = fs::File::create(&log_path) {
-            use std::os::unix::io::IntoRawFd;
-            let fd = file.into_raw_fd();
-            unsafe {
-                libc::dup2(fd, 2);
-                libc::close(fd);
-            }
-            let _ = writeln!(
-                std::io::stderr(),
-                "[daemon] Debug logging started for session: {}",
-                session
-            );
-        }
-    } else {
-        // Redirect stderr to /dev/null to prevent daemon crash when the
-        // parent CLI drops the piped stderr handle after startup.  Cloud
-        // providers (AgentCore, Browserbase, etc.) may write to stderr
-        // during connection setup; a broken pipe would kill the daemon.
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::IntoRawFd;
-            if let Ok(devnull) = fs::File::create("/dev/null") {
-                let fd = devnull.into_raw_fd();
-                unsafe {
-                    libc::dup2(fd, 2);
-                    libc::close(fd);
-                }
-            }
-        }
-    }
 
     // On Unix the daemon listens on a Unix domain socket; on Windows it uses
     // TCP, so there is no .sock file, only a .port file written by the server.
@@ -112,28 +92,49 @@ pub async fn run_daemon(session: &str) {
     };
 
     let pid_path = SessionFile::Pid.path_in(&socket_dir, session);
-    let _ = fs::write(&pid_path, process::id().to_string());
-
     let version_path = SessionFile::Version.path_in(&socket_dir, session);
-    let _ = fs::write(&version_path, env!("CARGO_PKG_VERSION"));
-
     let stream_path = SessionFile::Stream.path_in(&socket_dir, session);
-    let _ = fs::remove_file(&stream_path);
-    let _ = fs::remove_file(SessionFile::Engine.path_in(&socket_dir, session));
-    let _ = fs::remove_file(SessionFile::Provider.path_in(&socket_dir, session));
-    let _ = fs::remove_file(SessionFile::Extensions.path_in(&socket_dir, session));
+    let publish = || -> Result<(), String> {
+        let pid = publish_startup_record(&pid_path, &process::id().to_string());
+        if capacity_lock.is_some() {
+            pid.map_err(|e| format!("Failed to publish daemon PID: {e}"))?;
+        }
+        let version = publish_startup_record(&version_path, env!("CARGO_PKG_VERSION"));
+        if capacity_lock.is_some() {
+            version.map_err(|e| format!("Failed to publish daemon version: {e}"))?;
+        }
+        let _ = fs::remove_file(&stream_path);
+        for file in [
+            SessionFile::Engine,
+            SessionFile::Provider,
+            SessionFile::Extensions,
+        ] {
+            let _ = fs::remove_file(file.path_in(&socket_dir, session));
+        }
+        #[cfg(windows)]
+        let _ = fs::remove_file(SessionFile::Port.path_in(&socket_dir, session));
 
-    // The pid and version exist now, so the socket may become reachable.
-    #[cfg(unix)]
-    if let Err(e) = publish_listener(&socket_path) {
+        // The PID and version are now visible, so the socket may become reachable.
+        #[cfg(unix)]
+        publish_listener(&socket_path)?;
+        Ok(())
+    };
+    if let Err(e) = publish() {
+        #[cfg(unix)]
+        let _ = fs::remove_file(pending_socket_path(&socket_path));
+        if owns_session(&socket_dir, session, process::id()) {
+            let _ = fs::remove_file(&pid_path);
+            let _ = fs::remove_file(&version_path);
+        }
         eprintln!("{}", e);
         process::exit(1);
     }
 
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(SessionFile::Port.path_in(&socket_dir, session));
-    }
+    // The PID reserves the slot now, including on Windows where the daemon
+    // publishes its port when it enters the socket server.
+    drop(capacity_lock);
+    #[cfg(unix)]
+    redirect_stderr(&socket_dir, session);
 
     if let Ok(days_str) = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS") {
         if let Ok(days) = days_str.parse::<u64>() {
@@ -183,15 +184,52 @@ pub async fn run_daemon(session: &str) {
     )
     .await;
 
-    // Leave the files alone if a replacement daemon for this session has
-    // already taken over.
-    if owns_session(&socket_dir, session, process::id()) {
-        remove_daemon_files(&socket_dir, session);
-    }
+    cleanup_finished_session(&socket_dir, session, process::id());
 
     if let Err(e) = result {
         let _ = writeln!(std::io::stderr(), "Daemon error: {}", e);
         process::exit(1);
+    }
+}
+
+/// Publish a complete sidecar in one rename. A concurrent inventory walk
+/// would otherwise be able to see a newly opened PID record before its write.
+fn publish_startup_record(path: &Path, contents: &str) -> std::io::Result<()> {
+    let temp_path = path.with_file_name(format!(".session-record-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temp_path)?;
+    let written = file.write_all(contents.as_bytes());
+    drop(file);
+    let published = written.and_then(|()| fs::rename(&temp_path, path));
+    if published.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    published
+}
+
+/// Detach stderr from the parent CLI, which drops its pipe after startup.
+#[cfg(unix)]
+fn redirect_stderr(socket_dir: &std::path::Path, session: &str) {
+    use std::os::unix::io::IntoRawFd;
+
+    let debug = env::var("AGENT_BROWSER_DEBUG").is_ok();
+    let path = if debug {
+        SessionFile::Log.path_in(socket_dir, session)
+    } else {
+        PathBuf::from("/dev/null")
+    };
+    if let Ok(file) = fs::File::create(path) {
+        let fd = file.into_raw_fd();
+        unsafe {
+            libc::dup2(fd, 2);
+            libc::close(fd);
+        }
+        if debug {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[daemon] Debug logging started for session: {}",
+                session
+            );
+        }
     }
 }
 
@@ -466,7 +504,8 @@ async fn run_socket_server(
         .port();
 
     let port_path = SessionFile::Port.path_in(&get_daemon_socket_dir(), session);
-    let _ = fs::write(&port_path, actual_port.to_string());
+    publish_startup_record(&port_path, &actual_port.to_string())
+        .map_err(|e| format!("Failed to publish daemon port: {e}"))?;
     repair_stored_security(store.as_ref(), &security);
 
     let state: std::sync::Arc<tokio::sync::Mutex<DaemonState>> =

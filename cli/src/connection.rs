@@ -1,5 +1,5 @@
 use crate::session_files::{owns_session, remove_daemon_files, SessionFile};
-use crate::validation::sanitize_session_component;
+use crate::validation::{is_valid_session_name, sanitize_session_component};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
@@ -327,14 +327,17 @@ pub fn walk_daemons() -> DaemonInventory {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
 
-        if name == "dashboard.pid" {
+        if let Some(session) = name
+            .strip_suffix(".pid")
+            .filter(|session| is_standalone_dashboard_record(&socket_dir, session).unwrap_or(false))
+        {
             if let Ok(s) = fs::read_to_string(entry.path()) {
                 if let Ok(pid) = s.trim().parse::<u32>() {
                     let alive = is_pid_alive(pid);
                     inventory.dashboard = Some(DashboardInfo { pid, alive });
-                    if !alive {
-                        let _ = fs::remove_file(entry.path());
-                        let _ = fs::remove_file(socket_dir.join("dashboard.config"));
+                    if !alive
+                        && clean_inventory_session(&socket_dir, session, CleanReason::DashboardGone)
+                    {
                         inventory.cleaned.push(CleanedSession {
                             name: "dashboard".to_string(),
                             reason: CleanReason::DashboardGone,
@@ -356,21 +359,27 @@ pub fn walk_daemons() -> DaemonInventory {
         {
             Some(p) => p,
             None => {
-                cleanup_stale_files(&session_name);
-                inventory.cleaned.push(CleanedSession {
-                    name: session_name,
-                    reason: CleanReason::UnreadablePidFile,
-                });
+                if clean_inventory_session(
+                    &socket_dir,
+                    &session_name,
+                    CleanReason::UnreadablePidFile,
+                ) {
+                    inventory.cleaned.push(CleanedSession {
+                        name: session_name,
+                        reason: CleanReason::UnreadablePidFile,
+                    });
+                }
                 continue;
             }
         };
 
         if !is_pid_alive(pid) {
-            cleanup_stale_files(&session_name);
-            inventory.cleaned.push(CleanedSession {
-                name: session_name,
-                reason: CleanReason::ProcessGone,
-            });
+            if clean_inventory_session(&socket_dir, &session_name, CleanReason::ProcessGone) {
+                inventory.cleaned.push(CleanedSession {
+                    name: session_name,
+                    reason: CleanReason::ProcessGone,
+                });
+            }
             continue;
         }
 
@@ -392,8 +401,13 @@ pub fn walk_daemons() -> DaemonInventory {
                     continue;
                 }
                 let pid_path = SessionFile::Pid.path_in(&socket_dir, session_name);
-                if !pid_path.exists() {
-                    cleanup_stale_files(session_name);
+                if !pid_path.exists()
+                    && clean_inventory_session(
+                        &socket_dir,
+                        session_name,
+                        CleanReason::OrphanedSocket,
+                    )
+                {
                     inventory.cleaned.push(CleanedSession {
                         name: session_name.to_string(),
                         reason: CleanReason::OrphanedSocket,
@@ -404,6 +418,66 @@ pub fn walk_daemons() -> DaemonInventory {
     }
 
     inventory
+}
+
+/// A stale observation can outlive a concurrent start of the same session.
+/// Recheck after claiming its spawn lock, and leave in-flight starts alone.
+fn clean_inventory_session(socket_dir: &Path, session: &str, reason: CleanReason) -> bool {
+    let Some(_lock) = try_lock_session(socket_dir, session) else {
+        return false;
+    };
+
+    let pid_path = SessionFile::Pid.path_in(socket_dir, session);
+    if reason == CleanReason::OrphanedSocket && pid_path.exists() {
+        return false;
+    }
+    let live_pid = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|pid| pid.trim().parse().ok())
+        .is_some_and(is_pid_alive);
+    if live_pid {
+        return false;
+    }
+    if reason == CleanReason::DashboardGone {
+        if !is_standalone_dashboard_record(socket_dir, session).unwrap_or(false) {
+            return false;
+        }
+        let _ = fs::remove_file(pid_path);
+        let _ = fs::remove_file(SessionFile::Config.path_in(socket_dir, session));
+    } else {
+        remove_daemon_files(socket_dir, session);
+    }
+    true
+}
+
+/// A session may itself be named `dashboard`. It publishes a version record
+/// before releasing the admission lock, which the standalone dashboard lacks.
+pub(crate) fn is_standalone_dashboard_record(
+    socket_dir: &Path,
+    session: &str,
+) -> std::io::Result<bool> {
+    Ok(session.eq_ignore_ascii_case("dashboard")
+        && !SessionFile::Version
+            .path_in(socket_dir, session)
+            .try_exists()?)
+}
+
+/// The standalone dashboard and an identically named session share legacy
+/// sidecar names. A live dashboard keeps those files until it stops.
+pub(crate) fn ensure_no_dashboard_conflict(socket_dir: &Path, session: &str) -> Result<(), String> {
+    if is_standalone_dashboard_record(socket_dir, session)
+        .map_err(|e| format!("Failed to check dashboard state: {e}"))?
+        && fs::read_to_string(SessionFile::Pid.path_in(socket_dir, session))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            .filter(|pid| *pid != 0)
+            .is_some_and(is_pid_alive)
+    {
+        return Err(format!(
+            "Session '{session}' shares its files with the running dashboard. Choose another session name or run `agent-browser dashboard stop`."
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -980,12 +1054,12 @@ pub(crate) fn prevent_stdio_handle_inheritance() {
 /// Exclusive hold on a session's `.lock` file, released when dropped or when
 /// the process exits. The file is opened close-on-exec, so a spawned daemon
 /// does not keep the lock. On Unix the file is owner-only (0600).
-struct SpawnLock {
+pub(crate) struct SpawnLock {
     _file: fs::File,
 }
 
 impl SpawnLock {
-    fn acquire(session: &str) -> Result<Self, String> {
+    pub(crate) fn acquire(session: &str) -> Result<Self, String> {
         let socket_dir = get_socket_dir();
         fs::create_dir_all(&socket_dir)
             .map_err(|e| format!("Failed to create socket directory: {}", e))?;
@@ -997,6 +1071,104 @@ impl SpawnLock {
     }
 }
 
+fn try_lock_session(socket_dir: &Path, session: &str) -> Option<fs::File> {
+    let lock = open_lock_file(&SessionFile::Lock.path_in(socket_dir, session)).ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
+/// A concurrent caller may be replacing this daemon under the spawn lock.
+/// It cleans the old files itself before publishing the replacement.
+pub(crate) fn cleanup_finished_session(socket_dir: &Path, session: &str, pid: u32) {
+    let Some(_lock) = try_lock_session(socket_dir, session) else {
+        return;
+    };
+    if owns_session(socket_dir, session, pid) {
+        remove_daemon_files(socket_dir, session);
+    }
+}
+
+/// Checks the opt-in session limit and holds the directory's admission lock
+/// until the caller publishes its PID. Like a spawn lock, the lock file stays
+/// in place so concurrent processes always lock the same file.
+pub(crate) fn lock_session_capacity(socket_dir: &Path) -> Result<Option<fs::File>, String> {
+    const LIMIT_ENV: &str = "AGENT_BROWSER_MAX_SESSIONS";
+    let invalid_limit = || format!("{LIMIT_ENV} must be a positive integer");
+    let limit = match env::var(LIMIT_ENV) {
+        Ok(raw) => raw
+            .parse::<std::num::NonZeroUsize>()
+            .map_err(|_| invalid_limit())?
+            .get(),
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(env::VarError::NotUnicode(_)) => return Err(invalid_limit()),
+    };
+
+    let path = socket_dir.join(".session-capacity.lock");
+    let lock = open_lock_file(&path)?;
+    lock.lock().map_err(|e| {
+        format!(
+            "Failed to lock session capacity in {}: {e}",
+            socket_dir.display()
+        )
+    })?;
+    let active = count_live_session_pids(socket_dir).map_err(|e| {
+        format!(
+            "Failed to count active sessions in {}: {e}",
+            socket_dir.display()
+        )
+    })?;
+    if active >= limit {
+        return Err(format!(
+            "Session limit reached ({LIMIT_ENV}={limit}). Run `agent-browser session list` to find a session, then `agent-browser --session <name> close` to free a slot."
+        ));
+    }
+    Ok(Some(lock))
+}
+
+/// Counts PID records without cleaning sidecars that another daemon can own.
+fn count_live_session_pids(socket_dir: &Path) -> std::io::Result<usize> {
+    let mut active = 0;
+    for entry in fs::read_dir(socket_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(session) = name.to_str().and_then(|name| name.strip_suffix(".pid")) else {
+            continue;
+        };
+        if !is_valid_session_name(session) || is_standalone_dashboard_record(socket_dir, session)? {
+            continue;
+        }
+        let record = match read_pid_record(&entry) {
+            Ok(record) => record,
+            // A daemon can shut down while the directory is being read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let Some(pid) = record
+            .as_deref()
+            .and_then(|record| std::str::from_utf8(record).ok())
+            .and_then(|record| record.trim().parse::<u32>().ok())
+            .filter(|pid| *pid != 0)
+        else {
+            continue;
+        };
+        #[cfg(unix)]
+        if i32::try_from(pid).is_err() {
+            continue;
+        }
+        if is_pid_alive(pid) {
+            active += 1;
+        }
+    }
+    Ok(active)
+}
+
+fn read_pid_record(entry: &fs::DirEntry) -> std::io::Result<Option<Vec<u8>>> {
+    if !entry.file_type()?.is_file() {
+        return Ok(None);
+    }
+    fs::read(entry.path()).map(Some)
+}
+
 /// Opens the lock file without following a symlink. On Unix the file must be
 /// a regular file owned by the current user; a wider mode left by an earlier
 /// version is narrowed to 0600 through the open descriptor.
@@ -1006,7 +1178,16 @@ fn open_lock_file(path: &Path) -> Result<fs::File, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|e| {
         #[cfg(unix)]
@@ -1018,6 +1199,21 @@ fn open_lock_file(path: &Path) -> Result<fs::File, String> {
         }
         format!("Failed to open session lock {}: {}", path.display(), e)
     })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed to inspect session lock {}: {e}", path.display()))?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "Refusing session lock {}: it is not a regular file",
+                path.display()
+            ));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1079,6 +1275,8 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
 }
 
 fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
+    let socket_dir = get_socket_dir();
+    ensure_no_dashboard_conflict(&socket_dir, session)?;
     let mut restarted = false;
 
     // Socket connectivity is the sole liveness check — no PID check — so
@@ -1116,7 +1314,6 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
     cleanup_stale_files(session);
 
     // Ensure socket directory exists
-    let socket_dir = get_socket_dir();
     if !socket_dir.exists() {
         fs::create_dir_all(&socket_dir)
             .map_err(|e| format!("Failed to create socket directory: {}", e))?;

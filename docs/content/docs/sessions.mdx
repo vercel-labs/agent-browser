@@ -39,6 +39,14 @@ Each session has its own:
 - Navigation history
 - Authentication state
 
+## Limiting concurrent sessions
+
+Set `AGENT_BROWSER_MAX_SESSIONS` to a positive integer in the environment of each CLI invocation and MCP server that shares a socket directory. Each agent-browser namespace has its own socket directory and limit. The limit checks live daemon PIDs, so use it with callers in the same operating system PID namespace. It counts sessions that attach to a shared browser and excludes the standalone dashboard. An unset variable leaves startup uncapped. An empty or invalid value fails daemon startup.
+
+At capacity, you can keep using a running daemon. Commands that need to start a daemon fail, including a `close` that needs to start a daemon to enforce stored settings. A command that replaces an incompatible daemon stops it before attempting to start the replacement, which also needs a slot. Run `agent-browser session list` in the same socket directory and namespace, then `agent-browser --session <name> close` for a session you no longer need. Retry once a slot is free.
+
+When using the standalone dashboard, choose a session name other than `dashboard` in the same socket directory. The dashboard and that session name use the same files.
+
 ## Changing settings on a running session
 
 Each command carries the settings you set for it, whether from a flag, an environment variable, or the config file. The daemon compares them with what the session is running and acts on the difference:

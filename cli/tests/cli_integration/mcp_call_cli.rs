@@ -57,6 +57,10 @@ fn mcp_call(args: &[&str], stdin: Option<&str>) -> (i32, Value) {
 }
 
 fn mcp_stdio(command: &mut Command, arguments: &[Value]) -> (Output, Vec<Value>) {
+    mcp_stdio_tool(command, "agent_browser_session", arguments)
+}
+
+fn mcp_stdio_tool(command: &mut Command, tool: &str, arguments: &[Value]) -> (Output, Vec<Value>) {
     let mut requests = vec![
         json!({
             "jsonrpc": "2.0",
@@ -75,7 +79,7 @@ fn mcp_stdio(command: &mut Command, arguments: &[Value]) -> (Output, Vec<Value>)
             "jsonrpc": "2.0",
             "id": index + 1,
             "method": "tools/call",
-            "params": {"name": "agent_browser_session", "arguments": arguments}
+            "params": {"name": tool, "arguments": arguments}
         })
     }));
     requests.push(json!({
@@ -108,6 +112,53 @@ fn mcp_stdio(command: &mut Command, arguments: &[Value]) -> (Output, Vec<Value>)
         .take(arguments.len())
         .collect();
     (output, calls)
+}
+
+#[test]
+fn session_cap_is_shared_by_cli_and_mcp() {
+    let home = tempfile::Builder::new()
+        .prefix("ab-cap")
+        .tempdir_in(if cfg!(unix) {
+            "/tmp".into()
+        } else {
+            std::env::temp_dir()
+        })
+        .unwrap();
+    let capped = || {
+        let mut cmd = command(&home);
+        cmd.env("AGENT_BROWSER_MAX_SESSIONS", "1")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "60000");
+        cmd
+    };
+    let first = run(
+        capped().args(["--session", "first", "stream", "status"]),
+        "",
+    );
+    let second = run(
+        capped().args(["--json", "--session", "second", "stream", "status"]),
+        "",
+    );
+    let (_, calls) = mcp_stdio_tool(
+        capped().args(["mcp", "--tools", "debug"]),
+        "agent_browser_stream_status",
+        &[json!({"session": "first"}), json!({"session": "second"})],
+    );
+    let cleanup = run(capped().args(["close", "--all"]), "");
+    assert!(cleanup.status.success(), "{cleanup:?}");
+    assert!(first.status.success(), "{first:?}");
+    assert!(!second.status.success(), "{second:?}");
+    let cli: Value = serde_json::from_slice(&second.stdout).unwrap();
+    let error = cli["error"].as_str().unwrap();
+    assert!(
+        error.contains("Session limit reached (AGENT_BROWSER_MAX_SESSIONS=1)"),
+        "{error}"
+    );
+    assert_eq!(calls[0]["result"]["isError"], false, "{:?}", calls[0]);
+    assert_eq!(calls[1]["result"]["isError"], true, "{:?}", calls[1]);
+    assert_eq!(
+        calls[1]["result"]["structuredContent"]["response"]["error"],
+        error
+    );
 }
 
 fn assert_project_warning(stderr: &str, count: usize) {

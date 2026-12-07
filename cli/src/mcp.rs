@@ -783,7 +783,7 @@ fn initialize_result(params: Option<&Value>, config: &McpConfig) -> Value {
             "version": env!("CARGO_PKG_VERSION")
         },
         "instructions": format!(
-            "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {}",
+            "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {} To limit new session daemons, set AGENT_BROWSER_MAX_SESSIONS in the MCP server's launch environment and use the same positive integer for CLI commands sharing its socket directory. If a tool call reaches the limit, close a session you no longer need before retrying.",
             config.profile_names().join(", "),
             SHARED_ARGUMENTS_INSTRUCTIONS
         )
