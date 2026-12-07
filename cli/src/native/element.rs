@@ -1846,6 +1846,12 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     if (!hitInteractiveInsideLabel && hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
     const elLabel = el.closest ? el.closest('label') : null;
     if (!hitInteractiveInsideLabel && elLabel && elLabel.contains(hit)) return null;
+    // An overlay link to the same destination (same href and target) as the target link.
+    if (el.matches && el.matches('a[href]')) {
+        const hitLink = hit.closest ? hit.closest('a[href]') : null;
+        if (hitLink && hitLink.href === el.href && el.protocol !== 'javascript:'
+            && (hitLink.getAttribute('target') || '') === (el.getAttribute('target') || '')) return null;
+    }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
     else if (typeof hit.className === 'string' && hit.className.trim())

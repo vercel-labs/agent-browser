@@ -2942,6 +2942,52 @@ async fn e2e_check_refuses_interactive_cover_and_allows_plain_label() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_click_allows_same_destination_overlay_link() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    let html = concat!(
+        "<body style='margin:0'>",
+        "<article style='position:relative;margin-top:30px;width:200px;height:40px'>",
+        "<h3 style='margin:0'><a id='own' href='#story' onclick='window.__own=1'>Story</a></h3>",
+        "<a href='#story' onclick='window.__cover=1' style='position:absolute;inset:0' tabindex='-1' aria-hidden='true'></a></article>",
+        "<article style='position:relative;margin-top:30px;width:200px;height:40px'>",
+        "<h3 style='margin:0'><a id='other' href='#story'>Story</a></h3>",
+        "<a href='#ad' style='position:absolute;inset:0' tabindex='-1'></a></article>",
+        "</body>"
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": url}),
+            &mut state,
+        )
+        .await,
+    );
+    let own = execute_command(
+        &json!({"id": "5", "action": "click", "selector": "#own"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&own);
+    // The press lands on the overlay link, not on #own's own handler.
+    assert_evaluate(&mut state, "7", "window.__cover === 1", json!(true)).await;
+    let other = execute_command(
+        &json!({"id": "6", "action": "click", "selector": "#other"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(other["success"], false, "foreign link cover: {other}");
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_semantic_find_honors_selected_frame() {
     let mut state = DaemonState::new();
     assert_success(
