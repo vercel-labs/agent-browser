@@ -492,6 +492,7 @@ pub struct DaemonOptions<'a> {
     pub allow_file_access: bool,
     pub hide_scrollbars: bool,
     pub webgpu: bool,
+    pub smooth_scrolling: bool,
     pub profile: Option<&'a str>,
     pub state: Option<&'a str>,
     pub provider: Option<&'a str>,
@@ -536,6 +537,7 @@ impl DaemonOptions<'static> {
             allow_file_access: false,
             hide_scrollbars: true,
             webgpu: false,
+            smooth_scrolling: false,
             profile: None,
             state: None,
             provider: None,
@@ -592,15 +594,19 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(p) = opts.proxy {
         cmd.env("AGENT_BROWSER_PROXY", p);
+        for (name, value) in [
+            ("AGENT_BROWSER_PROXY_USERNAME", opts.proxy_username),
+            ("AGENT_BROWSER_PROXY_PASSWORD", opts.proxy_password),
+        ] {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            } else {
+                cmd.env_remove(name);
+            }
+        }
     }
     if let Some(pb) = opts.proxy_bypass {
         cmd.env("AGENT_BROWSER_PROXY_BYPASS", pb);
-    }
-    if let Some(pu) = opts.proxy_username {
-        cmd.env("AGENT_BROWSER_PROXY_USERNAME", pu);
-    }
-    if let Some(pp) = opts.proxy_password {
-        cmd.env("AGENT_BROWSER_PROXY_PASSWORD", pp);
     }
     if opts.ignore_https_errors {
         cmd.env("AGENT_BROWSER_IGNORE_HTTPS_ERRORS", "1");
@@ -614,6 +620,9 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     );
     if opts.webgpu {
         cmd.env("AGENT_BROWSER_WEBGPU", "1");
+    }
+    if opts.smooth_scrolling {
+        cmd.env("AGENT_BROWSER_SMOOTH_SCROLLING", "1");
     }
     if let Some(prof) = opts.profile {
         cmd.env("AGENT_BROWSER_PROFILE", prof);
@@ -1039,6 +1048,26 @@ fn open_lock_file(path: &Path) -> Result<fs::File, String> {
         }
     }
     Ok(file)
+}
+
+/// Whether a `close` has nothing to do: the session has no daemon to answer it
+/// and keeps no stored settings, which only a daemon can enforce. Holding the
+/// spawn lock makes the answer final, so a daemon another command starts at the
+/// same moment is not missed (issue #2709).
+///
+/// `cleanup` runs while that lock is still held, for callers that end the
+/// session in place. A daemon cannot start between the decision and the cleanup,
+/// so it never finds the tab binding and attach record already gone.
+pub fn close_without_daemon<F>(session: &str, cleanup: F) -> Result<bool, String>
+where
+    F: FnOnce(),
+{
+    let _lock = SpawnLock::acquire(session)?;
+    if daemon_ready(session) || crate::session_settings::has_stored(session) {
+        return Ok(false);
+    }
+    cleanup();
+    Ok(true)
 }
 
 /// Returns a ready daemon for the session, starting one if needed. Callers for
@@ -1830,6 +1859,7 @@ mod tests {
             allow_file_access: false,
             hide_scrollbars: true,
             webgpu: false,
+            smooth_scrolling: false,
             profile: None,
             state: None,
             provider: None,
@@ -1876,6 +1906,49 @@ mod tests {
             daemon_config_fingerprint(&domains_changed),
             "allowed domains are browser launch state, not daemon identity"
         );
+    }
+
+    #[test]
+    fn daemon_proxy_credentials_are_scoped_to_the_effective_proxy() {
+        let mut opts = test_daemon_options(None, false, None);
+        opts.proxy = Some("http://new-proxy:8080");
+        let mut cmd = Command::new("agent-browser");
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGENT_BROWSER_PROXY")),
+            Some(&Some(std::ffi::OsStr::new("http://new-proxy:8080")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGENT_BROWSER_PROXY_USERNAME")),
+            Some(&None)
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("AGENT_BROWSER_PROXY_PASSWORD")),
+            Some(&None)
+        );
+    }
+
+    #[test]
+    fn daemon_proxy_credentials_forward_the_resolved_pair() {
+        let proxy = crate::session_settings::parse_proxy("http://user:secret@proxy.example:8080");
+        let mut opts = test_daemon_options(None, false, None);
+        opts.proxy = Some(&proxy.server);
+        opts.proxy_username = proxy.username.as_deref();
+        opts.proxy_password = proxy.password.as_deref();
+        let mut cmd = Command::new("agent-browser");
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for (key, value) in [
+            ("AGENT_BROWSER_PROXY", "http://proxy.example:8080"),
+            ("AGENT_BROWSER_PROXY_USERNAME", "user"),
+            ("AGENT_BROWSER_PROXY_PASSWORD", "secret"),
+        ] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(key)),
+                Some(&Some(std::ffi::OsStr::new(value)))
+            );
+        }
     }
 
     #[test]
@@ -2377,5 +2450,45 @@ mod tests {
 
         assert!(SpawnLock::acquire("lock-dangling").is_err());
         assert!(!target.exists());
+    }
+
+    /// `close` on an inactive session answers without starting a daemon, and
+    /// the cleanup that ends it happens under the same spawn lock. A session
+    /// that keeps stored settings still starts one, because only a daemon can
+    /// enforce them (#2709).
+    #[test]
+    fn test_close_without_a_daemon_skips_only_an_idle_session() {
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let cleaned = std::cell::Cell::new(0);
+        let cleanup = || cleaned.set(cleaned.get() + 1);
+
+        assert_eq!(close_without_daemon("idle", cleanup), Ok(true));
+        assert_eq!(cleaned.get(), 1, "an idle close cleans up");
+
+        fs::write(SessionFile::Settings.path("idle"), "{}").unwrap();
+        assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
+        fs::remove_file(SessionFile::Settings.path("idle")).unwrap();
+
+        // A live daemon answers the close itself.
+        #[cfg(unix)]
+        {
+            let _listener =
+                std::os::unix::net::UnixListener::bind(get_socket_path("idle")).unwrap();
+            assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
+        }
+        assert_eq!(
+            cleaned.get(),
+            1,
+            "a session that is not idle keeps its binding and attach record"
+        );
     }
 }

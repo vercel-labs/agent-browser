@@ -13,15 +13,20 @@ use tokio::sync::{broadcast, oneshot, RwLock};
 use crate::connection::{get_socket_dir, INTERNAL_DAEMON_SHUTDOWN_ACTION};
 use crate::session_files::SessionFile;
 use crate::session_settings::{
-    named, spec, Connection, Effect, Key, Patch, Persist, Requested, Running, Store,
+    named, spec, Change, Connection, Effect, Engine, Key, Patch, Persist, Requested, Running,
+    Store, Transition, RESTORE_UNIT,
 };
-use crate::validation::{is_valid_session_name, session_name_error};
 
 use super::a11y;
+use super::attach_record;
 use super::auth;
-use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
+use super::bidi;
+use super::bidi::attach::target_label;
+use super::browser::{
+    should_track_target, BrowserManager, PreparedCdp, TabKeep, WaitUntil, WedgeReport,
+};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
-use super::cdp::client::{is_session_detached_error, CdpClient};
+use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
     DispatchMouseEventParams, ExceptionThrownEvent, GetFullAXTreeResult,
@@ -32,25 +37,26 @@ use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
 use super::element::RefMap;
+use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
 use super::network::{self, DomainFilter, EventTracker};
-use super::pointer::{ClickPlan, ClickSpec, Modifiers, MouseButton};
+use super::pointer::{ClickPlan, ClickSpec, MouseButton};
 use super::policy::{ActionPolicy, ConfirmActions, PolicyResult};
 use super::providers;
 use super::react;
 use super::recording::{self, RecordingState};
-use super::screenshot::{self, ScreenshotOptions};
-use super::snapshot::{self, SnapshotOptions};
+use super::screenshot::{self, screenshot_options, ScreenshotOptions};
+use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
 use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
 use super::webdriver::appium::AppiumManager;
-use super::webdriver::backend::{BrowserBackend, WebDriverBackend, WEBDRIVER_UNSUPPORTED_ACTIONS};
+use super::webdriver::backend::{WebDriverBackend, WEBDRIVER_UNSUPPORTED_ACTIONS};
+use super::webdriver::driver::{DriverProcess, LocalDriver};
 use super::webdriver::ios;
-use super::webdriver::safari;
 use super::webmcp;
 
 /// Wait strategy used by `auth_login` when navigating to the login page.
@@ -70,11 +76,36 @@ const AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS: u64 = 100;
 /// fallback selectors are allowed.
 const AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS: u64 = 5_000;
 
-/// Local snapshot ref used to keep the auth element selected during detection
-/// bound to the exact DOM node used by the subsequent interaction.
-const AUTH_LOGIN_ELEMENT_REF: &str = "e1";
-
 const AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR: &str = "auth login --no-navigate requires an existing active HTTP(S) browser page; open the login page first";
+
+/// Fail-closed diagnostics for credential writes that cannot prove the live
+/// top-level document. They never include URL paths, queries, or secrets.
+const AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR: &str =
+    "Could not verify the live login page origin; aborting before filling credentials";
+const AUTH_LOGIN_PAGE_CHANGED_ERROR: &str =
+    "Login page changed during auth login; aborting before filling credentials";
+const AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR: &str =
+    "Login page origin changed during auth login; aborting before filling credentials";
+const AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR: &str =
+    "Active browser page changed during auth login; retry on the intended login page";
+
+/// Stage diagnostics for `auth login`. They are fixed strings so raw URLs,
+/// queries, provider output, and page text never reach the caller.
+const AUTH_LOGIN_NAVIGATION_ERROR: &str =
+    "Could not navigate to the login page; verify the credential URL is reachable";
+const AUTH_LOGIN_USERNAME_FIELD_ERROR: &str = "Could not find the username field on the login page";
+const AUTH_LOGIN_PASSWORD_FIELD_ERROR: &str = "Could not find the password field on the login page";
+const AUTH_LOGIN_SUBMIT_BUTTON_ERROR: &str = "Could not find the submit button on the login page";
+const AUTH_LOGIN_FILL_ERROR: &str =
+    "Could not fill the selected login field; it may have changed or lost focus";
+const AUTH_LOGIN_SUBMIT_ERROR: &str =
+    "Could not submit the login form; it may have changed or lost focus";
+const AUTH_LOGIN_SUBMIT_DISABLED_ERROR: &str =
+    "Could not submit the login form; the submit control is disabled";
+/// Terminal failure for a CDP transport, target, or session that went away
+/// mid-login. A fixed string keeps transport and page text out of the caller.
+const AUTH_LOGIN_SESSION_CLOSED_ERROR: &str =
+    "Browser session closed during auth login; reconnect and retry";
 
 pub struct PendingConfirmation {
     pub action: String,
@@ -89,13 +120,14 @@ pub struct PendingConfirmation {
 struct ActiveProviderSession {
     session: providers::ProviderSession,
     plugins: Vec<crate::plugins::PluginConfig>,
+    trust: crate::tls::TrustOptions,
 }
 
 /// Captured request/response metadata used to export HAR 1.2 files.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct HarEntry {
     pub request_id: String,
-    /// Seconds since Unix epoch (CDP `wallTime`), with sub-second precision.
+    /// Seconds since Unix epoch from CDP `wallTime` or a BiDi event timestamp.
     pub wall_time: f64,
     // Request fields
     pub method: String,
@@ -119,6 +151,8 @@ pub struct HarEntry {
     /// Monotonic timestamp (seconds) from `Network.loadingFinished`; used to
     /// compute the `receive` timing phase.
     pub loading_finished_timestamp: Option<f64>,
+    pub response_started_timestamp: Option<f64>,
+    pub response_completed_timestamp: Option<f64>,
     /// Response body fetched via `Network.getResponseBody` when the entry
     /// finished loading, subject to the active [`HarContentMode`] and size caps.
     pub response_body: Option<String>,
@@ -157,9 +191,9 @@ impl HarContentMode {
 
 /// Bodies larger than this are not embedded in the HAR (the entry keeps its
 /// size/MIME metadata either way).
-const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
-const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct RouteEntry {
     pub url_pattern: String,
@@ -180,25 +214,19 @@ pub struct RouteResponse {
     pub allow_origin: Option<String>,
 }
 
-#[derive(Clone, serde::Serialize)]
-pub struct TrackedRequest {
-    pub url: String,
-    pub method: String,
-    pub headers: Value,
-    pub timestamp: u64,
-    #[serde(rename = "resourceType")]
-    pub resource_type: String,
-    #[serde(rename = "requestId")]
-    pub request_id: String,
-    #[serde(rename = "postData", skip_serializing_if = "Option::is_none")]
-    pub post_data: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<i64>,
-    #[serde(rename = "responseHeaders", skip_serializing_if = "Option::is_none")]
-    pub response_headers: Option<Value>,
-    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
-    pub mime_type: Option<String>,
+impl RouteEntry {
+    /// Returns whether this route applies to the given URL and resource type.
+    pub(crate) fn matches(&self, url: &str, resource_type: &str) -> bool {
+        route_url_matches(&self.url_pattern, url)
+            && (self.resource_types.is_empty()
+                || self
+                    .resource_types
+                    .iter()
+                    .any(|rt| rt.eq_ignore_ascii_case(resource_type)))
+    }
 }
+
+pub use super::network::{RequestTracker, TrackedRequest};
 
 pub struct FetchPausedRequest {
     pub request_id: String,
@@ -225,6 +253,7 @@ pub struct PendingDialog {
     /// Flat CDP session the dialog opened on. A dialog on a background tab
     /// must not block commands targeting the active tab.
     pub session_id: Option<String>,
+    pub owner_context: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -232,6 +261,7 @@ pub struct MouseState {
     pub x: f64,
     pub y: f64,
     pub buttons: i32,
+    pub modifiers: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +293,7 @@ struct DrainedEvents {
     attached_page_sessions: Vec<(TargetInfo, String)>,
     /// Cross-origin iframe (frame_id, session_id) pairs from Target.attachedToTarget.
     attached_iframe_sessions: Vec<(String, String)>,
+    waiting_for_debugger_sessions: HashSet<String>,
     /// Worker-like targets that can initiate network traffic but do not support
     /// page-domain setup.
     attached_worker_sessions: Vec<(TargetInfo, String)>,
@@ -275,6 +306,13 @@ struct DrainedEvents {
     /// while HAR recording; bodies are fetched for these in
     /// `apply_drained_events` before Chrome evicts them (e.g. on navigation).
     har_finished_requests: Vec<(String, Option<String>)>,
+    /// Console/exception events emitted by an iframe session that was just
+    /// attached in this same drain (for example when `fetch_handler_task`
+    /// enabled Runtime before `active_iframe_sessions` was refreshed).
+    early_iframe_console_events: Vec<(String, String, Value)>,
+    /// Sessions whose dialog closed, including background tabs, so the press
+    /// that dialog blocked can finish releasing its keys.
+    closed_dialog_sessions: Vec<Option<String>>,
 }
 
 fn is_active_iframe_network_event(
@@ -288,12 +326,27 @@ fn is_active_iframe_network_event(
         && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
 }
 
-fn active_frame_scope_may_have_changed(drained: &DrainedEvents) -> bool {
-    !drained.attached_iframe_sessions.is_empty()
-        || !drained.detached_iframe_sessions.is_empty()
+pub(super) fn is_active_iframe_console_event(
+    method: &str,
+    session_id: Option<&str>,
+    active_iframe_sessions: &HashSet<String>,
+) -> bool {
+    matches!(
+        method,
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+    ) && session_id.is_some_and(|sid| active_iframe_sessions.contains(sid))
+}
+
+fn active_frame_scope_may_have_changed(
+    drained: &DrainedEvents,
+    active_session_changed: bool,
+    detached_from_active_scope: bool,
+) -> bool {
+    active_session_changed
+        || detached_from_active_scope
+        || !drained.attached_iframe_sessions.is_empty()
         || !drained.attached_page_sessions.is_empty()
         || !drained.new_targets.is_empty()
-        || !drained.destroyed_targets.is_empty()
 }
 
 /// Launch fields that only describe a browser agent-browser starts itself. The CLI never
@@ -321,6 +374,7 @@ const LOCAL_ONLY_LAUNCH_FIELDS: &[&str] = &[
 enum AttachedTarget {
     CdpUrl(String),
     CdpPort(u64),
+    Firefox(String),
     AutoConnect,
     Provider(String),
 }
@@ -349,11 +403,20 @@ impl AttachedTarget {
         Some(Self::Provider(provider.to_ascii_lowercase()))
     }
 
-    /// The target a successful launch leaves the session attached to. The iOS and
-    /// Safari providers are WebDriver-backed and have no CDP attach to resume.
+    /// The target a successful launch leaves the session attached to. The iOS,
+    /// Safari, and Ladybird providers are WebDriver-backed and have no CDP attach to resume.
     fn from_launch_command(cmd: &Value) -> Option<Self> {
         Self::named_by(cmd)
-            .filter(|target| !matches!(target, Self::Provider(p) if p == "ios" || p == "safari"))
+            .filter(|target| !matches!(target, Self::Provider(p) if is_webdriver_provider(p)))
+    }
+
+    fn from_successful_launch(cmd: &Value, engine: &str) -> Option<Self> {
+        Some(match Self::from_launch_command(cmd)? {
+            Self::CdpUrl(url) if engine == "firefox" => Self::Firefox(url),
+            Self::CdpPort(port) if engine == "firefox" => Self::Firefox(port.to_string()),
+            Self::Provider(provider) if provider == "ios" || provider == "safari" => return None,
+            target => target,
+        })
     }
 
     /// Whether the browser runs on another machine than the daemon, so it
@@ -362,7 +425,7 @@ impl AttachedTarget {
         match self {
             Self::Provider(_) => true,
             Self::CdpPort(_) | Self::AutoConnect => false,
-            Self::CdpUrl(url) => {
+            Self::CdpUrl(url) | Self::Firefox(url) => {
                 let authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
                 let authority = authority.split(['/', '?']).next().unwrap_or("");
                 let authority = authority.rsplit('@').next().unwrap_or("");
@@ -384,6 +447,7 @@ impl AttachedTarget {
         let (key, value) = match self {
             Self::CdpUrl(url) => ("cdpUrl", json!(url)),
             Self::CdpPort(port) => ("cdpPort", json!(port)),
+            Self::Firefox(target) => ("cdpUrl", json!(target)),
             Self::AutoConnect => ("autoConnect", json!(true)),
             Self::Provider(provider) => ("provider", json!(provider)),
         };
@@ -393,7 +457,8 @@ impl AttachedTarget {
 
 /// Points a launch that names no connection target at the browser the session is
 /// attached to, without the fields only a local launch honors, so it runs exactly
-/// like the original attach. Returns `None` when the launch needs no rewrite.
+/// like the original attach. A Firefox attachment supplies the endpoint without
+/// becoming an engine setting. Returns `None` when the launch needs no rewrite.
 fn resolve_launch_target(cmd: &Value, attached: Option<&AttachedTarget>) -> Option<Value> {
     let attached = attached?;
     if AttachedTarget::named_by(cmd).is_some() {
@@ -404,6 +469,11 @@ fn resolve_launch_target(cmd: &Value, attached: Option<&AttachedTarget>) -> Opti
         resolved.remove(*field);
     }
     attached.insert_into(&mut resolved);
+    if matches!(attached, AttachedTarget::Firefox(_)) {
+        if let Some(engine) = cmd.get("engine").and_then(Value::as_str) {
+            resolved.insert("engine".to_string(), json!(engine));
+        }
+    }
     Some(Value::Object(resolved))
 }
 
@@ -417,7 +487,7 @@ fn validate_ca_cert_launch_mode(
     }
     if external_launch {
         return Err(
-            "CA trust is active for this session and requires a locally launched Chromium browser on Linux. Pass --no-ca-cert to clear it before using CDP, auto-connect, or a provider."
+            "CA trust is active for this session and requires a locally launched Chromium browser on Linux. Pass --no-ca-cert to clear it before using CDP or auto-connect."
                 .to_string(),
         );
     }
@@ -515,6 +585,7 @@ pub struct InitScriptSetup {
 /// to tell a relaunch that changes them from one that does not.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct LaunchSeed {
+    owned_firefox: bool,
     user_agent: Option<String>,
     emulated_media: Option<EmulatedMedia>,
     /// The window-sizing launch arguments in effect.
@@ -580,6 +651,7 @@ impl SessionSetup {
         });
         Self {
             launch_seed: LaunchSeed {
+                owned_firefox: false,
                 user_agent: user_agent.clone(),
                 emulated_media: emulated_media.clone(),
                 window_sizing: window_sizing_args(&options.args),
@@ -588,6 +660,25 @@ impl SessionSetup {
             emulated_media,
             ..Self::default()
         }
+    }
+
+    fn for_owned_firefox_launch(&self, options: &LaunchOptions) -> Self {
+        let mut launch = Self::from_launch_options(options);
+        launch.launch_seed.owned_firefox = true;
+        let mut setup = if self.launch_seed.owned_firefox {
+            self.clone().carried_into_relaunch(launch)
+        } else {
+            launch
+        };
+        if let Some((width, height)) = options.viewport_size {
+            setup.viewport = Some(ViewportSetup {
+                width: width as i32,
+                height: height as i32,
+                device_scale_factor: 1.0,
+                mobile: false,
+            });
+        }
+        setup
     }
 
     /// The setup for a relaunched browser: what was set at runtime, with the
@@ -646,15 +737,32 @@ impl SessionSetup {
     }
 }
 
+/// Raw Chrome switches that would defeat the join's TLS verification or send
+/// its connections somewhere the egress proxy cannot pin.
+const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
+    "--ignore-certificate-errors",
+    "--ignore-certificate-errors-spki-list",
+    "--allow-insecure-localhost",
+    "--disable-web-security",
+    "--proxy-server",
+    "--proxy-pac-url",
+    "--proxy-auto-detect",
+    "--host-resolver-rules",
+];
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub appium: Option<AppiumManager>,
-    pub safari_driver: Option<safari::SafariDriverProcess>,
+    pub local_driver: Option<DriverProcess>,
     pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
+    pub firefox: Option<bidi::session::FirefoxSession>,
+    pub firefox_poller: Option<bidi::stream::Poller>,
     pub backend_type: BackendType,
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
+    /// Structured `data` for the failure of the command being run.
+    error_data: Option<Value>,
     /// The last snapshot of each open tab, keyed by page session id; the implicit
     /// baseline of `diff snapshot`.
     last_snapshots: HashMap<String, LastSnapshot>,
@@ -675,6 +783,7 @@ pub struct DaemonState {
     pub restore_validation_pending: bool,
     pub restore_save_status: String,
     pub restore_saved_path: Option<String>,
+    pub restore_identity_unresolved: bool,
     /// When the most recent browser-touching command finished. Periodic
     /// autosaves wait for a quiet period after this so a multi-second save
     /// never lands in the middle of an active command burst.
@@ -717,18 +826,23 @@ pub struct DaemonState {
     pub confirm_actions: Option<ConfirmActions>,
     pub inspect_server: Option<InspectServer>,
     pub routes: Arc<RwLock<Vec<RouteEntry>>>,
-    pub tracked_requests: Vec<TrackedRequest>,
+    pub tracked_requests: RequestTracker,
     pub request_tracking: bool,
     pub active_frame_id: Option<String>,
+    follow_opened_tabs: bool,
+    tab_notices: Vec<TabNotice>,
     /// Cross-origin iframe frame_id → dedicated CDP session_id.
     /// Populated by Target.attachedToTarget events from Target.setAutoAttach.
     /// Entries are retained across tab changes because Chrome does not emit a
     /// second attachment event when returning to an already-attached tab.
     /// Target.detachedFromTarget events remove stale sessions.
     pub iframe_sessions: HashMap<String, String>,
+    /// (session_id, frame_id) -> default execution context id from
+    /// `Runtime.executionContextCreated`.
+    pub frame_contexts: HashMap<(String, String), i64>,
     /// Dedicated iframe sessions reachable from the currently active page.
-    /// Network tracking uses this subset so background-tab iframe traffic is
-    /// not mixed into the active tab's request list or HAR capture.
+    /// Network tracking and console/exception capture use this subset so
+    /// background-tab iframe events are not mixed into the active tab.
     pub active_iframe_sessions: HashSet<String>,
     /// Origin-scoped extra HTTP headers set via `--headers` on navigate.
     /// Key is the origin (scheme + host + port), value is the headers map.
@@ -737,6 +851,20 @@ pub struct DaemonState {
     /// Last document URL the domain filter blocked, keyed by frame ID, so
     /// navigation can report a redirect that landed on the blocked page.
     pub blocked_documents: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Address rules for the tab a `poppy join` is running in, checked by the
+    /// fetch handler before each of its requests is sent.
+    pub poppy_guard: Arc<RwLock<Option<super::poppy::JoinGuard>>>,
+    /// A failed join's browser process whose death could not be confirmed. While
+    /// this is set, every browser command is refused until the kill succeeds.
+    pub quarantined_poppy_process: Option<super::browser::BrowserProcess>,
+    /// Why the last confirmed-kill attempt failed, for the refusal message.
+    pub poppy_quarantine_error: Option<String>,
+    /// Egress proxies a successful join keeps alive, so Chrome can keep using
+    /// them until the browser closes.
+    pub(super) poppy_proxies: Vec<super::poppy_proxy::PoppyProxyHandle>,
+    /// Basic credentials per poppy proxy origin, answered only for a proxy
+    /// authentication challenge from that exact origin.
+    pub(super) poppy_proxy_auth: Arc<RwLock<HashMap<String, (String, String)>>>,
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
@@ -763,6 +891,12 @@ pub struct DaemonState {
     /// A mouse button left logically down because a dialog opened between
     /// mousePressed and mouseReleased; released when the dialog is resolved.
     pub pending_pointer_release: Option<super::interaction::PendingRelease>,
+    /// Key releases a dialog left unsent during `press`, per owner; each goes
+    /// out once the dialog that blocked it closes.
+    pub pending_key_releases: Vec<super::interaction::PendingKeyReleases>,
+    /// Whether the attached browser runs on macOS, cached with a weak handle to
+    /// the connection that answered, so reconnecting never reuses it.
+    pub(crate) target_platform: Option<(std::sync::Weak<CdpClient>, bool)>,
     /// When true, automatically dismiss `beforeunload` dialogs and accept `alert`
     /// dialogs so they never block the agent.  Enabled by default.
     pub auto_dialog: bool,
@@ -780,6 +914,8 @@ pub struct DaemonState {
     /// External browser this session attached to; target-less launches resolve to it.
     attached_target: Option<AttachedTarget>,
     effective_ca_cert: Option<EffectiveCaCert>,
+    /// Resolved TLS trust options for provider API, cleanup, and CDP connections.
+    pub trust: crate::tls::TrustOptions,
     /// Whether browser-level auto-attach has been enabled for the current
     /// browser so top-level popups pause before their first request.
     network_auto_attach_installed: bool,
@@ -816,14 +952,128 @@ pub struct DaemonState {
 }
 
 fn default_idle_shutdown_is_blocked(
-    is_webdriver: bool,
+    headed_webdriver: bool,
     provider_owned: bool,
     browser_blocks_shutdown: bool,
 ) -> bool {
-    is_webdriver || (!provider_owned && browser_blocks_shutdown)
+    headed_webdriver || (!provider_owned && browser_blocks_shutdown)
+}
+
+/// Records a HAR entry into `entries` while enforcing `HAR_MAX_ENTRIES`, URL/header size caps,
+/// and the shared request/response body byte budget.
+fn record_har_entry_into(
+    entries: &mut Vec<HarEntry>,
+    body_total_bytes: &mut usize,
+    mut entry: HarEntry,
+) -> bool {
+    if entries.len() >= network::HAR_MAX_ENTRIES {
+        return false;
+    }
+    entry.url = network::clip(&entry.url, network::MAX_REQUEST_URL_BYTES);
+    entry.method = network::clip(&entry.method, network::MAX_REQUEST_LABEL_BYTES);
+    entry.resource_type = network::clip(&entry.resource_type, network::MAX_REQUEST_LABEL_BYTES);
+    entry.request_headers = network::clip_header_pairs(
+        entry
+            .request_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+        network::MAX_REQUEST_HEADERS_BYTES,
+    );
+    if let Some(body) = entry.post_data.take() {
+        if !body.is_empty()
+            && body.len() <= HAR_MAX_BODY_BYTES
+            && *body_total_bytes + body.len() <= HAR_MAX_TOTAL_BODY_BYTES
+        {
+            *body_total_bytes += body.len();
+            entry.post_data = Some(body);
+        }
+    }
+    entries.push(entry);
+    true
 }
 
 impl DaemonState {
+    /// Fails when this session is attached through `--auto-connect`, which
+    /// is the user's own browser, not one the agent controls.
+    pub(super) fn refuse_auto_connect(&self) -> Result<(), String> {
+        if self.attached_target == Some(AttachedTarget::AutoConnect)
+            || self.settings.connection() == Connection::AutoConnect
+        {
+            return Err(
+                "This session is attached through --auto-connect; start a dedicated session without --cdp or --auto-connect"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the session launched Chrome to ignore TLS errors, which a join
+    /// must refuse because it depends on certificate verification.
+    pub(super) fn ignore_https_errors(&self) -> bool {
+        self.settings.launch_options().ignore_https_errors
+    }
+
+    /// Whether the session launched Chrome behind an external proxy, which a
+    /// join must refuse because pinned addresses bypass it.
+    pub(super) fn has_configured_proxy(&self) -> bool {
+        self.settings.launch_options().proxy.is_some()
+    }
+
+    /// A raw launch switch that would defeat the join's TLS verification or
+    /// send its connections somewhere the egress proxy cannot pin. Checks both
+    /// configured settings args and the final argv passed to launched Chrome
+    /// (covering launch mutators and Chromium's single-dash `-flag` syntax).
+    pub(super) fn raw_launch_bypass(&self) -> Option<String> {
+        let launched = self
+            .browser
+            .as_ref()
+            .map_or(&[][..], |mgr| mgr.launched_chrome_args());
+        self.settings
+            .launch_options()
+            .args
+            .iter()
+            .chain(launched.iter())
+            .find_map(|arg| {
+                let arg = arg.trim();
+                let name = arg.split('=').next().unwrap_or(arg);
+                let normalized = name.strip_prefix("--").or_else(|| name.strip_prefix('-'))?;
+                REFUSED_LAUNCH_SWITCHES
+                    .iter()
+                    .find(|refused| {
+                        let expected = refused.strip_prefix("--").unwrap_or(refused);
+                        normalized.eq_ignore_ascii_case(expected)
+                    })
+                    .map(|refused| (*refused).to_string())
+            })
+    }
+
+    /// Fails unless this session launched and owns its browser process.
+    /// External `--cdp`, `--auto-connect`, provider, and direct-page
+    /// connections cannot be terminated cleanly if a join page fails to unload.
+    pub(super) fn require_owned_browser(&self) -> Result<(), String> {
+        // Only Chrome has a process tree the daemon can kill and confirm dead,
+        // which a failed join depends on.
+        let other_backend = self.firefox.is_some()
+            || self.webdriver_backend.is_some()
+            || self.local_driver.is_some()
+            || self.appium.is_some();
+        if self.attached_target.is_some()
+            || !matches!(self.settings.connection(), Connection::Local)
+            || other_backend
+            || self.browser.as_ref().is_some_and(|mgr| !mgr.owns_browser())
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|mgr| !mgr.launches_chrome())
+        {
+            return Err(
+                "poppy join requires a Chrome browser launched by this session; start a dedicated session without --cdp or --auto-connect"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn tracked_snapshot_tabs(&self) -> usize {
         self.last_snapshots.len()
@@ -840,11 +1090,16 @@ impl DaemonState {
     }
 
     /// Queue a warning for the current command's response.
-    fn push_action_warning(&mut self, warning: &str) {
+    pub(crate) fn push_action_warning(&mut self, warning: &str) {
         self.pending_action_warning = Some(match self.pending_action_warning.take() {
             Some(existing) => format!("{}\n{}", existing, warning),
             None => warning.to_string(),
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_action_warning(&self) -> Option<&str> {
+        self.pending_action_warning.as_deref()
     }
 
     /// The client received the `page_wedged` response to request `id`, so it
@@ -876,6 +1131,7 @@ impl DaemonState {
             env::var("AGENT_BROWSER_SESSION").unwrap_or_else(|_| "default".to_string());
         let security = settings.security();
         let restore = settings.restore();
+        let restore_key_set = restore.key.is_some();
         // A corrupt binding file is surfaced later, on attach; it does not
         // enable pinning here because its pinned state is unknowable.
         let pin_tab = settings.pin_tab()
@@ -889,11 +1145,14 @@ impl DaemonState {
         Self {
             browser: None,
             appium: None,
-            safari_driver: None,
+            local_driver: None,
             webdriver_backend: None,
+            firefox: None,
+            firefox_poller: None,
             backend_type: BackendType::Cdp,
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
+            error_data: None,
             last_snapshots: HashMap::new(),
             screenshot_observations: HashMap::new(),
             domain_filter: Arc::new(RwLock::new(
@@ -911,7 +1170,11 @@ impl DaemonState {
             restore_check_url: restore.check_url,
             restore_check_text: restore.check_text,
             restore_check_fn: restore.check_fn,
-            restore_status: "not_configured".to_string(),
+            restore_status: if restore_key_set {
+                "pending".to_string()
+            } else {
+                "not_configured".to_string()
+            },
             restore_status_detail: None,
             restore_skipped_origins: Vec::new(),
             restore_loaded_path: None,
@@ -919,6 +1182,7 @@ impl DaemonState {
             restore_validation_pending: false,
             restore_save_status: "not_attempted".to_string(),
             restore_saved_path: None,
+            restore_identity_unresolved: false,
             last_command_finished: None,
             last_autosave_attempt: None,
             session_id,
@@ -954,13 +1218,21 @@ impl DaemonState {
                 .and_then(ConfirmActions::parse),
             inspect_server: None,
             routes: Arc::new(RwLock::new(Vec::new())),
-            tracked_requests: Vec::new(),
+            tracked_requests: RequestTracker::new(),
             request_tracking: false,
             active_frame_id: None,
+            follow_opened_tabs: false,
+            tab_notices: Vec::new(),
             iframe_sessions: HashMap::new(),
+            frame_contexts: HashMap::new(),
             active_iframe_sessions: HashSet::new(),
             origin_headers: Arc::new(RwLock::new(HashMap::new())),
             blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            poppy_guard: Arc::new(RwLock::new(None)),
+            quarantined_poppy_process: None,
+            poppy_quarantine_error: None,
+            poppy_proxies: Vec::new(),
+            poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
             fetch_handler_task: None,
             dialog_handler_task: None,
@@ -970,6 +1242,8 @@ impl DaemonState {
             undelivered_wedge: None,
             pending_action_warning: None,
             pending_pointer_release: None,
+            pending_key_releases: Vec::new(),
+            target_platform: None,
             stream_client: None,
             stream_server: None,
             idle_activity: Arc::new(IdleActivity::new()),
@@ -977,6 +1251,7 @@ impl DaemonState {
             cdp_headers: None,
             attached_target: None,
             effective_ca_cert: None,
+            trust: crate::tls::process_options(),
             network_auto_attach_installed: false,
             session_setup: SessionSetup::default(),
             touch_sessions: HashSet::new(),
@@ -993,16 +1268,22 @@ impl DaemonState {
     }
 
     /// True when the default idle timeout must not shut down this session.
-    /// WebDriver-backed Safari and iOS sessions are always headed, while CDP
-    /// sessions delegate the decision to BrowserManager. Provider-owned CDP
+    /// WebDriver-backed sessions block it unless they run headless Ladybird
+    /// (Safari and iOS are always headed), while CDP sessions delegate the
+    /// decision to BrowserManager. Provider-owned CDP
     /// connections remain eligible because the daemon owns their lifecycle.
     pub(crate) fn blocks_default_idle_shutdown(&self) -> bool {
         default_idle_shutdown_is_blocked(
-            matches!(self.backend_type, BackendType::WebDriver),
+            matches!(self.backend_type, BackendType::WebDriver)
+                && !self.local_driver.as_ref().is_some_and(|d| d.headless),
             self.active_provider_connection,
             self.browser
                 .as_ref()
-                .is_some_and(BrowserManager::blocks_default_idle_shutdown),
+                .is_some_and(BrowserManager::blocks_default_idle_shutdown)
+                || self
+                    .firefox
+                    .as_ref()
+                    .is_some_and(bidi::session::FirefoxSession::blocks_default_idle_shutdown),
         )
     }
 
@@ -1010,7 +1291,7 @@ impl DaemonState {
     /// configured `default_timeout_ms` (from `AGENT_BROWSER_DEFAULT_TIMEOUT`).
     /// All wait-family handlers should use this instead of reading the
     /// timeout field and providing their own fallback.
-    fn timeout_ms(&self, cmd: &Value) -> u64 {
+    pub(crate) fn timeout_ms(&self, cmd: &Value) -> u64 {
         cmd.get("timeout")
             .and_then(|v| v.as_u64())
             .unwrap_or(self.default_timeout_ms)
@@ -1018,6 +1299,135 @@ impl DaemonState {
 
     fn reset_input_state(&mut self) {
         self.mouse_state = MouseState::default();
+        self.pending_pointer_release = None;
+        self.pending_key_releases.clear();
+    }
+
+    /// Whether a pending dialog blocks work on `session_id`. A dialog in a
+    /// background tab must not stop the active tab, the same rule
+    /// `dialog_block_error` applies to commands.
+    pub(crate) fn has_pending_dialog_for_session(&self, session_id: &str) -> bool {
+        let Some(dialog) = self.pending_dialog.as_ref() else {
+            return false;
+        };
+        match dialog
+            .owner_context
+            .as_deref()
+            .or(dialog.session_id.as_deref())
+        {
+            // No session on the event means a top-level page dialog: fail safe.
+            None => true,
+            Some(dialog_session) => session_matches(Some(session_id), Some(dialog_session)),
+        }
+    }
+
+    /// Keeps the releases a press still owes for its own tab and dialog.
+    pub(crate) fn owe_key_releases(
+        &mut self,
+        pending: Option<super::interaction::PendingKeyReleases>,
+    ) {
+        if let Some(pending) = pending {
+            self.pending_key_releases.push(pending);
+        }
+    }
+
+    /// Sends the releases owed to the dialog that just closed. Only debt that
+    /// waits on this dialog in this tab is touched; a release that a second
+    /// dialog interrupts stays owed for that dialog's close.
+    pub(crate) async fn flush_key_releases_for_dialog(&mut self, dialog_session: Option<&str>) {
+        let Some(client) = self
+            .browser
+            .as_ref()
+            .map(|browser| Arc::clone(&browser.client))
+        else {
+            return;
+        };
+        // Partition first: an interrupted debt goes back only after the loop,
+        // so a timeout or a second dialog returns control to the next command
+        // instead of retrying the same entry inside this one.
+        let mut to_flush = Vec::new();
+        let mut index = 0;
+        while index < self.pending_key_releases.len() {
+            if self.pending_key_releases[index].dialog_matches(dialog_session) {
+                to_flush.push(self.pending_key_releases.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        let mut owed_again = Vec::new();
+        while !to_flush.is_empty() {
+            let mut pending = to_flush.remove(0);
+            if let super::interaction::KeyRecovery::Interrupted(next_dialog) =
+                pending.flush(&client, self.auto_dialog).await
+            {
+                // The rest now waits on the dialog that interrupted recovery. A
+                // debt whose releases all reached the wire is settled.
+                if !pending.releases.is_empty() {
+                    pending.dialog_session = next_dialog;
+                    owed_again.push(pending);
+                }
+                owed_again.append(&mut to_flush);
+                break;
+            }
+        }
+        self.pending_key_releases.append(&mut owed_again);
+    }
+
+    /// Sends the releases a dismissed dialog owes in `session_id`. Debt from
+    /// another tab is left alone: its dialog was never dismissed.
+    pub(crate) async fn flush_key_releases_for_owner(&mut self, session_id: &str) {
+        let Some(client) = self
+            .browser
+            .as_ref()
+            .map(|browser| Arc::clone(&browser.client))
+        else {
+            return;
+        };
+        let mut to_flush = Vec::new();
+        let mut index = 0;
+        while index < self.pending_key_releases.len() {
+            if self.pending_key_releases[index].owner_matches(session_id) {
+                to_flush.push(self.pending_key_releases.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        let mut owed_again = Vec::new();
+        while !to_flush.is_empty() {
+            let mut pending = to_flush.remove(0);
+            if let super::interaction::KeyRecovery::Interrupted(next_dialog) =
+                pending.flush(&client, self.auto_dialog).await
+            {
+                if !pending.releases.is_empty() {
+                    pending.dialog_session = next_dialog;
+                    owed_again.push(pending);
+                }
+                owed_again.append(&mut to_flush);
+                break;
+            }
+        }
+        self.pending_key_releases.append(&mut owed_again);
+    }
+
+    /// Drops debt whose tab is gone: an explicit close, a detach, or a target
+    /// that disappeared never gets its releases back.
+    pub(crate) fn clear_key_releases_for(
+        &mut self,
+        session_id: Option<&str>,
+        target_id: Option<&str>,
+    ) {
+        self.pending_key_releases.retain(|pending| {
+            let session_gone =
+                session_id.is_some_and(|sid| !sid.is_empty() && pending.session_id == sid);
+            let target_gone = target_id
+                .is_some_and(|tid| !tid.is_empty() && pending.target_id.as_deref() == Some(tid));
+            !(session_gone || target_gone)
+        });
+    }
+
+    /// Rejects a navigation to a URL outside the allowed domains; `about:blank` stays reachable.
+    pub async fn ensure_navigation_allowed(&self, url: &str) -> Result<(), String> {
+        network::check_navigation_allowed(self.domain_filter.read().await.as_ref(), url)
     }
 
     /// Create state with an optional stream client slot and server instance
@@ -1070,7 +1480,9 @@ impl DaemonState {
         let routes = self.routes.clone();
         let origin_headers = self.origin_headers.clone();
         let blocked_documents = self.blocked_documents.clone();
+        let poppy_guard = self.poppy_guard.clone();
         let proxy_credentials = self.proxy_credentials.clone();
+        let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
@@ -1084,8 +1496,29 @@ impl DaemonState {
                             .unwrap_or("")
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
-                        let creds = proxy_credentials.read().await;
-                        if let Some((ref user, ref pass)) = *creds {
+                        let challenge = event.params.get("authChallenge");
+                        let proxy_challenge = challenge
+                            .and_then(|c| c.get("source"))
+                            .and_then(Value::as_str)
+                            == Some("Proxy");
+                        let poppy = if proxy_challenge {
+                            let origin = challenge
+                                .and_then(|c| c.get("origin"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            poppy_proxy_auth.read().await.get(&origin).cloned()
+                        } else {
+                            None
+                        };
+                        // Poppy's proxy secret is only ever sent to the proxy
+                        // origin that issued this challenge, never to a server
+                        // authentication prompt.
+                        let creds = match poppy {
+                            Some(creds) => Some(creds),
+                            None => proxy_credentials.read().await.clone(),
+                        };
+                        if let Some((ref user, ref pass)) = creds {
                             let _ = client
                                 .send_command(
                                     "Fetch.continueWithAuth",
@@ -1141,9 +1574,32 @@ impl DaemonState {
                             .get("waitingForDebugger")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let is_storage_session = target_info.as_ref().is_some_and(|target| {
+                            state::owns_storage_attachment(&target.target_id, waiting_for_debugger)
+                        });
+                        if is_storage_session {
+                            continue;
+                        }
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
+                        // Decide under the guard lock, which drops before any CDP
+                        // I/O so a slow setup never blocks this Fetch loop.
+                        let adoption = {
+                            let slot = poppy_guard.read().await;
+                            slot.as_ref()
+                                .map(|guard| (guard.clone(), guard.adopt(&sid)))
+                        };
+                        let joining_guard = match adoption {
+                            None => None,
+                            Some((_guard, super::poppy::AdoptOutcome::TearingDown)) => {
+                                // The join is unloading and the browser is about to
+                                // be killed, so leave this target paused.
+                                continue;
+                            }
+                            Some((_guard, super::poppy::AdoptOutcome::Released)) => None,
+                            Some((guard, super::poppy::AdoptOutcome::Active)) => Some(guard),
+                        };
                         setup_auto_attached_session(
                             &client,
                             &sid,
@@ -1151,8 +1607,57 @@ impl DaemonState {
                             waiting_for_debugger,
                             df.as_ref(),
                             has_proxy_creds,
+                            joining_guard.as_ref(),
                         )
                         .await;
+                    }
+                    Some(event)
+                        if event.method == "Fetch.requestPaused"
+                            && (event.params.get("responseStatusCode").is_some()
+                                || event.params.get("responseErrorReason").is_some()) =>
+                    {
+                        let sid = event.session_id.clone().unwrap_or_default();
+                        let guard = poppy_guard.read().await.clone().filter(|g| g.guards(&sid));
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let request_id = event.params.get("requestId").cloned();
+                            let admitted = match guard.as_ref() {
+                                Some(guard) => {
+                                    let network_id = event
+                                        .params
+                                        .get("networkId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default();
+                                    let status = event
+                                        .params
+                                        .get("responseStatusCode")
+                                        .and_then(|v| v.as_i64());
+                                    guard.admits_response(&sid, network_id, status).await
+                                }
+                                None => true,
+                            };
+                            // The main frame's landing document runs without the
+                            // join's script guard, but only once its own response
+                            // was admitted; a refused one disarms the watch.
+                            if let Some(guard) = guard.as_ref() {
+                                if admitted {
+                                    guard
+                                        .maybe_unguard_landing(&client, &sid, &event.params)
+                                        .await;
+                                } else {
+                                    guard.disarm_landing_if_candidate(&sid, &event.params);
+                                }
+                            }
+                            let (method, params) = if admitted {
+                                ("Fetch.continueRequest", json!({ "requestId": request_id }))
+                            } else {
+                                (
+                                    "Fetch.failRequest",
+                                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                )
+                            };
+                            let _ = client.send_command(method, Some(params), Some(&sid)).await;
+                        });
                     }
                     Some(event) if event.method == "Fetch.requestPaused" => {
                         let request_id = event
@@ -1187,6 +1692,9 @@ impl DaemonState {
                             .unwrap_or("")
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
+                        if state::owns_storage_session(&sid) {
+                            continue;
+                        }
 
                         let paused = FetchPausedRequest {
                             request_id,
@@ -1196,6 +1704,41 @@ impl DaemonState {
                             session_id: sid,
                             request_headers,
                         };
+
+                        let guard = poppy_guard.read().await.clone();
+                        if let Some(guard) = guard {
+                            if guard.is_blocked_other_session(&paused.session_id) {
+                                guard.block(
+                                    "The join page tried to start a background prerender during join"
+                                        .to_string(),
+                                );
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            if guard.guards(&paused.session_id) && !guard.admits(&paused.url).await
+                            {
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                        }
 
                         let df = domain_filter.read().await;
                         let rt = routes.read().await;
@@ -1222,8 +1765,16 @@ impl DaemonState {
     /// dialogs so they never block the agent. `confirm` and `prompt` dialogs
     /// are left for the agent to handle explicitly.
     fn start_dialog_handler(&mut self) {
+        if self.firefox.is_some() && self.dialog_handler_task.is_some() {
+            return;
+        }
         if let Some(task) = self.dialog_handler_task.take() {
             task.abort();
+        }
+
+        if let Some(ff) = self.firefox.as_ref() {
+            self.dialog_handler_task = Some(ff.spawn_auto_dismiss());
+            return;
         }
 
         if !self.auto_dialog {
@@ -1277,33 +1828,86 @@ impl DaemonState {
         }));
     }
 
-    /// Update the stream server's CDP client slot when browser is set or cleared.
-    pub async fn update_stream_client(&self) {
+    /// Point the dashboard poller at the Firefox tabs the session has now.
+    fn notify_firefox_tabs(&self) {
+        let (Some(poller), Some(live)) = (self.firefox_poller.as_ref(), self.firefox_live()) else {
+            return;
+        };
+        if poller.serves(&live.bidi) {
+            poller.show(live);
+        }
+    }
+
+    /// The Firefox tab the dashboard shows and the tabs the session has now.
+    fn firefox_live(&self) -> Option<bidi::stream::FirefoxLive> {
+        self.firefox.as_ref().map(|ff| bidi::stream::FirefoxLive {
+            bidi: Arc::clone(&ff.bidi),
+            context: ff.contexts.active_tab().to_string(),
+            contexts: ff.contexts.clone(),
+            modifiers: Default::default(),
+        })
+    }
+
+    /// Update the stream server's client when a browser is set, cleared, or switched.
+    pub async fn update_stream_client(&mut self) {
         if let Some(ref slot) = self.stream_client {
             let mut guard = slot.write().await;
             *guard = self.browser.as_ref().map(|m| Arc::clone(&m.client));
         }
-        if let Some(ref server) = self.stream_server {
-            // Update the CDP page session ID so screencast commands target the right page
-            let session_id = self
-                .browser
-                .as_ref()
-                .and_then(|m| m.active_session_id().ok().map(|s| s.to_string()));
-            let connected = self.browser.is_some();
-            let sc = server.is_screencasting().await;
-            let (vw, vh) = server.viewport().await;
-            if let Some(ref mgr) = self.browser {
-                server
-                    .bind_cdp_session_and_broadcast_tabs(session_id, &mgr.tab_list())
-                    .await;
-            } else {
-                server
-                    .bind_cdp_session_and_broadcast_tabs(session_id, &[])
-                    .await;
+        let Some(server) = self.stream_server.clone() else {
+            return;
+        };
+        // Update the CDP page session ID so screencast commands target the right page
+        let session_id = self
+            .browser
+            .as_ref()
+            .and_then(|m| m.active_session_id().ok().map(|s| s.to_string()));
+        let connected = self.browser.is_some() || self.firefox.is_some();
+        let live = self.firefox_live();
+        let (vw, vh) = server.viewport().await;
+        let sc = server.is_screencasting().await;
+        server
+            .broadcast_status(connected, sc, vw, vh, &self.engine)
+            .await;
+        server.set_firefox_live(live.clone()).await;
+        match (live, self.firefox_poller.as_ref()) {
+            (Some(live), Some(poller)) if poller.serves(&live.bidi) => poller.show(live),
+            (Some(live), _) => {
+                self.firefox_poller = Some(bidi::stream::spawn_poller(live, Arc::clone(&server)));
             }
+            (None, _) => self.firefox_poller = None,
+        }
+        if let Some(ref mgr) = self.browser {
             server
-                .broadcast_status(connected, sc, vw, vh, &self.engine)
+                .bind_cdp_session_and_broadcast_tabs(session_id, &mgr.tab_list())
                 .await;
+        } else if self.firefox.is_none() {
+            server
+                .bind_cdp_session_and_broadcast_tabs(session_id, &[])
+                .await;
+        }
+    }
+
+    /// Re-points the dashboard stream when the active Firefox session or tab differs from what
+    /// the stream server and frame poller currently serve.
+    pub(crate) async fn sync_firefox_live(&mut self) {
+        let Some(server) = self.stream_server.as_ref() else {
+            return;
+        };
+        let in_sync = match self.firefox.as_ref() {
+            Some(ff) => {
+                server
+                    .firefox_live_serves(&ff.bidi, ff.contexts.active_tab())
+                    .await
+                    && self
+                        .firefox_poller
+                        .as_ref()
+                        .is_some_and(|poller| poller.serves(&ff.bidi))
+            }
+            None => server.firefox_live_context().await.is_none(),
+        };
+        if !in_sync {
+            self.update_stream_client().await;
         }
     }
 
@@ -1338,6 +1942,7 @@ impl DaemonState {
         };
         let shared_count = Arc::new(AtomicU64::new(0));
         let shared_captured = Arc::new(AtomicU64::new(0));
+        let shared_late = Arc::new(AtomicU64::new(0));
         let shared_contact_sheet_count = Arc::new(AtomicU64::new(0));
         let shared_screenshot_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.recording_state.device_scale = initial_frame.device_scale;
@@ -1369,6 +1974,7 @@ impl DaemonState {
             self.recording_state.fps,
             shared_count.clone(),
             shared_captured.clone(),
+            shared_late.clone(),
             self.recording_state.cursor,
             self.recording_state.shared_cursor.clone(),
             self.recording_state.cursor_overlays.clone(),
@@ -1382,6 +1988,7 @@ impl DaemonState {
         self.recording_state.capture_task = Some(handle);
         self.recording_state.shared_frame_count = Some(shared_count);
         self.recording_state.shared_captured_count = Some(shared_captured);
+        self.recording_state.shared_late_frame_count = Some(shared_late);
         self.recording_state.shared_contact_sheet_count = Some(shared_contact_sheet_count);
         self.recording_state.shared_screenshot_capture = Some(shared_screenshot_capture);
         self.recording_state.cancel_tx = Some(cancel_tx);
@@ -1400,9 +2007,272 @@ impl DaemonState {
         recording::stop_recording_task(&mut self.recording_state).await
     }
 
+    fn set_follow_opened_tabs(&mut self, follow: bool) {
+        self.follow_opened_tabs = follow;
+        if let Some(ff) = self.firefox.as_mut() {
+            ff.contexts.set_follow_opened_tabs(follow);
+        }
+    }
+
+    fn active_tab_id(&self) -> Option<u32> {
+        self.browser
+            .as_ref()
+            .and_then(|mgr| mgr.active_tab_id())
+            .or_else(|| {
+                self.firefox
+                    .as_ref()
+                    .and_then(|ff| ff.contexts.active_tab_id())
+            })
+    }
+
+    fn has_tab_id(&self, tab_id: u32) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|mgr| mgr.target_id_for_tab(tab_id).is_some())
+            || self
+                .firefox
+                .as_ref()
+                .is_some_and(|ff| ff.contexts.has_tab_id(tab_id))
+    }
+
+    fn collect_firefox_tab_notices(&mut self, previous_tab: Option<u32>, active_tab_changed: bool) {
+        let Some(ff) = self.firefox.as_mut() else {
+            return;
+        };
+        let background = ff.contexts.take_background_tabs();
+        let current = ff.contexts.active_tab_id();
+        for tab_id in background {
+            self.tab_notices.push(TabNotice::Background(tab_id));
+        }
+        if let Some(curr) = current {
+            if active_tab_changed || previous_tab.is_some_and(|prev| prev != curr) {
+                self.tab_notices.push(TabNotice::Active(curr));
+            }
+        }
+    }
+
+    pub(crate) fn drain_firefox_events(&mut self) -> bool {
+        let previous_tab = self.active_tab_id();
+        let held = self
+            .pending_pointer_release
+            .as_ref()
+            .and_then(|release| release.button);
+        let outcome = {
+            let (firefox, dialog, hold) = (
+                &mut self.firefox,
+                &mut self.pending_dialog,
+                &mut self.pending_pointer_release,
+            );
+            firefox
+                .as_mut()
+                .map(|ff| ff.drain_events_with(dialog, hold))
+                .unwrap_or_default()
+        };
+        self.collect_firefox_tab_notices(previous_tab, outcome.active_tab_changed);
+        if outcome.active_changed {
+            self.ref_map.invalidate_all_documents();
+            self.active_iframe_sessions.clear();
+            self.active_frame_id = None;
+            if let Some(ff) = self.firefox.as_mut() {
+                ff.forget_refs();
+            }
+        }
+        if let Some(button) = held.filter(|_| self.pending_pointer_release.is_none()) {
+            self.mouse_state.buttons &= !button.mask();
+        }
+        outcome.active_changed
+    }
+
     pub async fn drain_cdp_events_background(&mut self) -> Result<(), String> {
+        let previous_firefox_context = self
+            .firefox
+            .as_ref()
+            .map(|ff| ff.contexts.active_tab().to_string());
+        let previous_firefox_tab = self.active_tab_id();
+        let firefox_tabs_changed = bidi::network::drain(self).await;
+        let held = self
+            .pending_pointer_release
+            .as_ref()
+            .and_then(|release| release.button);
+        if let Some(ff) = self.firefox.as_mut() {
+            let reconciled = ff
+                .reconcile_event_loss(&mut self.pending_dialog, &mut self.pending_pointer_release)
+                .await?;
+            ff.release_unused_user_contexts().await;
+            if reconciled {
+                bidi::daemon::reset_page(self);
+            }
+        }
+        self.collect_firefox_tab_notices(previous_firefox_tab, false);
+        if previous_firefox_context
+            != self
+                .firefox
+                .as_ref()
+                .map(|ff| ff.contexts.active_tab().to_string())
+        {
+            bidi::daemon::reset_page(self);
+            self.update_stream_client().await;
+        } else {
+            self.sync_firefox_live().await;
+            if firefox_tabs_changed {
+                self.notify_firefox_tabs();
+            }
+        }
+        if let Some(button) = held.filter(|_| self.pending_pointer_release.is_none()) {
+            self.mouse_state.buttons &= !button.mask();
+        }
         let drained = self.drain_cdp_events();
+        let applied = self.apply_drained_events(drained).await;
+        self.reconcile_pending_release().await;
+        applied
+    }
+
+    /// Releases the button a Firefox dialog left held once the browser reports the prompt that
+    /// opened mid-press is gone, and drops a hold whose tab is gone instead.
+    pub(crate) async fn reconcile_pending_release(&mut self) {
+        let (firefox, dialog, hold, buttons) = (
+            &self.firefox,
+            self.pending_dialog.as_ref(),
+            &mut self.pending_pointer_release,
+            &mut self.mouse_state.buttons,
+        );
+        if let Some(ff) = firefox.as_ref() {
+            bidi::interact::release_pending(ff, dialog, hold, buttons).await;
+        }
+    }
+
+    /// Records a HAR entry while enforcing `HAR_MAX_ENTRIES`, URL/header size caps, and the
+    /// shared request/response body byte budget.
+    pub(crate) fn record_har_entry(&mut self, entry: HarEntry) -> bool {
+        record_har_entry_into(&mut self.har_entries, &mut self.har_body_total_bytes, entry)
+    }
+
+    /// Returns whether the latest HAR entry for `request_id` still wants its request body within budget.
+    pub(crate) fn har_needs_post_data(&self, request_id: &str) -> bool {
+        self.har_recording
+            && self.har_body_total_bytes < HAR_MAX_TOTAL_BODY_BYTES
+            && self
+                .har_entries
+                .iter()
+                .rev()
+                .find(|e| e.request_id == request_id)
+                .is_some_and(|e| {
+                    e.post_data.is_none() && e.request_body_size <= HAR_MAX_BODY_BYTES as i64
+                })
+    }
+
+    /// Embeds a request body onto the latest HAR entry for `request_id` if within body budgets.
+    pub(crate) fn attach_har_post_data(&mut self, request_id: &str, body: String) -> bool {
+        if body.is_empty()
+            || body.len() > HAR_MAX_BODY_BYTES
+            || self.har_body_total_bytes + body.len() > HAR_MAX_TOTAL_BODY_BYTES
+        {
+            return false;
+        }
+        if let Some(entry) = self
+            .har_entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.request_id == request_id && e.post_data.is_none())
+        {
+            self.har_body_total_bytes += body.len();
+            entry.post_data = Some(body);
+            return true;
+        }
+        false
+    }
+
+    /// Embeds a response body onto the latest HAR entry for `request_id` if within body budgets.
+    pub(crate) fn attach_har_response_body(
+        &mut self,
+        request_id: &str,
+        body: String,
+        base64: bool,
+    ) -> bool {
+        if body.is_empty()
+            || body.len() > HAR_MAX_BODY_BYTES
+            || self.har_body_total_bytes + body.len() > HAR_MAX_TOTAL_BODY_BYTES
+        {
+            return false;
+        }
+        if let Some(entry) = self
+            .har_entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.request_id == request_id && e.response_body.is_none())
+        {
+            self.har_body_total_bytes += body.len();
+            entry.response_body = Some(body);
+            entry.response_body_base64 = base64;
+            return true;
+        }
+        false
+    }
+
+    /// Drain pending CDP events while discarding `Runtime.consoleAPICalled` and
+    /// `Runtime.exceptionThrown` events replayed for `session_id` by a
+    /// `Runtime.disable` -> `Runtime.enable` cycle. All other events (targets,
+    /// network, page lifecycle, execution contexts, and console events from
+    /// other sessions) are dispatched normally in order.
+    async fn drain_discarding_replayed_runtime_events(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let drained = self.drain_cdp_events_filtered(Some(session_id));
         self.apply_drained_events(drained).await
+    }
+
+    fn reset_active_page_scope(&mut self, previous_session: Option<&str>) {
+        match previous_session {
+            Some(session) => self.ref_map.on_page_leave(session),
+            None => self.ref_map.begin_snapshot(),
+        }
+        self.active_iframe_sessions.clear();
+        self.active_frame_id = None;
+        self.webmcp.clear_invocations();
+    }
+
+    fn record_runtime_console_or_exception(&mut self, method: &str, params: &Value) {
+        match method {
+            "Runtime.consoleAPICalled" => {
+                let level = params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+                let raw_args: Vec<Value> = params
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let text = network::format_console_args(&raw_args);
+                if let Some(ref server) = self.stream_server {
+                    server.broadcast_console(level, &text, &raw_args);
+                }
+                self.event_tracker.add_console(level, &text, &raw_args);
+            }
+            "Runtime.exceptionThrown" => {
+                if let Ok(ex_event) = serde_json::from_value::<ExceptionThrownEvent>(params.clone())
+                {
+                    let details = &ex_event.exception_details;
+                    let text = details
+                        .exception
+                        .as_ref()
+                        .and_then(|e| e.description.as_deref())
+                        .unwrap_or(&details.text);
+                    self.event_tracker.add_error(
+                        text,
+                        None,
+                        details.line_number,
+                        details.column_number,
+                    );
+                    if let Some(ref server) = self.stream_server {
+                        server.broadcast_page_error(
+                            text,
+                            details.line_number,
+                            details.column_number,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn refresh_active_iframe_sessions(&mut self) {
@@ -1427,17 +2297,63 @@ impl DaemonState {
                 .unwrap_or_default();
     }
 
+    /// Applies drained events. When they moved the session to another tab,
+    /// drops the previous tab's refs and frame scope and queues a warning
+    /// naming the tab the session is on now.
     async fn apply_drained_events(&mut self, drained: DrainedEvents) -> Result<(), String> {
-        // Popups and externally closed pages can change the active top-level
-        // target without changing iframe topology. Refresh after either kind
-        // of event so network capture stays scoped to the active page.
-        let active_frame_scope_changed = active_frame_scope_may_have_changed(&drained);
+        // The page is unblocked again, so a press that stopped on a closed
+        // dialog can finish releasing its keys before anything else runs.
+        for dialog_session in &drained.closed_dialog_sessions {
+            self.flush_key_releases_for_dialog(dialog_session.as_deref())
+                .await;
+        }
+        let active_target = |state: &Self| {
+            state
+                .browser
+                .as_ref()
+                .and_then(|mgr| mgr.active_target_id().ok())
+                .map(str::to_string)
+        };
+        let active_session = |state: &Self| {
+            state
+                .browser
+                .as_ref()
+                .and_then(|mgr| mgr.active_session_id().ok())
+                .map(str::to_string)
+        };
+        let previous = active_target(self);
+        let previous_session = active_session(self);
+        let result = Box::pin(self.apply_drained_events_inner(drained)).await;
+        let current = active_target(self);
+        let current_session = active_session(self);
+        if previous != current {
+            self.reset_active_page_scope(previous_session.as_deref());
+            if result.is_ok() {
+                self.refresh_active_iframe_sessions().await;
+            }
+            let landed = self.browser.as_ref().and_then(|mgr| mgr.active_tab_id());
+            if let (Some(_), Some(_), Some(tab_id)) = (previous, current, landed) {
+                self.tab_notices.push(TabNotice::Active(tab_id));
+            }
+        } else if previous_session != current_session {
+            self.active_frame_id = None;
+            self.active_iframe_sessions.clear();
+        }
+        result
+    }
+
+    async fn apply_drained_events_inner(&mut self, drained: DrainedEvents) -> Result<(), String> {
+        let previous_active_session = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.active_session_id().ok())
+            .map(ToString::to_string);
         // ACK screencast frames
         if !drained.pending_acks.is_empty() {
             if let Some(ref browser) = self.browser {
                 if let Ok(session_id) = browser.active_session_id() {
-                    for ack_sid in drained.pending_acks {
-                        let _ = stream::ack_screencast_frame(&browser.client, session_id, ack_sid)
+                    for ack_sid in &drained.pending_acks {
+                        let _ = stream::ack_screencast_frame(&browser.client, session_id, *ack_sid)
                             .await;
                     }
                 }
@@ -1445,9 +2361,34 @@ impl DaemonState {
         }
 
         // Remove destroyed targets
+        let mut removed_tracked_page = false;
         for target_id in &drained.destroyed_targets {
             if let Some(ref mut mgr) = self.browser {
-                mgr.remove_page_by_target_id(target_id);
+                removed_tracked_page |= mgr.remove_page_by_target_id(target_id);
+            }
+        }
+
+        // A tab that disappeared cannot take its owed releases; drop just its
+        // debt. A direct-page session has no tab id to compare, so it stays.
+        if removed_tracked_page {
+            self.pending_key_releases.retain(|pending| {
+                pending.session_id.is_empty()
+                    || self
+                        .browser
+                        .as_ref()
+                        .is_some_and(|browser| browser.has_page_session(&pending.session_id))
+            });
+        }
+
+        if removed_tracked_page {
+            if let Some(ref server) = self.stream_server {
+                if let Some(ref mgr) = self.browser {
+                    let session_id = mgr.active_session_id().ok().map(|s| s.to_string());
+                    server
+                        .bind_cdp_session_and_broadcast_tabs(session_id, &mgr.tab_list())
+                        .await;
+                    server.notify_client_changed();
+                }
             }
         }
 
@@ -1475,7 +2416,7 @@ impl DaemonState {
                             iframe_sid,
                             filter.as_ref(),
                             has_proxy_creds,
-                            false,
+                            drained.waiting_for_debugger_sessions.contains(iframe_sid),
                         )
                         .await?;
                     }
@@ -1492,6 +2433,7 @@ impl DaemonState {
                     log_detached_during_setup("iframe", &error);
                     self.iframe_sessions.retain(|_, sid| sid != iframe_sid);
                     self.active_iframe_sessions.remove(iframe_sid);
+                    self.frame_contexts.retain(|(s, _), _| s != iframe_sid);
                 }
                 Err(error) if controls_active => {
                     return close_after_network_control_failure(self, error).await;
@@ -1512,10 +2454,20 @@ impl DaemonState {
 
         // Register top-level pages that browser-level auto-attach paused before
         // their first request. Controls must be installed before resuming.
+        let destroyed_targets: HashSet<&str> = drained
+            .destroyed_targets
+            .iter()
+            .map(String::as_str)
+            .collect();
         for (target_info, page_sid) in &drained.attached_page_sessions {
+            if destroyed_targets.contains(target_info.target_id.as_str()) {
+                continue;
+            }
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let follow_opener = self.follow_opened_tabs;
+            let mut background_tab = None;
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 bounded_auto_attached_setup("session", page_sid, async {
                     mgr.prepare_domains_pub(page_sid).await?;
@@ -1525,7 +2477,7 @@ impl DaemonState {
                             page_sid,
                             filter.as_ref(),
                             has_proxy_creds,
-                            false,
+                            drained.waiting_for_debugger_sessions.contains(page_sid),
                         )
                         .await?;
                     }
@@ -1545,34 +2497,53 @@ impl DaemonState {
                         }
                     }
 
-                    // This handler drains `Target.attachedToTarget` for a
-                    // page that browser-level auto-attach discovered before
-                    // its own `Target.targetCreated` was drained (e.g. a
-                    // human-opened tab, or a JS-opened popup in the shared
-                    // Chrome). Explicit agent commands (`tab new`, `window
-                    // new`, `click --new-tab`) already register their own
-                    // page via `add_page` on their own path before this
-                    // event is ever drained, so this branch never runs for
-                    // agent-initiated tabs. `register_discovered_page` is the
-                    // single decision point shared with the
-                    // `Target.targetCreated` handler below: a pinned session
-                    // never activates a discovered target (that would steal
-                    // the active tab and overwrite its binding); a legacy
-                    // session follows it.
-                    mgr.register_discovered_page(
-                        &target_info.target_id,
-                        page_sid,
-                        page_url,
-                        target_info.title.clone(),
-                        target_info.target_type.clone(),
-                    );
+                    let pinned_by_other =
+                        tab_binding::pinned_owner(&target_info.target_id, &self.session_id)
+                            .is_some();
+                    if pinned_by_other {
+                        mgr.register_observed_page(
+                            &target_info.target_id,
+                            page_url,
+                            target_info.title.clone(),
+                            target_info.target_type.clone(),
+                        );
+                        if controls_active {
+                            mgr.record_observed_control_session(&target_info.target_id, page_sid);
+                        }
+                    } else {
+                        background_tab = mgr.register_discovered_page(
+                            &target_info.target_id,
+                            page_sid,
+                            page_url,
+                            target_info.title.clone(),
+                            target_info.target_type.clone(),
+                            target_info.opener_id.as_deref(),
+                            follow_opener,
+                        );
+                    }
 
-                    mgr.resume_if_waiting_pub(page_sid).await
+                    let resumed = mgr.resume_if_waiting_pub(page_sid).await;
+                    if pinned_by_other && !controls_active {
+                        let _ = mgr
+                            .client
+                            .send_command(
+                                "Target.detachFromTarget",
+                                Some(json!({ "sessionId": page_sid })),
+                                None,
+                            )
+                            .await;
+                    }
+                    resumed
                 })
                 .await
             } else {
                 Ok(())
             };
+            if let Some(tab_id) = background_tab {
+                if !matches!(&setup_result, Err(error) if is_session_detached_error(error)) {
+                    self.tab_notices.push(TabNotice::Background(tab_id));
+                }
+            }
             match setup_result {
                 Ok(()) => {}
                 // A popup that closed right away; its target is gone.
@@ -1646,16 +2617,39 @@ impl DaemonState {
             }
         }
 
+        // Only a session that belonged to the active tab's own frame scope
+        // needs the scope rebuilt; a background tab or its OOPIF going away
+        // must not cost the unchanged active tab a frame-tree probe.
+        let mut detached_from_active_scope = false;
         for sid in &drained.detached_iframe_sessions {
+            detached_from_active_scope |= self.active_iframe_sessions.remove(sid);
             self.iframe_sessions.retain(|_, v| v != sid);
-            self.active_iframe_sessions.remove(sid);
+            self.frame_contexts.retain(|(s, _), _| s != sid);
         }
 
         // Attach and register new targets
         for te in &drained.new_targets {
+            if destroyed_targets.contains(te.target_info.target_id.as_str()) {
+                continue;
+            }
+            if tab_binding::pinned_owner(&te.target_info.target_id, &self.session_id).is_some() {
+                // Another live session pinned this target: keep it visible in
+                // `tab list` without attaching to or controlling it.
+                if let Some(ref mut mgr) = self.browser {
+                    mgr.register_observed_page(
+                        &te.target_info.target_id,
+                        te.target_info.url.clone(),
+                        te.target_info.title.clone(),
+                        te.target_info.target_type.clone(),
+                    );
+                }
+                continue;
+            }
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let follow_opener = self.follow_opened_tabs;
+            let mut background_tab = None;
             let setup_result = if let Some(ref mut mgr) = self.browser {
                 let target_id = te.target_info.target_id.as_str();
                 bounded_auto_attached_setup("target", target_id, async {
@@ -1697,20 +2691,14 @@ impl DaemonState {
                         }
                     }
 
-                    // Event-discovered target (e.g. a tab the human opened in the
-                    // shared Chrome, or a JS-opened popup): register it via the
-                    // same `register_discovered_page` decision point used by the
-                    // `Target.attachedToTarget` handler above, which activates it
-                    // only for legacy sessions; a pinned session never adopts a
-                    // discovered tab (that steal would also overwrite its
-                    // binding). Explicit commands (`tab new`, `window new`,
-                    // `click --new-tab`) activate via their own paths.
-                    mgr.register_discovered_page(
+                    background_tab = mgr.register_discovered_page(
                         &te.target_info.target_id,
                         &attach.session_id,
                         page_url,
                         te.target_info.title.clone(),
                         te.target_info.target_type.clone(),
+                        te.target_info.opener_id.as_deref(),
+                        follow_opener,
                     );
                     mgr.resume_if_waiting_pub(&attach.session_id).await
                 })
@@ -1718,6 +2706,11 @@ impl DaemonState {
             } else {
                 Ok(())
             };
+            if let Some(tab_id) = background_tab {
+                if !matches!(&setup_result, Err(error) if is_session_detached_error(error)) {
+                    self.tab_notices.push(TabNotice::Background(tab_id));
+                }
+            }
             match setup_result {
                 Ok(()) => {}
                 Err(error) if is_session_detached_error(&error) => {
@@ -1814,8 +2807,29 @@ impl DaemonState {
             }
         }
 
-        if active_frame_scope_changed {
+        // Popups and externally closed pages can change the active top-level
+        // target without changing iframe topology. Refresh after either kind
+        // of event so network capture stays scoped to the active page, but
+        // only for the tab that is active now. A background tab that closes
+        // (including one `tab close` already removed) must not cost the
+        // unchanged active tab a frame-tree probe.
+        let active_session_changed = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.active_session_id().ok())
+            .map(ToString::to_string)
+            != previous_active_session;
+        if active_frame_scope_may_have_changed(
+            &drained,
+            active_session_changed,
+            detached_from_active_scope,
+        ) {
             self.refresh_active_iframe_sessions().await;
+            for (sid, method, params) in &drained.early_iframe_console_events {
+                if self.active_iframe_sessions.contains(sid) {
+                    self.record_runtime_console_or_exception(method, params);
+                }
+            }
             if self.recording_state.active && self.recording_state.cursor {
                 let capture = self
                     .recording_state
@@ -1846,6 +2860,13 @@ impl DaemonState {
     }
 
     fn drain_cdp_events(&mut self) -> DrainedEvents {
+        self.drain_cdp_events_filtered(None)
+    }
+
+    fn drain_cdp_events_filtered(
+        &mut self,
+        suppress_runtime_console_session: Option<&str>,
+    ) -> DrainedEvents {
         let rx = match self.event_rx.as_mut() {
             Some(rx) => rx,
             None => return DrainedEvents::default(),
@@ -1858,10 +2879,13 @@ impl DaemonState {
         let mut destroyed_targets: Vec<String> = Vec::new();
         let mut attached_page_sessions: Vec<(TargetInfo, String)> = Vec::new();
         let mut attached_iframe_sessions: Vec<(String, String)> = Vec::new();
+        let mut waiting_for_debugger_sessions = HashSet::new();
         let mut attached_worker_sessions: Vec<(TargetInfo, String)> = Vec::new();
         let mut attached_other_sessions: Vec<String> = Vec::new();
         let mut detached_iframe_sessions: Vec<String> = Vec::new();
         let mut har_finished_requests: Vec<(String, Option<String>)> = Vec::new();
+        let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
+        let mut closed_dialog_sessions: Vec<Option<String>> = Vec::new();
 
         loop {
             match rx.try_recv() {
@@ -1941,9 +2965,16 @@ impl DaemonState {
                                 if let Some(session) = self.browser.as_ref().and_then(|browser| {
                                     browser.session_id_for_target(&te.target_id)
                                 }) {
-                                    self.webmcp.observations.remove(session);
-                                    self.touch_sessions.remove(session);
+                                    let session = session.to_string();
+                                    self.ref_map.on_page_closed(&session);
+                                    self.webmcp.observations.remove(&session);
+                                    self.touch_sessions.remove(&session);
+                                    self.frame_contexts.retain(|(s, _), _| s != &session);
                                 }
+                                // The destroyed tab cannot take its releases.
+                                self.pending_key_releases.retain(|pending| {
+                                    pending.target_id.as_deref() != Some(te.target_id.as_str())
+                                });
                                 new_targets
                                     .retain(|entry| entry.target_info.target_id != te.target_id);
                                 new_target_ids.remove(&te.target_id);
@@ -1960,10 +2991,20 @@ impl DaemonState {
                             continue;
                         }
                         "Target.attachedToTarget" => {
-                            if let (Some(sid), Some(target_info_value)) = (
-                                event.params.get("sessionId").and_then(|v| v.as_str()),
-                                event.params.get("targetInfo"),
-                            ) {
+                            let sid = event.params.get("sessionId").and_then(|v| v.as_str());
+                            if event
+                                .params
+                                .get("waitingForDebugger")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                if let Some(sid) = sid {
+                                    waiting_for_debugger_sessions.insert(sid.to_string());
+                                }
+                            }
+                            if let (Some(sid), Some(target_info_value)) =
+                                (sid, event.params.get("targetInfo"))
+                            {
                                 match serde_json::from_value::<TargetInfo>(
                                     target_info_value.clone(),
                                 ) {
@@ -2000,6 +3041,10 @@ impl DaemonState {
                             if let Some(sid) =
                                 event.params.get("sessionId").and_then(|v| v.as_str())
                             {
+                                waiting_for_debugger_sessions.remove(sid);
+                                if let Some(ref mut browser) = self.browser {
+                                    browser.forget_observed_control_session(sid);
+                                }
                                 if let Some(frame_id) =
                                     self.iframe_sessions
                                         .iter()
@@ -2019,10 +3064,44 @@ impl DaemonState {
                                 attached_iframe_sessions.retain(|(_, known_sid)| known_sid != sid);
                                 attached_other_sessions.retain(|known_sid| known_sid != sid);
                                 detached_iframe_sessions.push(sid.to_string());
+                                // A detached page session can no longer take its
+                                // owed key releases.
+                                self.pending_key_releases
+                                    .retain(|pending| pending.session_id != sid);
                             }
                             continue;
                         }
+                        "Page.javascriptDialogClosed" => {
+                            // Recorded before the active-tab filter: a dialog
+                            // that closes in a background tab still frees the
+                            // releases its own press owes there.
+                            closed_dialog_sessions.push(event.session_id.clone());
+                        }
+                        "Page.javascriptDialogOpening" => {
+                            // A close that precedes a newer opening for the same
+                            // session in this batch is not the dialog the debt
+                            // waits on: the press behind it opened a second
+                            // dialog, and replaying the first close would flush
+                            // that debt against a blocked page and drop it.
+                            if let Some(position) = closed_dialog_sessions
+                                .iter()
+                                .position(|session| session == &event.session_id)
+                            {
+                                closed_dialog_sessions.remove(position);
+                            }
+                        }
                         _ => {}
+                    }
+
+                    if let Some(suppressed_sid) = suppress_runtime_console_session {
+                        if event.session_id.as_deref().unwrap_or_default() == suppressed_sid
+                            && matches!(
+                                event.method.as_str(),
+                                "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+                            )
+                        {
+                            continue;
+                        }
                     }
 
                     let session_matches = session_matches(
@@ -2039,6 +3118,13 @@ impl DaemonState {
                             &event.method,
                             event.session_id.as_deref(),
                             self.har_recording || self.request_tracking,
+                            &self.active_iframe_sessions,
+                        );
+
+                    let iframe_console_event = !session_matches
+                        && is_active_iframe_console_event(
+                            &event.method,
+                            event.session_id.as_deref(),
                             &self.active_iframe_sessions,
                         );
 
@@ -2059,7 +3145,64 @@ impl DaemonState {
                                     || self.iframe_sessions.values().any(|known| known == sid)))
                     });
 
-                    if !session_matches && !iframe_network_event && !webmcp_event {
+                    match event.method.as_str() {
+                        "Runtime.executionContextCreated" => {
+                            let sid = event.session_id.as_deref().unwrap_or_default();
+                            if let Some((frame_id, id)) =
+                                super::browser::parse_default_execution_context(&event.params)
+                            {
+                                self.frame_contexts.insert((sid.to_string(), frame_id), id);
+                            }
+                        }
+                        "Runtime.executionContextDestroyed" => {
+                            let sid = event.session_id.as_deref().unwrap_or_default();
+                            if let Some(destroyed_id) = event
+                                .params
+                                .get("executionContextId")
+                                .and_then(Value::as_i64)
+                            {
+                                self.frame_contexts
+                                    .retain(|(s, _), id| !(s == sid && *id == destroyed_id));
+                            }
+                        }
+                        "Runtime.executionContextsCleared" => {
+                            let sid = event.session_id.as_deref().unwrap_or_default();
+                            self.frame_contexts.retain(|(s, _), _| s != sid);
+                        }
+                        "Page.frameDetached" => {
+                            if let Some(frame_id) =
+                                event.params.get("frameId").and_then(Value::as_str)
+                            {
+                                let sid = event.session_id.as_deref().unwrap_or_default();
+                                self.frame_contexts
+                                    .remove(&(sid.to_string(), frame_id.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if !session_matches
+                        && !iframe_network_event
+                        && !iframe_console_event
+                        && !webmcp_event
+                    {
+                        if matches!(
+                            event.method.as_str(),
+                            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+                        ) {
+                            if let Some(sid) = event.session_id.as_deref() {
+                                if attached_iframe_sessions
+                                    .iter()
+                                    .any(|(_, attached_sid)| attached_sid == sid)
+                                {
+                                    early_iframe_console_events.push((
+                                        sid.to_string(),
+                                        event.method.clone(),
+                                        event.params.clone(),
+                                    ));
+                                }
+                            }
+                        }
                         continue;
                     }
 
@@ -2080,7 +3223,34 @@ impl DaemonState {
                             if let Some(frame) = event.params.get("frame") {
                                 let session_id = event.session_id.as_deref().unwrap_or_default();
                                 if frame.get("parentId").is_none() {
+                                    if let (Some(frame_id), Some(loader_id)) = (
+                                        frame
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .filter(|id| !id.is_empty()),
+                                        frame
+                                            .get("loaderId")
+                                            .and_then(Value::as_str)
+                                            .filter(|id| !id.is_empty()),
+                                    ) {
+                                        if session_matches || !session_id.is_empty() {
+                                            let is_bfcache_restore =
+                                                event.params.get("type").and_then(Value::as_str)
+                                                    == Some("BackForwardCacheRestore");
+                                            if session_matches {
+                                                self.ref_map.on_frame_navigated(
+                                                    session_id,
+                                                    frame_id,
+                                                    loader_id,
+                                                    is_bfcache_restore,
+                                                );
+                                            } else {
+                                                self.ref_map.on_page_leave(session_id);
+                                            }
+                                        }
+                                    }
                                     if session_matches {
+                                        self.active_frame_id = None;
                                         self.webmcp.clear_page_scope(session_id);
                                     } else {
                                         self.webmcp.clear_page_tools(session_id);
@@ -2090,6 +3260,10 @@ impl DaemonState {
                                     frame.get("id").and_then(Value::as_str),
                                     webmcp::frame_origin(frame),
                                 ) {
+                                    if frame.get("parentId").is_none() {
+                                        self.webmcp
+                                            .update_main_frame(session_id, frame_id, &origin);
+                                    }
                                     self.webmcp
                                         .update_frame_origin(session_id, frame_id, &origin);
                                 }
@@ -2119,7 +3293,7 @@ impl DaemonState {
                             if let Some(ref server) = self.stream_server {
                                 server.broadcast_console(level, &text, &raw_args);
                             }
-                            self.event_tracker.add_console(level, &text, raw_args);
+                            self.event_tracker.add_console(level, &text, &raw_args);
                         }
                         "Runtime.exceptionThrown" => {
                             if let Ok(ex_event) =
@@ -2203,68 +3377,65 @@ impl DaemonState {
                                                 .or(Some(0.0));
                                         }
                                     }
-                                    self.har_entries.push(HarEntry {
-                                        request_id: request_id.clone(),
-                                        wall_time,
-                                        method: method.clone(),
-                                        url: url.clone(),
-                                        request_headers,
-                                        post_data,
-                                        request_body_size,
-                                        resource_type,
-                                        status: None,
-                                        status_text: String::new(),
-                                        http_version: "HTTP/1.1".to_string(),
-                                        response_headers: Vec::new(),
-                                        mime_type: String::new(),
-                                        redirect_url: String::new(),
-                                        response_body_size: -1,
-                                        cdp_timing: None,
-                                        loading_finished_timestamp: None,
-                                        response_body: None,
-                                        response_body_base64: false,
-                                        remote_addr: None,
-                                    });
-                                    self.flow.tag(&request_id, wall_time);
+                                    if record_har_entry_into(
+                                        &mut self.har_entries,
+                                        &mut self.har_body_total_bytes,
+                                        HarEntry {
+                                            request_id: request_id.clone(),
+                                            wall_time,
+                                            method: method.clone(),
+                                            url: url.clone(),
+                                            request_headers,
+                                            post_data,
+                                            request_body_size,
+                                            resource_type,
+                                            status: None,
+                                            status_text: String::new(),
+                                            http_version: "HTTP/1.1".to_string(),
+                                            response_headers: Vec::new(),
+                                            mime_type: String::new(),
+                                            redirect_url: String::new(),
+                                            response_body_size: -1,
+                                            cdp_timing: None,
+                                            loading_finished_timestamp: None,
+                                            response_started_timestamp: None,
+                                            response_completed_timestamp: None,
+                                            response_body: None,
+                                            response_body_base64: false,
+                                            remote_addr: None,
+                                        },
+                                    ) {
+                                        self.flow.tag(&request_id, wall_time);
+                                    }
                                 }
                                 if self.request_tracking {
                                     if let Some(redirect) = event.params.get("redirectResponse") {
-                                        if let Some(prev) = self
-                                            .tracked_requests
-                                            .iter_mut()
-                                            .rev()
-                                            .find(|e| e.request_id == request_id)
-                                        {
-                                            tracked_fill_response(prev, redirect);
-                                        }
+                                        tracked_fill_response(
+                                            &mut self.tracked_requests,
+                                            &request_id,
+                                            redirect,
+                                        );
                                     }
                                     let headers =
-                                        request.get("headers").cloned().unwrap_or(json!({}));
+                                        network::clip_cdp_header_object(request.get("headers"));
                                     let resource_type = event
                                         .params
                                         .get("type")
                                         .and_then(|v| v.as_str())
-                                        .unwrap_or("Other")
-                                        .to_string();
+                                        .unwrap_or("Other");
                                     let timestamp = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .map(|d| d.as_millis() as u64)
                                         .unwrap_or(0);
-                                    self.tracked_requests.push(TrackedRequest {
-                                        url,
-                                        method,
+                                    self.tracked_requests.record_request(
+                                        &request_id,
+                                        &url,
+                                        &method,
                                         headers,
                                         timestamp,
                                         resource_type,
-                                        request_id,
-                                        post_data: request
-                                            .get("postData")
-                                            .and_then(|v| v.as_str())
-                                            .map(String::from),
-                                        status: None,
-                                        response_headers: None,
-                                        mime_type: None,
-                                    });
+                                        request.get("postData").and_then(|v| v.as_str()),
+                                    );
                                 }
                             }
                         }
@@ -2278,34 +3449,35 @@ impl DaemonState {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("");
                                 if self.har_recording {
-                                    self.har_progress
-                                        .insert(request_id.to_string(), std::time::Instant::now());
                                     if let Some(entry) = self
                                         .har_entries
                                         .iter_mut()
                                         .rev()
                                         .find(|e| e.request_id == request_id)
                                     {
+                                        self.har_progress.insert(
+                                            request_id.to_string(),
+                                            std::time::Instant::now(),
+                                        );
                                         har_fill_response(entry, response);
                                     }
                                 }
                                 if self.request_tracking {
-                                    if let Some(entry) = self
-                                        .tracked_requests
-                                        .iter_mut()
-                                        .rev()
-                                        .find(|e| e.request_id == request_id)
-                                    {
-                                        tracked_fill_response(entry, response);
-                                    }
+                                    tracked_fill_response(
+                                        &mut self.tracked_requests,
+                                        request_id,
+                                        response,
+                                    );
                                 }
                             }
                         }
                         "Network.dataReceived" if self.har_recording => {
                             if let Some(id) = event.params.get("requestId").and_then(|v| v.as_str())
                             {
-                                self.har_progress
-                                    .insert(id.to_string(), std::time::Instant::now());
+                                if self.har_entries.iter().rev().any(|e| e.request_id == id) {
+                                    self.har_progress
+                                        .insert(id.to_string(), std::time::Instant::now());
+                                }
                             }
                         }
                         "Network.loadingFinished" if self.har_recording => {
@@ -2395,6 +3567,7 @@ impl DaemonState {
                                         url: dialog_event.url,
                                         default_prompt: dialog_event.default_prompt,
                                         session_id: event.session_id.clone(),
+                                        owner_context: None,
                                     });
                                 }
                             }
@@ -2410,6 +3583,7 @@ impl DaemonState {
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
                     eprintln!("[agent-browser] Warning: CDP event buffer overflowed, {} events dropped. Network requests may be missing from HAR output.", n);
+                    self.frame_contexts.clear();
                     continue;
                 }
                 Err(broadcast::error::TryRecvError::Closed) => {
@@ -2435,10 +3609,13 @@ impl DaemonState {
             destroyed_targets,
             attached_page_sessions,
             attached_iframe_sessions,
+            waiting_for_debugger_sessions,
             attached_worker_sessions,
             attached_other_sessions,
             detached_iframe_sessions,
             har_finished_requests,
+            early_iframe_console_events,
+            closed_dialog_sessions,
         }
     }
 }
@@ -2518,29 +3695,6 @@ fn reset_restore_runtime_state(state: &mut DaemonState) {
     state.restore_saved_path = None;
 }
 
-fn command_restore_check_fields(
-    cmd: &Value,
-) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    let has_check_field = cmd.get("restoreCheckUrl").is_some()
-        || cmd.get("restoreCheckText").is_some()
-        || cmd.get("restoreCheckFn").is_some();
-    if !has_check_field {
-        return None;
-    }
-
-    Some((
-        cmd.get("restoreCheckUrl")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string),
-        cmd.get("restoreCheckText")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string),
-        cmd.get("restoreCheckFn")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string),
-    ))
-}
-
 fn restore_checks_are_configured(
     checks: &(Option<String>, Option<String>, Option<String>),
 ) -> bool {
@@ -2571,78 +3725,67 @@ fn reconcile_restore_check_change(
     }
 }
 
-fn apply_restore_config_from_command(cmd: &Value, state: &mut DaemonState) -> Result<(), String> {
-    validate_restore_config_from_command(cmd)?;
-
-    let restore_key = cmd.get("restoreKey").and_then(|v| v.as_str());
-    let old_checks = (
-        state.restore_check_url.clone(),
-        state.restore_check_text.clone(),
-        state.restore_check_fn.clone(),
-    );
-
-    if let Some(restore_key) = restore_key {
-        if !restore_key.is_empty() {
-            if state.session_name.as_deref() != Some(restore_key) {
-                reset_restore_runtime_state(state);
-            }
-            state.session_name = Some(restore_key.to_string());
-            if state.restore_status == "not_configured" {
-                state.restore_status = "pending".to_string();
-            }
-        }
-    }
-    if let Some(policy) = cmd.get("restoreSave").map(|v| v.as_str().unwrap_or("auto")) {
-        state.restore_save = policy.to_string();
-    }
-    if let Some(new_checks) = command_restore_check_fields(cmd) {
-        state.restore_check_url = new_checks.0.clone();
-        state.restore_check_text = new_checks.1.clone();
-        state.restore_check_fn = new_checks.2.clone();
-        if old_checks != new_checks {
-            reconcile_restore_check_change(state, &new_checks);
-        }
-    }
-
-    Ok(())
+fn is_restore_key(key: Key) -> bool {
+    key == Key::RestoreKey || RESTORE_LIVE_KEYS.contains(&key)
 }
 
-fn validate_restore_config_from_command(cmd: &Value) -> Result<(), String> {
-    let restore_key = cmd.get("restoreKey").and_then(|v| v.as_str());
-    if let Some(restore_key) = restore_key {
-        if !restore_key.is_empty() && !is_valid_session_name(restore_key) {
-            return Err(session_name_error(restore_key));
-        }
-    }
+/// The restore rows that apply to the running session in place.
+const RESTORE_LIVE_KEYS: [Key; 4] = [
+    Key::RestoreSave,
+    Key::RestoreCheckUrl,
+    Key::RestoreCheckText,
+    Key::RestoreCheckFn,
+];
 
-    let restore_save = cmd.get("restoreSave").map(|v| v.as_str().unwrap_or("auto"));
-    if let Some(policy) = restore_save {
-        if !matches!(policy, "auto" | "always" | "never") {
-            return Err(format!(
-                "Invalid restore save policy '{}'. Use auto, always, or never.",
-                policy
-            ));
-        }
+/// Writes the restore rows `rows` of the current settings into the daemon's
+/// restore state. A new key starts a fresh restore cycle; a changed check
+/// re-arms validation of what was loaded.
+/// The restore status follows whether a key is set.
+fn sync_restore_status_with_key(state: &mut DaemonState) {
+    if state.session_name.is_none() {
+        state.restore_status = "not_configured".to_string();
+    } else if state.restore_status == "not_configured" {
+        state.restore_status = "pending".to_string();
     }
-
-    Ok(())
 }
 
-fn command_changes_restore_key(cmd: &Value, state: &DaemonState) -> bool {
-    cmd.get("restoreKey")
-        .and_then(|v| v.as_str())
-        .filter(|key| !key.is_empty())
-        .is_some_and(|key| state.session_name.as_deref() != Some(key))
+fn apply_restore_settings(state: &mut DaemonState, rows: &[Key]) {
+    let restore = state.settings.restore();
+    if rows.contains(&Key::RestoreKey) {
+        if state.session_name != restore.key {
+            reset_restore_runtime_state(state);
+        }
+        state.session_name = restore.key.clone();
+        sync_restore_status_with_key(state);
+    }
+    if rows.contains(&Key::RestoreSave) {
+        state.restore_save = restore.save;
+    }
+    if rows.iter().any(|key| RESTORE_LIVE_KEYS[1..].contains(key)) {
+        let old = (
+            state.restore_check_url.clone(),
+            state.restore_check_text.clone(),
+            state.restore_check_fn.clone(),
+        );
+        let new = (restore.check_url, restore.check_text, restore.check_fn);
+        state.restore_check_url = new.0.clone();
+        state.restore_check_text = new.1.clone();
+        state.restore_check_fn = new.2.clone();
+        if old != new {
+            reconcile_restore_check_change(state, &new);
+        }
+    }
 }
 
 /// Whether the session holds a browser of any backend: CDP, a provider
 /// session, or a WebDriver session (Safari, iOS).
 fn has_active_browser_session(state: &DaemonState) -> bool {
     state.browser.is_some()
+        || state.firefox.is_some()
         || state.active_provider_session.is_some()
         || state.webdriver_backend.is_some()
         || state.appium.is_some()
-        || state.safari_driver.is_some()
+        || state.local_driver.is_some()
 }
 
 async fn close_before_implicit_relaunch(state: &mut DaemonState) -> Result<(), String> {
@@ -2656,22 +3799,6 @@ async fn close_before_implicit_relaunch(state: &mut DaemonState) -> Result<(), S
     } else {
         Ok(())
     }
-}
-
-async fn apply_restore_config_after_confirmation(
-    cmd: &Value,
-    state: &mut DaemonState,
-) -> Result<bool, String> {
-    let restore_key_changed = command_changes_restore_key(cmd, state);
-    let had_browser = has_active_browser_session(state);
-
-    if restore_key_changed && had_browser {
-        let _ = auto_save_restore_state(state).await;
-        close_before_implicit_relaunch(state).await?;
-    }
-
-    apply_restore_config_from_command(cmd, state)?;
-    Ok(restore_key_changed && had_browser)
 }
 
 const BROWSER_USE_ATTACH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
@@ -2690,7 +3817,8 @@ async fn attach_provider_cdp(
     state: &mut DaemonState,
     plugins: &[crate::plugins::PluginConfig],
 ) -> Result<BrowserManager, String> {
-    remember_active_provider_session(state, conn.session.clone(), plugins);
+    let trust = state.trust.clone();
+    remember_active_provider_session(state, conn.session.clone(), plugins, trust.clone());
     if provider_is_browser_use(provider)
         && !url::Url::parse(&conn.ws_url).is_ok_and(|url| {
             matches!(url.scheme(), "ws" | "wss" | "http" | "https") && url.host_str().is_some()
@@ -2700,11 +3828,11 @@ async fn attach_provider_cdp(
     }
     let attach = async {
         if conn.direct_page {
-            BrowserManager::connect_cdp_direct(&conn.ws_url).await
+            BrowserManager::connect_cdp_direct_with_tls(&conn.ws_url, &trust).await
         } else if ws_headers.is_some() {
-            BrowserManager::connect_cdp_with_headers(&conn.ws_url, ws_headers).await
+            BrowserManager::connect_cdp_with_headers_and_tls(&conn.ws_url, ws_headers, &trust).await
         } else {
-            BrowserManager::connect_cdp(&conn.ws_url).await
+            BrowserManager::connect_cdp_with_tls(&conn.ws_url, &trust).await
         }
     };
     if provider_is_browser_use(provider) {
@@ -2734,35 +3862,88 @@ fn remember_active_provider_session(
     state: &mut DaemonState,
     session: Option<providers::ProviderSession>,
     plugins: &[crate::plugins::PluginConfig],
+    trust: crate::tls::TrustOptions,
 ) {
     state.active_provider_connection = true;
     state.active_provider_session = session.map(|session| ActiveProviderSession {
         session,
         plugins: plugins.to_vec(),
+        trust,
     });
 }
 
 async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), String> {
-    if let Some(active) = state.active_provider_session.as_ref() {
-        providers::close_provider_session_with_plugins(&active.session, &active.plugins).await?;
+    if state
+        .active_provider_session
+        .as_ref()
+        .is_some_and(|active| active.session.provider == "browser-use")
+    {
+        if let Some(active) = state.active_provider_session.as_ref() {
+            providers::close_provider_session_with_plugins_and_trust(
+                &active.session,
+                &active.plugins,
+                &active.trust,
+            )
+            .await?;
+        }
+        state.active_provider_session = None;
+        state.active_provider_connection = false;
+        return Ok(());
     }
-    state.active_provider_session = None;
+    let active = state.active_provider_session.take();
     state.active_provider_connection = false;
+    if let Some(active) = active {
+        providers::close_provider_session_with_plugins_and_trust(
+            &active.session,
+            &active.plugins,
+            &active.trust,
+        )
+        .await?;
+    }
     Ok(())
 }
 
-pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
-    let browser = state.browser.take();
+/// Clears everything the daemon remembers about the browser it just let go, so a
+/// replacement browser starts from a clean slate: its own auto-attach, WebMCP
+/// state, stream client, and input state.
+pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
+    if let Some(task) = state.dialog_handler_task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+    state.set_follow_opened_tabs(false);
+    state.tab_notices.clear();
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
+    state.active_frame_id = None;
     state.iframe_sessions.clear();
     state.active_iframe_sessions.clear();
+    state.frame_contexts.clear();
     state.webmcp.clear_all();
     state.screencasting = false;
     state.pending_dialog = None;
     state.reset_input_state();
     state.update_stream_client().await;
+}
+
+/// Stops every egress proxy a join left running and forgets its credentials.
+pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
+    for mut proxy in state.poppy_proxies.drain(..) {
+        proxy.stop();
+    }
+    state.poppy_proxy_auth.write().await.clear();
+}
+
+pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
+    if let Some(ff) = state.firefox.take() {
+        state.firefox_poller = None;
+        state.pending_dialog = None;
+        ff.close().await;
+    }
+    let browser = state.browser.take();
+    reset_browser_scoped_state(state).await;
 
     let close_error = if let Some(mut mgr) = browser {
         mgr.close().await.err()
@@ -2781,11 +3962,114 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     if let Some(err) = close_error {
         return Err(err);
     }
+    state.restore_identity_unresolved = false;
     Ok(())
 }
 
 /// Close every browser backend owned by the daemon.
 ///
+pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
+    let _ = close_current_browser(state).await;
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+}
+
+/// Kills the launched browser process tree and returns only after it is
+/// confirmed dead and reaped, then clears the daemon's browser state. A failed
+/// `poppy join` uses this, because a browser that is still alive keeps its
+/// unguarded page running.
+pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
+    let killed = match state.browser.as_mut() {
+        Some(mgr) => mgr.kill_and_reap().await,
+        None => Ok(()),
+    };
+    if let Err(kill_error) = killed {
+        // Keep the un-reaped process owned so a later command can retry, and
+        // keep the Fetch handler + CDP connection alive under `TearingDown` so
+        // any surviving page/popup stays intercepted until death is confirmed.
+        let process = state
+            .browser
+            .as_mut()
+            .and_then(|mgr| mgr.take_browser_process());
+        state.quarantined_poppy_process = process;
+        state.poppy_quarantine_error = Some(kill_error.clone());
+        state.browser = None;
+        state.attached_target = None;
+        state.ref_map.invalidate_all_documents();
+        return Err(kill_error);
+    }
+    // The process is gone, so nothing below can race a live page.
+    if let Err(error) = close_current_browser(state).await {
+        eprintln!("Failed to release the browser after a failed poppy join: {error}");
+    }
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+    Ok(())
+}
+
+fn quarantine_error(reason: &str) -> String {
+    format!("Poppy failed-join browser shutdown is still unconfirmed: {reason}")
+}
+
+/// Refuses to touch the browser while a failed join's browser process could not
+/// be confirmed dead. It retries the kill, and only a confirmed kill releases
+/// the guard and lifts the quarantine.
+pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<(), String> {
+    let tearing_down = state
+        .poppy_guard
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|guard| guard.is_tearing_down());
+    if state.quarantined_poppy_process.is_none() && !tearing_down {
+        return Ok(());
+    }
+    let Some(process) = state.quarantined_poppy_process.take() else {
+        return Err(quarantine_error(
+            state
+                .poppy_quarantine_error
+                .as_deref()
+                .unwrap_or("no browser process handle was kept"),
+        ));
+    };
+    let attempt =
+        super::browser::kill_shared_process(process, |process| process.kill_and_wait()).await;
+    match attempt {
+        (None, Ok(())) => {
+            if let Some(task) = state.fetch_handler_task.take() {
+                task.abort();
+            }
+            state.poppy_quarantine_error = None;
+            let mut slot = state.poppy_guard.write().await;
+            if let Some(guard) = slot.as_ref() {
+                guard.release();
+            }
+            *slot = None;
+            drop(slot);
+            // The replacement browser must install its own auto-attach and start
+            // with clean browser-scoped state.
+            reset_browser_scoped_state(state).await;
+            state.restore_identity_unresolved = false;
+            Ok(())
+        }
+        (leftover, result) => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "the browser process could not be confirmed dead".to_string());
+            state.quarantined_poppy_process = leftover;
+            state.poppy_quarantine_error = Some(error.clone());
+            Err(quarantine_error(&error))
+        }
+    }
+}
+
 /// Lifecycle shutdown paths use this instead of `close_current_browser`
 /// because Safari and iOS sessions live outside `state.browser`.
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
@@ -2799,10 +4083,10 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), appium.close()).await;
     }
     state.appium = None;
-    if let Some(ref mut driver) = state.safari_driver {
+    if let Some(ref mut driver) = state.local_driver {
         driver.kill();
     }
-    state.safari_driver = None;
+    state.local_driver = None;
     state.backend_type = BackendType::Cdp;
 
     close_result
@@ -2971,11 +4255,23 @@ async fn record_flow_step(action: &str, cmd: &Value, state: &mut DaemonState) {
             None => None,
         };
         let traits = flow_field_traits(action, cmd, state).await;
-        state
-            .flow
-            .begin(action, cmd, &state.ref_map, from_url, traits.as_ref());
+        state.flow.begin(
+            action,
+            cmd,
+            &state.ref_map,
+            from_url,
+            traits.as_ref(),
+            state.mouse_state.modifiers,
+        );
     } else {
-        state.flow.begin(action, cmd, &state.ref_map, None, None);
+        state.flow.begin(
+            action,
+            cmd,
+            &state.ref_map,
+            None,
+            None,
+            state.mouse_state.modifiers,
+        );
     }
 }
 
@@ -3000,6 +4296,9 @@ fn load_run_flow(
         .map(|flow| Some(Box::new(flow)))
 }
 
+/// Every action a command performs, so policy and confirmation gates check each one. A command
+/// that loads a URL first is also checked as `navigate`, and a `find` command as the standalone
+/// action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -3012,8 +4311,28 @@ fn policy_actions_for_command(
     // `a11y <url>` performs a real browser navigation before the audit. Keep
     // navigation deny and confirmation policies effective for the compound
     // command instead of treating it as a read-only audit.
-    if action == "a11y" && cmd.get("url").and_then(|v| v.as_str()).is_some() {
+    if action == "diff_url"
+        || (matches!(action, "a11y" | "vitals")
+            && cmd.get("url").and_then(|v| v.as_str()).is_some())
+    {
         actions.push("navigate".to_string());
+    }
+    if action == "poppy_join" {
+        actions.push("navigate".to_string());
+    }
+    if FIND_SUBACTION_COMMANDS.contains(&action) {
+        let subaction = cmd
+            .get("subaction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("click");
+        actions.push(
+            if subaction == "text" {
+                "gettext"
+            } else {
+                subaction
+            }
+            .to_string(),
+        );
     }
     if let Some(flow) = flow.filter(|_| action == "flow_run") {
         actions.extend(flow.run_writes().iter().map(|w| w.action()));
@@ -3052,7 +4371,7 @@ fn policy_actions_for_command(
         let provider_launch = settings
             .provider()
             .map(|provider| provider.to_lowercase())
-            .filter(|provider| !provider.is_empty() && provider != "ios" && provider != "safari");
+            .filter(|provider| !provider.is_empty() && !is_webdriver_provider(provider));
         if let Some(provider) = provider_launch {
             append_browser_provider_policy_action_for(&mut actions, &provider, &plugins);
         } else {
@@ -3062,12 +4381,17 @@ fn policy_actions_for_command(
     actions
 }
 
+/// Whether a lowercase provider name is driven over WebDriver instead of CDP.
+fn is_webdriver_provider(provider: &str) -> bool {
+    provider == "ios" || LocalDriver::from_provider(provider).is_some()
+}
+
 /// The external browser the session's settings connect to, as the launch field
 /// that names it. Local sessions and the WebDriver providers name none.
 fn settings_launch_target(settings: &Running) -> Option<(&'static str, Value)> {
     match settings.connection() {
         Connection::Provider(provider)
-            if !matches!(provider.to_lowercase().as_str(), "" | "ios" | "safari") =>
+            if !provider.is_empty() && !is_webdriver_provider(&provider.to_lowercase()) =>
         {
             Some(("provider", json!(provider.to_lowercase())))
         }
@@ -3092,6 +4416,60 @@ fn append_launch_policy_actions(
     }
 }
 
+/// The error a pending dialog raises for `action`, or `None` when the command may run. A dialog
+/// blocks page work, so a command that would touch the active tab fails fast instead of hanging
+/// until the client read timeout. A dialog on a background tab does not block, because that tab's
+/// renderer is not the one the command would use. Tab and session management stay usable either
+/// way: switching or closing tabs is how an agent escapes a tab blocked by a dialog.
+pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState) -> Option<String> {
+    let dialog = state.pending_dialog.as_ref()?;
+    let active = state
+        .firefox
+        .as_ref()
+        .map(|ff| ff.contexts.active_tab())
+        .or_else(|| {
+            state
+                .browser
+                .as_ref()
+                .and_then(|mgr| mgr.active_session_id().ok())
+        });
+    let on_active_tab = match (&dialog.session_id, active) {
+        (Some(dialog_session), Some(active)) => {
+            dialog.owner_context.as_deref().unwrap_or(dialog_session) == active
+        }
+        // No session on the event means a top-level page dialog; with no browser, fail safe.
+        _ => true,
+    };
+    if !on_active_tab {
+        return None;
+    }
+    let read_touches_active_tab = action == "read"
+        && cmd.get("url").is_none()
+        && cmd.get("llms").is_none()
+        && !cmd
+            .get("requireMd")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let safe_during_dialog = (skip_launch_action(action) && !read_touches_active_tab)
+        || matches!(
+            action,
+            "dialog"
+                | "screenshot"
+                | "url"
+                | "title"
+                | "tab_list"
+                | "tab_new"
+                | "tab_switch"
+                | "tab_close"
+        );
+    (!safe_during_dialog).then(|| {
+        format!(
+            "A JavaScript {} dialog is blocking the page: \"{}\". Resolve it with `dialog accept` or `dialog dismiss`, then retry `{}`.",
+            dialog.dialog_type, dialog.message, action
+        )
+    })
+}
+
 /// The command future is large; boxing it keeps it off the caller's stack,
 /// which a debug-build test thread would otherwise overflow.
 /// Fields the CLI adds to every command to carry session configuration. They
@@ -3099,6 +4477,7 @@ fn append_launch_policy_actions(
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
     "plugins",
     "settings",
+    "tls",
     "pinTab",
     "restoreKey",
     "restoreSave",
@@ -3108,12 +4487,23 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 ];
 
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
-    Box::pin(execute_command_flow(cmd, state)).await
+    // A failed join whose browser could not be confirmed dead quarantines the
+    // session: no command reaches the browser until the kill succeeds.
+    if let Err(error) = resolve_poppy_quarantine(state).await {
+        let id = cmd.get("id").and_then(Value::as_str).unwrap_or("1");
+        let mut resp = error_response(id, &error);
+        resp["code"] = json!("browser_quarantine");
+        return resp;
+    }
+    execute_command_flow(cmd, state).await
 }
 
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     let outer = state.flow.enter();
-    let mut resp = execute_command_inner(cmd, state).await;
+    let previous_follow = state.follow_opened_tabs;
+    let mut resp = Box::pin(execute_command_inner(cmd, state)).await;
+    state.set_follow_opened_tabs(previous_follow);
+    flush_tab_notices(state, &mut resp);
     if let Some(seq) = state.flow.exit(outer) {
         let ok = resp.get("success") == Some(&json!(true));
         let url = match state.browser.as_ref() {
@@ -3138,6 +4528,7 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     if !skip_launch_action(action) {
         warn_if_browser_outdated(state, &mut resp).await;
     }
+    state.sync_firefox_live().await;
     resp
 }
 
@@ -3177,11 +4568,24 @@ async fn warn_if_browser_outdated(state: &mut DaemonState, response: &mut Value)
 }
 
 async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
+    state.error_data = None;
     state.pending_action_warning = None;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let id = cmd
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     // Unlike normal auth login, no-navigation mode must never launch a
     // browser or manufacture an about:blank page to satisfy the command.
     let auth_login_no_navigate = is_auth_login_no_navigate(cmd);
+    // Reject malformed page headers before trust or input mode takes effect and
+    // before a browser launches. The converter never coerces or drops a member.
+    if let Some(headers) = cmd.get("headers") {
+        if let Err(err) = crate::validation::headers_from_value(headers) {
+            return error_response(&id, &err);
+        }
+    }
     if let Some(mode @ ("instant" | "smooth" | "human")) =
         cmd.get("defaultInputMode").and_then(Value::as_str)
     {
@@ -3189,11 +4593,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         // for this command, including --human and MCP's human argument.
         state.input_mode = mode.to_string();
     }
-    let id = cmd
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+
+    if cmd.get("tls").is_some() {
+        match crate::tls::from_command(cmd) {
+            Ok(trust) => state.trust = trust,
+            Err(e) => return error_response(&id, &e),
+        }
+    }
 
     let cmd_start = std::time::Instant::now();
 
@@ -3207,10 +4613,6 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         let mut resp = error_response(&id, &report.error_message());
         resp["data"] = report.data();
         return resp;
-    }
-
-    if let Err(err) = validate_restore_config_from_command(cmd) {
-        return error_response(&id, &err);
     }
 
     // Invalid inputs are rejected before expensive setup: an unsupported
@@ -3258,49 +4660,76 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
     // The settings this invocation set ride on the command. Live settings
     // apply now, before the policy checks, so a changed policy governs this
-    // command too. Launch settings wait until the launch itself: a command that
-    // is denied or needs confirmation leaves the browser and its settings alone.
+    // command too. Launch settings wait until the launch itself, and the
+    // restore unit (key, save policy, checks) waits until the command has
+    // passed every gate: a command that is denied or needs confirmation leaves
+    // the browser and these settings alone.
     let launches = command_launches_browser(cmd);
     let mut launch_patch: Option<Patch> = None;
+    let mut settings_patch: Option<Patch> = None;
+    let wire_patch = match Patch::from_wire(cmd.get("settings")) {
+        Ok(patch) => patch,
+        Err(e) => return error_response(&id, &e.to_string()),
+    };
+    let (mut patch, restore_patch) = wire_patch.split_restore_unit();
     let mut settings_outcome = if action == "close" {
         SettingsOutcome::default()
     } else {
-        let patch = match Patch::from_wire(cmd.get("settings")) {
-            Ok(patch) => patch,
-            Err(e) => return error_response(&id, &e.to_string()),
-        };
+        if action == "launch" {
+            let engine = cmd
+                .get("engine")
+                .and_then(Value::as_str)
+                .or_else(|| patch.value(Key::Engine).and_then(Value::as_str));
+            let envelope = match launch_envelope_patch(cmd, engine) {
+                Ok(envelope) => envelope,
+                Err(e) => return error_response(&id, &e),
+            };
+            patch = patch.with_envelope(&envelope);
+        }
         if let Err(e) = check_capture_setting(&patch) {
             return error_response(&id, &e);
         }
-        let outcome = match apply_settings_patch(state, &patch, false).await {
+        let outcome = match Box::pin(apply_settings_patch(
+            state,
+            &patch,
+            SettingsPass::BeforeGates,
+        ))
+        .await
+        {
             Ok(outcome) => outcome,
             Err(e) => return error_response(&id, &e),
         };
         if launches {
-            let mut patch = patch;
             if let Err(e) = adjust_ca_patch(state, &mut patch) {
                 return error_response(&id, &e);
             }
-            launch_patch = Some(patch);
+            launch_patch = Some(patch.clone());
         }
+        settings_patch = Some(patch);
         outcome
     };
+    // A new restore key replaces the running browser.
+    let restore_plan = state.settings.plan(&restore_patch);
+    let restore_replaces_browser = restore_plan.relaunch && has_active_browser_session(state);
+    // Read from the patch: a no-navigate command never plans the launch.
+    let no_navigate_key_switch = auth_login_no_navigate && restore_plan.relaunch;
     // The settings the browser will be launched with, when the patch changes them.
     let launch_plan = launch_patch
         .as_ref()
         .map(|patch| state.settings.plan(patch))
         .filter(|plan| plan.relaunch);
-
     let skip_launch = skip_launch_action(action);
-    let restore_key_change_needs_launch = !skip_launch
-        && command_changes_restore_key(cmd, state)
-        && has_active_browser_session(state);
     let needs_launch = if !skip_launch && !auth_login_no_navigate {
         // Check if existing connection is stale and needs re-launch.
         // This must happen before policy evaluation so plugin capability
         // actions are gated when recovery relaunches would invoke plugins.
-        if restore_key_change_needs_launch || launch_plan.is_some() {
+        if launch_plan.is_some() || restore_replaces_browser {
             true
+        } else if state.engine == "firefox" {
+            match state.firefox.as_mut() {
+                Some(ff) => ff.has_exited(),
+                None => true,
+            }
         } else if let Some(ref mut mgr) = state.browser {
             mgr.has_process_exited() || !mgr.is_connection_alive().await
         } else {
@@ -3328,7 +4757,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             )
         })
     });
-    let policy_actions = policy_actions_for_command(
+    let effective_settings = launch_plan
+        .as_ref()
+        .map_or(&state.settings, |plan| &plan.next);
+    let mut policy_actions = policy_actions_for_command(
         cmd,
         action,
         needs_launch,
@@ -3337,10 +4769,26 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .as_ref()
             .filter(|_| !switches_connection),
         run_flow.as_deref(),
-        launch_plan
-            .as_ref()
-            .map_or(&state.settings, |plan| &plan.next),
+        effective_settings,
     );
+    if action == "launch" || (!skip_launch && needs_launch) {
+        if let Some(("provider", value)) = settings_launch_target(effective_settings) {
+            if let Some(provider) = value.as_str() {
+                let plugins = plugins_from_command_or_env(cmd);
+                let mut provider_actions = Vec::new();
+                append_browser_provider_policy_action_for(
+                    &mut provider_actions,
+                    provider,
+                    &plugins,
+                );
+                for policy_action in provider_actions {
+                    if !policy_actions.contains(&policy_action) {
+                        policy_actions.push(policy_action);
+                    }
+                }
+            }
+        }
+    }
 
     // Hot-reload and check action policy
     if let Some(ref mut policy) = state.policy {
@@ -3419,74 +4867,184 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
     // A write `--allow-write` does not cover needs an explicit confirmation,
     // whatever the policy file and --confirm-actions say.
-    if let Some(resp) = park_unconfirmed_flow_write(&id, cmd, action, run_flow.as_deref(), state) {
+    if let Some(mut resp) =
+        park_unconfirmed_flow_write(&id, cmd, action, run_flow.as_deref(), state)
+    {
+        attach_settings_outcome(&mut resp, &settings_outcome);
         return resp;
     }
 
-    let restore_transition_closed_browser = match async {
-        if auth_login_no_navigate && command_changes_restore_key(cmd, state) {
-            return Err(
-                "auth login --no-navigate cannot switch restore sessions; select the session containing the active login page"
-                    .to_string(),
-            );
-        }
-        apply_restore_config_after_confirmation(cmd, state).await
-    }
-    .await
-    {
-        Ok(closed_browser) => closed_browser,
-        Err(err) => {
-            let mut resp = error_response(&id, &err);
+    let engine = launch_plan
+        .as_ref()
+        .map_or(state.settings.engine(), |plan| plan.next.engine());
+    if needs_launch && engine.as_deref() == Some("firefox") {
+        if let Some(error) = bidi::actions::unsupported_error(action) {
+            let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
         }
+    }
+
+    let must_prepare = launches
+        && (needs_launch
+            || launch_plan.is_some()
+            || restore_plan.relaunch
+            || !has_active_browser_session(state));
+    let (mut prepared, resolved_engine) = if must_prepare {
+        match launch_patch.as_ref() {
+            Some(patch) => match Box::pin(prepare_transition(state, patch, cmd)).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let message = if action == "launch" {
+                        error
+                    } else {
+                        let next = state.settings.plan(patch).next;
+                        let context =
+                            auto_launch_error_context(&next.connection(), next.engine().as_deref());
+                        format!("{context}: {error}")
+                    };
+                    let mut resp = error_response(&id, &message);
+                    attach_settings_outcome(&mut resp, &settings_outcome);
+                    return resp;
+                }
+            },
+            None => (None, None),
+        }
+    } else {
+        (None, None)
     };
+    if needs_launch && resolved_engine == Some(Engine::Firefox) {
+        if let Some(error) = bidi::actions::unsupported_error(action) {
+            close_prepared(prepared.take()).await;
+            let mut resp = error_response(&id, &error);
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+    }
+
+    if no_navigate_key_switch {
+        close_prepared(prepared.take()).await;
+        let mut resp = error_response(
+            &id,
+            "auth login --no-navigate cannot switch restore sessions; select the session containing the active login page",
+        );
+        attach_settings_outcome(&mut resp, &settings_outcome);
+        return resp;
+    }
+
+    // Past every gate: the restore unit takes effect for any command, whether
+    // or not it launches. Only a command that launches (or attaches) can
+    // replace the browser a session attached to, so only it answers to the
+    // attach record; a `close` ends the session and launches nothing (#2857).
+    // A launch that also names where it connects answers with that target,
+    // which the restore unit alone does not carry.
+    let attach_gate = if !launches {
+        AttachGate::Skipped
+    } else {
+        match launch_patch.as_ref() {
+            Some(patch) => AttachGate::Requested(patch),
+            None => AttachGate::Enforce,
+        }
+    };
+    let restore_applied =
+        match Box::pin(apply_restore_unit(state, &restore_patch, attach_gate)).await {
+            Ok(applied) => applied,
+            Err(e) => {
+                close_prepared(prepared.take()).await;
+                let mut resp = error_response(&id, &e);
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        };
+    settings_outcome
+        .changes
+        .extend(restore_applied.changes.iter().cloned());
+
+    if let Some(patch) = settings_patch.as_ref() {
+        if !needs_launch && action != "launch" && !(launches && launch_plan.is_some()) {
+            match Box::pin(apply_settings_patch(state, patch, SettingsPass::InPlace)).await {
+                Ok(outcome) => settings_outcome.absorb_in_place(outcome),
+                Err(e) => {
+                    close_prepared(prepared.take()).await;
+                    let mut resp = error_response(&id, &e);
+                    attach_settings_outcome(&mut resp, &settings_outcome);
+                    return resp;
+                }
+            }
+        }
+    }
 
     if !skip_launch {
         if needs_launch {
-            // Past the policy gates: the launch settings take effect now.
-            if let (Some(patch), Some(_)) = (launch_patch.as_ref(), launch_plan.as_ref()) {
-                match apply_settings_patch(state, patch, true).await {
+            lifecycle_relaunched_browser |= restore_applied.relaunched_browser;
+            if let Some(patch) = launch_patch.as_ref() {
+                match Box::pin(apply_settings_patch_with_engine(
+                    state,
+                    patch,
+                    SettingsPass::Launch,
+                    resolved_engine,
+                    AttachGate::Enforce,
+                ))
+                .await
+                {
                     Ok(outcome) => settings_outcome.absorb(outcome),
                     Err(e) => {
-                        let mut resp = error_response(&id, &e);
+                        let cleanup = Box::pin(rollback_restore_unit(
+                            state,
+                            &restore_applied,
+                            &mut settings_outcome,
+                        ))
+                        .await;
+                        close_prepared(prepared.take()).await;
+                        let mut resp = error_response(&id, &with_rollback_error(&e, cleanup));
                         attach_settings_outcome(&mut resp, &settings_outcome);
                         return resp;
                     }
                 }
             }
             lifecycle_relaunched_browser |= settings_outcome.relaunched_browser;
-            lifecycle_relaunched_browser |= restore_transition_closed_browser
-                || state.browser.is_some()
-                || state.active_provider_session.is_some();
-            if state.browser.is_some() || state.active_provider_session.is_some() {
-                let _ = auto_save_restore_state(state).await;
+            lifecycle_relaunched_browser |= has_active_browser_session(state);
+            if has_active_browser_session(state) {
+                let _ = Box::pin(auto_save_restore_state(state)).await;
             }
             let strict_state = launch_patch
                 .as_ref()
                 .is_some_and(|patch| patch.value(Key::StorageState).is_some());
-            let launched = auto_launch_with(
+            let launched = Box::pin(auto_launch_with(
                 state,
                 plugins_from_command_or_env(cmd),
                 &Value::Null,
                 strict_state,
-            )
+                prepared.take(),
+            ))
             .await;
             let launched = match launched {
                 Ok(_) => Box::pin(start_flow_capture(state)).await,
                 Err(e) => Err(e),
             };
             if let Err(e) = launched {
-                let context = auto_launch_error_context(matches!(
-                    state.settings.connection(),
-                    Connection::Cdp(_)
-                ));
-                let rollback = rollback_launch_settings(state, &mut settings_outcome, &e).await;
-                let e = with_rollback_error(&e, rollback);
-                let mut resp = error_response(&id, &format!("{}: {}", context, e));
+                let connection = state.settings.connection();
+                let context =
+                    auto_launch_error_context(&connection, state.settings.engine().as_deref());
+                let e = Box::pin(rollback_launch(
+                    state,
+                    &restore_applied,
+                    &mut settings_outcome,
+                    &e,
+                ))
+                .await;
+                // An attached session's error carries the code the caller
+                // matches on, so it is reported as is.
+                let message = if e.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
+                    e
+                } else {
+                    format!("{}: {}", context, e)
+                };
+                let mut resp = error_response(&id, &message);
                 attach_settings_outcome(&mut resp, &settings_outcome);
                 return resp;
             }
+            settle_awaited_settings(state, &mut settings_outcome);
             state.webmcp_enabled = state.settings.webmcp();
             lifecycle_launched = true;
         } else {
@@ -3495,10 +5053,12 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
         if !auth_login_no_navigate {
             if let Some(ref mut mgr) = state.browser {
-                if mgr.page_count() == 0 {
+                if !mgr.has_controlled_page() {
                     // ensure_page itself skips creation for a pinned tab_gone
                     // session, so a closed sole tab stays tab_gone instead of
-                    // silently recovering onto a fresh blank page.
+                    // silently recovering onto a fresh blank page. An
+                    // observed-only list (another session's pinned tabs) does
+                    // not count as a page to act on.
                     let _ = mgr.ensure_page().await;
                 }
             }
@@ -3511,8 +5071,16 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         mgr.thaw_active_tab(unpinned).await;
     }
 
+    // `poppy join` answers every engine from its own handler, so a Firefox
+    // session gets the documented `browser_not_owned` envelope instead of a
+    // generic BiDi "not supported" error.
+    let firefox_routed = state.engine == "firefox"
+        && !matches!(action, "launch" | "confirm" | "poppy_join")
+        && (!skip_launch || bidi::actions::handles(action));
+
     // WebDriver backend: reject unsupported CDP-only actions
-    if matches!(state.backend_type, BackendType::WebDriver)
+    if !firefox_routed
+        && matches!(state.backend_type, BackendType::WebDriver)
         && WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&action)
     {
         let mut resp = error_response(
@@ -3527,81 +5095,85 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         return resp;
     }
 
-    // A pending confirm/prompt dialog blocks the renderer's main thread, so
-    // any command that touches the page would hang until the client read
-    // timeout. Fail fast with instructions instead. Actions in skip_launch
-    // never touch the page; dialog/screenshot/url/title are browser-side.
-    // Only a dialog on the ACTIVE tab blocks: one on a background tab leaves
-    // the active tab's renderer responsive.
-    if let Some(ref dialog) = state.pending_dialog {
-        let active_session = state
-            .browser
-            .as_ref()
-            .and_then(|m| m.active_session_id().ok().map(|s| s.to_string()));
-        let on_active_tab = match (&dialog.session_id, &active_session) {
-            (Some(dialog_sid), Some(active_sid)) => dialog_sid == active_sid,
-            // No session on the event = top-level page dialog; no browser = be safe.
-            _ => true,
-        };
-        // Tab and session management must stay usable: switching or closing
-        // tabs is exactly how an agent escapes a tab blocked by a dialog.
-        let read_touches_active_tab = action == "read"
-            && cmd.get("url").is_none()
-            && cmd.get("llms").is_none()
-            && !cmd
-                .get("requireMd")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let safe_during_dialog = (skip_launch && !read_touches_active_tab)
-            || matches!(
-                action,
-                "dialog"
-                    | "screenshot"
-                    | "url"
-                    | "title"
-                    | "tab_list"
-                    | "tab_new"
-                    | "tab_switch"
-                    | "tab_close"
-            );
-        if on_active_tab && !safe_during_dialog {
-            let mut resp = error_response(
-                &id,
-                &format!(
-                    "A JavaScript {} dialog is blocking the page: \"{}\". Resolve it with `dialog accept` or `dialog dismiss`, then retry `{}`.",
-                    dialog.dialog_type, dialog.message, action
-                ),
-            );
+    if !firefox_routed {
+        if let Some(error) = dialog_block_error(action, cmd, state) {
+            let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
         }
     }
 
+    state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
+
     let mut result = match action {
+        _ if firefox_routed => {
+            let before = state
+                .firefox
+                .as_ref()
+                .map(|ff| ff.contexts.active_tab().to_string());
+            let result = Box::pin(bidi::actions::execute(action, cmd, state)).await;
+            if state
+                .firefox
+                .as_ref()
+                .map(|ff| ff.contexts.active_tab().to_string())
+                != before
+            {
+                state.update_stream_client().await;
+            }
+            if action == "tab_close" {
+                state.reconcile_pending_release().await;
+            }
+            result
+        }
         "launch" => {
             let applied = match launch_patch.as_ref() {
-                Some(patch) => apply_settings_patch(state, patch, true)
-                    .await
-                    .map(|outcome| settings_outcome.absorb(outcome)),
+                Some(patch) => Box::pin(apply_settings_patch_with_engine(
+                    state,
+                    patch,
+                    SettingsPass::Launch,
+                    resolved_engine,
+                    AttachGate::Enforce,
+                ))
+                .await
+                .map(|outcome| settings_outcome.absorb(outcome)),
                 None => Ok(()),
             };
-            lifecycle_relaunched_browser |= settings_outcome.relaunched_browser;
+            lifecycle_relaunched_browser |=
+                restore_applied.relaunched_browser || settings_outcome.relaunched_browser;
             let result = match applied {
-                Ok(()) => handle_launch(cmd, state).await,
-                Err(e) => Err(e),
+                Ok(()) => {
+                    Box::pin(handle_launch_prepared(
+                        cmd,
+                        state,
+                        LaunchRequest::Planned {
+                            prepared: prepared.take(),
+                            relaunched: lifecycle_relaunched_browser,
+                        },
+                    ))
+                    .await
+                }
+                Err(e) => {
+                    close_prepared(prepared.take()).await;
+                    Err(e)
+                }
             };
             match result {
                 Ok(data) => {
+                    settle_awaited_settings(state, &mut settings_outcome);
                     state.webmcp_enabled = state.settings.webmcp();
                     Ok(data)
                 }
-                Err(e) => {
-                    let rollback = rollback_launch_settings(state, &mut settings_outcome, &e).await;
-                    Err(with_rollback_error(&e, rollback))
-                }
+                Err(e) => Err(Box::pin(rollback_launch(
+                    state,
+                    &restore_applied,
+                    &mut settings_outcome,
+                    &e,
+                ))
+                .await),
             }
         }
-        "navigate" => handle_navigate(cmd, state).await,
+        "navigate" => Box::pin(handle_navigate(cmd, state)).await,
+        "poppy_join" => super::poppy::handle_join(cmd, state).await,
         "read" => handle_read(cmd, state).await,
         "url" => handle_url(state).await,
         "cdp_url" => handle_cdp_url(state).await,
@@ -3610,7 +5182,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "content" => handle_content(state).await,
         "evaluate" => handle_evaluate(cmd, state).await,
         "close" => handle_close(state).await,
-        "snapshot" => handle_snapshot(cmd, state).await,
+        "snapshot" => Box::pin(handle_snapshot(cmd, state)).await,
         "screenshot" => handle_screenshot(cmd, state).await,
         "click" => handle_click(cmd, state, 1).await,
         "dblclick" => handle_click(cmd, state, 2).await,
@@ -3628,8 +5200,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "isvisible" => handle_isvisible(cmd, state).await,
         "isenabled" => handle_isenabled(cmd, state).await,
         "ischecked" => handle_ischecked(cmd, state).await,
-        "back" => handle_back(state).await,
-        "forward" => handle_forward(state).await,
+        "back" => Box::pin(handle_history(state, -1)).await,
+        "forward" => Box::pin(handle_history(state, 1)).await,
         "reload" => handle_reload(state).await,
         "cookies_get" => handle_cookies_get(cmd, state).await,
         "cookies_set" => handle_cookies_set(cmd, state).await,
@@ -3658,16 +5230,16 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "recording_restart" => handle_recording_restart(cmd, state).await,
         "pdf" => handle_pdf(cmd, state).await,
         "tab_list" => handle_tab_list(state).await,
-        "tab_new" => handle_tab_new(cmd, state).await,
-        "tab_switch" => handle_tab_switch(cmd, state).await,
-        "tab_close" => handle_tab_close(cmd, state).await,
+        "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
+        "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
+        "tab_close" => Box::pin(handle_tab_close(cmd, state)).await,
         "tab_keep" => handle_tab_keep(cmd, state).await,
         "viewport" => handle_viewport(cmd, state).await,
         "useragent" | "user_agent" => handle_user_agent(cmd, state).await,
         "set_media" => handle_set_media(cmd, state).await,
         "download" => handle_download(cmd, state).await,
-        "diff_snapshot" => handle_diff_snapshot(cmd, state).await,
-        "diff_url" => handle_diff_url(cmd, state).await,
+        "diff_snapshot" => Box::pin(handle_diff_snapshot(cmd, state)).await,
+        "diff_url" => Box::pin(handle_diff_url(cmd, state)).await,
         "credentials_set" => handle_credentials_set(cmd).await,
         "credentials_get" => handle_credentials_get(cmd).await,
         "credentials_delete" => handle_credentials_delete(cmd).await,
@@ -3776,6 +5348,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         _ => Err(format!("Not yet implemented: {}", action)),
     };
 
+    Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
+
     if result.is_ok() && should_validate_restore_after_action(action) {
         validate_restore_if_pending(state).await;
     }
@@ -3787,14 +5361,19 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         state.last_command_finished = Some(std::time::Instant::now());
     }
 
+    // `tab close` sends a browser-level `Target.closeTarget`, and only probes
+    // the successor when the closed tab owned the active slot. Its success,
+    // error, or timeout says nothing about the renderer of a tab it did not
+    // touch, so it must neither clear a strike nor take one.
+    let probes_active_renderer = action != "tab_close";
     let mut wedge = None;
-    if result.is_ok() {
+    if result.is_ok() && probes_active_renderer {
         if let Some(mgr) = state.browser.as_mut() {
             mgr.clear_wedge_suspect_if_responsive().await;
         }
     }
     if let Err(ref e) = result {
-        if e.contains("CDP command timed out") {
+        if probes_active_renderer && e.contains("CDP command timed out") {
             // A dialog opened by this command blocks the renderer like a
             // wedge does; its event is only seen once events are drained.
             let _ = state.drain_cdp_events_background().await;
@@ -3837,9 +5416,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             resp
         }
         (Ok(data), None) => success_response(&id, data),
+        (Err(e), None) if e.starts_with(super::poppy::ERROR_PREFIX) => {
+            poppy_error_response(&id, &e)
+        }
         (Err(e), None) => error_response(&id, &super::browser::to_ai_friendly_error(&e)),
     };
     attach_tab_gone_data(&mut resp, state);
+    if let Some(data) = state.error_data.take() {
+        if resp.get("success").and_then(Value::as_bool) == Some(false) && resp.get("data").is_none()
+        {
+            resp["data"] = data;
+        }
+    }
     attach_flow_stop(&mut resp, state);
     attach_action_warning(&mut resp, state);
     if resp.get("success").and_then(Value::as_bool) == Some(false) {
@@ -3876,6 +5464,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         lifecycle_relaunched_browser,
     );
     attach_settings_outcome(&mut resp, &settings_outcome);
+    attach_failed_lifecycle(&mut resp, lifecycle_launched, lifecycle_relaunched_browser);
 
     // Re-drain so a dialog opened by THIS command is reflected in the warning
     // below; events are otherwise only drained at the start of a command.
@@ -3890,6 +5479,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             lifecycle_relaunched_browser,
         );
         attach_settings_outcome(&mut resp, &settings_outcome);
+        attach_failed_lifecycle(&mut resp, lifecycle_launched, lifecycle_relaunched_browser);
     }
     attach_webmcp_availability(&mut resp, action, state).await;
     attach_flow_availability(&mut resp, action, state).await;
@@ -3924,15 +5514,20 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await;
         }
     }
+    state.notify_firefox_tabs();
 
     resp
 }
 
-fn auto_launch_error_context(has_cdp: bool) -> &'static str {
-    if has_cdp {
-        "CDP connection failed"
-    } else {
-        "Auto-launch failed"
+/// The label a failed implicit launch reports, named for the browser it tried to reach.
+fn auto_launch_error_context(connection: &Connection, engine: Option<&str>) -> &'static str {
+    let firefox = engine == Some("firefox")
+        || matches!(connection, Connection::Cdp(target)
+            if bidi::attach::parse_attach_url(target).is_ok_and(|target| target.is_some()));
+    match connection {
+        Connection::Cdp(_) if firefox => "Firefox attach failed",
+        Connection::Cdp(_) => "CDP connection failed",
+        _ => "Auto-launch failed",
     }
 }
 
@@ -4128,12 +5723,17 @@ fn network_control_session_ids_from_pages(
 
 fn network_control_session_ids(mgr: &BrowserManager) -> Result<Vec<String>, String> {
     let pages = mgr.pages_list();
-    let active_session_id = if pages.is_empty() {
-        Some(mgr.active_session_id()?)
-    } else {
-        None
-    };
-    network_control_session_ids_from_pages(&pages, active_session_id)
+    if pages.is_empty() {
+        return Ok(vec![mgr.active_session_id()?.to_string()]);
+    }
+    // A page another live session pinned is only observed here: it has no CDP
+    // session on this daemon's connection, so controls cannot be installed on
+    // it without taking over the peer's tab.
+    let controlled = mgr.controlled_pages();
+    if controlled.is_empty() {
+        return Ok(Vec::new());
+    }
+    network_control_session_ids_from_pages(&controlled, None)
 }
 
 fn should_blank_existing_url(url: &str, filter: &DomainFilter) -> bool {
@@ -4150,15 +5750,6 @@ fn should_blank_existing_url(url: &str, filter: &DomainFilter) -> bool {
         .unwrap_or(false)
 }
 
-fn check_url_allowed_by_filter(filter: Option<&DomainFilter>, url: &str) -> Result<(), String> {
-    if let Some(filter) = filter {
-        if url != "about:blank" {
-            filter.check_url(url)?;
-        }
-    }
-    Ok(())
-}
-
 fn network_controls_required(filter: Option<&DomainFilter>, handle_auth_requests: bool) -> bool {
     filter.is_some() || handle_auth_requests
 }
@@ -4172,7 +5763,7 @@ fn should_defer_url_until_network_controls(
         return Ok(false);
     };
 
-    check_url_allowed_by_filter(filter, url)?;
+    network::check_navigation_allowed(filter, url)?;
     Ok(filter.is_some() || handle_auth_requests)
 }
 
@@ -4245,13 +5836,14 @@ fn ensure_allowed_domains_supported_for_launch(
                         .to_string(),
                 );
             }
-            "safari" => {
-                return Err(
-                    "--allowed-domains is not supported with the Safari provider because WebRTC containment cannot be enforced"
-                        .to_string(),
-                );
+            p => {
+                if let Some(local) = LocalDriver::from_provider(p) {
+                    return Err(format!(
+                        "--allowed-domains is not supported with the {} provider because WebRTC containment cannot be enforced",
+                        local.label()
+                    ));
+                }
             }
-            _ => {}
         }
     }
 
@@ -4270,7 +5862,7 @@ fn direct_page_allowed_domains_error() -> String {
         .to_string()
 }
 
-async fn ensure_state_replay_supported_by_active_domain_filter(
+pub(super) async fn ensure_state_replay_supported_by_active_domain_filter(
     state: &DaemonState,
     source: &str,
 ) -> Result<(), String> {
@@ -4374,32 +5966,147 @@ async fn bounded_auto_attached_setup(
 
 /// What the background handler did with a session that auto-attach reported.
 #[derive(Debug, PartialEq, Eq)]
-enum AutoAttachedSetup {
+pub(super) enum AutoAttachedSetup {
     /// Controls (if any) are installed and the target was resumed.
     Resumed,
+    /// The target is the join tab, whose own attached session the join
+    /// prepares, controls and resumes, so nothing is installed here.
+    Skipped,
     /// The session detached during setup; its target is gone.
     Detached,
     /// Setup failed; the target stays paused so it cannot run uncontrolled.
     Failed,
+    /// The join is being torn down, so the target stays paused and is never
+    /// resumed.
+    Held,
 }
 
 /// Installs network controls on a session that browser-level auto-attach
 /// reported, then resumes it. This runs in the background handler that also
 /// answers `Fetch.requestPaused` for the page, so a dead child session must
 /// not stall it.
-async fn setup_auto_attached_session(
+pub(super) async fn setup_auto_attached_session(
     client: &CdpClient,
     sid: &str,
     target_info: Option<&TargetInfo>,
     waiting_for_debugger: bool,
     domain_filter: Option<&DomainFilter>,
     has_proxy_creds: bool,
+    poppy_guard: Option<&super::poppy::JoinGuard>,
 ) -> AutoAttachedSetup {
+    // The join tab is attached explicitly, and that session already carries
+    // every control. A second auto-attach session for the same target must not
+    // install them again: a duplicate Fetch interception on one request stops
+    // Chrome from raising the proxy auth challenge.
+    if poppy_guard.is_some_and(|guard| is_join_tab(guard, target_info)) {
+        // The join controls and navigates this tab through its own canonical
+        // session, so this one installs nothing. The tab has to be resumed here
+        // because Chrome applies the `waitForDebuggerOnStart` pause to the
+        // session that observed the attach, and it is still `about:blank`, so it
+        // cannot request anything before the join navigates it under the guard.
+        if waiting_for_debugger {
+            let _ = client
+                .send_command_no_params("Runtime.runIfWaitingForDebugger", Some(sid))
+                .await;
+        }
+        return AutoAttachedSetup::Skipped;
+    }
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
-    let controls_active = domain_filter.is_some() || has_proxy_creds;
+    // A join runs behind its own loopback proxy, so every session the guard
+    // covers has to answer proxy auth challenges too.
+    let has_proxy_creds = has_proxy_creds || poppy_guard.is_some();
+    let controls_active = domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some();
+    // Take the join gate before reading the phase and hold it through the
+    // resume, so teardown either sees this setup finish or this setup sees the
+    // teardown. A target that loses that race is never resumed.
+    let mut gate = match poppy_guard {
+        Some(guard) => Some(guard.controls_gate().await),
+        None => None,
+    };
+    let join_controls = match poppy_guard {
+        Some(guard) => match guard.phase() {
+            super::poppy::GuardPhase::Active => true,
+            super::poppy::GuardPhase::TearingDown => return AutoAttachedSetup::Held,
+            // The join ended while this target was attaching: it is an ordinary
+            // one now, so only the normal controls apply.
+            super::poppy::GuardPhase::Released => {
+                gate = None;
+                false
+            }
+        },
+        None => false,
+    };
+    // A worker the unguarded landing page starts is part of the page the join
+    // just finished: it stays paused, without failing the join, and resumes once
+    // the join ends. Any other worker is still unguardable and fails the join.
+    if join_controls
+        && waiting_for_debugger
+        && poppy_guard.is_some_and(|guard| guard.landing_unguarded())
+        && target_info.is_some_and(|target| {
+            target.target_type == "worker" || target.target_type == "shared_worker"
+        })
+    {
+        if let (Some(guard), Some(target)) = (poppy_guard, target_info) {
+            guard.defer_worker(sid, (*target).clone());
+        }
+        return AutoAttachedSetup::Held;
+    }
+    // A dedicated or shared worker (or an attachment with no target metadata)
+    // cannot be held to the join's request rules the way a page or service
+    // worker can, so while a join is running it stays paused and blocks the
+    // join so Chrome is killed rather than resuming it later. Ignore already-
+    // running browser extension workers (`waiting_for_debugger == false` and
+    // `chrome-extension://`).
+    if join_controls
+        && (target_info.is_none()
+            || target_info.is_some_and(|target| {
+                target_is_worker_like(target)
+                    && !target_supports_worker_fetch_controls(target)
+                    && (waiting_for_debugger || !target.url.starts_with("chrome-extension://"))
+            }))
+    {
+        if let Some(guard) = poppy_guard {
+            guard.block(
+                "The join page tried to start an unguarded background target during join"
+                    .to_string(),
+            );
+        }
+        return AutoAttachedSetup::Held;
+    }
+    let is_join_other_target =
+        join_controls && target_info.is_some_and(|target| target.target_type == "other");
     let controls_result = match target_info {
+        Some(target) if is_join_other_target => {
+            // `<link rel="prerender">` (NoStatePrefetch) attaches as `type:
+            // "other"` and does not answer `Network.enable` while paused, but
+            // browser-process `Fetch.enable` succeeds immediately and lets the
+            // Fetch loop fail any request it attempts before any socket opens.
+            bounded_auto_attached_setup("session", sid, async {
+                if let Some(guard) = poppy_guard {
+                    guard.mark_blocked_other_session(sid, &target.target_id);
+                }
+                client
+                    .send_command(
+                        "Fetch.enable",
+                        Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                        Some(sid),
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
+                if join_controls && target_supports_worker_fetch_controls(target) {
+                    // The worker controls enable Fetch without the Network
+                    // domain, and without it the response-stage address check
+                    // sees no address space and admits a rebound response. It
+                    // has to be on before the first Fetch.enable.
+                    client
+                        .send_command_no_params("Network.enable", Some(sid))
+                        .await?;
+                }
                 prepare_network_control_target_session(client, sid, target).await?;
                 if target_is_worker_like(target) {
                     install_worker_network_controls_for_session(
@@ -4409,7 +6116,7 @@ async fn setup_auto_attached_session(
                         has_proxy_creds,
                         target,
                     )
-                    .await
+                    .await?;
                 } else {
                     install_network_controls_for_session(
                         client,
@@ -4418,15 +6125,32 @@ async fn setup_auto_attached_session(
                         has_proxy_creds,
                         waiting_for_debugger,
                     )
-                    .await
+                    .await?;
                 }
+                if let Some(guard) = poppy_guard.filter(|_| join_controls) {
+                    guard
+                        .install_session_guard(client, sid, target_is_worker_like(target))
+                        .await?;
+                    if !target_is_worker_like(target)
+                        || target_supports_worker_fetch_controls(target)
+                    {
+                        client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(super::poppy::fetch_enable_params(has_proxy_creds)),
+                                Some(sid),
+                            )
+                            .await?;
+                    }
+                }
+                Ok(())
             })
             .await
         }
         _ => Ok(()),
     };
 
-    match controls_result {
+    let outcome = match controls_result {
         Ok(()) => {
             let _ = client
                 .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(sid))
@@ -4438,13 +6162,22 @@ async fn setup_auto_attached_session(
             AutoAttachedSetup::Detached
         }
         Err(error) => {
+            if is_join_other_target {
+                if let Some(guard) = poppy_guard {
+                    guard.block(
+                        "Failed to guard a background prerender target during join".to_string(),
+                    );
+                }
+            }
             eprintln!(
                 "Failed to apply browser network controls to auto-attached target: {}",
                 error
             );
             AutoAttachedSetup::Failed
         }
-    }
+    };
+    drop(gate);
+    outcome
 }
 
 /// An auto-attached session that detached during setup took its target with
@@ -4483,6 +6216,24 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
         )
         .await;
     Ok(())
+}
+
+/// Whether an auto-attached session belongs to the join tab itself. The join
+/// tab is recognized by the browser context recorded before the tab existed,
+/// and claimed once so two attaches cannot both act as its canonical session.
+fn is_join_tab(guard: &super::poppy::JoinGuard, target_info: Option<&TargetInfo>) -> bool {
+    let Some(target) = target_info else {
+        return false;
+    };
+    if guard.is_main_target(&target.target_id) {
+        return true;
+    }
+    target.target_type == "page"
+        && target
+            .browser_context_id
+            .as_deref()
+            .is_some_and(|context| guard.main_context_id().as_deref() == Some(context))
+        && guard.claim_main_target(&target.target_id)
 }
 
 fn target_is_worker_like(target: &TargetInfo) -> bool {
@@ -4553,6 +6304,16 @@ async fn install_worker_network_controls_for_session(
     Ok(())
 }
 
+pub(super) async fn ensure_browser_auto_attach(state: &mut DaemonState) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    if state.network_auto_attach_installed || mgr.is_direct_page_connection() {
+        return Ok(());
+    }
+    mgr.enable_browser_auto_attach_pub().await?;
+    state.network_auto_attach_installed = true;
+    Ok(())
+}
+
 async fn install_active_network_controls(
     state: &mut DaemonState,
     handle_auth_requests: bool,
@@ -4604,7 +6365,7 @@ async fn install_active_network_controls(
     }
 
     if let Some(ref filter) = filter {
-        network::sanitize_existing_pages(&mgr.client, &mgr.pages_list(), filter).await;
+        network::sanitize_existing_pages(&mgr.client, &mgr.controlled_pages(), filter).await;
     }
 
     Ok(())
@@ -4613,16 +6374,14 @@ async fn install_active_network_controls(
 /// The wedged tab was replaced by a blank one: drop the old tab's refs and
 /// frame scope, and give the new tab the session setup and network controls
 /// (headers, routes, domain filter) that `tab new` installs.
-async fn adopt_replacement_tab(
+pub(super) async fn adopt_replacement_tab(
     state: &mut DaemonState,
     old_session_id: &str,
 ) -> Result<(), String> {
     state.webmcp.clear_page_scope(old_session_id);
     state.webmcp.observations.remove(old_session_id);
-    state.ref_map.begin_snapshot();
-    state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
-    state.webmcp.clear_invocations();
+    state.frame_contexts.retain(|(s, _), _| s != old_session_id);
+    state.reset_active_page_scope(None);
     let session_id = state
         .browser
         .as_ref()
@@ -4663,6 +6422,48 @@ fn may_replace_wedged_tab(state: &DaemonState) -> bool {
 fn attach_action_warning(resp: &mut Value, state: &mut DaemonState) {
     if let Some(warning) = state.pending_action_warning.take() {
         append_warning(resp, &warning);
+    }
+}
+
+/// A pending warning for an unrequested background tab or active tab change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TabNotice {
+    Background(u32),
+    Active(u32),
+}
+
+/// Warning for a tab that opened in the background, or that became active
+/// without a tab command. It carries only the daemon-assigned tab id, never
+/// a URL or title, because those are page-controlled text.
+fn tab_notice(notice: TabNotice) -> String {
+    let tab_id = match notice {
+        TabNotice::Active(tab_id) | TabNotice::Background(tab_id) => tab_id,
+    };
+    let tab = super::browser::format_tab_id(tab_id);
+    match notice {
+        TabNotice::Active(_) => {
+            format!(
+                "Active tab is now {tab}. Refs from the previous tab were cleared; run `snapshot`."
+            )
+        }
+        TabNotice::Background(_) => {
+            format!("New tab {tab} opened in the background. Switch to it with `tab {tab}`.")
+        }
+    }
+}
+
+/// Appends live deduplicated tab notices to `resp`, dropping notices for closed or superseded tabs.
+fn flush_tab_notices(state: &mut DaemonState, resp: &mut Value) {
+    let active_tab = state.active_tab_id();
+    let mut seen = HashSet::new();
+    for notice in std::mem::take(&mut state.tab_notices) {
+        let live = match notice {
+            TabNotice::Active(tab_id) => active_tab == Some(tab_id),
+            TabNotice::Background(tab_id) => active_tab != Some(tab_id) && state.has_tab_id(tab_id),
+        };
+        if live && seen.insert(notice) {
+            append_warning(resp, &tab_notice(notice));
+        }
     }
 }
 
@@ -4748,7 +6549,10 @@ async fn session_setup_pending(state: &DaemonState) -> bool {
 /// first navigation, so init scripts, UA, and headers cover the initial
 /// document. Emulation failures are ignored: a call the engine rejects
 /// should not abort creating the tab.
-async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Result<(), String> {
+pub(super) async fn apply_session_setup(
+    state: &mut DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
     apply_session_setup_reporting(state, session_id)
         .await
         .map(|_| ())
@@ -4915,11 +6719,21 @@ async fn apply_session_setup_reporting(
     Ok(failed)
 }
 
+/// Replaces the stored proxy credentials with those of the browser being launched. They are
+/// cleared when the launch names none, and for a browser this daemon does not launch itself.
+async fn store_proxy_credentials(state: &DaemonState, options: &LaunchOptions, local: bool) {
+    *state.proxy_credentials.write().await = options
+        .proxy_username
+        .clone()
+        .filter(|_| local)
+        .map(|user| (user, options.proxy_password.clone().unwrap_or_default()));
+}
+
 async fn auto_launch(
     state: &mut DaemonState,
     plugins: Vec<crate::plugins::PluginConfig>,
 ) -> Result<Value, String> {
-    auto_launch_with(state, plugins, &Value::Null, false).await
+    auto_launch_with(state, plugins, &Value::Null, false, None).await
 }
 
 /// Launches or attaches the session's browser from its settings. `cmd` is the
@@ -4933,24 +6747,57 @@ async fn auto_launch_with(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
+    prepared: Option<AttachConnection>,
 ) -> Result<Value, String> {
     let resumed = state.attached_target.is_some() && cmd.is_null();
-    let result = Box::pin(auto_launch_with_settings(state, plugins, cmd, strict_state)).await;
+    let result = Box::pin(auto_launch_with_settings(
+        state,
+        plugins,
+        cmd,
+        strict_state,
+        prepared,
+    ))
+    .await;
     if result.is_ok() && !resumed {
-        state.attached_target = attached_target_for(&state.settings.connection());
+        state.attached_target = attached_target_for(&state.settings.connection(), &state.engine);
+        record_attachment(state);
     }
     result
 }
 
+/// Persists how the session is connected to the browser it drives, so a command
+/// that follows a daemon restart cannot fall back to a local browser (#2780).
+/// A local browser clears the record: that is the state the record exists to
+/// tell apart.
+fn record_attachment(state: &mut DaemonState) {
+    let connection = state.settings.connection();
+    if let Err(e) = attach_record::record_connection(&state.session_id, &connection) {
+        state.push_action_warning(&format!(
+            "Failed to record how the session attached to its browser: {}. After a daemon \
+             restart the session may start a local browser instead.",
+            e
+        ));
+    }
+}
+
+/// Ends the attachment a switch back to a local browser stops driving. The
+/// record it cleared is returned so a launch the switch does not survive can
+/// put it back.
+fn clear_attach_for_local_switch(state: &DaemonState) -> Option<Option<attach_record::AttachVia>> {
+    let previous = attach_record::load(&state.session_id).ok().flatten();
+    attach_record::clear(&state.session_id);
+    Some(previous)
+}
+
 /// The external browser a session's connection setting attaches to, if any.
-fn attached_target_for(connection: &Connection) -> Option<AttachedTarget> {
+fn attached_target_for(connection: &Connection, engine: &str) -> Option<AttachedTarget> {
     let named = match connection {
         Connection::Local => return None,
         Connection::Cdp(cdp) => json!({ "cdpUrl": cdp }),
         Connection::AutoConnect => json!({ "autoConnect": true }),
         Connection::Provider(provider) => json!({ "provider": provider }),
     };
-    AttachedTarget::from_launch_command(&named)
+    AttachedTarget::from_successful_launch(&named, engine)
 }
 
 async fn auto_launch_with_settings(
@@ -4958,24 +6805,45 @@ async fn auto_launch_with_settings(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
+    prepared: Option<AttachConnection>,
 ) -> Result<Value, String> {
     if state.attached_target.is_some() && cmd.is_null() {
-        // Resume the attached browser; the launch handler resolves the target.
         let launch = json!({ "action": "launch", "plugins": plugins });
-        return Box::pin(handle_launch(&launch, state)).await;
+        return Box::pin(handle_launch_prepared(
+            &launch,
+            state,
+            LaunchRequest::Planned {
+                prepared,
+                relaunched: false,
+            },
+        ))
+        .await;
     }
     let connection = state.settings.connection();
     if matches!(connection, Connection::Cdp(_) | Connection::AutoConnect)
         || !matches!(&connection, Connection::Provider(provider) if provider_is_browser_use(provider))
     {
-        return auto_launch_inner(state, plugins, cmd, strict_state).await;
+        return Box::pin(auto_launch_inner(
+            state,
+            plugins,
+            cmd,
+            strict_state,
+            prepared,
+        ))
+        .await;
     }
     let credentials = state.proxy_credentials.read().await.clone();
     let scripts = state.plugin_init_scripts.clone();
     let setup = state.session_setup.clone();
     let result = match tokio::time::timeout(
         BROWSER_USE_SETUP_DEADLINE,
-        auto_launch_inner(state, plugins, cmd, strict_state),
+        Box::pin(auto_launch_inner(
+            state,
+            plugins,
+            cmd,
+            strict_state,
+            prepared,
+        )),
     )
     .await
     {
@@ -4990,11 +6858,23 @@ async fn auto_launch_with_settings(
     result
 }
 
+/// Whether the session settings, endpoint, or current attachment select Firefox.
+fn launch_targets_firefox(
+    engine: Option<&str>,
+    firefox_target: bool,
+    attached: Option<&AttachedTarget>,
+) -> bool {
+    engine == Some("firefox")
+        || firefox_target
+        || (engine.is_none() && matches!(attached, Some(AttachedTarget::Firefox(_))))
+}
+
 async fn auto_launch_inner(
     state: &mut DaemonState,
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
+    prepared: Option<AttachConnection>,
 ) -> Result<Value, String> {
     // Only a browser agent-browser launches itself keeps its session setup
     // across a relaunch; an attached or provider browser starts without one,
@@ -5005,7 +6885,7 @@ async fn auto_launch_inner(
             std::mem::take(&mut state.touch_sessions),
         )
     });
-    let result = launch_browser_from_settings(state, plugins, cmd, strict_state).await;
+    let result = launch_browser_from_settings(state, plugins, cmd, strict_state, prepared).await;
     if let (Err(_), Some((setup, touch))) = (&result, saved) {
         state.session_setup = setup;
         state.touch_sessions = touch;
@@ -5018,22 +6898,31 @@ async fn launch_browser_from_settings(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
+    prepared: Option<AttachConnection>,
 ) -> Result<Value, String> {
-    if has_active_browser_session(state) {
-        close_before_implicit_relaunch(state).await?;
-    }
     let mut options = state.settings.launch_options();
     let effective_ca_cert = state.effective_ca_cert.clone();
     apply_effective_ca_cert(&mut options, &effective_ca_cert);
-    state.plugin_init_scripts.clear();
-
-    // Use the stream server's viewport dimensions for --window-size so the
-    // content area matches the desired viewport from the start.
-    if let Some(ref server) = state.stream_server {
-        options.viewport_size = Some(server.viewport().await);
+    if state.settings.engine().as_deref() == Some("firefox") {
+        validate_firefox_launch(state, &options, &plugins, &state.settings.connection()).await?;
     }
     let engine = state.settings.engine();
     let connection = state.settings.connection();
+    // A session attached to a browser it does not launch keeps that intent
+    // across a daemon restart: without the flag that attached it, this launch
+    // would silently drive a fresh local browser (#2780). The check comes
+    // before the browser the session attached to is closed, so a refused
+    // launch leaves it running.
+    attach_record::ensure_launch_keeps_attachment(
+        &state.session_id,
+        &connection,
+        attach_record::LocalLaunch::Fallback,
+    )?;
+    if has_active_browser_session(state) {
+        close_before_implicit_relaunch(state).await?;
+    }
+    state.plugin_init_scripts.clear();
+
     let cdp = match &connection {
         Connection::Cdp(cdp) => Some(cdp.clone()),
         _ => None,
@@ -5043,14 +6932,47 @@ async fn launch_browser_from_settings(
         Connection::Provider(provider) => Some(provider.clone()),
         _ => None,
     };
-    validate_ca_cert_launch_mode(
-        &options,
-        engine.as_deref(),
-        !matches!(connection, Connection::Local),
-    )?;
+    if matches!(connection, Connection::Provider(_)) {
+        if options.ca_cert.is_some() && options.ignore_https_errors {
+            return Err("--ca-cert cannot be combined with --ignore-https-errors".to_string());
+        }
+    } else {
+        validate_ca_cert_launch_mode(
+            &options,
+            engine.as_deref(),
+            !matches!(connection, Connection::Local),
+        )?;
+    }
     let enable_features = state.settings.enable_features();
     let init_script_paths = state.settings.init_scripts();
     let contained = state.domain_filter.read().await.is_some();
+    let (prepared_firefox, mut prepared_cdp) = match prepared {
+        Some(AttachConnection::Firefox(target)) => (Some(target), None),
+        Some(AttachConnection::Cdp(prepared)) => (None, Some(prepared)),
+        None => (None, None),
+    };
+    let firefox_target = cdp
+        .as_deref()
+        .and_then(|target| bidi::attach::parse_attach_url(target).ok().flatten());
+    if launch_targets_firefox(
+        engine.as_deref(),
+        firefox_target.is_some() || prepared_firefox.is_some(),
+        state.attached_target.as_ref(),
+    ) {
+        return Box::pin(launch_firefox_prepared(
+            state,
+            options,
+            plugins,
+            connection,
+            contained,
+            strict_state,
+            prepared_firefox,
+        ))
+        .await;
+    }
+    if let Some(ref server) = state.stream_server {
+        options.viewport_size = Some(server.viewport().await);
+    }
     options.restrict_webrtc = contained;
     // Extract storage_state before options is moved into BrowserManager::launch.
     let storage_state_path = options.storage_state.clone();
@@ -5061,15 +6983,7 @@ async fn launch_browser_from_settings(
     // browser is never answered proxy challenges on the session's behalf.
     let local = matches!(connection, Connection::Local);
     let has_proxy_auth = local && options.proxy_username.is_some();
-    if has_proxy_auth {
-        let mut creds = state.proxy_credentials.write().await;
-        *creds = Some((
-            options.proxy_username.clone().unwrap_or_default(),
-            options.proxy_password.clone().unwrap_or_default(),
-        ));
-    } else if !local {
-        *state.proxy_credentials.write().await = None;
-    }
+    store_proxy_credentials(state, &options, local).await;
     // Nor is a state file replayed into one.
     let storage_state_path = if local { storage_state_path } else { None };
     let storage_state = storage_state_path.as_deref();
@@ -5086,20 +7000,49 @@ async fn launch_browser_from_settings(
     write_extensions_file(&state.session_id, &state.settings);
 
     if let Some(cdp) = cdp {
-        ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
-            contained,
-            cdp_url: Some(cdp.as_str()),
-            cdp_port: None,
-            auto_connect: false,
-            profile: options.profile.as_deref(),
-            provider_name: None,
-            args: &options.args,
-            restore_key: restore_key.as_deref(),
-            storage_state,
-        })?;
+        if let Err(error) =
+            ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+                contained,
+                cdp_url: Some(cdp.as_str()),
+                cdp_port: None,
+                auto_connect: false,
+                profile: options.profile.as_deref(),
+                provider_name: None,
+                args: &options.args,
+                restore_key: restore_key.as_deref(),
+                storage_state,
+            })
+        {
+            // The preflight already dialed the candidate transport; close it
+            // here instead of leaving the socket to the Drop fallback.
+            if let Some(prepared) = prepared_cdp.take() {
+                prepared.close().await;
+            }
+            return Err(error);
+        }
         let headers =
             cdp_headers_for(state, &cdp).or_else(|| cdp_headers_from_settings(&state.settings));
-        let mgr = BrowserManager::connect_cdp_when_listening(&cdp, headers.clone()).await?;
+        let target = match prepared_cdp {
+            Some(prepared) => AttachConnection::Cdp(prepared),
+            None => detect_attach_connection(&cdp, headers.clone(), &state.trust).await?,
+        };
+        let mgr = match target {
+            AttachConnection::Cdp(prepared) => {
+                BrowserManager::connect_cdp_prepared(prepared).await?
+            }
+            AttachConnection::Firefox(target) => {
+                return Box::pin(launch_firefox_prepared(
+                    state,
+                    options,
+                    plugins,
+                    connection,
+                    contained,
+                    strict_state,
+                    Some(target),
+                ))
+                .await;
+            }
+        };
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -5164,7 +7107,7 @@ async fn launch_browser_from_settings(
             restore_key: restore_key.as_deref(),
             storage_state,
         })?;
-        // ios and safari are WebDriver-backed device providers.
+        // ios, safari, and ladybird are WebDriver-backed providers.
         if p == "ios" {
             // A relaunch keeps the device the session was set up with.
             let mut ios_cmd = if cmd.is_object() {
@@ -5183,20 +7126,30 @@ async fn launch_browser_from_settings(
             }
             return result;
         }
-        if p == "safari" {
-            let result = launch_safari(cmd, state).await;
+        if let Some(local) = LocalDriver::from_provider(&p) {
+            let result = launch_local_driver(cmd, state, local, options.headless).await;
             if result.is_ok() {
                 state.effective_ca_cert = effective_ca_cert;
             }
             return result;
         }
         if !p.is_empty() {
-            let conn =
-                providers::connect_provider_with_plugins(&p, &plugins, &state.settings).await?;
+            let conn = providers::connect_provider_with_plugins_and_trust(
+                &p,
+                &plugins,
+                &state.settings,
+                &state.trust,
+            )
+            .await?;
             let provider_metadata = conn.metadata.clone();
             if conn.direct_page && contained {
                 if let Some(ref ps) = conn.session {
-                    let _ = providers::close_provider_session_with_plugins(ps, &plugins).await;
+                    let _ = providers::close_provider_session_with_plugins_and_trust(
+                        ps,
+                        &plugins,
+                        &state.trust,
+                    )
+                    .await;
                 }
                 return Err(direct_page_allowed_domains_error());
             }
@@ -5209,6 +7162,7 @@ async fn launch_browser_from_settings(
                 Ok(mgr) => {
                     state.reset_input_state();
                     state.browser = Some(mgr);
+                    pin_new_backend(state);
                     state.launch_identity = Some(state.settings.launch_identity());
                     state.subscribe_to_browser_events();
                     state.start_fetch_handler();
@@ -5281,6 +7235,9 @@ async fn launch_browser_from_settings(
     state.touch_sessions.clear();
     state.reset_input_state();
     state.browser = Some(mgr);
+    // A browser this daemon launched starts with the session's pin, or the
+    // session would adopt a neighbouring tab once its own closes (#2620).
+    pin_new_backend(state);
     state.launch_identity = Some(state.settings.launch_identity());
     state.effective_ca_cert = effective_ca_cert;
     state.subscribe_to_browser_events();
@@ -5466,6 +7423,7 @@ async fn apply_launch_mutator_plugins(
             "colorScheme": options.color_scheme.clone(),
             "downloadPath": options.download_path.clone(),
             "hideScrollbars": options.hide_scrollbars,
+            "smoothScrolling": options.smooth_scrolling,
             "allowFileAccess": options.allow_file_access,
             "webgpu": options.webgpu,
             "noXvfb": options.no_xvfb,
@@ -5489,6 +7447,29 @@ async fn apply_launch_mutator_plugins(
     Ok(())
 }
 
+async fn load_state_path_for_engine(
+    state: &mut DaemonState,
+    path: &str,
+) -> Option<Result<Vec<String>, String>> {
+    if state.firefox.is_some() {
+        return Some(bidi::storage::load_state_path(state, path).await);
+    }
+    if let Some(mgr) = state.browser.as_mut() {
+        if let Ok(session_id) = mgr.active_session_id().map(ToString::to_string) {
+            return Some(
+                match state::load_state_with_origins(&mgr.client, &session_id, path).await {
+                    Ok((skipped, restored)) => {
+                        mgr.record_visited_origins(restored);
+                        Ok(skipped)
+                    }
+                    Err(err) => Err(err),
+                },
+            );
+        }
+    }
+    None
+}
+
 async fn try_auto_restore_state(state: &mut DaemonState) {
     state.restore_skipped_origins.clear();
     let session_name = match state.session_name.as_deref() {
@@ -5503,29 +7484,36 @@ async fn try_auto_restore_state(state: &mut DaemonState) {
         }
     };
     if let Some(path) = state::find_auto_state_file(&session_name) {
-        if let Some(ref mgr) = state.browser {
-            if let Ok(session_id) = mgr.active_session_id() {
-                match state::load_state(&mgr.client, session_id, &path).await {
-                    Ok(skipped) => {
-                        state.restore_status = "loaded".to_string();
-                        state.restore_status_detail = None;
-                        state.restore_skipped_origins = skipped;
-                        state.restore_loaded_path = Some(path.clone());
-                        state.restore_load_failed = false;
-                        state.restore_validation_pending = state.restore_check_url.is_some()
-                            || state.restore_check_text.is_some()
-                            || state.restore_check_fn.is_some();
-                    }
-                    Err(err) => {
-                        state.restore_status = "load_failed".to_string();
-                        state.restore_status_detail = Some(err);
-                        state.restore_loaded_path = Some(path);
-                        state.restore_load_failed = true;
-                        state.restore_validation_pending = false;
-                    }
+        if let Some(result) = load_state_path_for_engine(state, &path).await {
+            match result {
+                Ok(skipped) => {
+                    state.restore_status = "loaded".to_string();
+                    state.restore_status_detail = None;
+                    state.restore_skipped_origins = skipped;
+                    state.restore_loaded_path = Some(path.clone());
+                    state.restore_load_failed = false;
+                    state.restore_validation_pending = state.restore_check_url.is_some()
+                        || state.restore_check_text.is_some()
+                        || state.restore_check_fn.is_some();
+                }
+                Err(err) => {
+                    state.restore_status = "load_failed".to_string();
+                    state.restore_status_detail = Some(err);
+                    state.restore_loaded_path = Some(path);
+                    state.restore_load_failed = true;
+                    state.restore_validation_pending = false;
                 }
             }
         }
+    } else if let Some(path) = state::find_ambiguous_auto_state_file(&session_name) {
+        state.restore_status = "skipped_ambiguous".to_string();
+        state.restore_status_detail = Some(format!(
+            "Skipped legacy state file {} with ambiguous ownership; use `agent-browser state load <path>` after confirming its owner.",
+            path
+        ));
+        state.restore_loaded_path = None;
+        state.restore_load_failed = false;
+        state.restore_validation_pending = false;
     } else {
         state.restore_status = "missing".to_string();
         state.restore_status_detail = None;
@@ -5537,6 +7525,14 @@ async fn try_auto_restore_state(state: &mut DaemonState) {
 
 async fn validate_restore_if_pending(state: &mut DaemonState) {
     if !state.restore_validation_pending {
+        return;
+    }
+    state.drain_firefox_events();
+    if state
+        .firefox
+        .as_ref()
+        .is_some_and(|ff| ff.contexts.pinned_gone().is_some())
+    {
         return;
     }
     state.restore_validation_pending = false;
@@ -5556,11 +7552,21 @@ async fn validate_restore_if_pending(state: &mut DaemonState) {
 }
 
 async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
+    let timeout_ms = state.default_timeout_ms.min(2_000);
+    if let Some(ref ff) = state.firefox {
+        return bidi::storage::validate_restore(
+            ff,
+            state.restore_check_url.as_deref(),
+            state.restore_check_text.as_deref(),
+            state.restore_check_fn.as_deref(),
+            timeout_ms,
+        )
+        .await;
+    }
     let Some(ref mgr) = state.browser else {
         return Ok(());
     };
     let session_id = mgr.active_session_id()?.to_string();
-    let timeout_ms = state.default_timeout_ms.min(2_000);
 
     if let Some(ref pattern) = state.restore_check_url {
         let url = mgr.get_url().await.unwrap_or_default();
@@ -5583,7 +7589,7 @@ async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
     Ok(())
 }
 
-fn mark_explicit_storage_state_loaded(state: &mut DaemonState, path: &str) {
+pub(crate) fn mark_explicit_storage_state_loaded(state: &mut DaemonState, path: &str) {
     if state.session_name.is_none() && state.restore_status == "not_configured" {
         return;
     }
@@ -5647,7 +7653,7 @@ pub(crate) async fn maybe_autosave_restore_state(state: &mut DaemonState, interv
         return;
     }
     // No browser means nothing to collect from.
-    if state.browser.is_none() {
+    if state.browser.is_none() && state.firefox.is_none() {
         return;
     }
     state.last_autosave_attempt = Some(std::time::Instant::now());
@@ -5687,6 +7693,30 @@ pub(crate) async fn auto_save_restore_state(
         }
     }
 
+    if state.restore_identity_unresolved {
+        state.restore_save_status = "skipped_identity_unresolved".to_string();
+        state.restore_saved_path = None;
+        return Ok(None);
+    }
+
+    let session_id = state.session_id.clone();
+    bidi::network::drain(state).await;
+    if let Some(ff) = state.firefox.as_mut() {
+        return match bidi::storage::save_auto_state(ff, &session_name, &session_id).await {
+            Ok(path) => {
+                state.restore_save_status = "saved".to_string();
+                state.restore_saved_path = Some(path.clone());
+                state.last_autosave_attempt = Some(std::time::Instant::now());
+                Ok(Some(path))
+            }
+            Err(err) => {
+                state.restore_save_status = "error".to_string();
+                state.restore_saved_path = None;
+                Err(err)
+            }
+        };
+    }
+
     let Some(ref mgr) = state.browser else {
         state.restore_save_status = "no_browser".to_string();
         state.restore_saved_path = None;
@@ -5694,12 +7724,18 @@ pub(crate) async fn auto_save_restore_state(
     };
     let active_session_id = mgr.active_session_id()?.to_string();
 
+    let target_scope = state::TargetOriginScope {
+        tracked_target_ids: mgr.tracked_target_ids(),
+        include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
+    };
+
     match state::save_auto_state_transactional(
         &mgr.client,
         &active_session_id,
         &session_name,
         &state.session_id,
         mgr.visited_origins(),
+        &target_scope,
     )
     .await
     {
@@ -5728,10 +7764,8 @@ async fn load_storage_state(state: &mut DaemonState, path: &Option<String>) -> R
         ensure_state_replay_supported_by_active_domain_filter(state, "--state/storageState")
             .await?;
         let mut skipped = None;
-        if let Some(ref mgr) = state.browser {
-            if let Ok(session_id) = mgr.active_session_id() {
-                skipped = Some(state::load_state(&mgr.client, session_id, path).await?);
-            }
+        if let Some(result) = load_state_path_for_engine(state, path).await {
+            skipped = Some(result?);
         }
         if let Some(skipped) = skipped {
             mark_explicit_storage_state_loaded(state, path);
@@ -5835,23 +7869,46 @@ fn cdp_headers_from_command(cmd: &Value) -> Option<Vec<(String, String)>> {
     }
 }
 
+#[cfg(test)]
 async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    handle_launch_with_deadline(cmd, state, BROWSER_USE_SETUP_DEADLINE).await
+    handle_launch_prepared(cmd, state, LaunchRequest::Unplanned).await
 }
 
+async fn handle_launch_prepared(
+    cmd: &Value,
+    state: &mut DaemonState,
+    request: LaunchRequest,
+) -> Result<Value, String> {
+    handle_launch_with_deadline_prepared(cmd, state, BROWSER_USE_SETUP_DEADLINE, request).await
+}
+
+#[cfg(test)]
 async fn handle_launch_with_deadline(
     cmd: &Value,
     state: &mut DaemonState,
     deadline: std::time::Duration,
+) -> Result<Value, String> {
+    handle_launch_with_deadline_prepared(cmd, state, deadline, LaunchRequest::Unplanned).await
+}
+
+async fn handle_launch_with_deadline_prepared(
+    cmd: &Value,
+    state: &mut DaemonState,
+    deadline: std::time::Duration,
+    request: LaunchRequest,
 ) -> Result<Value, String> {
     let mut resolved = resolve_launch_target(cmd, state.attached_target.as_ref());
     if let Some(launch) = resolved.as_mut() {
         attach_saved_cdp_headers(launch, state);
     }
     let cmd = resolved.as_ref().unwrap_or(cmd);
-    let result = handle_launch_for_target(cmd, state, deadline).await;
+    let result = handle_launch_for_target(cmd, state, deadline, request).await;
     if result.is_ok() {
-        state.attached_target = AttachedTarget::from_launch_command(cmd);
+        if let Some(target) = AttachedTarget::from_successful_launch(cmd, &state.engine) {
+            state.attached_target = Some(target);
+        } else if AttachedTarget::named_by(cmd).is_some() {
+            state.attached_target = None;
+        }
         Box::pin(start_flow_capture(state)).await?;
     }
     result
@@ -5902,6 +7959,7 @@ async fn handle_launch_for_target(
     cmd: &Value,
     state: &mut DaemonState,
     deadline: std::time::Duration,
+    request: LaunchRequest,
 ) -> Result<Value, String> {
     if cmd.get("cdpUrl").and_then(Value::as_str).is_some()
         || cmd.get("cdpPort").and_then(Value::as_u64).is_some()
@@ -5911,12 +7969,17 @@ async fn handle_launch_for_target(
             .and_then(Value::as_str)
             .is_some_and(provider_is_browser_use)
     {
-        return handle_launch_inner(cmd, state).await;
+        return Box::pin(handle_launch_inner_prepared(cmd, state, request)).await;
     }
     let credentials = state.proxy_credentials.read().await.clone();
     let scripts = state.plugin_init_scripts.clone();
     let setup = state.session_setup.clone();
-    let result = match tokio::time::timeout(deadline, handle_launch_inner(cmd, state)).await {
+    let result = match tokio::time::timeout(
+        deadline,
+        Box::pin(handle_launch_inner_prepared(cmd, state, request)),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(browser_use_setup_timeout(state).await),
     };
@@ -5932,6 +7995,370 @@ async fn handle_launch_for_target(
     result
 }
 
+fn combine_cdp_and_firefox_attach_errors(
+    cdp_error: &str,
+    target: &str,
+    bidi_error: &str,
+) -> String {
+    format!(
+        "{cdp_error}; WebDriver BiDi: no Firefox remote agent for {} ({bidi_error})",
+        target_label(target)
+    )
+}
+
+/// Where an attach lands: a probed CDP transport, or a Firefox BiDi target.
+/// `PreparedCdp` owns a live socket, so it prints nothing about it.
+enum AttachConnection {
+    Cdp(PreparedCdp),
+    Firefox(bidi::attach::AttachTarget),
+}
+
+/// Closes a preflighted CDP transport the command will not use, instead of
+/// leaving the socket to the `Drop` fallback.
+async fn close_prepared(prepared: Option<AttachConnection>) {
+    if let Some(AttachConnection::Cdp(prepared)) = prepared {
+        prepared.close().await;
+    }
+}
+enum LaunchRequest {
+    Planned {
+        prepared: Option<AttachConnection>,
+        relaunched: bool,
+    },
+    #[cfg(test)]
+    Unplanned,
+}
+
+async fn detect_attach_connection(
+    target: &str,
+    headers: Option<Vec<(String, String)>>,
+    trust: &crate::tls::TrustOptions,
+) -> Result<AttachConnection, String> {
+    let parsed = bidi::attach::parse_attach_url(target);
+    if let Ok(Some(target)) = &parsed {
+        return Ok(AttachConnection::Firefox(target.clone()));
+    }
+    let cdp_error = match BrowserManager::resolve_cdp_target_with_tls(target, headers, trust).await
+    {
+        Ok(prepared) => return Ok(AttachConnection::Cdp(prepared)),
+        Err(error) => error,
+    };
+    let bidi = match parsed {
+        Err(error) => Err(error),
+        Ok(_) if bidi::attach::can_probe_attach_target(target) => {
+            bidi::attach::probe_attach_target(target).await
+        }
+        Ok(_) => return Err(cdp_error),
+    };
+    match bidi {
+        Ok(target) => Ok(AttachConnection::Firefox(target)),
+        Err(error) => Err(combine_cdp_and_firefox_attach_errors(
+            &cdp_error, target, &error,
+        )),
+    }
+}
+
+async fn resolve_firefox_attach_target(target: &str) -> Result<bidi::attach::AttachTarget, String> {
+    if let Some(parsed) = bidi::attach::parse_attach_url(target)? {
+        return Ok(parsed);
+    }
+    bidi::attach::probe_attach_target(target)
+        .await
+        .map_err(|reason| {
+            format!(
+                "No Firefox WebDriver BiDi endpoint at {}; {}",
+                target_label(target),
+                reason
+            )
+        })
+}
+
+async fn prepare_transition(
+    state: &DaemonState,
+    patch: &Patch,
+    cmd: &Value,
+) -> Result<(Option<AttachConnection>, Option<Engine>), String> {
+    let provisional = state.settings.plan(patch);
+    let connection = provisional.next.connection();
+    let contained = state.settings.security().allowed_domains.is_some()
+        || provisional.next.security().allowed_domains.is_some()
+        || state.domain_filter.read().await.is_some();
+    if let Connection::Cdp(target) = &connection {
+        if provisional.next.pin_tab()
+            && (provisional.next.engine().as_deref() == Some("firefox")
+                || matches!(bidi::attach::parse_attach_url(target), Ok(Some(_))))
+        {
+            return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+        }
+        ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+            contained,
+            cdp_url: Some(target.as_str()),
+            cdp_port: None,
+            auto_connect: false,
+            profile: None,
+            provider_name: None,
+            args: &[],
+            restore_key: None,
+            storage_state: None,
+        })?;
+        let mut options = provisional.next.launch_options();
+        options.ca_cert = provisional
+            .next
+            .get(Key::CaCert)
+            .and_then(Value::as_str)
+            .map(String::from);
+        validate_ca_cert_launch_mode(&options, provisional.next.engine().as_deref(), true)?;
+    }
+    let prepared = match &connection {
+        Connection::Cdp(target) => {
+            let headers = cdp_headers_from_settings(&provisional.next);
+            let target = if provisional.next.engine().as_deref() == Some("firefox") {
+                AttachConnection::Firefox(resolve_firefox_attach_target(target).await?)
+            } else {
+                detect_attach_connection(target, headers, &state.trust).await?
+            };
+            Some(target)
+        }
+        _ => None,
+    };
+    let engine = match prepared.as_ref() {
+        Some(AttachConnection::Firefox(_)) => Some(Engine::Firefox),
+        Some(AttachConnection::Cdp(_)) => Some(Engine::Other),
+        None => None,
+    };
+    let plan = match engine {
+        Some(engine) => state
+            .settings
+            .plan_with_transition(patch, engine, Transition::Replace),
+        None => provisional,
+    };
+    let mut options = plan.next.launch_options();
+    options.ca_cert = plan
+        .next
+        .get(Key::CaCert)
+        .and_then(Value::as_str)
+        .map(String::from);
+    if matches!(&connection, Connection::Provider(_)) {
+        if options.ca_cert.is_some() && options.ignore_https_errors {
+            return Err("--ca-cert cannot be combined with --ignore-https-errors".to_string());
+        }
+    } else {
+        validate_ca_cert_launch_mode(
+            &options,
+            plan.next.engine().as_deref(),
+            !matches!(&connection, Connection::Local),
+        )?;
+    }
+    let firefox = matches!(engine, Some(Engine::Firefox))
+        || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
+    if firefox {
+        let plugins = plan
+            .next
+            .get(Key::Plugins)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_else(|| plugins_from_command_or_env(cmd));
+        check_firefox_launch_flags(&plan.next, &options, &plugins, &connection)?;
+        if matches!(&connection, Connection::Cdp(_)) && plan.next.pin_tab() {
+            return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+        }
+        let cdp = match &connection {
+            Connection::Cdp(target) => Some(target.as_str()),
+            _ => None,
+        };
+        let contained = plan.next.security().allowed_domains.is_some()
+            || state.domain_filter.read().await.is_some();
+        let restore = cmd
+            .get("restoreKey")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(String::from)
+            .or_else(|| plan.next.restore().key)
+            .or_else(|| state.session_name.clone());
+        ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+            contained,
+            cdp_url: cdp,
+            cdp_port: None,
+            auto_connect: false,
+            profile: options.profile.as_deref(),
+            provider_name: None,
+            args: &options.args,
+            restore_key: restore.as_deref(),
+            storage_state: options.storage_state.as_deref(),
+        })?;
+    }
+    Ok((prepared, engine))
+}
+
+/// Why `--pin-tab` is refused for an attached Firefox: the binding cannot be enforced there, so
+/// a closed tab would hand later commands to another tab.
+const FIREFOX_ATTACH_PIN_TAB_ERROR: &str =
+    "--pin-tab is not supported with Firefox attach; pass --no-pin-tab to disable it";
+
+/// Rejects a relaunch into Firefox whose settings it cannot launch with. It runs on the planned
+/// settings before the relaunch closes the running browser, so a rejected option leaves it alone.
+#[cfg(test)]
+fn validate_firefox_relaunch(
+    next: &Running,
+    plugins: &[crate::plugins::PluginConfig],
+) -> Result<(), String> {
+    if next.engine().as_deref() != Some("firefox") {
+        return Ok(());
+    }
+    let mut options = next.launch_options();
+    options.ca_cert = next
+        .get(Key::CaCert)
+        .and_then(Value::as_str)
+        .map(String::from);
+    check_firefox_launch_flags(next, &options, plugins, &next.connection())
+}
+
+/// Rejects the options and settings Firefox cannot start or attach with.
+fn check_firefox_launch_flags(
+    settings: &Running,
+    options: &LaunchOptions,
+    plugins: &[crate::plugins::PluginConfig],
+    connection: &Connection,
+) -> Result<(), String> {
+    if settings.captures_flow() {
+        return Err("--capture flow is not supported with --engine firefox".to_string());
+    }
+    bidi::firefox::validate_firefox_options(options, connection)?;
+    bidi::firefox::validate_firefox_settings(
+        &settings.enable_features(),
+        &settings.init_scripts(),
+        plugins,
+    )
+}
+
+/// Rejects the launch Firefox cannot start or attach with: its flags, a pinned tab it cannot
+/// enforce on an attached browser, and an allowlist it cannot enforce. It runs before a relaunch
+/// closes the running browser, so a rejected option leaves that browser and its pages alone.
+async fn validate_firefox_launch(
+    state: &DaemonState,
+    options: &LaunchOptions,
+    plugins: &[crate::plugins::PluginConfig],
+    connection: &Connection,
+) -> Result<(), String> {
+    check_firefox_launch_flags(&state.settings, options, plugins, connection)?;
+    let cdp = match connection {
+        Connection::Cdp(cdp) => Some(cdp.as_str()),
+        _ => None,
+    };
+    if cdp.is_some() && state.pin_tab {
+        return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+    }
+    let contained = state.domain_filter.read().await.is_some();
+    ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+        contained,
+        cdp_url: cdp,
+        cdp_port: None,
+        auto_connect: false,
+        profile: options.profile.as_deref(),
+        provider_name: None,
+        args: &options.args,
+        restore_key: state.session_name.as_deref(),
+        storage_state: options.storage_state.as_deref(),
+    })
+}
+
+/// Starts or attaches to Firefox with the session's resolved settings.
+#[cfg(test)]
+async fn launch_firefox(
+    state: &mut DaemonState,
+    options: LaunchOptions,
+    plugins: Vec<crate::plugins::PluginConfig>,
+    connection: Connection,
+    contained: bool,
+    strict_state: bool,
+) -> Result<Value, String> {
+    launch_firefox_prepared(
+        state,
+        options,
+        plugins,
+        connection,
+        contained,
+        strict_state,
+        None,
+    )
+    .await
+}
+
+async fn launch_firefox_prepared(
+    state: &mut DaemonState,
+    mut options: LaunchOptions,
+    plugins: Vec<crate::plugins::PluginConfig>,
+    connection: Connection,
+    contained: bool,
+    strict_state: bool,
+    prepared: Option<bidi::attach::AttachTarget>,
+) -> Result<Value, String> {
+    validate_firefox_launch(state, &options, &plugins, &connection).await?;
+    let cdp = match connection {
+        Connection::Cdp(cdp) => Some(cdp),
+        _ => None,
+    };
+    let attached = cdp.is_some();
+    let attach_target = match (prepared, cdp.as_deref()) {
+        (Some(target), _) => Some(target),
+        (None, Some(target)) => Some(resolve_firefox_attach_target(target).await?),
+        (None, None) => None,
+    };
+    options.restrict_webrtc = contained;
+    if attached {
+        options.proxy = None;
+        options.proxy_bypass = None;
+        options.proxy_username = None;
+        options.proxy_password = None;
+        options.storage_state = None;
+    }
+    store_proxy_credentials(state, &options, !attached).await;
+    let storage_state = options.storage_state.clone();
+    state.ref_map.invalidate_all_documents();
+    state.reset_input_state();
+    let setup = match attach_target.as_ref() {
+        Some(_) => SessionSetup::default(),
+        None => state.session_setup.for_owned_firefox_launch(&options),
+    };
+    let net = bidi::network::NetContext::from_state(
+        state,
+        setup.extra_headers.clone().unwrap_or_default(),
+    );
+    let mut session = match attach_target.as_ref() {
+        Some(target) => {
+            bidi::session::FirefoxSession::attach(target, &options, net, state.auto_dialog).await?
+        }
+        None => {
+            bidi::session::FirefoxSession::launch(&options, net, state.auto_dialog, (&setup).into())
+                .await?
+        }
+    };
+    if contained
+        || state.proxy_credentials.read().await.is_some()
+        || !state.routes.read().await.is_empty()
+        || !state.origin_headers.read().await.is_empty()
+    {
+        if let Err(error) = bidi::network::ensure_intercept(&mut session).await {
+            session.close().await;
+            return Err(error);
+        }
+    }
+    state.engine = "firefox".to_string();
+    state.settings.set(Key::Engine, Value::from("firefox"));
+    if let Some(target) = cdp {
+        state.attached_target = Some(AttachedTarget::Firefox(target));
+    }
+    write_engine_file(&state.session_id, &state.engine);
+    state.launch_identity = Some(state.settings.launch_identity());
+    state.firefox = Some(session);
+    set_session_pin(state, state.pin_tab);
+    state.start_dialog_handler();
+    state.update_stream_client().await;
+    try_auto_restore_state(state).await;
+    load_storage_state_for_launch(state, &storage_state, strict_state).await?;
+    state.session_setup = setup;
+    Ok(json!({}))
+}
+
 /// The settings a `launch` command names, as a patch. A client that speaks
 /// the launch protocol directly (rather than through the CLI) sets session
 /// settings this way; the CLI sends the same settings as a patch on every
@@ -5944,7 +8371,9 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
     let list = |field: &str| string_array_from_command(cmd, field).map(Value::from);
 
     match AttachedTarget::named_by(cmd) {
-        Some(AttachedTarget::CdpUrl(url)) => set(Key::Cdp, Value::from(url)),
+        Some(AttachedTarget::CdpUrl(url) | AttachedTarget::Firefox(url)) => {
+            set(Key::Cdp, Value::from(url))
+        }
         Some(AttachedTarget::CdpPort(port)) => set(Key::Cdp, Value::from(port.to_string())),
         Some(AttachedTarget::AutoConnect) => set(Key::AutoConnect, Value::Bool(true)),
         Some(AttachedTarget::Provider(provider)) => set(Key::Provider, Value::from(provider)),
@@ -5963,17 +8392,23 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
         ("userAgent", Key::UserAgent),
         ("colorScheme", Key::ColorScheme),
         ("downloadPath", Key::DownloadPath),
-        ("engine", Key::Engine),
         ("caCert", Key::CaCert),
     ] {
         if let Some(value) = string(field) {
             set(key, value);
         }
     }
+    let settings_engine = Patch::from_wire(cmd.get("settings"))
+        .ok()
+        .and_then(|settings| settings.value(Key::Engine).cloned());
+    if let Some(engine) = string("engine").or(settings_engine) {
+        set(Key::Engine, engine);
+    }
     for (field, key) in [
         ("ignoreHTTPSErrors", Key::IgnoreHttpsErrors),
         ("allowFileAccess", Key::AllowFileAccess),
         ("hideScrollbars", Key::HideScrollbars),
+        ("smoothScrolling", Key::SmoothScrolling),
         ("webgpu", Key::Webgpu),
         ("webmcp", Key::Webmcp),
         ("noXvfb", Key::NoXvfb),
@@ -6051,12 +8486,17 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
 struct SettingsOutcome {
     /// Each change, as reported in `lifecycle.settings.changes`.
     changes: Vec<Value>,
+    /// Changes the plan carried into an attach whose engine was not known yet.
+    awaiting_engine: Vec<Change>,
     /// The patch asked for a relaunch whether or not anything changed.
     forced: bool,
     /// A running browser was closed so the next launch uses the new settings.
     relaunched_browser: bool,
     /// What to put back if the launch that follows fails.
     pending: Option<PendingSettings>,
+    /// The attach record a switch back to a local browser cleared, kept so a
+    /// launch the switch does not survive can put it back (#2857).
+    cleared_attach: Option<Option<attach_record::AttachVia>>,
 }
 
 /// The launch settings in force before a patch, kept until the launch that
@@ -6064,6 +8504,7 @@ struct SettingsOutcome {
 struct PendingSettings {
     keys: Vec<Key>,
     before: Running,
+    proxy_credentials: Option<(String, String)>,
     filter: Option<DomainFilter>,
     ca_cert: Option<EffectiveCaCert>,
     attached: Option<AttachedTarget>,
@@ -6075,22 +8516,41 @@ impl SettingsOutcome {
     /// was applied. The launch changes were reported as pending; they are
     /// replaced by what the launch actually did.
     fn absorb(&mut self, launch: SettingsOutcome) {
-        self.changes.retain(|change| change["effect"] == "live");
+        self.changes.retain(|change| {
+            change["effect"] == "live" && change["applied"] == true
+                || RESTORE_UNIT
+                    .iter()
+                    .any(|key| change["option"] == spec(*key).name)
+        });
         self.changes.extend(launch.changes);
         self.forced = launch.forced;
         self.relaunched_browser = launch.relaunched_browser;
         self.pending = launch.pending;
+        self.cleared_attach = self.cleared_attach.take().or(launch.cleared_attach);
+        self.awaiting_engine = launch.awaiting_engine;
+    }
+
+    /// Takes the in-place changes a pass applied after the gates. They replace
+    /// the not-applied report the pre-gate pass made for the same options.
+    fn absorb_in_place(&mut self, applied: SettingsOutcome) {
+        self.changes.retain(|change| {
+            !applied
+                .changes
+                .iter()
+                .any(|in_place| in_place["option"] == change["option"])
+        });
+        self.changes.extend(applied.changes);
     }
 
     /// Called when the launch failed and the launch settings were put back.
     fn mark_rolled_back(&mut self, keys: &[Key]) {
         self.relaunched_browser = false;
+        self.awaiting_engine.clear();
         let names: Vec<&str> = keys.iter().map(|key| spec(*key).name).collect();
         for change in &mut self.changes {
-            if change["effect"] == "relaunch"
-                && change["option"]
-                    .as_str()
-                    .is_some_and(|o| names.contains(&o))
+            if change["option"]
+                .as_str()
+                .is_some_and(|o| names.contains(&o))
             {
                 change["applied"] = json!(false);
             }
@@ -6102,6 +8562,38 @@ impl SettingsOutcome {
 /// be enforced for it (a profile, a provider, an attach, a replayed state).
 fn is_containment_rejection(error: &str) -> bool {
     error.contains("--allowed-domains is not supported")
+}
+
+/// Puts back the attach record a switch back to a local browser cleared, once
+/// the launch that switch started has failed. A switch the launch does not
+/// survive did not happen, so the session keeps the attachment it had.
+fn restore_cleared_attachment(
+    state: &DaemonState,
+    outcome: &mut SettingsOutcome,
+) -> Option<String> {
+    let failure = |e: String| format!("the attach record could not be restored: {}", e);
+    match outcome.cleared_attach.take() {
+        Some(Some(via)) => attach_record::save(&state.session_id, &via)
+            .err()
+            .map(failure),
+        Some(None) => {
+            // The record was already gone. Keep the attachment the settings
+            // roll back to, when they still name one.
+            let connection = outcome
+                .pending
+                .as_ref()
+                .map(|pending| pending.before.connection());
+            match connection {
+                Some(connection) if !matches!(connection, Connection::Local) => {
+                    attach_record::record_connection(&state.session_id, &connection)
+                        .err()
+                        .map(failure)
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    }
 }
 
 /// Puts back the launch settings a failed launch tried to use, so later
@@ -6118,7 +8610,10 @@ async fn rollback_launch_settings(
     outcome: &mut SettingsOutcome,
     error: &str,
 ) -> Option<String> {
-    let pending = outcome.pending.take()?;
+    let record_error = restore_cleared_attachment(state, outcome);
+    let Some(pending) = outcome.pending.take() else {
+        return record_error;
+    };
     let rejected = is_containment_rejection(error);
     let restored: Vec<Key> = pending
         .keys
@@ -6137,15 +8632,115 @@ async fn rollback_launch_settings(
     state.effective_ca_cert = pending.ca_cert;
     state.attached_target = pending.attached;
     state.cdp_headers = pending.cdp_headers;
+    *state.proxy_credentials.write().await = pending.proxy_credentials;
     outcome.mark_rolled_back(&restored);
     if rejected {
-        return state
+        let stored = state
             .store
             .save(&state.settings.security())
             .err()
             .map(|e| format!("the stored security settings could not be restored: {}", e));
+        return match (stored, record_error) {
+            (Some(stored), Some(record)) => Some(format!("{} ({})", stored, record)),
+            (stored, record) => stored.or(record),
+        };
     }
-    None
+    record_error
+}
+
+/// Settles the settings a plan carried into an attach before the engine was known. An attached
+/// Firefox took them; for any other browser they are put back and reported as ignored.
+fn settle_awaited_settings(state: &mut DaemonState, outcome: &mut SettingsOutcome) {
+    let awaited = std::mem::take(&mut outcome.awaiting_engine);
+    if awaited.is_empty() || state.firefox.is_some() {
+        return;
+    }
+    for change in awaited {
+        state.settings.put_back(change.key, change.running.clone());
+        let name = spec(change.key).name;
+        outcome
+            .changes
+            .retain(|reported| reported["option"] != name);
+        outcome.changes.push(change.to_ignored_json());
+    }
+    if state.launch_identity.is_some() {
+        state.launch_identity = Some(state.settings.launch_identity());
+    }
+}
+
+/// What applying the restore unit changed, kept to put it back if the launch
+/// that follows fails.
+struct RestoreUnitApplied {
+    before: Running,
+    attached: Option<AttachedTarget>,
+    changes: Vec<Value>,
+    relaunched_browser: bool,
+}
+
+/// Applies the restore key, save policy and checks together. A new key saves
+/// and closes the running browser first, under the key and policy it ran with.
+/// `gate` says whether the attach record may refuse the transition: a command
+/// that launches no browser (a `close`) still applies the whole unit, because
+/// it ends the session rather than falling back into a local browser (#2857),
+/// and a command that names its own target is judged by that connection (#2857).
+async fn apply_restore_unit(
+    state: &mut DaemonState,
+    unit: &Patch,
+    gate: AttachGate<'_>,
+) -> Result<RestoreUnitApplied, String> {
+    let before = state.settings.clone();
+    let attached = state.attached_target.clone();
+    let outcome =
+        apply_settings_patch_with_engine(state, unit, SettingsPass::Launch, None, gate).await?;
+    Ok(RestoreUnitApplied {
+        before,
+        attached,
+        changes: outcome.changes,
+        relaunched_browser: outcome.relaunched_browser,
+    })
+}
+
+/// Puts the whole restore unit back and re-derives the restore state from it.
+async fn rollback_restore_unit(
+    state: &mut DaemonState,
+    applied: &RestoreUnitApplied,
+    outcome: &mut SettingsOutcome,
+) -> Option<String> {
+    let cleanup = if state.session_name != applied.before.restore().key
+        && has_active_browser_session(state)
+    {
+        let closed = Box::pin(close_all_browser_backends(state)).await;
+        state.ref_map.invalidate_all_documents();
+        state.attached_target = applied.attached.clone();
+        closed.err().map(|e| {
+            state.restore_identity_unresolved = true;
+            format!(
+                "the browser attached under the new restore key could not be closed, so saving is blocked until a close succeeds: {}",
+                e
+            )
+        })
+    } else {
+        None
+    };
+    for key in RESTORE_UNIT {
+        state
+            .settings
+            .put_back(key, applied.before.get(key).cloned());
+    }
+    apply_restore_settings(state, &RESTORE_UNIT);
+    outcome.mark_rolled_back(&RESTORE_UNIT);
+    cleanup
+}
+
+async fn rollback_launch(
+    state: &mut DaemonState,
+    applied: &RestoreUnitApplied,
+    outcome: &mut SettingsOutcome,
+    error: &str,
+) -> String {
+    let rollback = rollback_launch_settings(state, outcome, error).await;
+    let cleanup = rollback_restore_unit(state, applied, outcome).await;
+    with_rollback_error(&with_rollback_error(error, rollback), cleanup)
 }
 
 /// The launch error with the rollback problem, if any, appended.
@@ -6210,45 +8805,167 @@ fn persist_pin_tab(session_id: &str, pin: bool) -> Result<bool, String> {
     }
 }
 
-/// Plans `patch` against the session's settings and applies the plan. Live
-/// settings change in place. Launch settings close the running browser so the
-/// launch that follows uses them, and they are committed for good only once
-/// that launch succeeds (`rollback_launch_settings` puts them back).
-///
-/// A command that never launches a browser (`launches` is false) applies only
-/// the live settings. Its launch changes are reported as not applied and stay
-/// pending until a command that launches carries them again.
+/// Whether a patch may replace the browser a session attached to with a local
+/// one. The attach record exists to stop a fallback launch, so a command that
+/// launches no browser has nothing for it to refuse: its restore unit still
+/// takes effect as a whole, closing the browser that carried the old key.
+#[derive(Clone, Copy)]
+enum AttachGate<'a> {
+    /// A fallback into a local browser is refused with `attach_required`.
+    Enforce,
+    /// The command launches no browser, so no fallback replaces anything.
+    Skipped,
+    /// The command names where it connects, so the record judges that
+    /// connection instead of the one the running settings carry: the restore
+    /// unit this gate guards never names a target itself, and a reconnect that
+    /// also changes the restore key is not a fallback (#2857).
+    Requested(&'a Patch),
+}
+
+/// Which part of a settings patch a call applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPass {
+    /// Session-level settings, applied before the policy and confirmation gates so they govern the command.
+    BeforeGates,
+    /// Changes an attached browser takes in place, applied only once the gates have passed.
+    InPlace,
+    /// The whole plan, applied by a command that launches or attaches.
+    Launch,
+}
+
+/// Plans `patch` against the session's settings and applies `pass` of the plan.
+/// Launch settings are kept only once the launch succeeds (`rollback_launch_settings`
+/// puts them back), and a `BeforeGates` pass leaves the attached browser alone.
 async fn apply_settings_patch(
     state: &mut DaemonState,
     patch: &Patch,
-    launches: bool,
+    pass: SettingsPass,
 ) -> Result<SettingsOutcome, String> {
+    apply_settings_patch_with_engine(state, patch, pass, None, AttachGate::Enforce).await
+}
+
+async fn apply_settings_patch_with_engine(
+    state: &mut DaemonState,
+    patch: &Patch,
+    pass: SettingsPass,
+    engine: Option<crate::session_settings::Engine>,
+    gate: AttachGate<'_>,
+) -> Result<SettingsOutcome, String> {
+    let launches = pass == SettingsPass::Launch;
     check_allowed_domains_setting(patch)?;
     let mut patch = patch.clone();
     if launches {
         adjust_ca_patch(state, &mut patch)?;
     }
 
-    let full = state.settings.plan(&patch);
-    if full.is_empty() && full.ignored.is_empty() {
-        return Ok(SettingsOutcome::default());
-    }
-    let ignored: Vec<Value> = full.ignored.iter().map(|c| c.to_ignored_json()).collect();
-    let (plan, deferred) = if launches {
-        (full, Vec::new())
-    } else {
-        let deferred: Vec<Value> = full
-            .changes
-            .iter()
-            .filter(|change| change.effect() == Effect::Launch)
-            .map(|change| change.to_json(false))
-            .collect();
-        (
-            state.settings.plan(&patch.without_launch_settings()),
-            deferred,
-        )
+    let full = match engine {
+        Some(engine) => state
+            .settings
+            .plan_with_transition(&patch, engine, Transition::Replace),
+        None => state.settings.plan(&patch),
     };
+    if full.is_empty() && full.ignored.is_empty() {
+        // After a daemon restart the stored settings are already local, so an
+        // explicit switch back to a local browser (`--no-auto-connect`,
+        // `--cdp ""`, `-p ""`) changes nothing. It is still the caller ending
+        // the attachment the record remembers, and the launch that follows
+        // must not be refused as a fallback (#2857).
+        let clears_local = launches
+            && patch.clears_connection_targets()
+            && matches!(full.next.connection(), Connection::Local);
+        let cleared_attach = if clears_local {
+            clear_attach_for_local_switch(state)
+        } else {
+            None
+        };
+        return Ok(SettingsOutcome {
+            cleared_attach,
+            ..SettingsOutcome::default()
+        });
+    }
+    let changes_destination = full.changes.iter().any(|change| {
+        matches!(
+            change.key,
+            Key::Cdp | Key::AutoConnect | Key::Provider | Key::Engine
+        )
+    });
+    let (plan, deferred) = match pass {
+        SettingsPass::Launch => (full, Vec::new()),
+        SettingsPass::BeforeGates => {
+            let deferred: Vec<Value> = full
+                .changes
+                .iter()
+                .filter(|change| change.effect == Effect::Launch || change.in_place)
+                .map(|change| change.to_json(false))
+                .collect();
+            let live_patch = patch.without_launch_settings_for(state.session_name.as_deref());
+            let live = full.live_only(&state.settings);
+            let plan = if live
+                .changes
+                .iter()
+                .all(|change| live_patch.get(change.key).is_some())
+            {
+                live
+            } else {
+                state.settings.plan(&live_patch).live_only(&state.settings)
+            };
+            (plan, deferred)
+        }
+        SettingsPass::InPlace => (full.in_place_only(&state.settings), Vec::new()),
+    };
+    let ignored: Vec<Value> = plan.ignored.iter().map(|c| c.to_ignored_json()).collect();
     let changed = |key: Key| plan.changes.iter().any(|change| change.key == key);
+
+    // A launch that would replace an attachment the session does not name is
+    // refused, and the refusal must come before this transition closes the
+    // browser the session attached to (#2780): validating after the close
+    // would end the attachment and then fail. A command that resets the
+    // connection on purpose is a switch back to a local browser, so it ends
+    // the attachment instead of being refused. A command that launches no
+    // browser at all (`close`, `read`) cannot fall back into one, so it asks
+    // the record nothing and its restore unit applies (#2857).
+    let had_browser = has_active_browser_session(state);
+    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
+        || state
+            .browser
+            .as_mut()
+            .is_some_and(|mgr| !mgr.has_process_exited())
+        || state.webdriver_backend.is_some();
+    let will_launch = launches && (plan.relaunch || !browser_is_live);
+    let connection = plan.next.connection();
+    let switch_to_local =
+        launches && patch.clears_connection_targets() && matches!(connection, Connection::Local);
+    if will_launch && !matches!(gate, AttachGate::Skipped) {
+        // The patch this gate guards is the restore unit, which names no
+        // target, so its plan alone would judge a reconnect by the connection
+        // the session ran with (#2857). A command that asked for a target is
+        // judged by the connection it asked for.
+        let (connection, asked_for_local) = match gate {
+            AttachGate::Requested(requested_patch) => {
+                let connection = state.settings.plan(requested_patch).next.connection();
+                let asked_for_local = requested_patch.clears_connection_targets()
+                    && matches!(connection, Connection::Local);
+                (connection, asked_for_local)
+            }
+            _ => (connection, switch_to_local),
+        };
+        let local = if asked_for_local {
+            attach_record::LocalLaunch::Requested
+        } else {
+            attach_record::LocalLaunch::Fallback
+        };
+        attach_record::ensure_launch_keeps_attachment(&state.session_id, &connection, local)?;
+    }
+
+    if plan.next.pin_tab()
+        && !changes_destination
+        && state
+            .firefox
+            .as_ref()
+            .is_some_and(bidi::session::FirefoxSession::is_attached)
+    {
+        return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+    }
 
     // Load the CA trust first: a bad bundle fails before anything changes.
     let ca_cert = if changed(Key::CaCert) || changed(Key::ClearCaCert) {
@@ -6283,13 +9000,12 @@ async fn apply_settings_patch(
         }
     }
 
-    let had_browser = has_active_browser_session(state);
     let relaunched_browser = plan.relaunch && had_browser;
     let mut changes: Vec<Value> = plan
         .changes
         .iter()
         .map(|change| {
-            let applied = match change.effect() {
+            let applied = match change.effect {
                 Effect::Live => true,
                 // The domain filter is installed at once, browser or not.
                 Effect::Launch => had_browser || change.key == Key::AllowedDomains,
@@ -6305,30 +9021,46 @@ async fn apply_settings_patch(
     let touched: Vec<Key> = plan.changes.iter().map(|change| change.key).collect();
     let was = |key: Key| touched.contains(&key);
 
-    let pending = if plan.relaunch {
+    let pending = if will_launch {
         let mut keys: Vec<Key> = plan
             .changes
             .iter()
-            .filter(|change| change.effect() == Effect::Launch)
+            .filter(|change| change.effect == Effect::Launch || change.in_place)
             .map(|change| change.key)
             .collect();
         if keys.contains(&Key::ClearCaCert) {
             keys.push(Key::CaCert);
         }
-        // Values dropped because the session went external come back with it.
-        keys.extend(plan.ignored.iter().map(|change| change.key));
-        Some(PendingSettings {
-            keys,
-            before: state.settings.clone(),
-            filter: state.domain_filter.read().await.clone(),
-            ca_cert: state.effective_ca_cert.clone(),
-            attached: state.attached_target.clone(),
-            cdp_headers: state.cdp_headers.clone(),
-        })
+        if plan.relaunch {
+            keys.extend(plan.ignored.iter().map(|change| change.key));
+        }
+        if !keys.is_empty() || plan.relaunch {
+            Some(PendingSettings {
+                keys,
+                before: state.settings.clone(),
+                proxy_credentials: state.proxy_credentials.read().await.clone(),
+                filter: state.domain_filter.read().await.clone(),
+                ca_cert: state.effective_ca_cert.clone(),
+                attached: state.attached_target.clone(),
+                cdp_headers: state.cdp_headers.clone(),
+            })
+        } else {
+            None
+        }
     } else {
         None
     };
+    let awaiting_engine = plan.awaiting_engine.clone();
     let (next, relaunch) = (plan.next, plan.relaunch);
+
+    if !will_launch {
+        if let Some(ff) = state.firefox.as_mut() {
+            if !ff.has_exited() {
+                ff.apply_attached_settings(&next.launch_options(), &touched)
+                    .await?;
+            }
+        }
+    }
 
     if was(Key::DefaultTimeout) {
         state.default_timeout_ms = next.default_timeout_ms();
@@ -6345,6 +9077,13 @@ async fn apply_settings_patch(
     }
     if was(Key::NoAutoDialog) {
         state.auto_dialog = !next.no_auto_dialog();
+        if let Some(ff) = state.firefox.as_mut() {
+            ff.auto_dialog
+                .store(state.auto_dialog, std::sync::atomic::Ordering::Release);
+            ff.auto_dialog_changed.notify_one();
+        } else {
+            state.start_dialog_handler();
+        }
     }
     if was(Key::ActionPolicy) || was(Key::ConfirmActions) || was(Key::AllowedDomains) {
         // An approval asked for under the old rules no longer stands.
@@ -6375,10 +9114,7 @@ async fn apply_settings_patch(
     }
     if was(Key::PinTab) {
         let pin = next.pin_tab();
-        state.pin_tab = pin;
-        if let Some(ref mut mgr) = state.browser {
-            mgr.set_pin_tab(pin);
-        }
+        set_session_pin(state, pin);
         // Force a re-persist from the snapshot next time.
         state.last_persisted_binding = None;
     }
@@ -6395,20 +9131,50 @@ async fn apply_settings_patch(
     }
     if connection_changed {
         state.attached_target = None;
+    } else if changed(Key::Engine) {
+        if let Some(AttachedTarget::Firefox(target)) = state.attached_target.as_ref() {
+            state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
+        }
+    }
+    let mut cleared_attach = None;
+    if switch_to_local {
+        // The caller asked for a local browser, so the session stops driving
+        // the browser it attached to. The transition below closes it; a launch
+        // that then fails puts the record back.
+        cleared_attach = clear_attach_for_local_switch(state);
     }
     state.settings = next;
 
     if relaunch && had_browser {
         let _ = auto_save_restore_state(state).await;
-        close_all_browser_backends(state).await?;
+        if let Err(e) = close_all_browser_backends(state).await {
+            // The old browser may still run under its key: the restore rows
+            // keep their old values.
+            if let Some(pending) = pending.as_ref() {
+                for key in touched.iter().filter(|key| is_restore_key(**key)) {
+                    state
+                        .settings
+                        .put_back(*key, pending.before.get(*key).cloned());
+                }
+            }
+            return Err(e);
+        }
         state.ref_map.invalidate_all_documents();
     }
+    let restore_rows: Vec<Key> = touched
+        .iter()
+        .copied()
+        .filter(|key| is_restore_key(*key))
+        .collect();
+    apply_restore_settings(state, &restore_rows);
 
     Ok(SettingsOutcome {
         changes,
+        awaiting_engine,
         forced: launches && patch.forces_relaunch(),
         relaunched_browser,
         pending,
+        cleared_attach,
     })
 }
 
@@ -6469,24 +9235,54 @@ fn attach_settings_outcome(resp: &mut Value, outcome: &SettingsOutcome) {
     }
 }
 
+#[cfg(test)]
 async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    handle_launch_inner_prepared(cmd, state, LaunchRequest::Unplanned).await
+}
+
+async fn handle_launch_inner_prepared(
+    cmd: &Value,
+    state: &mut DaemonState,
+    request: LaunchRequest,
+) -> Result<Value, String> {
     let engine = cmd
         .get("engine")
         .and_then(Value::as_str)
         .map(String::from)
         .or_else(|| state.settings.engine());
     let patch = launch_envelope_patch(cmd, engine.as_deref())?;
-    check_capture_setting(&patch)?;
     let had_browser_before_launch = has_active_browser_session(state);
-
-    let mut outcome = apply_settings_patch(state, &patch, true).await?;
+    let (mut prepared, mut outcome, planned_relaunched) = match request {
+        LaunchRequest::Planned {
+            prepared,
+            relaunched,
+        } => (prepared, SettingsOutcome::default(), relaunched),
+        #[cfg(test)]
+        LaunchRequest::Unplanned => {
+            check_capture_setting(&patch)?;
+            validate_firefox_relaunch(
+                &state.settings.plan(&patch).next,
+                &plugins_from_command_or_env(cmd),
+            )?;
+            let outcome = apply_settings_patch(state, &patch, SettingsPass::Launch).await?;
+            (None, outcome, false)
+        }
+    };
+    let had_browser_before_launch = had_browser_before_launch || planned_relaunched;
     let reusable = !outcome.relaunched_browser
+        && !planned_relaunched
         && match (state.browser.as_mut(), state.webdriver_backend.as_ref()) {
             (Some(mgr), _) => !mgr.has_process_exited() && mgr.is_connection_alive().await,
             (None, Some(webdriver)) => webdriver.is_connection_alive().await,
-            (None, None) => false,
+            (None, None) => match state.firefox.as_mut() {
+                Some(ff) => !ff.has_exited(),
+                None => false,
+            },
         };
     if reusable {
+        // The running session keeps its socket; the probe this launch prepared
+        // has nothing left to attach to.
+        close_prepared(prepared.take()).await;
         return Ok(json!({ "launched": true, "reused": true, "relaunchedBrowser": false }));
     }
 
@@ -6494,8 +9290,17 @@ async fn handle_launch_inner(cmd: &Value, state: &mut DaemonState) -> Result<Val
     let strict_state = patch.value(Key::StorageState).is_some()
         || Patch::from_wire(cmd.get("settings"))
             .is_ok_and(|settings| settings.value(Key::StorageState).is_some());
-    match auto_launch_with(state, plugins_from_command_or_env(cmd), cmd, strict_state).await {
+    match auto_launch_with(
+        state,
+        plugins_from_command_or_env(cmd),
+        cmd,
+        strict_state,
+        prepared,
+    )
+    .await
+    {
         Ok(extras) => {
+            settle_awaited_settings(state, &mut outcome);
             let mut result = json!({
                 "launched": true,
                 "relaunchedBrowser": had_browser_before_launch,
@@ -6556,7 +9361,12 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     }))
 }
 
-async fn launch_safari(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+async fn launch_local_driver(
+    cmd: &Value,
+    state: &mut DaemonState,
+    local: LocalDriver,
+    headless: bool,
+) -> Result<Value, String> {
     let port: u16 = cmd
         .get("port")
         .and_then(|v| v.as_u64())
@@ -6577,44 +9387,39 @@ async fn launch_safari(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             .port()
     };
 
-    let driver = safari::launch_safaridriver(actual_port)?;
+    let driver = local.launch(actual_port, headless)?;
     let mut client = super::webdriver::client::WebDriverClient::new(actual_port);
 
     client
         .create_session(serde_json::json!({
-            "browserName": "safari",
+            "browserName": local.name(),
         }))
         .await?;
 
-    state.safari_driver = Some(driver);
+    state.local_driver = Some(driver);
     state.webdriver_backend = Some(WebDriverBackend::new(client));
     state.backend_type = BackendType::WebDriver;
-    state.engine = "safari".to_string();
+    state.engine = local.name().to_string();
     write_engine_file(&state.session_id, &state.engine);
-    write_provider_file(&state.session_id, "safari");
+    write_provider_file(&state.session_id, local.name());
     write_extensions_file(&state.session_id, &state.settings);
     state.reset_input_state();
 
     Ok(json!({
         "launched": true,
-        "provider": "safari",
+        "provider": local.name(),
         "port": actual_port,
         "backend": "webdriver",
     }))
 }
 
-async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(super) async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let url = cmd
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'url' parameter")?;
 
-    {
-        let df = state.domain_filter.read().await;
-        if let Some(ref filter) = *df {
-            filter.check_url(url)?;
-        }
-    }
+    state.ensure_navigation_allowed(url).await?;
 
     // WebDriver backend path
     if let Some(ref wb) = state.webdriver_backend {
@@ -6639,21 +9444,19 @@ async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     // If --headers was passed, store them keyed by origin and enable Fetch
     // interception. The background fetch_handler_task (started on launch)
     // injects them into matching requests in real-time.
-    let scoped_headers = cmd
-        .get("headers")
-        .and_then(|v| v.as_object())
-        .filter(|m| !m.is_empty());
+    let scoped_headers = match cmd.get("headers") {
+        Some(value) => {
+            let headers = crate::validation::headers_from_value(value)?;
+            (!headers.is_empty()).then_some(headers)
+        }
+        None => None,
+    };
 
-    if let Some(headers_map) = scoped_headers {
+    if let Some(headers) = scoped_headers {
         if let Some(origin) = url::Url::parse(url)
             .ok()
             .map(|u| u.origin().ascii_serialization())
         {
-            let headers: HashMap<String, String> = headers_map
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect();
-
             let first_origin_header = {
                 let mut map = state.origin_headers.write().await;
                 let first = map.is_empty();
@@ -6712,7 +9515,7 @@ async fn navigate_active_page(
     }
 
     if let Some(session_id) = page_session.as_deref() {
-        state.ref_map.invalidate_page(session_id);
+        state.ref_map.on_page_leave(session_id);
     } else {
         state.ref_map.begin_snapshot();
     }
@@ -6749,7 +9552,10 @@ async fn navigate_active_page(
     Ok(result)
 }
 
-async fn handle_url(state: &DaemonState) -> Result<Value, String> {
+async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
+    if state.firefox.is_some() {
+        return bidi::page::url(state).await;
+    }
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
             let url = wb.get_url().await?;
@@ -6761,7 +9567,7 @@ async fn handle_url(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "url": url }))
 }
 
-async fn handle_read(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mut options = crate::read::options_from_command(cmd)?;
     if let Some(allowed_domains) = {
         let df = state.domain_filter.read().await;
@@ -6862,7 +9668,10 @@ async fn handle_title(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "title": title }))
 }
 
-async fn handle_content(state: &DaemonState) -> Result<Value, String> {
+async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
+    if state.firefox.is_some() {
+        return bidi::page::content(state).await;
+    }
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
             let html = wb.get_content().await?;
@@ -6876,7 +9685,7 @@ async fn handle_content(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "html": html, "origin": url }))
 }
 
-async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
             let script = cmd
@@ -6888,27 +9697,133 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
             return Ok(json!({ "result": result, "origin": url }));
         }
     }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let script = cmd
         .get("script")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
 
-    let result = mgr.evaluate_remote_object(script).await?;
+    let frame_id = state
+        .active_frame_id
+        .clone()
+        .filter(|_| state.engine == "chrome");
+    let (result, origin) = match frame_id {
+        Some(frame_id) => {
+            let (session_id, host) = {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                let session_id = mgr.active_session_id()?.to_string();
+                let host = super::a11y::frame_host_info(
+                    &mgr.client,
+                    &session_id,
+                    &state.iframe_sessions,
+                    &frame_id,
+                )
+                .await?
+                .ok_or_else(|| "Could not locate the selected frame".to_string())?;
+                (session_id, host)
+            };
+            let result = if host.is_dedicated_session {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                mgr.evaluate_remote_object_in(script, &host.session_id)
+                    .await?
+            } else {
+                let known = state
+                    .frame_contexts
+                    .get(&(host.session_id.clone(), frame_id.clone()))
+                    .copied();
+                let fast = match known {
+                    Some(id) => {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        match mgr
+                            .eval_remote_object_in_context(&host.session_id, script, id)
+                            .await
+                        {
+                            Ok(obj) => Some(obj),
+                            Err(err) if err.contains("Cannot find context") => None,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    None => None,
+                };
+                match fast {
+                    Some(obj) => obj,
+                    None => {
+                        // Drain pending events before cycling Runtime so legitimate
+                        // prior console/error logs are kept, then discard only the
+                        // replayed console/exception burst emitted by Runtime.enable.
+                        let _ = state.drain_cdp_events_background().await;
+                        let fresh_id = {
+                            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                            mgr.frame_execution_context(&host.session_id, &frame_id)
+                                .await?
+                        };
+                        let _ = state
+                            .drain_discarding_replayed_runtime_events(&host.session_id)
+                            .await;
+                        state
+                            .frame_contexts
+                            .insert((host.session_id.clone(), frame_id.clone()), fresh_id);
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        mgr.eval_remote_object_in_context(&host.session_id, script, fresh_id)
+                            .await?
+                    }
+                }
+            };
+            // Refresh the frame URL after eval so in-frame pushState/navigations
+            // are reflected, and omit `origin` when empty so content boundaries
+            // fail closed to `origin=unknown`.
+            let post_url = {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                super::a11y::frame_host_info(
+                    &mgr.client,
+                    &session_id,
+                    &state.iframe_sessions,
+                    &frame_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|h| h.url)
+                .unwrap_or(host.url)
+            };
+            let origin = (!post_url.is_empty()).then_some(post_url);
+            (result, origin)
+        }
+        None => {
+            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+            let result = mgr.evaluate_remote_object(script).await?;
+            let url = mgr.get_url().await.unwrap_or_default();
+            (result, Some(url))
+        }
+    };
     let unserializable = result
         .unserializable_value
         .clone()
         .or_else(|| (result.object_type == "undefined").then(|| "undefined".to_string()));
-    let url = mgr.get_url().await.unwrap_or_default();
-    let mut data = json!({ "result": result.value.unwrap_or(Value::Null), "origin": url });
-    if let Some(token) = unserializable {
-        data["unserializable"] = json!(token);
-    }
+    let value = result.value.unwrap_or(Value::Null);
+    let data = match origin {
+        Some(url) => eval_data(value, url, unserializable),
+        None => {
+            let mut data = json!({ "result": value });
+            if let Some(token) = unserializable {
+                data["unserializable"] = json!(token);
+            }
+            data
+        }
+    };
     Ok(data)
 }
 
+/// Builds the `evaluate` reply, carrying the JavaScript token for a value JSON cannot represent.
+pub(crate) fn eval_data(result: Value, origin: String, unserializable: Option<String>) -> Value {
+    let mut data = json!({ "result": result, "origin": origin });
+    if let Some(token) = unserializable {
+        data["unserializable"] = json!(token);
+    }
+    data
+}
+
 /// A user `close`: the session is over, so its stored security settings go.
-async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     close_session(state, true).await
 }
 
@@ -6916,12 +9831,16 @@ async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
 /// forgotten only when `forget_settings` is set and the close succeeded: the
 /// daemon restarts the CLI asks for (upgrade, changed options) keep them.
 async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result<Value, String> {
+    // A failed join that could not confirm its browser died keeps this session
+    // quarantined, so close must not clear the guard while the process may live.
+    resolve_poppy_quarantine(state).await?;
     let save_result = auto_save_restore_state(state).await;
     let unfreeze_error = match state.browser.as_mut() {
         Some(mgr) => mgr.thaw_frozen_tabs().await.err(),
         None => None,
     };
     close_all_browser_backends(state).await?;
+    *state.poppy_guard.write().await = None;
     state.attached_target = None;
 
     // Stop background Fetch handler
@@ -6950,6 +9869,12 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         Ok(None) => None,
         Err(e) => Some(e),
     };
+    // A closed session starts fresh: its next launch may start a local browser
+    // even if this one attached to another one (#2780). A restart keeps the
+    // record, because the session stays attached to the same browser.
+    if forget_settings {
+        attach_record::clear(&state.session_id);
+    }
     let settings_clear_error = if forget_settings {
         state.store.clear().err()
     } else {
@@ -7002,11 +9927,9 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
 // Phase 2 handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-
-    let options = SnapshotOptions {
+/// Reads the snapshot flags (`selector`, `interactive`, `compact`, `maxDepth`, `urls`) from a command.
+pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
+    SnapshotOptions {
         selector: cmd
             .get("selector")
             .and_then(|v| v.as_str())
@@ -7024,10 +9947,26 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             .and_then(|v| v.as_u64())
             .map(|d| d as usize),
         urls: cmd.get("urls").and_then(|v| v.as_bool()).unwrap_or(false),
-    };
+    }
+}
+
+async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_mut()) {
+        let options = snapshot_options(cmd);
+        let previous_refs = state.ref_map.ref_ids();
+        let mut staged = state.ref_map.for_snapshot();
+        let (output, url) = wb.snapshot(&options, &mut staged).await?;
+        let session_id = wb.session_key()?;
+        state.ref_map = staged;
+        return snapshot_response(cmd, state, session_id, &options, previous_refs, output, url);
+    }
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
+
+    let options = snapshot_options(cmd);
 
     let previous_refs = state.ref_map.ref_ids();
-    let (tree, refs) = snapshot::stage_snapshot(
+    let (output, refs) = snapshot::stage_snapshot(
         &mgr.client,
         &session_id,
         &options,
@@ -7036,19 +9975,39 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         &state.iframe_sessions,
     )
     .await?;
-    state.ref_map = refs;
+    state.ref_map.commit_snapshot(refs, &session_id);
     let url = mgr.get_url().await.unwrap_or_default();
+    snapshot_response(cmd, state, session_id, &options, previous_refs, output, url)
+}
+
+/// Builds the `snapshot` reply (refs, removed refs and the optional delta) from a rendered tree.
+/// Only refs the rendered text shows are reported; the ref map keeps every page-wide assignment
+/// so refs first issued outside the current scope keep resolving.
+pub(crate) fn snapshot_response(
+    cmd: &Value,
+    state: &mut DaemonState,
+    session_id: String,
+    options: &SnapshotOptions,
+    previous_refs: std::collections::HashSet<String>,
+    output: SnapshotOutput,
+    url: String,
+) -> Result<Value, String> {
+    let SnapshotOutput {
+        tree,
+        refs: visible,
+    } = output;
     state.remember_snapshot(LastSnapshot {
         session_id: session_id.clone(),
         frame_id: state.active_frame_id.clone(),
-        scope: SnapshotScope::of(&options),
+        scope: SnapshotScope::of(options),
         text: tree.clone(),
     });
-
+    let visible: std::collections::HashSet<String> = visible.into_iter().collect();
     let refs: serde_json::Map<String, Value> = state
         .ref_map
         .entries_sorted()
         .into_iter()
+        .filter(|(ref_id, _)| visible.contains(ref_id))
         .map(|(ref_id, entry)| {
             let mut obj = serde_json::Map::new();
             obj.insert("role".into(), Value::String(entry.role));
@@ -7057,6 +10016,8 @@ async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         })
         .collect();
 
+    // Removed refs come from the page-wide table, not the scoped view: a ref that this view
+    // filtered out is still live and must not be reported as removed.
     let current_refs = state.ref_map.ref_ids();
     let mut removed_refs = previous_refs
         .difference(&current_refs)
@@ -7128,7 +10089,7 @@ fn snapshot_delta_response(
     refs: &serde_json::Map<String, Value>,
     origin: &str,
 ) -> Value {
-    if previous.tree == tree {
+    if previous.tree == tree && previous.refs == *refs {
         return json!({
             "snapshot": { "kind": "unchanged", "baseRevision": previous.revision, "revision": revision },
             "origin": origin,
@@ -7324,34 +10285,8 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         annotate
     );
 
-    let format = cmd
-        .get("format")
-        .or_else(|| cmd.get("type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("png")
-        .to_string();
-
-    let mut options = ScreenshotOptions {
-        selector: cmd
-            .get("selector")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        path: cmd.get("path").and_then(|v| v.as_str()).map(String::from),
-        full_page: cmd
-            .get("fullPage")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        format,
-        quality: cmd
-            .get("quality")
-            .and_then(|v| v.as_i64())
-            .map(|q| q as i32),
-        annotate,
-        output_dir: cmd
-            .get("screenshotDir")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-    };
+    let mut options = screenshot_options(cmd)?;
+    let format_warning = options.format_warning.take();
 
     let (session_id, result, staged_refs) = if let Some(wb) = state
         .webdriver_backend
@@ -7365,18 +10300,29 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
             );
         }
         options.path.get_or_insert_with(|| {
+            let ext = if options.format == "jpeg" {
+                "jpg"
+            } else {
+                "png"
+            };
             format!(
-                "/tmp/screenshot-{}.png",
+                "/tmp/screenshot-{}.{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
-                    .unwrap_or(0)
+                    .unwrap_or(0),
+                ext
             )
         });
+        // W3C WebDriver only returns PNG; encode JPEG when one was requested.
+        let mut base64 = wb.screenshot().await?;
+        if options.format == "jpeg" {
+            base64 = screenshot::png_screenshot_base64_to_jpeg(&base64, options.quality)?;
+        }
         (
             "webdriver-active".to_string(),
             screenshot::ScreenshotResult {
-                base64: wb.screenshot().await?,
+                base64,
                 annotations: Vec::new(),
             },
             None,
@@ -7417,7 +10363,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let mut response = if if_changed {
         observe_screenshot(
             state,
-            session_id,
+            session_id.clone(),
             signature,
             &result.base64,
             threshold,
@@ -7431,7 +10377,10 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
             .map_err(|e| format!("Failed to serialize annotations: {}", e))?;
     }
     if let Some(refs) = staged_refs {
-        state.ref_map = refs;
+        state.ref_map.commit_snapshot(refs, &session_id);
+    }
+    if let Some(warning) = format_warning {
+        state.push_action_warning(&warning);
     }
 
     Ok(response)
@@ -7471,7 +10420,7 @@ async fn handle_click(
         if state.browser.is_none() {
             match plan {
                 ClickPlan::Pointer(spec) if spec.is_plain() => {
-                    wb.click(selector).await?;
+                    wb.click(&state.ref_map, selector).await?;
                     return Ok(json!({ "clicked": selector }));
                 }
                 ClickPlan::Pointer(_) => {
@@ -7506,7 +10455,7 @@ async fn handle_click(
             .await?;
             let call_params = json!({
                 "objectId": object_id,
-                "functionDeclaration": "function() { var h = this.getAttribute('href'); if (!h) return null; try { return new URL(h, document.baseURI).toString(); } catch(e) { return null; } }",
+                "functionDeclaration": interaction::CLICK_HREF_JS,
                 "returnByValue": true
             });
             let call_result = mgr
@@ -7567,11 +10516,8 @@ async fn handle_click(
         ClickPlan::Pointer(spec) => spec,
     };
 
-    let input_mode = cmd
-        .get("inputMode")
-        .and_then(Value::as_str)
-        .unwrap_or(&state.input_mode);
-    if input_mode != "instant" {
+    let options = PointerMoveOptions::from_cmd(cmd, state);
+    if options.mode != "instant" {
         let (x, y, target_session_id) = super::element::resolve_element_center(
             &mgr.client,
             &session_id,
@@ -7588,16 +10534,18 @@ async fn handle_click(
             &state.iframe_sessions,
         )
         .await?;
+        let options = PointerMoveOptions {
+            duration_ms: if options.mode == "smooth" { 200 } else { 0 },
+            steps: None,
+            ..options
+        };
         move_mouse_interpolated(
             &mgr.client,
             &target_session_id,
             &mut state.mouse_state,
             x,
             y,
-            if input_mode == "smooth" { 200 } else { 0 },
-            None,
-            input_mode == "human",
-            cmd.get("seed").and_then(Value::as_u64).unwrap_or(0),
+            &options,
             0,
             offset,
             &state.recording_state.shared_cursor,
@@ -7639,7 +10587,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 
     if let Some(ref wb) = state.webdriver_backend {
         if state.browser.is_none() {
-            wb.fill(selector, value).await?;
+            wb.fill(&state.ref_map, selector, value).await?;
             return Ok(json!({ "filled": selector }));
         }
     }
@@ -7647,16 +10595,32 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    interaction::fill(
+    let mut control = interaction::CdpControl::resolve(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
-        value,
         &state.iframe_sessions,
     )
     .await?;
-    Ok(json!({ "filled": selector }))
+    let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+    Ok(form_response(state, json!({ "filled": selector }), outcome))
+}
+
+/// Response of a text action: a dialog that opened is reported in the data,
+/// and a warning is queued on the out-of-band channel.
+pub(crate) fn form_response(
+    state: &mut DaemonState,
+    mut data: Value,
+    outcome: forms::FormOutcome,
+) -> Value {
+    if outcome.dialog_opened {
+        data["dialogOpened"] = json!(true);
+    }
+    if let Some(warning) = outcome.warning {
+        state.push_action_warning(&warning);
+    }
+    data
 }
 
 async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -7673,23 +10637,19 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
 
-    interaction::type_text(
+    let mut control = interaction::CdpControl::resolve(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
-        text,
-        clear,
-        delay,
         &state.iframe_sessions,
     )
     .await?;
-    Ok(json!({ "typed": text }))
+    let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
+    Ok(form_response(state, json!({ "typed": text }), outcome))
 }
 
 async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let key = cmd
         .get("key")
         .and_then(|v| v.as_str())
@@ -7698,8 +10658,160 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // Parse modifier+key chords like "Control+a", "Shift+Enter", "Control+Shift+a"
     let (actual_key, modifiers) = parse_key_chord(key);
 
-    interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await?;
+    let (client, session_id, target_id) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (
+            Arc::clone(&mgr.client),
+            mgr.active_session_id()?.to_string(),
+            mgr.active_target_id().ok().map(str::to_string),
+        )
+    };
+    let held_modifiers = state.mouse_state.modifiers;
+    let auto_dialog = state.auto_dialog;
+    // Only a Meta-only Cmd+A depends on the target being macOS, so every other
+    // press avoids the platform probe entirely.
+    let target_macos =
+        meta_select_all_target_macos(state, &actual_key, modifiers.unwrap_or(0), held_modifiers)
+            .await;
+    // Subscribe before the input: a dialog that opens between the key's ack and
+    // the settle barrier then ends the barrier at once instead of stalling it.
+    let mut events = client.subscribe();
+
+    let outcome = interaction::press_key_with_chord_and_held(
+        &client,
+        &session_id,
+        &actual_key,
+        modifiers.unwrap_or(0),
+        held_modifiers,
+        target_id,
+        interaction::PressOptions {
+            target_macos,
+            auto_dialog,
+        },
+    )
+    .await?;
+    if outcome.dialog_opened {
+        state.owe_key_releases(outcome.pending_releases);
+        return Ok(json!({ "pressed": key, "dialogOpened": true }));
+    }
+    // The next frame's work belongs to this press; a page that blocks on one
+    // must not hold the command open. A dialog in another tab does not block
+    // this one, so its settle still runs.
+    if !state.has_pending_dialog_for_session(&session_id) {
+        settle_after_input(&client, &session_id, auto_dialog, &mut events).await;
+    }
     Ok(json!({ "pressed": key }))
+}
+
+/// The target's macOS answer, asked only for the one press that needs it.
+async fn meta_select_all_target_macos(
+    state: &mut DaemonState,
+    key: &str,
+    chord_modifiers: i32,
+    held_modifiers: i32,
+) -> bool {
+    if !interaction::is_meta_only_select_all(key, chord_modifiers, held_modifiers) {
+        return false;
+    }
+    target_is_macos(state).await
+}
+
+/// Longest a platform probe may take; it never blocks an ordinary press.
+const PLATFORM_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether the attached Chromium runs on macOS, cached per connection so a
+/// reconnect or relaunch to another browser is never answered from stale state.
+async fn target_is_macos(state: &mut DaemonState) -> bool {
+    let Some(client) = state.browser.as_ref().map(|mgr| Arc::clone(&mgr.client)) else {
+        return false;
+    };
+    if let Some((cached, macos)) = state.target_platform.as_ref() {
+        if cached.strong_count() > 0 && std::ptr::eq(cached.as_ptr(), Arc::as_ptr(&client)) {
+            return *macos;
+        }
+    }
+    let probed = tokio::time::timeout(
+        PLATFORM_PROBE_DEADLINE,
+        client.send_command_no_params("Browser.getVersion", None),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|version| {
+        version
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .map(interaction::user_agent_is_macos)
+    });
+    // Only a real answer is cached; a timeout must not pin the wrong platform.
+    let Some(macos) = probed else {
+        return false;
+    };
+    state.target_platform = Some((Arc::downgrade(&client), macos));
+    macos
+}
+
+/// Longest a finished input waits for the page to run the work it scheduled.
+const INPUT_SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Waits for one animation frame plus a macrotask, the point by which the work
+/// an input scheduled has run, so the next command sees its result. Best-effort
+/// and strictly bounded: a dialog, a closed event stream, or the deadline ends
+/// it, and an input that already succeeded is never failed by it.
+async fn settle_after_input(
+    client: &CdpClient,
+    session_id: &str,
+    auto_dialog: bool,
+    events: &mut broadcast::Receiver<CdpEvent>,
+) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    const SETTLE_JS: &str =
+        "new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))";
+
+    // The subscription predates the input, so a dialog queued right after its
+    // ack is already here and ends the wait before the eval is even sent.
+    loop {
+        match events.try_recv() {
+            Ok(event) if event.method == "Page.javascriptDialogOpening" => {
+                if interaction::owned_dialog_needs_agent(&event, session_id, auto_dialog) {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Closed) => return,
+        }
+    }
+
+    let eval = client.send_command(
+        "Runtime.evaluate",
+        Some(json!({
+            "expression": SETTLE_JS,
+            "awaitPromise": true,
+            "returnByValue": true,
+        })),
+        Some(session_id),
+    );
+    tokio::pin!(eval);
+    let deadline = tokio::time::sleep(INPUT_SETTLE_DEADLINE);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut eval => return,
+            _ = &mut deadline => return,
+            event = events.recv() => match event {
+                Ok(event) if event.method == "Page.javascriptDialogOpening" => {
+                    if interaction::owned_dialog_needs_agent(&event, session_id, auto_dialog) {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
 }
 
 /// Parse a key chord string like "Control+a" or "Control+Shift+Enter" into
@@ -7707,46 +10819,20 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 ///
 /// CDP modifier values: 1 = Alt, 2 = Control, 4 = Meta (Cmd), 8 = Shift.
 fn parse_key_chord(input: &str) -> (String, Option<i32>) {
-    let parts: Vec<&str> = input.split('+').collect();
-    if parts.len() < 2 {
-        return (input.to_string(), None);
-    }
-
-    let mut modifiers = 0i32;
-    let mut key_parts: Vec<&str> = Vec::new();
-
-    for part in &parts {
-        if let Some(bit) = Modifiers::bit(part) {
-            modifiers |= bit;
-        } else {
-            key_parts.push(part);
-        }
-    }
-
-    // If no modifiers were found, the '+' was part of the key name (e.g. "+")
-    // or the input was something unexpected — treat the whole string as the key.
-    if modifiers == 0 {
-        return (input.to_string(), None);
-    }
-
-    // The actual key is whatever remains after stripping modifiers.
-    // If nothing remains (e.g. "Control+"), treat the whole string as-is.
-    let actual_key = if key_parts.is_empty() {
-        input.to_string()
-    } else {
-        key_parts.join("+")
-    };
-
-    (actual_key, Some(modifiers))
+    interaction::parse_key_chord(input)
 }
 
 async fn handle_hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let selector = cmd
         .get("selector")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
+    if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_ref()) {
+        wb.hover(&state.ref_map, selector).await?;
+        return Ok(json!({ "hovered": selector }));
+    }
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
 
     let position = interaction::hover(
         &mgr.client,
@@ -7767,34 +10853,45 @@ async fn handle_scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let selector = cmd.get("selector").and_then(|v| v.as_str());
+    let delta = interaction::scroll_delta(cmd);
 
-    let (mut dx, mut dy) = (
-        cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
-    );
-
-    if let Some(direction) = cmd.get("direction").and_then(|v| v.as_str()) {
-        let amount = cmd.get("amount").and_then(|v| v.as_f64()).unwrap_or(300.0);
-        match direction {
-            "up" => dy = -amount,
-            "down" => dy = amount,
-            "left" => dx = -amount,
-            "right" => dx = amount,
-            _ => {}
-        }
-    }
-
-    interaction::scroll(
+    let outcome = interaction::scroll(
         &mgr.client,
         &session_id,
         &state.ref_map,
-        selector,
-        dx,
-        dy,
         &state.iframe_sessions,
+        selector,
+        delta,
+        state.settings.smooth_scrolling(),
     )
     .await?;
-    Ok(json!({ "scrolled": true }))
+    Ok(json!({ "scrolled": outcome.scrolled, "x": outcome.x, "y": outcome.y }))
+}
+
+/// The values a `select` names: `values` as a list or one string, or `value`.
+pub(crate) fn select_values(cmd: &Value) -> Vec<String> {
+    match cmd.get("values") {
+        Some(Value::Array(values)) => values
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        Some(Value::String(value)) => vec![value.clone()],
+        _ => cmd
+            .get("value")
+            .and_then(Value::as_str)
+            .map(|value| vec![value.to_string()])
+            .unwrap_or_default(),
+    }
+}
+
+/// The optional `by` field restricts `select` matching to option values or
+/// visible labels.
+pub(crate) fn select_by(cmd: &Value) -> Result<Option<&str>, String> {
+    match cmd.get("by") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(by)) if by == "value" || by == "label" => Ok(Some(by.as_str())),
+        Some(_) => Err("'by' must be 'value' or 'label'".to_string()),
+    }
 }
 
 async fn handle_select(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -7805,37 +10902,64 @@ async fn handle_select(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    let values: Vec<String> = match cmd.get("values") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-        Some(Value::String(s)) => vec![s.clone()],
-        _ => cmd
-            .get("value")
-            .and_then(|v| v.as_str())
-            .map(|s| vec![s.to_string()])
-            .unwrap_or_default(),
-    };
+    let values = select_values(cmd);
+    let by = select_by(cmd)?;
 
-    interaction::select_option(
+    let mut control = interaction::CdpControl::resolve(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
-        &values,
         &state.iframe_sessions,
     )
     .await?;
+    let outcome = forms::select(&mut control, &values, by).await;
+    select_response(state, values, outcome)
+}
+
+/// Response of a select: a refusal carries the options the page offered as
+/// error data.
+pub(crate) fn select_response(
+    state: &mut DaemonState,
+    values: Vec<String>,
+    outcome: Result<(), forms::SelectError>,
+) -> Result<Value, String> {
+    if let Err(e) = outcome {
+        state.error_data = e.options.map(|options| json!({ "options": options }));
+        return Err(e.message);
+    }
     Ok(json!({ "selected": values }))
 }
 
-/// Response of a check or uncheck; an unverified toggle carries a warning.
-fn toggle_response(state: &mut DaemonState, key: &str, selector: &str, verified: bool) -> Value {
-    if !verified {
-        state.push_action_warning(super::element::STATE_NOT_VERIFIED);
+/// Response of a check or uncheck; an unverified or unchanged toggle queues a
+/// warning.
+pub(crate) fn toggle_response(
+    state: &mut DaemonState,
+    key: &str,
+    selector: &str,
+    outcome: &forms::ToggleOutcome,
+) -> Value {
+    if let Some(position) = outcome.position {
+        (state.mouse_state.x, state.mouse_state.y) = position;
+        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
+            cursor.record(position.0, position.1, state.mouse_state.buttons);
+        }
     }
-    json!({ key: selector })
+    let mut notes = Vec::new();
+    if !outcome.verified {
+        notes.push(super::element::STATE_NOT_VERIFIED.to_string());
+    }
+    if let Some(warning) = &outcome.warning {
+        notes.push(warning.clone());
+    }
+    form_response(
+        state,
+        json!({ key: selector }),
+        forms::FormOutcome {
+            warning: (!notes.is_empty()).then(|| notes.join("\n")),
+            dialog_opened: false,
+        },
+    )
 }
 
 async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -7846,7 +10970,7 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    let outcome = interaction::check(
+    let mut control = interaction::CdpControl::resolve(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -7854,18 +10978,8 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         &state.iframe_sessions,
     )
     .await?;
-    if let Some(position) = outcome.position {
-        (state.mouse_state.x, state.mouse_state.y) = position;
-        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-            cursor.record(position.0, position.1, state.mouse_state.buttons);
-        }
-    }
-    Ok(toggle_response(
-        state,
-        "checked",
-        selector,
-        outcome.verified,
-    ))
+    let outcome = Box::pin(forms::set_checked(&mut control, true)).await?;
+    Ok(toggle_response(state, "checked", selector, &outcome))
 }
 
 async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -7876,7 +10990,7 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    let outcome = interaction::uncheck(
+    let mut control = interaction::CdpControl::resolve(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -7884,27 +10998,24 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         &state.iframe_sessions,
     )
     .await?;
-    if let Some(position) = outcome.position {
-        (state.mouse_state.x, state.mouse_state.y) = position;
-        if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-            cursor.record(position.0, position.1, state.mouse_state.buttons);
-        }
-    }
-    Ok(toggle_response(
-        state,
-        "unchecked",
-        selector,
-        outcome.verified,
-    ))
+    let outcome = Box::pin(forms::set_checked(&mut control, false)).await?;
+    Ok(toggle_response(state, "unchecked", selector, &outcome))
 }
 
 async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+    let session_id = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        mgr.active_session_id()?.to_string()
+    };
     let timeout_ms = state.timeout_ms(cmd);
+    let frame_id = state.active_frame_id.clone();
 
     if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
+        // `wait --text` reads the document the `frame <sel>` selection points
+        // at, the same one `snapshot` and `eval` see.
+        let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+        let expression = guarded_match_expression(&text_present_expression(text));
+        poll_scope_until_matched(state, &mut scope, &expression, timeout_ms).await?;
         return Ok(json!({ "waited": "text", "text": text }));
     }
 
@@ -7913,44 +11024,35 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("visible");
-        // Honor an active `frame <sel>` selection, like element resolution does.
-        match state.active_frame_id.as_deref() {
-            Some(frame_id) => match state.iframe_sessions.get(frame_id) {
-                Some(frame_session) => {
-                    wait_for_selector(&mgr.client, frame_session, selector, state_str, timeout_ms)
-                        .await?
-                }
-                None => {
-                    wait_for_selector_in_frame(
-                        &mgr.client,
-                        &session_id,
-                        frame_id,
-                        selector,
-                        state_str,
-                        timeout_ms,
-                    )
-                    .await?
-                }
-            },
-            None => {
-                wait_for_selector(&mgr.client, &session_id, selector, state_str, timeout_ms).await?
-            }
+        // Snapshot refs carry their own frame; everything else runs where the
+        // `frame <sel>` selection points, like element resolution does.
+        if super::element::parse_ref(selector).is_some() {
+            wait_for_ref_state(state, &session_id, selector, state_str, timeout_ms).await?;
+        } else {
+            let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+            poll_scope_selector(state, &mut scope, selector, state_str, timeout_ms).await?;
         }
         return Ok(json!({ "waited": "selector", "selector": selector }));
     }
 
     if let Some(url_pattern) = cmd.get("url").and_then(|v| v.as_str()) {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         wait_for_url(mgr, url_pattern, timeout_ms).await?;
         return Ok(json!({ "waited": "url", "url": url_pattern }));
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        wait_for_function(&mgr.client, &session_id, fn_str, timeout_ms).await?;
+        // `wait --fn` runs where `eval` runs, so a page global set inside the
+        // selected frame is visible to the condition.
+        let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+        let expression = guarded_match_expression(&format!("!!({fn_str})"));
+        poll_scope_until_matched(state, &mut scope, &expression, timeout_ms).await?;
         return Ok(json!({ "waited": "function" }));
     }
 
     if let Some(load_state) = cmd.get("loadState").and_then(|v| v.as_str()) {
         let wait_until = WaitUntil::from_str(load_state);
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         mgr.wait_for_lifecycle_external(wait_until, &session_id, timeout_ms)
             .await?;
         return Ok(json!({ "waited": "load", "state": load_state }));
@@ -8066,42 +11168,315 @@ async fn handle_ischecked(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "checked": checked, "origin": url }))
 }
 
-async fn handle_back(state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            wb.back().await?;
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-            let url = wb.get_url().await.unwrap_or_default();
-            state.ref_map.invalidate_all_documents();
-            return Ok(json!({ "url": url }));
-        }
-    }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    mgr.evaluate("history.back()", None).await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    let url = mgr.get_url().await.unwrap_or_default();
-    state.ref_map.invalidate_page(&session_id);
-    Ok(json!({ "url": url }))
+enum HistoryOutcome {
+    BfcacheRestored { frame_id: String, loader_id: String },
+    Navigated { frame_id: String, loader_id: String },
+    SameDocument,
+    DialogBlocked { committed: Option<(String, String)> },
+    TimedOut,
 }
 
-async fn handle_forward(state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
+async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, String> {
+    if let Some(wb) = state
+        .webdriver_backend
+        .as_ref()
+        .filter(|_| state.browser.is_none())
+    {
+        if delta < 0 {
+            wb.back().await?;
+        } else {
             wb.forward().await?;
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-            let url = wb.get_url().await.unwrap_or_default();
-            state.ref_map.invalidate_all_documents();
-            return Ok(json!({ "url": url }));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        let url = wb.get_url().await.unwrap_or_default();
+        state.ref_map.invalidate_all_documents();
+        return Ok(json!({ "url": url, "refsValid": false }));
+    }
+
+    state.drain_cdp_events_background().await?;
+    let session_id = state
+        .browser
+        .as_ref()
+        .ok_or("Browser not launched")?
+        .active_session_id()?
+        .to_string();
+    let main_frame_id = match state.ref_map.main_frame(&session_id) {
+        Some(id) => Some(id.to_string()),
+        None => {
+            let fetched = {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                mgr.client
+                    .send_command_no_params("Page.getFrameTree", Some(&session_id))
+                    .await
+                    .ok()
+                    .and_then(|tree| {
+                        tree.pointer("/frameTree/frame/id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                    })
+            };
+            if let Some(ref id) = fetched {
+                state.ref_map.set_main_frame(&session_id, id);
+            }
+            fetched
+        }
+    };
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let auto_dismiss_dialogs = state.dialog_handler_task.is_some();
+    let mut rx = mgr.client.subscribe();
+    let history = mgr
+        .client
+        .send_command_no_params("Page.getNavigationHistory", Some(&session_id))
+        .await;
+    let used_cdp_history = match history {
+        Ok(history) => {
+            let current_index = history
+                .get("currentIndex")
+                .and_then(Value::as_i64)
+                .ok_or("Page.getNavigationHistory returned no currentIndex")?;
+            let entries = history
+                .get("entries")
+                .and_then(Value::as_array)
+                .ok_or("Page.getNavigationHistory returned no entries")?;
+            let target_idx = current_index + delta;
+            if target_idx < 0 || target_idx >= entries.len() as i64 {
+                let url = mgr.get_url().await.unwrap_or_default();
+                let refs_valid = state.ref_map.has_active_refs(&session_id);
+                return Ok(json!({ "url": url, "refsValid": refs_valid }));
+            }
+            let entry_id = entries[target_idx as usize]
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or("Page.getNavigationHistory returned an entry without an id")?;
+            match mgr
+                .client
+                .send_command(
+                    "Page.navigateToHistoryEntry",
+                    Some(json!({ "entryId": entry_id })),
+                    Some(&session_id),
+                )
+                .await
+            {
+                Ok(_) => true,
+                Err(error) => {
+                    let lower = error.to_ascii_lowercase();
+                    if lower.contains("method not found")
+                        || lower.contains("unknown method")
+                        || lower.contains("wasn't found")
+                        || lower.contains("was not found")
+                        || lower.contains("not supported")
+                        || lower.contains("unsupported")
+                    {
+                        false
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(_) => false,
+    };
+    if !used_cdp_history {
+        let expression = if delta < 0 {
+            "history.back()"
+        } else {
+            "history.forward()"
+        };
+        if let Err(error) = mgr.evaluate(expression, None).await {
+            if !error.contains("Inspected target navigated or closed") {
+                return Err(error);
+            }
         }
     }
+
+    let timeout = if used_cdp_history {
+        tokio::time::Duration::from_secs(10)
+    } else {
+        tokio::time::Duration::from_millis(500)
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut committed: Option<(String, String)> = None;
+    let outcome = loop {
+        let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(event)) => event,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => {
+                break match committed {
+                    Some((frame_id, loader_id)) => HistoryOutcome::Navigated {
+                        frame_id,
+                        loader_id,
+                    },
+                    None => HistoryOutcome::TimedOut,
+                };
+            }
+        };
+        if !session_matches(Some(&session_id), event.session_id.as_deref()) {
+            continue;
+        }
+        match event.method.as_str() {
+            "Page.javascriptDialogOpening" => {
+                let dialog_type = event
+                    .params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if auto_dismiss_dialogs && matches!(dialog_type, "beforeunload" | "alert") {
+                    continue;
+                }
+                break HistoryOutcome::DialogBlocked {
+                    committed: committed.take(),
+                };
+            }
+            "Page.frameNavigated" => {
+                if let Some(frame) = event
+                    .params
+                    .get("frame")
+                    .filter(|frame| frame.get("parentId").is_none())
+                {
+                    if let (Some(frame_id), Some(loader_id)) = (
+                        frame
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty()),
+                        frame
+                            .get("loaderId")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty()),
+                    ) {
+                        let frame_id = frame_id.to_string();
+                        let loader_id = loader_id.to_string();
+                        if event.params.get("type").and_then(Value::as_str)
+                            == Some("BackForwardCacheRestore")
+                        {
+                            break HistoryOutcome::BfcacheRestored {
+                                frame_id,
+                                loader_id,
+                            };
+                        }
+                        committed = Some((frame_id, loader_id));
+                    }
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                let event_frame_id = event.params.get("frameId").and_then(Value::as_str);
+                if main_frame_id
+                    .as_deref()
+                    .is_none_or(|id| event_frame_id == Some(id))
+                {
+                    break HistoryOutcome::SameDocument;
+                }
+            }
+            "Page.loadEventFired" => {
+                if let Some((frame_id, loader_id)) = committed.take() {
+                    break HistoryOutcome::Navigated {
+                        frame_id,
+                        loader_id,
+                    };
+                }
+            }
+            "Page.frameStoppedLoading"
+                if committed.as_ref().is_some_and(|(frame_id, _)| {
+                    event.params.get("frameId").and_then(Value::as_str) == Some(frame_id.as_str())
+                }) =>
+            {
+                let (frame_id, loader_id) = committed.take().unwrap();
+                break HistoryOutcome::Navigated {
+                    frame_id,
+                    loader_id,
+                };
+            }
+            _ => {}
+        }
+    };
+
+    let dialog_blocked = matches!(outcome, HistoryOutcome::DialogBlocked { .. });
+    match outcome {
+        HistoryOutcome::BfcacheRestored {
+            frame_id,
+            loader_id,
+        } => {
+            state
+                .ref_map
+                .on_frame_navigated(&session_id, &frame_id, &loader_id, true);
+            state.active_frame_id = None;
+            state.drain_cdp_events_background().await?;
+            state.refresh_active_iframe_sessions().await;
+        }
+        HistoryOutcome::Navigated {
+            frame_id,
+            loader_id,
+        } => {
+            state
+                .ref_map
+                .on_frame_navigated(&session_id, &frame_id, &loader_id, false);
+            state.active_frame_id = None;
+            state.drain_cdp_events_background().await?;
+            state.refresh_active_iframe_sessions().await;
+        }
+        HistoryOutcome::SameDocument => {
+            state.drain_cdp_events_background().await?;
+        }
+        HistoryOutcome::DialogBlocked { committed } => {
+            if let Some((frame_id, loader_id)) = committed {
+                state
+                    .ref_map
+                    .on_frame_navigated(&session_id, &frame_id, &loader_id, false);
+                state.active_frame_id = None;
+            }
+            state.drain_cdp_events_background().await?;
+        }
+        HistoryOutcome::TimedOut => {
+            let current_loader = {
+                let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                mgr.client
+                    .send_command_no_params("Page.getFrameTree", Some(&session_id))
+                    .await
+                    .ok()
+                    .and_then(|tree| {
+                        tree.get("frameTree")?
+                            .get("frame")?
+                            .get("loaderId")?
+                            .as_str()
+                            .map(str::to_string)
+                    })
+            };
+            if !current_loader
+                .as_deref()
+                .is_some_and(|loader| state.ref_map.is_active_document(&session_id, loader))
+            {
+                state.ref_map.on_page_leave(&session_id);
+            }
+        }
+    };
+    let refs_valid = state.ref_map.has_active_refs(&session_id);
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    mgr.evaluate("history.forward()", None).await?;
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    let url = mgr.get_url().await.unwrap_or_default();
-    state.ref_map.invalidate_page(&session_id);
-    Ok(json!({ "url": url }))
+    let url = if dialog_blocked {
+        mgr.client
+            .send_command_no_params("Page.getNavigationHistory", Some(&session_id))
+            .await
+            .ok()
+            .and_then(|history| {
+                let idx = history.get("currentIndex")?.as_u64()? as usize;
+                history
+                    .get("entries")?
+                    .as_array()?
+                    .get(idx)?
+                    .get("url")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                mgr.pages_list()
+                    .iter()
+                    .find(|p| p.session_id == session_id)
+                    .map(|p| p.url.clone())
+                    .unwrap_or_default()
+            })
+    } else {
+        mgr.get_url().await.unwrap_or_default()
+    };
+    Ok(json!({ "url": url, "refsValid": refs_valid }))
 }
 
 async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
@@ -8148,44 +11523,523 @@ async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
 // Wait helpers
 // ---------------------------------------------------------------------------
 
-async fn wait_for_selector(
-    client: &super::cdp::client::CdpClient,
-    session_id: &str,
-    selector: &str,
-    state: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let check_fn = match state {
-        "attached" => format!(
-            "!!document.querySelector({})",
-            serde_json::to_string(selector).unwrap_or_default()
-        ),
-        "detached" => format!(
-            "!document.querySelector({})",
-            serde_json::to_string(selector).unwrap_or_default()
-        ),
+/// The predicate over one element for a `wait --state` value. `el` is any
+/// expression that yields the element, such as a lookup or `this`.
+fn element_state_expression(el: &str, state: &str) -> String {
+    match state {
+        "attached" => format!("!!({el})"),
+        "detached" => format!("!({el})"),
         "hidden" => format!(
             r#"(() => {{
-                const el = document.querySelector({sel});
+                const el = {el};
                 if (!el) return true;
-                const s = window.getComputedStyle(el);
+                const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
                 return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
-            }})()"#,
-            sel = serde_json::to_string(selector).unwrap_or_default()
+            }})()"#
         ),
         _ => format!(
             r#"(() => {{
-                const el = document.querySelector({sel});
+                const el = {el};
                 if (!el) return false;
                 const r = el.getBoundingClientRect();
-                const s = window.getComputedStyle(el);
+                const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-            }})()"#,
-            sel = serde_json::to_string(selector).unwrap_or_default()
+            }})()"#
         ),
-    };
+    }
+}
 
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+/// The expression that looks a `wait` selector up in the current document:
+/// CSS, `xpath=` or the documented `text=` form.
+fn wait_selector_lookup_expression(selector: &str) -> String {
+    super::element::build_find_element_js(selector)
+}
+
+/// The expression a browser polls for a selector in one of its `wait` states.
+/// CSS selectors are unchanged; a documented `text=` selector matches the same
+/// leaf elements as lookup and count, and `xpath=` uses XPath.
+#[cfg(test)]
+pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
+    element_state_expression(&wait_selector_lookup_expression(selector), state)
+}
+
+/// A poll expression that reports `{matched}` and turns a throw into a miss, so
+/// a document that is mid-navigation cannot fail a text or function wait.
+fn guarded_match_expression(predicate: &str) -> String {
+    format!(
+        "(() => {{ try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }} }})()"
+    )
+}
+
+/// The key a selector probe uses to report a lookup the browser rejected.
+pub(crate) const INVALID_SELECTOR_KEY: &str = "__invalidSelector";
+
+/// The JavaScript error names a CSS or XPath syntax error carries:
+/// `SyntaxError` in Chrome and for Firefox CSS, and `InvalidExpressionError`
+/// for Firefox XPath.
+const INVALID_SELECTOR_NAMES: &str =
+    "e.name === 'SyntaxError' || e.name === 'InvalidExpressionError'";
+
+/// A poll expression that looks the selector up apart from the state
+/// predicate, so only a CSS or XPath syntax error fails a wait at once. A
+/// predicate that throws is a miss for that poll, because the element can be
+/// temporarily unreadable while the document is loading or changing.
+pub(crate) fn selector_probe_expression(selector: &str, state: &str) -> String {
+    let lookup = wait_selector_lookup_expression(selector);
+    // The predicate binds the lookup to its own `el`, so the probe keeps the
+    // looked-up element in a differently named local.
+    let predicate = element_state_expression("waitElement", state);
+    format!(
+        "(() => {{\n                let waitElement;\n                try {{ waitElement = {lookup}; }} catch (e) {{\n                    if (e && ({names})) return {{ {key}: String((e && e.message) || e) }};\n                    return {{ matched: false }};\n                }}\n                try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }}\n            }})()",
+        names = INVALID_SELECTOR_NAMES,
+        key = INVALID_SELECTOR_KEY,
+    )
+}
+
+fn text_present_expression(text: &str) -> String {
+    format!(
+        "(document.body.innerText || '').includes({})",
+        serde_json::to_string(text).unwrap_or_default()
+    )
+}
+
+fn is_transient_frame_nav_error(err: &str) -> bool {
+    err.contains("No frame for given id found")
+        || err.contains("Cannot find context with specified id")
+        || err.contains("Execution context was destroyed")
+        || err.contains("Inspected target navigated or closed")
+}
+
+/// Whether a poll failed because the document or the session hosting it went
+/// away, which a wait may recover from by re-resolving the frame.
+fn is_transient_wait_error(err: &str) -> bool {
+    is_transient_frame_nav_error(err)
+        || is_session_detached_error(err)
+        // A frame that is still loading or has just navigated has no default
+        // context yet; the next poll resolves the context it has by then.
+        || err.contains("Could not resolve the selected frame's execution context")
+}
+
+/// Where a `wait` predicate runs. A frame selected with `frame <sel>` is a
+/// dedicated session when it is out-of-process, and otherwise the host session
+/// plus the frame's own default execution context, so page globals stay visible
+/// the way `eval` sees them.
+///
+/// The logical frame id is kept for the whole wait: a navigation can move a
+/// frame between the page's process and its own out-of-process target, so the
+/// session and execution context that host it are re-resolved instead of
+/// polling the session the wait started with.
+enum WaitScope {
+    Page {
+        session_id: String,
+    },
+    Frame {
+        /// The page session the frame tree is resolved from.
+        top_session_id: String,
+        /// The frame the `frame <sel>` selection points at.
+        frame_id: String,
+        /// The session that currently hosts the frame.
+        host_session_id: String,
+        /// Whether the host is the frame's own out-of-process target, where the
+        /// frame is that session's top document and needs no context id.
+        dedicated: bool,
+        /// The frame's default execution context while the host is in-process.
+        context_id: Option<i64>,
+    },
+}
+
+/// One poll: a result, or a frame or document that went away before answering.
+enum Poll {
+    Value(Value),
+    Gone,
+}
+
+impl WaitScope {
+    async fn resolve(
+        state: &DaemonState,
+        session_id: &str,
+        frame_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let Some(frame_id) = frame_id else {
+            return Ok(Self::Page {
+                session_id: session_id.to_string(),
+            });
+        };
+        let host = Self::frame_host(state, session_id, frame_id)
+            .await?
+            .ok_or_else(|| "Could not locate the selected frame".to_string())?;
+        Ok(Self::from_host(state, session_id, frame_id, host))
+    }
+
+    /// The session hosting `frame_id`, resolved fresh from the page's frame
+    /// tree, or `None` when the frame is not attached to the page.
+    async fn frame_host(
+        state: &DaemonState,
+        top_session_id: &str,
+        frame_id: &str,
+    ) -> Result<Option<super::a11y::FrameHost>, String> {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        super::a11y::frame_host_info(
+            &mgr.client,
+            top_session_id,
+            &state.iframe_sessions,
+            frame_id,
+        )
+        .await
+    }
+
+    /// A frame scope over the host that was just resolved. An in-process host
+    /// reuses the execution context already found for the frame, if any.
+    fn from_host(
+        state: &DaemonState,
+        top_session_id: &str,
+        frame_id: &str,
+        host: super::a11y::FrameHost,
+    ) -> Self {
+        let context_id = if host.is_dedicated_session {
+            None
+        } else {
+            state
+                .frame_contexts
+                .get(&(host.session_id.clone(), frame_id.to_string()))
+                .copied()
+        };
+        Self::Frame {
+            top_session_id: top_session_id.to_string(),
+            frame_id: frame_id.to_string(),
+            host_session_id: host.session_id,
+            dedicated: host.is_dedicated_session,
+            context_id,
+        }
+    }
+
+    /// Re-resolves the session and context now hosting the selected frame after
+    /// the ones it was polling went away, as when a cross-process navigation
+    /// moves the frame to or from its own target. Returns false when the frame
+    /// is gone from the page, so the caller can keep polling to its deadline.
+    async fn rebind(&mut self, state: &mut DaemonState) -> bool {
+        let Self::Frame {
+            top_session_id,
+            frame_id,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let (top_session_id, frame_id) = (top_session_id.clone(), frame_id.clone());
+        // Attachment changes for the frame arrive as events, so the tree a
+        // re-resolve reads is only current once they are applied.
+        let _ = state.drain_cdp_events_background().await;
+        let host = match Self::frame_host(state, &top_session_id, &frame_id).await {
+            Ok(Some(host)) => host,
+            _ => return false,
+        };
+        *self = Self::from_host(state, &top_session_id, &frame_id, host);
+        true
+    }
+
+    /// Evaluate `expression` once in the scope.
+    async fn evaluate(
+        &mut self,
+        state: &mut DaemonState,
+        expression: &str,
+    ) -> Result<Poll, String> {
+        match self {
+            Self::Page { session_id } => {
+                let evaluated = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.evaluate_remote_object_in(expression, session_id).await
+                };
+                match evaluated {
+                    Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                    Err(err) => Err(err),
+                }
+            }
+            Self::Frame {
+                host_session_id,
+                frame_id,
+                dedicated,
+                context_id,
+                ..
+            } => {
+                // The frame is the session's top document, so it runs there
+                // with no context id. A dedicated target that detached means
+                // the frame moved; the poll rebinds to wherever it is now.
+                if *dedicated {
+                    let evaluated = {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        mgr.evaluate_remote_object_in(expression, host_session_id)
+                            .await
+                    };
+                    return match evaluated {
+                        Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                        Err(err) => Err(err),
+                    };
+                }
+                if let Some(context) = *context_id {
+                    let evaluated = {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        mgr.eval_remote_object_in_context(host_session_id, expression, context)
+                            .await
+                    };
+                    match evaluated {
+                        Ok(object) => return Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Err(err) if err.contains("Cannot find context") => *context_id = None,
+                        Err(err) if is_transient_wait_error(&err) => *context_id = None,
+                        Err(err) => return Err(err),
+                    }
+                }
+                // No live context for the frame: resolve its default one.
+                // Runtime.enable replays the console buffer, so drop that burst
+                // instead of reporting the page's logs twice.
+                let _ = state.drain_cdp_events_background().await;
+                let resolved = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.frame_execution_context(host_session_id, frame_id).await
+                };
+                let fresh = match resolved {
+                    Ok(id) => id,
+                    Err(err) if is_transient_wait_error(&err) => return Ok(Poll::Gone),
+                    Err(err) => return Err(err),
+                };
+                let _ = state
+                    .drain_discarding_replayed_runtime_events(host_session_id)
+                    .await;
+                *context_id = Some(fresh);
+                let evaluated = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.eval_remote_object_in_context(host_session_id, expression, fresh)
+                        .await
+                };
+                match evaluated {
+                    Ok(object) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Err(err) if err.contains("Cannot find context") => {
+                        *context_id = None;
+                        Ok(Poll::Gone)
+                    }
+                    Err(err) if is_transient_wait_error(&err) => {
+                        *context_id = None;
+                        Ok(Poll::Gone)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    /// The value of `expression`, polling past a frame that navigated while the
+    /// wait was settling on it.
+    async fn value(
+        &mut self,
+        state: &mut DaemonState,
+        expression: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let deadline =
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms.max(1_000));
+        loop {
+            if let Poll::Value(value) = poll_scope_once(state, self, expression).await? {
+                return Ok(value);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "The selected frame navigated before the expression could be evaluated"
+                        .to_string(),
+                );
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+fn matched(value: &Value) -> bool {
+    value
+        .get("matched")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// One poll that re-resolves the selected frame when the session or document
+/// hosting it went away, so a wait survives a frame that moved between
+/// processes mid-wait.
+async fn poll_scope_once(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    expression: &str,
+) -> Result<Poll, String> {
+    match scope.evaluate(state, expression).await? {
+        Poll::Gone => {
+            if scope.rebind(state).await {
+                scope.evaluate(state, expression).await
+            } else {
+                Ok(Poll::Gone)
+            }
+        }
+        polled => Ok(polled),
+    }
+}
+
+/// Polls a guarded match expression until it reports `{matched: true}`.
+async fn poll_scope_until_matched(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    expression: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    loop {
+        if let Poll::Value(value) = poll_scope_once(state, scope, expression).await? {
+            if matched(&value) {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Polls a selector state. Only a lookup the browser rejects as invalid CSS or
+/// XPath ends the wait at once; a predicate that throws during a poll is a
+/// miss, so a document that is still settling keeps the wait running.
+async fn poll_scope_selector(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    selector: &str,
+    state_str: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let expression = selector_probe_expression(selector, state_str);
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    loop {
+        if let Poll::Value(value) = poll_scope_once(state, scope, &expression).await? {
+            if let Some(error) = value.get(INVALID_SELECTOR_KEY).and_then(Value::as_str) {
+                return Err(format!("Invalid selector '{}': {}", selector, error));
+            }
+            if matched(&value) {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether a failed ref resolution means the element is gone, which is the
+/// state `detached` and `hidden` wait for.
+pub(crate) fn ref_is_gone(error: &str) -> bool {
+    super::element::document_gone(error)
+        || is_session_detached_error(error)
+        || error.contains("Element not found")
+        || error.contains("is stale")
+        || error.contains("No objectId for ref")
+        || error.contains("not found in active tab")
+        || error.contains("Could not locate element")
+        || error.contains("cannot be recovered")
+}
+
+/// The function a ref state poll runs with `this` bound to the resolved
+/// element.
+pub(crate) fn ref_state_function(state: &str) -> String {
+    match state {
+        "attached" => "function() { return true; }".to_string(),
+        "detached" => "function() { return false; }".to_string(),
+        _ => format!(
+            "function() {{ return {}; }}",
+            element_state_expression("this", state)
+        ),
+    }
+}
+
+/// Waits for the state of a snapshot ref. The ref map, not the page, resolves
+/// `@e1`, `ref=e1` and `e1`, so the wait sees the same element the other
+/// element commands do.
+async fn wait_for_ref_state(
+    state: &mut DaemonState,
+    session_id: &str,
+    selector: &str,
+    state_str: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let ref_id =
+        super::element::parse_ref(selector).ok_or_else(|| format!("Unknown ref: {}", selector))?;
+    // An unknown ref fails at once instead of burning the timeout on a typo.
+    state.ref_map.resolve_entry(session_id, &ref_id)?;
+
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let function = ref_state_function(state_str);
+    loop {
+        let polled = {
+            let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+            let resolved = super::element::resolve_element_object_id(
+                &mgr.client,
+                session_id,
+                &state.ref_map,
+                selector,
+                &state.iframe_sessions,
+            )
+            .await;
+            match resolved {
+                Ok((object_id, object_session)) => {
+                    let evaluated: Result<super::cdp::types::EvaluateResult, String> = mgr
+                        .client
+                        .send_command_typed(
+                            "Runtime.callFunctionOn",
+                            &super::cdp::types::CallFunctionOnParams {
+                                function_declaration: function.clone(),
+                                object_id: Some(object_id.clone()),
+                                arguments: None,
+                                return_by_value: Some(true),
+                                await_promise: Some(false),
+                            },
+                            Some(&object_session),
+                        )
+                        .await;
+                    let _ = mgr
+                        .client
+                        .send_command(
+                            "Runtime.releaseObject",
+                            Some(json!({ "objectId": object_id })),
+                            Some(&object_session),
+                        )
+                        .await;
+                    evaluated.map(|evaluated| {
+                        evaluated.exception_details.is_none()
+                            && evaluated
+                                .result
+                                .value
+                                .as_ref()
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                    })
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match polled {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            // A detached session means the frame that held the element went
+            // away, so the ref is gone like any other removed element.
+            Err(error) if ref_is_gone(&error) => {
+                if matches!(state_str, "detached" | "hidden") {
+                    return Ok(());
+                }
+                let _ = state.drain_cdp_events_background().await;
+            }
+            Err(error) => return Err(error),
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> Result<(), String> {
@@ -8211,11 +12065,13 @@ async fn wait_for_text(
     text: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let check_fn = format!(
-        "(document.body.innerText || '').includes({})",
-        serde_json::to_string(text).unwrap_or_default()
-    );
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    poll_until_true(
+        client,
+        session_id,
+        &text_present_expression(text),
+        timeout_ms,
+    )
+    .await
 }
 
 async fn wait_for_function(
@@ -8226,72 +12082,6 @@ async fn wait_for_function(
 ) -> Result<(), String> {
     let check_fn = format!("!!({})", fn_str);
     poll_until_true(client, session_id, &check_fn, timeout_ms).await
-}
-
-/// wait_for_selector inside a same-process iframe selected via `frame <sel>`:
-/// polls through the owner element's contentDocument, which stays correct
-/// even if the frame navigates (the getter re-resolves every poll).
-async fn wait_for_selector_in_frame(
-    client: &super::cdp::client::CdpClient,
-    session_id: &str,
-    frame_id: &str,
-    selector: &str,
-    state: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let owner_object_id =
-        super::element::frame_owner_object_id(client, session_id, frame_id).await?;
-    let sel = serde_json::to_string(selector).unwrap_or_default();
-    let check = match state {
-        "attached" => format!("!!doc.querySelector({sel})"),
-        "detached" => format!("!doc.querySelector({sel})"),
-        "hidden" => format!(
-            r#"(() => {{
-                const el = doc.querySelector({sel});
-                if (!el) return true;
-                const s = doc.defaultView.getComputedStyle(el);
-                return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
-            }})()"#,
-        ),
-        _ => format!(
-            r#"(() => {{
-                const el = doc.querySelector({sel});
-                if (!el) return false;
-                const r = el.getBoundingClientRect();
-                const s = doc.defaultView.getComputedStyle(el);
-                return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-            }})()"#,
-        ),
-    };
-    let function = format!(
-        "function() {{ const doc = this.contentDocument; if (!doc) return false; return {check}; }}",
-    );
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    loop {
-        let result = client
-            .send_command(
-                "Runtime.callFunctionOn",
-                Some(json!({
-                    "objectId": owner_object_id,
-                    "functionDeclaration": function,
-                    "returnByValue": true,
-                })),
-                Some(session_id),
-            )
-            .await?;
-        let satisfied = result
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if satisfied {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
 }
 
 async fn poll_until_true(
@@ -8438,14 +12228,7 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
     let headers_value = cmd.get("headers").ok_or("Missing 'headers' parameter")?;
 
-    let headers: HashMap<String, String> = headers_value
-        .as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let headers: HashMap<String, String> = crate::validation::headers_from_value(headers_value)?;
 
     network::set_extra_headers(&mgr.client, &session_id, &headers).await?;
     // A fresh target already has no extra headers, so an empty map clears the
@@ -8464,7 +12247,7 @@ async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     Ok(json!({ "offline": offline }))
 }
 
-async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     if clear {
         state.event_tracker.clear_console();
@@ -8476,7 +12259,7 @@ async fn handle_console(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 }
 
 /// Reads captured page errors or clears them when requested.
-async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     if clear {
         state.event_tracker.clear_errors();
@@ -8487,18 +12270,25 @@ async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 }
 
 async fn handle_session_info(state: &DaemonState) -> Result<Value, String> {
+    let page_count = if let Some(browser) = state.browser.as_ref() {
+        browser.page_count()
+    } else if let Some(ff) = state.firefox.as_ref() {
+        bidi::tabs::tab_count(ff).await?
+    } else {
+        0
+    };
     Ok(json!({
         "session": state.session_id,
         "namespace": env::var("AGENT_BROWSER_NAMESPACE").ok(),
         "socketDir": get_socket_dir().to_string_lossy(),
         "backgroundPid": std::process::id(),
-        "browserLaunched": state.browser.is_some(),
-        "pageCount": state.browser.as_ref().map(|mgr| mgr.page_count()).unwrap_or(0),
+        "browserLaunched": has_active_browser_session(state),
+        "pageCount": page_count,
         "engine": state.engine,
         "launchHash": state.launch_identity,
         "compatibilityStatus": "current",
         "effectiveLaunch": {
-            "browserLaunched": state.browser.is_some(),
+            "browserLaunched": has_active_browser_session(state),
             "engine": state.engine,
             "launchHash": state.launch_identity,
         },
@@ -8522,6 +12312,11 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
     let session_id = mgr.active_session_id()?.to_string();
     let path = cmd.get("path").and_then(|v| v.as_str());
 
+    let target_scope = state::TargetOriginScope {
+        tracked_target_ids: mgr.tracked_target_ids(),
+        include_unpinned_browser_targets: mgr.owns_browser() && !mgr.is_pin_tab(),
+    };
+
     let saved_path = state::save_state(
         &mgr.client,
         &session_id,
@@ -8529,6 +12324,7 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
         state.session_name.as_deref(),
         &state.session_id,
         mgr.visited_origins(),
+        &target_scope,
     )
     .await?;
 
@@ -8536,15 +12332,20 @@ async fn handle_state_save(cmd: &Value, state: &DaemonState) -> Result<Value, St
 }
 
 async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let path = cmd
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'path' parameter")?;
 
     ensure_state_replay_supported_by_active_domain_filter(state, "state load").await?;
-    let skipped = state::load_state(&mgr.client, &session_id, path).await?;
+    let skipped = {
+        let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?.to_string();
+        let (skipped, restored) =
+            state::load_state_with_origins(&mgr.client, &session_id, path).await?;
+        mgr.record_visited_origins(restored);
+        skipped
+    };
     mark_explicit_storage_state_loaded(state, path);
     Ok(json!({ "loaded": true, "path": path, "skippedOrigins": skipped }))
 }
@@ -8555,7 +12356,7 @@ async fn handle_state_load(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
 /// The options a snapshot was taken with.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct SnapshotScope {
+pub(crate) struct SnapshotScope {
     selector: Option<String>,
     interactive: bool,
     compact: bool,
@@ -8574,7 +12375,7 @@ impl SnapshotScope {
         }
     }
 
-    fn options(&self) -> SnapshotOptions {
+    pub(crate) fn options(&self) -> SnapshotOptions {
         SnapshotOptions {
             selector: self.selector.clone(),
             interactive: self.interactive,
@@ -8650,13 +12451,15 @@ fn implicit_baseline_scope(cmd: &Value, stored: &SnapshotScope) -> Result<Snapsh
     }
 }
 
-async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-
+/// Resolves the snapshot scope for `diff snapshot`, verifying implicit baseline preconditions.
+pub(crate) fn diff_snapshot_scope(
+    cmd: &Value,
+    state: &DaemonState,
+    session_id: &str,
+) -> Result<SnapshotScope, String> {
     let baseline = cmd.get("baseline").and_then(|v| v.as_str());
-    let scope = match baseline {
-        Some(_) => SnapshotScope {
+    match baseline {
+        Some(_) => Ok(SnapshotScope {
             selector: cmd
                 .get("selector")
                 .and_then(|v| v.as_str())
@@ -8668,19 +12471,27 @@ async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Va
                 .and_then(|v| v.as_u64())
                 .map(|d| d as usize),
             urls: cmd.get("urls").and_then(Value::as_bool) == Some(true),
-        },
-        None => match state.last_snapshots.get(&session_id) {
+        }),
+        None => match state.last_snapshots.get(session_id) {
             Some(last) => {
                 if last.frame_id != state.active_frame_id {
                     return Err("baseline_mismatch: the last snapshot was taken in a different frame; select that frame or run `snapshot` again, or pass --baseline <file>".to_string());
                 }
-                implicit_baseline_scope(cmd, &last.scope)?
+                implicit_baseline_scope(cmd, &last.scope)
             }
-            None => {
-                return Err("no_baseline: no earlier snapshot on this tab; run `snapshot` first or pass --baseline <file>".to_string());
-            }
+            None => Err(
+                "no_baseline: no earlier snapshot on this tab; run `snapshot` first or pass --baseline <file>"
+                    .to_string(),
+            ),
         },
-    };
+    }
+}
+
+async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
+
+    let scope = diff_snapshot_scope(cmd, state, &session_id)?;
     let options = scope.options();
     let (current, current_ref_map) = snapshot::stage_snapshot(
         &mgr.client,
@@ -8692,6 +12503,19 @@ async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Va
     )
     .await?;
 
+    diff_snapshot_response(cmd, state, session_id, scope, current, current_ref_map)
+}
+
+/// Diffs a freshly rendered snapshot against the command's baseline and commits its ref map.
+pub(crate) fn diff_snapshot_response(
+    cmd: &Value,
+    state: &mut DaemonState,
+    session_id: String,
+    scope: SnapshotScope,
+    current: SnapshotOutput,
+    current_ref_map: RefMap,
+) -> Result<Value, String> {
+    let baseline = cmd.get("baseline").and_then(|v| v.as_str());
     let baseline_text = match baseline {
         Some(b) => {
             if !std::path::Path::new(b).exists() {
@@ -8715,11 +12539,12 @@ async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Va
             .unwrap_or_default(),
     };
 
+    let current = current.tree;
     let result = diff::diff_snapshots(
         &diff::snapshot_comparison_text(&baseline_text),
         &diff::snapshot_comparison_text(&current),
     );
-    state.ref_map = current_ref_map;
+    state.ref_map.commit_snapshot(current_ref_map, &session_id);
     state.remember_snapshot(LastSnapshot {
         session_id,
         frame_id: state.active_frame_id.clone(),
@@ -8735,8 +12560,25 @@ async fn handle_diff_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Va
     }))
 }
 
+/// Ensures the browser is still focused on the same page target and session.
+fn ensure_same_active_target(
+    state: &DaemonState,
+    expected_target_id: &str,
+    expected_session_id: &str,
+) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let current_target = mgr.active_target_id().ok();
+    let current_session = mgr.active_session_id().ok();
+    if current_target != Some(expected_target_id) || current_session != Some(expected_session_id) {
+        return Err("Active tab closed or changed during diff url".to_string());
+    }
+    Ok(())
+}
+
 async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    if state.browser.is_none() {
+        return Err("Browser not launched".to_string());
+    }
 
     let url1 = cmd
         .get("url1")
@@ -8780,60 +12622,85 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             ..ScreenshotOptions::default()
         });
 
-    // Each navigation can replace the document, so invalidate refs before it starts.
-    let first_session_id = mgr.active_session_id()?.to_string();
-    state.ref_map.invalidate_page(&first_session_id);
+    let (target_id, session_id) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (
+            mgr.active_target_id()?.to_string(),
+            mgr.active_session_id()?.to_string(),
+        )
+    };
+    state.ref_map.invalidate_page(&session_id);
 
-    // Navigate to URL1, then capture it before leaving the page.
-    mgr.navigate(url1, wait_until).await?;
-    let first_session_id = mgr.active_session_id()?.to_string();
-    let mut snap1_ref_map = state.ref_map.clone();
-    let snap1 = snapshot::take_snapshot(
-        &mgr.client,
-        &first_session_id,
-        &options,
-        &mut snap1_ref_map,
-        None,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let shot1 = capture_diff_url_screenshot(
-        mgr,
-        &first_session_id,
-        &snap1_ref_map,
-        screenshot_options.as_ref(),
-        &state.iframe_sessions,
-    )
-    .await?;
+    state
+        .browser
+        .as_mut()
+        .ok_or("Browser not launched")?
+        .navigate(url1, wait_until)
+        .await?;
+    state.drain_cdp_events_background().await?;
+    ensure_same_active_target(state, &target_id, &session_id)?;
+    let (snap1, shot1, mut snap1_ref_map) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let mut snap1_ref_map = state.ref_map.clone();
+        let snap1 = snapshot::take_snapshot(
+            &mgr.client,
+            &session_id,
+            &options,
+            &mut snap1_ref_map,
+            None,
+            &state.iframe_sessions,
+        )
+        .await?;
+        let shot1 = capture_diff_url_screenshot(
+            mgr,
+            &session_id,
+            &snap1_ref_map,
+            screenshot_options.as_ref(),
+            &state.iframe_sessions,
+        )
+        .await?;
+        (snap1, shot1, snap1_ref_map)
+    };
 
-    // Navigate to URL2 and capture it the same way.
-    snap1_ref_map.invalidate_page(&first_session_id);
-    mgr.navigate(url2, wait_until).await?;
-    let second_session_id = mgr.active_session_id()?.to_string();
-    let mut snap2_ref_map = snap1_ref_map;
-    let snap2 = snapshot::take_snapshot(
-        &mgr.client,
-        &second_session_id,
-        &options,
-        &mut snap2_ref_map,
-        None,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let shot2 = capture_diff_url_screenshot(
-        mgr,
-        &second_session_id,
-        &snap2_ref_map,
-        screenshot_options.as_ref(),
-        &state.iframe_sessions,
-    )
-    .await?;
+    state.drain_cdp_events_background().await?;
+    ensure_same_active_target(state, &target_id, &session_id)?;
+    snap1_ref_map.invalidate_page(&session_id);
+    state
+        .browser
+        .as_mut()
+        .ok_or("Browser not launched")?
+        .navigate(url2, wait_until)
+        .await?;
+    state.drain_cdp_events_background().await?;
+    ensure_same_active_target(state, &target_id, &session_id)?;
+    let (snap2, shot2, snap2_ref_map) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let mut snap2_ref_map = snap1_ref_map;
+        let snap2 = snapshot::take_snapshot(
+            &mgr.client,
+            &session_id,
+            &options,
+            &mut snap2_ref_map,
+            None,
+            &state.iframe_sessions,
+        )
+        .await?;
+        let shot2 = capture_diff_url_screenshot(
+            mgr,
+            &session_id,
+            &snap2_ref_map,
+            screenshot_options.as_ref(),
+            &state.iframe_sessions,
+        )
+        .await?;
+        (snap2, shot2, snap2_ref_map)
+    };
 
-    let before = diff::snapshot_comparison_text(&snap1);
-    let after = diff::snapshot_comparison_text(&snap2);
+    let before = diff::snapshot_comparison_text(&snap1.tree);
+    let after = diff::snapshot_comparison_text(&snap2.tree);
     let result = diff::diff_text(&before, &after);
     let snapshot_diff = diff::diff_snapshots(&before, &after);
-    state.ref_map = snap2_ref_map;
+    state.ref_map.commit_snapshot(snap2_ref_map, &session_id);
     let mut data = json!({
         "diff": result,
         "snapshot": {
@@ -8845,8 +12712,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         },
         "url1": url1,
         "url2": url2,
-        "snapshot1": snap1,
-        "snapshot2": snap2,
+        "snapshot1": snap1.tree,
+        "snapshot2": snap2.tree,
     });
     if let (Some(a), Some(b)) = (shot1, shot2) {
         // Same default tolerance as `diff screenshot`.
@@ -8986,8 +12853,14 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'text' parameter")?;
+            // Subscribed before the input so a dialog that opens right after
+            // the ack ends the settle barrier instead of stalling it.
+            let mut events = mgr.client.subscribe();
             interaction::type_text_into_active_context(&mgr.client, &session_id, text, None)
                 .await?;
+            if !state.has_pending_dialog_for_session(&session_id) {
+                settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+            }
             return Ok(json!({ "typed": text }));
         }
         Some("insertText") => {
@@ -8995,6 +12868,7 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'text' parameter")?;
+            let mut events = mgr.client.subscribe();
             mgr.client
                 .send_command(
                     "Input.insertText",
@@ -9002,6 +12876,9 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
                     Some(&session_id),
                 )
                 .await?;
+            if !state.has_pending_dialog_for_session(&session_id) {
+                settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+            }
             return Ok(json!({ "inserted": true }));
         }
         _ => {}
@@ -9011,20 +12888,9 @@ async fn handle_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
         .get("eventType")
         .and_then(|v| v.as_str())
         .unwrap_or("keyDown");
-    let key = cmd.get("key").and_then(|v| v.as_str());
-    let code = cmd.get("code").and_then(|v| v.as_str());
-    let text = cmd.get("text").and_then(|v| v.as_str());
 
     let mut params = json!({ "type": event_type });
-    if let Some(k) = key {
-        params["key"] = Value::String(k.to_string());
-    }
-    if let Some(c) = code {
-        params["code"] = Value::String(c.to_string());
-    }
-    if let Some(t) = text {
-        params["text"] = Value::String(t.to_string());
-    }
+    raw_key(cmd).apply(&mut params);
 
     mgr.client
         .send_command("Input.dispatchKeyEvent", Some(params), Some(&session_id))
@@ -9075,6 +12941,11 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     let defer_url =
         defer_url_until_controls || (url.is_some() && session_setup_pending(state).await);
 
+    let previous_session = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_session_id().ok())
+        .map(str::to_string);
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let result = mgr
@@ -9083,10 +12954,7 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         (result, mgr.active_session_id()?.to_string())
     };
 
-    state.ref_map.begin_snapshot();
-    state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
-    state.webmcp.clear_invocations();
+    state.reset_active_page_scope(previous_session.as_deref());
 
     apply_session_setup(state, &new_session_id).await?;
     install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -9129,6 +12997,11 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .pending_dialog
         .as_ref()
         .and_then(|d| d.session_id.clone());
+    let previous_session = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_session_id().ok())
+        .map(str::to_string);
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         mgr.tab_switch_by_id(tab_id, dialog_session.as_deref())
@@ -9136,10 +13009,7 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
     };
     // Clear only after the switch commits, so a failed switch does not strand
     // the user on the old tab with dead refs and frame scope.
-    state.ref_map.begin_snapshot();
-    state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
-    state.webmcp.clear_invocations();
+    state.reset_active_page_scope(previous_session.as_deref());
 
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     install_network_controls_or_close(state, has_proxy_creds).await?;
@@ -9173,32 +13043,93 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
 }
 
 async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let tab_id = {
+    let (tab_id, prev_active_target, prev_bound_gone) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        match cmd.get("tabId").and_then(|v| v.as_str()) {
+        let tab_id = match cmd.get("tabId").and_then(|v| v.as_str()) {
             Some(s) => {
                 let tab_ref = super::browser::TabRef::parse(s)?;
                 Some(mgr.resolve_tab_ref(&tab_ref)?)
             }
             None => None,
-        }
+        };
+        (
+            tab_id,
+            mgr.raw_active_target_id().map(str::to_string),
+            mgr.bound_target_is_gone(),
+        )
     };
+    // A tab another live session pinned is only observable here: closing it
+    // would destroy that session's tab, so close enforces the same live-pin
+    // check as switch and keep.
+    check_tab_unlocked(state, tab_id)?;
     let dialog_session = state
         .pending_dialog
         .as_ref()
         .and_then(|d| d.session_id.clone());
+    let (closed_session, closed_target, closing_active) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let active_target = mgr.active_target_id().ok();
+        let target = match tab_id {
+            Some(id) => mgr.target_id_for_tab(id),
+            None => active_target,
+        };
+        (
+            target
+                .and_then(|id| mgr.session_id_for_target(id))
+                .map(str::to_string),
+            target.map(str::to_string),
+            target.is_some() && target == active_target,
+        )
+    };
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         mgr.tab_close_by_id(tab_id, dialog_session.as_deref())
             .await?
     };
-    // Clear only after the close commits; a rejected close (last tab, bad
-    // index) must not wipe the caller's refs and frame scope.
-    state.ref_map.begin_snapshot();
-    state.active_iframe_sessions.clear();
-    state.webmcp.clear_invocations();
-    state.active_frame_id = None;
-    state.refresh_active_iframe_sessions().await;
+    // The close committed, so `Target.targetDestroyed` can no longer attribute
+    // this session. Retire it here, mirroring that handler. A rejected close
+    // returns before this point and keeps every entry, and an observed
+    // (peer-pinned) tab has no session of its own to retire.
+    state.clear_key_releases_for(closed_session.as_deref(), closed_target.as_deref());
+    if let Some(closed_session) = closed_session.as_deref() {
+        state.ref_map.forget_page(closed_session);
+        if closing_active {
+            state.webmcp.clear_page_scope(closed_session);
+        } else {
+            state.webmcp.clear_page_tools(closed_session);
+        }
+        state.webmcp.observations.remove(closed_session);
+        state.touch_sessions.remove(closed_session);
+        state.frame_contexts.retain(|(s, _), _| s != closed_session);
+        state.iframe_sessions.retain(|_, s| s != closed_session);
+        if state
+            .pending_dialog
+            .as_ref()
+            .is_some_and(|d| d.session_id.as_deref() == Some(closed_session))
+        {
+            state.pending_dialog = None;
+        }
+    }
+    let new_active_target = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.raw_active_target_id().map(str::to_string));
+    let new_bound_gone = state
+        .browser
+        .as_ref()
+        .is_some_and(BrowserManager::bound_target_is_gone);
+    let active_changed =
+        prev_active_target != new_active_target || prev_bound_gone != new_bound_gone;
+    // Closing a background tab leaves the active tab's refs, frame scope,
+    // iframe sessions and WebMCP tools valid, so only rebuild them when the
+    // active tab actually changed.
+    if active_changed {
+        state.ref_map.begin_snapshot();
+        state.active_iframe_sessions.clear();
+        state.webmcp.clear_invocations();
+        state.active_frame_id = None;
+        state.refresh_active_iframe_sessions().await;
+    }
     Ok(result)
 }
 
@@ -9374,9 +13305,9 @@ async fn handle_set_media(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "set": true }))
 }
 
-/// Chrome may still be flushing a download to disk after signalling
+/// A browser may still be flushing a download to disk after signalling
 /// completion; wait briefly for the file to appear.
-async fn wait_for_downloaded_file(path: &std::path::Path) -> bool {
+pub(crate) async fn wait_for_downloaded_file(path: &std::path::Path) -> bool {
     for _ in 0..10 {
         if path.exists() {
             return true;
@@ -9410,16 +13341,8 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     result
 }
 
-async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let path_str = cmd
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'path' parameter")?;
-
+/// Resolves a download target to an absolute `(directory, file)` pair, creating the directory.
+pub(crate) fn resolve_download_dest(path_str: &str) -> Result<(PathBuf, PathBuf), String> {
     // Resolve to absolute path and canonicalize to prevent path traversal
     let raw_dest = if std::path::Path::new(path_str).is_absolute() {
         PathBuf::from(path_str)
@@ -9448,6 +13371,20 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             .file_name()
             .ok_or("Invalid download path: no filename")?,
     );
+    Ok((download_dir, dest))
+}
+
+async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let selector = cmd
+        .get("selector")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'selector' parameter")?;
+    let path_str = cmd
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'path' parameter")?;
+
+    let (download_dir, dest) = resolve_download_dest(path_str)?;
     let download_dir_str = download_dir
         .to_str()
         .ok_or("Download directory path is not valid UTF-8")?;
@@ -9680,7 +13617,7 @@ async fn handle_recording_start(cmd: &Value, state: &mut DaemonState) -> Result<
     {
         let domain_filter = state.domain_filter.read().await;
         if let Some(url) = recording_url {
-            check_url_allowed_by_filter(domain_filter.as_ref(), url)?;
+            network::check_navigation_allowed(domain_filter.as_ref(), url)?;
         }
     }
 
@@ -9745,7 +13682,7 @@ async fn handle_recording_restart(cmd: &Value, state: &mut DaemonState) -> Resul
     {
         let domain_filter = state.domain_filter.read().await;
         if let Some(ref url) = recording_url {
-            check_url_allowed_by_filter(domain_filter.as_ref(), url)?;
+            network::check_navigation_allowed(domain_filter.as_ref(), url)?;
         }
     }
 
@@ -9794,6 +13731,28 @@ async fn handle_recording_restart(cmd: &Value, state: &mut DaemonState) -> Resul
     }))
 }
 
+/// Returns the explicit PDF path or a timestamped file under the default PDF directory, creating the directory.
+pub(crate) fn pdf_save_path(cmd: &Value) -> String {
+    match cmd.get("path").and_then(Value::as_str) {
+        Some(path) => path.to_string(),
+        None => {
+            let dir = std::env::home_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".agent-browser")
+                .join("tmp")
+                .join("pdfs");
+            let _ = std::fs::create_dir_all(&dir);
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            dir.join(format!("page-{}.pdf", timestamp))
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+}
+
 async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -9814,25 +13773,7 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("No PDF data returned")?;
 
-    let path = cmd.get("path").and_then(|v| v.as_str());
-    let save_path = match path {
-        Some(p) => p.to_string(),
-        None => {
-            let dir = std::env::home_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join(".agent-browser")
-                .join("tmp")
-                .join("pdfs");
-            let _ = std::fs::create_dir_all(&dir);
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            dir.join(format!("page-{}.pdf", timestamp))
-                .to_string_lossy()
-                .to_string()
-        }
-    };
+    let save_path = pdf_save_path(cmd);
 
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
         .map_err(|e| format!("Failed to decode PDF: {}", e))?;
@@ -9914,8 +13855,9 @@ async fn handle_scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<V
         &mgr.client,
         &session_id,
         &state.ref_map,
-        selector,
         &state.iframe_sessions,
+        selector,
+        state.settings.smooth_scrolling(),
     )
     .await?;
     Ok(json!({ "scrolled": selector }))
@@ -10103,7 +14045,14 @@ async fn handle_count(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    let count = super::element::get_element_count(&mgr.client, &session_id, selector).await?;
+    let count = super::element::get_element_count(
+        &mgr.client,
+        &session_id,
+        state.active_frame_id.as_deref(),
+        selector,
+        &state.iframe_sessions,
+    )
+    .await?;
     Ok(json!({ "count": count, "selector": selector }))
 }
 
@@ -10226,6 +14175,7 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     // Clear tracked state even if Chrome reports no dialog (e.g. it was
     // already resolved and the closed event was missed); otherwise a stale
     // pending_dialog would make every page command fail fast forever.
+    let dialog_session = mgr.active_session_id()?.to_string();
     let result = mgr.handle_dialog(accept, prompt_text).await;
     state.pending_dialog = None;
     result?;
@@ -10242,7 +14192,28 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
         }
     }
+    // A `press` that stopped on this dialog in this tab still owes key ups.
+    // Debt from another tab waits for its own dialog, never this dismissal.
+    state.flush_key_releases_for_owner(&dialog_session).await;
     Ok(json!({ "handled": true, "accepted": accept }))
+}
+
+/// Reads the upload file list from `files`, falling back to a single `file`.
+pub(crate) fn upload_files(cmd: &Value) -> Vec<String> {
+    cmd.get("files")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .or_else(|| {
+            cmd.get("file")
+                .and_then(Value::as_str)
+                .map(|file| vec![file.to_string()])
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -10252,27 +14223,9 @@ async fn handle_upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
-    let files: Vec<String> = cmd
-        .get("files")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .or_else(|| {
-            cmd.get("file")
-                .and_then(|v| v.as_str())
-                .map(|s| vec![s.to_string()])
-        })
-        .unwrap_or_default();
+    let files = upload_files(cmd);
 
-    let remote = state.active_provider_connection
-        || state
-            .attached_target
-            .as_ref()
-            .is_some_and(AttachedTarget::is_remote);
-    let warning = check_upload_files(&files, remote)?;
+    let warning = check_upload_files(&files, upload_browser_is_remote(state))?;
     mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
         .await?;
     if let Some(warning) = warning {
@@ -10281,10 +14234,22 @@ async fn handle_upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     Ok(json!({ "uploaded": files.len(), "selector": selector }))
 }
 
+/// Whether the active browser reads upload paths on a host other than the daemon's.
+pub(crate) fn upload_browser_is_remote(state: &DaemonState) -> bool {
+    state.active_provider_connection
+        || state
+            .attached_target
+            .as_ref()
+            .is_some_and(AttachedTarget::is_remote)
+}
+
 /// Rejects upload paths that do not exist on this host. A browser on another
 /// machine reads the paths on its own host, so there a local miss only warns.
 /// Directories pass through for `webkitdirectory` inputs.
-fn check_upload_files(files: &[String], remote_browser: bool) -> Result<Option<String>, String> {
+pub(crate) fn check_upload_files(
+    files: &[String],
+    remote_browser: bool,
+) -> Result<Option<String>, String> {
     let mut unverified = Vec::new();
     for file in files {
         if std::fs::metadata(file).is_ok() {
@@ -10374,7 +14339,7 @@ async fn handle_removeinitscript(cmd: &Value, state: &mut DaemonState) -> Result
         (
             mgr.client.clone(),
             mgr.active_session_id()?.to_string(),
-            mgr.pages_list()
+            mgr.controlled_pages()
                 .into_iter()
                 .map(|page| page.session_id)
                 .collect::<HashSet<_>>(),
@@ -10759,15 +14724,21 @@ async fn handle_addstyle(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
     Ok(json!({ "added": true }))
 }
 
-async fn handle_clipboard(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+async fn handle_clipboard(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let action = cmd
         .get("subAction")
         .or_else(|| cmd.get("operation"))
         .and_then(|v| v.as_str())
         .unwrap_or("read");
-
-    let session_id = mgr.active_session_id()?.to_string();
+    let (client, session_id, target_id, auto_dialog) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (
+            Arc::clone(&mgr.client),
+            mgr.active_session_id()?.to_string(),
+            mgr.active_target_id().ok().map(str::to_string),
+            state.auto_dialog,
+        )
+    };
 
     // cfg! is compile-time; assumes the browser runs on the same OS as the CLI binary.
     let modifier: i32 = if cfg!(target_os = "macos") { 4 } else { 2 };
@@ -10783,21 +14754,50 @@ async fn handle_clipboard(cmd: &Value, state: &DaemonState) -> Result<Value, Str
                 "navigator.clipboard.writeText({})",
                 serde_json::to_string(text).unwrap_or_default()
             );
-            mgr.evaluate(&js, None).await?;
+            state
+                .browser
+                .as_ref()
+                .ok_or("Browser not launched")?
+                .evaluate(&js, None)
+                .await?;
             Ok(json!({ "written": text }))
         }
-        "copy" => {
-            interaction::press_key_with_modifiers(&mgr.client, &session_id, "c", Some(modifier))
-                .await?;
-            Ok(json!({ "copied": true }))
-        }
-        "paste" => {
-            interaction::press_key_with_modifiers(&mgr.client, &session_id, "v", Some(modifier))
-                .await?;
-            Ok(json!({ "pasted": true }))
+        "copy" | "paste" => {
+            let (key, field) = if action == "copy" {
+                ("c", "copied")
+            } else {
+                ("v", "pasted")
+            };
+            // The shortcut goes through the same dialog race as `press`; its
+            // outcome is kept, never dropped, so the daemon knows what it owes.
+            let outcome = interaction::press_key_with_chord_and_held(
+                &client,
+                &session_id,
+                key,
+                modifier,
+                0,
+                target_id,
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog,
+                },
+            )
+            .await?;
+            let mut data = json!({});
+            data[field] = json!(true);
+            if outcome.dialog_opened {
+                state.owe_key_releases(outcome.pending_releases);
+                data["dialogOpened"] = json!(true);
+            }
+            Ok(data)
         }
         _ => {
-            let result = mgr.evaluate("navigator.clipboard.readText()", None).await?;
+            let result = state
+                .browser
+                .as_ref()
+                .ok_or("Browser not launched")?
+                .evaluate("navigator.clipboard.readText()", None)
+                .await?;
             Ok(json!({ "text": result }))
         }
     }
@@ -10831,6 +14831,42 @@ async fn handle_wheel(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     Ok(json!({ "scrolled": true, "deltaX": delta_x, "deltaY": delta_y }))
 }
 
+/// Viewport, scale, touch and user agent for a named device preset.
+pub(crate) struct DevicePreset {
+    pub width: i32,
+    pub height: i32,
+    pub device_scale_factor: f64,
+    pub mobile: bool,
+    pub user_agent: &'static str,
+}
+
+pub(crate) fn device_preset(name: &str) -> Result<DevicePreset, String> {
+    let (width, height, device_scale_factor, mobile, user_agent) =
+        match name.to_lowercase().as_str() {
+            "iphone 15" | "iphone15" => (393, 852, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
+            "iphone 16" | "iphone16" => (393, 852, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
+            "iphone 16 pro" | "iphone16pro" => (402, 874, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
+            "iphone 17" | "iphone17" => (402, 874, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1"),
+            "ipad" | "ipad air" => (820, 1180, 2.0, true, "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/604.1"),
+            "ipad pro" => (1024, 1366, 2.0, true, "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/604.1"),
+            "pixel 9" | "pixel9" => (412, 923, 2.625, true, "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"),
+            "galaxy s25" | "galaxys25" => (360, 800, 3.0, true, "Mozilla/5.0 (Linux; Android 15; SM-S931B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"),
+            "iphone 12" | "iphone12" => (390, 844, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1"),
+            "iphone 14" | "iphone14" => (390, 844, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"),
+            "pixel 5" | "pixel5" => (393, 851, 2.75, true, "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36"),
+            "pixel 7" | "pixel7" => (412, 915, 2.625, true, "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36"),
+            "galaxy s21" | "galaxys21" => (360, 800, 3.0, true, "Mozilla/5.0 (Linux; Android 11; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36"),
+            _ => return Err(format!("Unknown device: {}. Supported: iPhone 15, iPhone 16, iPhone 16 Pro, iPhone 17, iPad, iPad Pro, Pixel 9, Galaxy S25", name)),
+        };
+    Ok(DevicePreset {
+        width,
+        height,
+        device_scale_factor,
+        mobile,
+        user_agent,
+    })
+}
+
 async fn handle_device(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     state.browser.as_ref().ok_or("Browser not launched")?;
     let name = cmd
@@ -10839,23 +14875,14 @@ async fn handle_device(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'name' parameter")?;
 
-    let (width, height, scale, mobile, ua) = match name.to_lowercase().as_str() {
-        "iphone 15" | "iphone15" => (393, 852, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
-        "iphone 16" | "iphone16" => (393, 852, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
-        "iphone 16 pro" | "iphone16pro" => (402, 874, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
-        "iphone 17" | "iphone17" => (402, 874, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1"),
-        "ipad" | "ipad air" => (820, 1180, 2.0, true, "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/604.1"),
-        "ipad pro" => (1024, 1366, 2.0, true, "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/604.1"),
-        "pixel 9" | "pixel9" => (412, 923, 2.625, true, "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"),
-        "galaxy s25" | "galaxys25" => (360, 800, 3.0, true, "Mozilla/5.0 (Linux; Android 15; SM-S931B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"),
-        // Legacy aliases
-        "iphone 12" | "iphone12" => (390, 844, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1"),
-        "iphone 14" | "iphone14" => (390, 844, 3.0, true, "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"),
-        "pixel 5" | "pixel5" => (393, 851, 2.75, true, "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36"),
-        "pixel 7" | "pixel7" => (412, 915, 2.625, true, "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36"),
-        "galaxy s21" | "galaxys21" => (360, 800, 3.0, true, "Mozilla/5.0 (Linux; Android 11; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.91 Mobile Safari/537.36"),
-        _ => return Err(format!("Unknown device: {}. Supported: iPhone 15, iPhone 16, iPhone 16 Pro, iPhone 17, iPad, iPad Pro, Pixel 9, Galaxy S25", name)),
-    };
+    let preset = device_preset(name)?;
+    let (width, height, scale, mobile, ua) = (
+        preset.width,
+        preset.height,
+        preset.device_scale_factor,
+        preset.mobile,
+        preset.user_agent,
+    );
 
     let warning = apply_viewport(
         state,
@@ -10989,7 +15016,7 @@ async fn current_stream_status(state: &DaemonState) -> Value {
 
     let connected = match state.browser.as_ref() {
         Some(mgr) => mgr.is_connection_alive().await,
-        None => false,
+        None => state.firefox.is_some(),
     };
     let runtime_screencasting = match state.stream_server.as_ref() {
         Some(server) => server.is_screencasting().await,
@@ -11009,16 +15036,33 @@ async fn current_stream_status(state: &DaemonState) -> Value {
 }
 
 async fn handle_stream_enable(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    if state.stream_server.is_some() {
-        return Err("Streaming is already enabled for this session".to_string());
-    }
-
-    let requested_port = match cmd.get("port").and_then(|value| value.as_u64()) {
-        Some(raw) => u16::try_from(raw)
-            .map_err(|_| format!("Invalid stream port '{}': expected 0-65535", raw))?,
-        None => 0,
+    let requested_port = match cmd.get("port") {
+        None => None,
+        Some(value) => match value.as_u64().and_then(|raw| u16::try_from(raw).ok()) {
+            Some(port) => Some(port),
+            None => {
+                return Err(format!(
+                    "Invalid stream port '{}': expected an integer between 0 and 65535",
+                    value
+                ))
+            }
+        },
     };
 
+    if let Some(server) = state.stream_server.as_ref() {
+        let active_port = server.port();
+        if let Some(port) = requested_port {
+            if port != 0 && port != active_port {
+                return Err(format!(
+                    "Streaming is already running on port {}; disable first to change port",
+                    active_port
+                ));
+            }
+        }
+        return Ok(current_stream_status(state).await);
+    }
+
+    let requested_port = requested_port.unwrap_or(0);
     let (server, client_slot) = StreamServer::start_without_client(
         requested_port,
         state.session_id.clone(),
@@ -11054,6 +15098,7 @@ async fn handle_stream_disable(state: &mut DaemonState) -> Result<Value, String>
     server.shutdown().await;
     state.stream_server = None;
     state.stream_client = None;
+    state.firefox_poller = None;
     remove_stream_file(&state.session_id)?;
     remove_engine_file(&state.session_id);
     remove_provider_file(&state.session_id);
@@ -11108,23 +15153,56 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
             }
         }
     }
+    // WebMCP is optional setup: a backend without the domain never answers it.
+    // Once the session is observed as enabled, re-running that short probe on
+    // every list or invocation would cap calls that are no longer optional.
+    // The first probe here backs an explicit `webmcp list` or `webmcp invoke`,
+    // so it gets the command window instead of the init cap: a busy renderer
+    // that answers `WebMCP.enable` late still exposes the domain.
+    let observed = matches!(state.webmcp.observations.get(&session_id), Some(Ok(())));
+    let frame_tree = if observed {
+        client
+            .send_command_no_params("Page.getFrameTree", Some(&session_id))
+            .await
+            .unwrap_or_else(|_| json!({}))
+    } else {
+        let probe = webmcp::probe_page(
+            client.as_ref(),
+            Some(&session_id),
+            true,
+            webmcp::discovery_probe_window(),
+        )
+        .await;
+        probe
+            .enabled
+            .map_err(|error| webmcp::unsupported_error(&error))?;
+        probe.frame_tree.unwrap_or_else(|| json!({}))
+    };
     let mut frame_origins = HashMap::new();
-    let frame_tree = client
-        .send_command_no_params("Page.getFrameTree", Some(&session_id))
-        .await
-        .unwrap_or_else(|_| json!({}));
-    if let Some(tree) = frame_tree.get("frameTree") {
-        collect_origins(tree, &mut frame_origins);
-    }
-    for (frame_id, frame_origin) in &frame_origins {
-        state
+    match frame_tree.get("frameTree") {
+        Some(tree) => {
+            collect_origins(tree, &mut frame_origins);
+            if let (Some(frame_id), Some(origin)) = (
+                tree["frame"]["id"].as_str(),
+                webmcp::frame_origin(&tree["frame"]),
+            ) {
+                state
+                    .webmcp
+                    .update_main_frame(&session_id, frame_id, &origin);
+            }
+            // A fresh tree replaces the cached one: a frame it dropped no longer
+            // vouches for its tools.
+            state
+                .webmcp
+                .replace_frame_origins(&session_id, frame_origins);
+        }
+        // No fresh tree, so nothing confirms a cached frame origin. Fail closed:
+        // with `--allowed-domains` a frame that changed origin in between must
+        // not keep answering as verified.
+        None => state
             .webmcp
-            .update_frame_origin(&session_id, frame_id, frame_origin.as_str());
+            .replace_frame_origins(&session_id, HashMap::new()),
     }
-    client
-        .send_command_no_params("WebMCP.enable", Some(&session_id))
-        .await
-        .map_err(|error| webmcp::unsupported_error(&error))?;
 
     state.webmcp.observations.insert(session_id.clone(), Ok(()));
 
@@ -11157,12 +15235,23 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
     }
     let tools = state.webmcp.tools(&session_id)?;
     let domain_filter = state.domain_filter.read().await.clone();
-    if let Some(filter) = domain_filter.as_ref() {
-        for tool in &tools {
-            filter.check_url(&tool.origin)?;
+    let Some(filter) = domain_filter else {
+        return Ok(tools);
+    };
+    let mut checked = Vec::with_capacity(tools.len());
+    for tool in tools {
+        // An allowlist needs the origin of that exact frame: a tool whose frame
+        // never appeared in a frame tree must not pass as the top document.
+        if !state
+            .webmcp
+            .has_verified_origin(&session_id, &tool.frame_id, &tool.name)
+        {
+            continue;
         }
+        filter.check_url(&tool.origin)?;
+        checked.push(tool);
     }
-    Ok(tools)
+    Ok(checked)
 }
 
 /// Subscribe once per CDP page session. Ordinary actions then read the event
@@ -11187,20 +15276,33 @@ async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
         client
             .send_command_no_params("WebMCP.enable", Some(&session_id))
             .await?;
-        fn update_origins(state: &mut webmcp::RuntimeState, session: &str, tree: &Value) {
+        fn collect_origins(tree: &Value, origins: &mut HashMap<String, String>) {
             if let (Some(id), Some(origin)) = (
                 tree["frame"]["id"].as_str(),
                 webmcp::frame_origin(&tree["frame"]),
             ) {
-                state.update_frame_origin(session, id, &origin);
+                origins.insert(id.to_string(), origin);
             }
             if let Some(children) = tree["childFrames"].as_array() {
                 for child in children {
-                    update_origins(state, session, child);
+                    collect_origins(child, origins);
                 }
             }
         }
-        update_origins(&mut state.webmcp, &session_id, &tree["frameTree"]);
+        let mut frame_origins = HashMap::new();
+        collect_origins(&tree["frameTree"], &mut frame_origins);
+        if let (Some(frame_id), Some(origin)) = (
+            tree["frameTree"]["frame"]["id"].as_str(),
+            webmcp::frame_origin(&tree["frameTree"]["frame"]),
+        ) {
+            state
+                .webmcp
+                .update_main_frame(&session_id, frame_id, &origin);
+        }
+        // The observation's tree replaces whatever was cached.
+        state
+            .webmcp
+            .replace_frame_origins(&session_id, frame_origins);
         Ok::<(), String>(())
     })
     .await
@@ -11486,36 +15588,60 @@ async fn handle_waitforloadstate(cmd: &Value, state: &DaemonState) -> Result<Val
     Ok(json!({ "state": load_state }))
 }
 
-async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+async fn handle_waitforfunction(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let session_id = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        mgr.active_session_id()?.to_string()
+    };
     let expression = cmd
         .get("expression")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'expression' parameter")?;
     let timeout_ms = state.timeout_ms(cmd);
+    let frame_id = state.active_frame_id.clone();
 
-    wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
-
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: format!("({})", expression),
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
-            Some(&session_id),
-        )
+    // `wait --fn` runs where `eval` runs, so it follows the `frame <sel>`
+    // selection instead of the top document.
+    let mut scope = WaitScope::resolve(state, &session_id, frame_id.as_deref()).await?;
+    let expression_owned = expression.to_string();
+    let guarded = guarded_match_expression(&expression_owned);
+    poll_scope_until_matched(state, &mut scope, &guarded, timeout_ms).await?;
+    let result = scope
+        .value(state, &format!("({})", expression_owned), timeout_ms)
         .await?;
 
-    Ok(json!({ "result": result.result.value.unwrap_or(Value::Null) }))
+    Ok(json!({ "result": result }))
 }
 
 // ---------------------------------------------------------------------------
 // Frame handlers
 // ---------------------------------------------------------------------------
+
+fn iframe_frame_id(describe: &Value, not_iframe: &str) -> Result<String, String> {
+    let node = describe.get("node");
+    let node_name = node
+        .and_then(|n| n.get("nodeName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if node_name != "IFRAME" && node_name != "FRAME" {
+        return Err(not_iframe.to_string());
+    }
+    node.and_then(|n| n.get("contentDocument"))
+        .and_then(|cd| cd.get("frameId"))
+        .and_then(|v| v.as_str())
+        .or_else(|| node.and_then(|n| n.get("frameId")).and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| "Could not resolve frame ID for iframe element".to_string())
+}
+
+fn iframe_attribute<'a>(describe: &'a Value, name: &str) -> Option<&'a str> {
+    let attrs = describe.get("node")?.get("attributes")?.as_array()?;
+    attrs
+        .chunks(2)
+        .find(|pair| pair.first().and_then(|v| v.as_str()) == Some(name))
+        .and_then(|pair| pair.get(1))
+        .and_then(|v| v.as_str())
+}
 
 async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
@@ -11529,10 +15655,115 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         return Err("At least one of 'selector', 'name', or 'url' is required".to_string());
     }
 
-    let tree_result = mgr
-        .client
-        .send_command_no_params("Page.getFrameTree", Some(&session_id))
+    // If selector is a ref (@e1) or CSS/XPath selector, resolve directly without
+    // fetching Page.getFrameTree up front.
+    if let Some(sel) = selector {
+        if let Some(ref_id) = super::element::parse_ref(sel) {
+            let entry = state.ref_map.resolve_entry(&session_id, &ref_id)?;
+            super::element::ensure_ref_document_current(
+                &mgr.client,
+                &session_id,
+                &ref_id,
+                entry,
+                &state.iframe_sessions,
+            )
+            .await?;
+            let backend_node_id = entry
+                .backend_node_id
+                .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
+            let ref_session = match entry.frame_id.as_deref() {
+                Some(fid) => {
+                    super::element::find_frame_host_session(
+                        &mgr.client,
+                        &session_id,
+                        fid,
+                        &state.iframe_sessions,
+                    )
+                    .await?
+                }
+                None => session_id.clone(),
+            };
+
+            let describe: Value = mgr
+                .client
+                .send_command(
+                    "DOM.describeNode",
+                    Some(json!({ "backendNodeId": backend_node_id, "depth": 1 })),
+                    Some(&ref_session),
+                )
+                .await?;
+
+            let frame_id = iframe_frame_id(&describe, "Ref does not point to an iframe element")?;
+            super::element::find_frame_host_session(
+                &mgr.client,
+                &session_id,
+                &frame_id,
+                &state.iframe_sessions,
+            )
+            .await?;
+            let label = iframe_attribute(&describe, "name").unwrap_or(&ref_id);
+
+            state.active_frame_id = Some(frame_id);
+            return Ok(json!({ "frame": label }));
+        }
+
+        let found = super::element::query_selector_object_in_frame(
+            &mgr.client,
+            &session_id,
+            state.active_frame_id.as_deref(),
+            sel,
+            &state.iframe_sessions,
+        )
         .await?;
+        let (object_id, elem_session) = match found {
+            Some(hit) => hit,
+            None if state.active_frame_id.is_some() => {
+                super::element::query_selector_object_in_frame(
+                    &mgr.client,
+                    &session_id,
+                    None,
+                    sel,
+                    &state.iframe_sessions,
+                )
+                .await?
+                .ok_or("Could not find frame for selector")?
+            }
+            None => return Err("Could not find frame for selector".to_string()),
+        };
+
+        let describe = mgr
+            .client
+            .send_command(
+                "DOM.describeNode",
+                Some(json!({ "objectId": object_id, "depth": 1 })),
+                Some(&elem_session),
+            )
+            .await;
+        let _ = mgr
+            .client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": object_id })),
+                Some(&elem_session),
+            )
+            .await;
+        let describe = describe?;
+        let frame_id = iframe_frame_id(&describe, "Could not find frame for selector")?;
+        super::element::find_frame_host_session(
+            &mgr.client,
+            &session_id,
+            &frame_id,
+            &state.iframe_sessions,
+        )
+        .await?;
+        let label = ["name", "id", "src"]
+            .iter()
+            .find_map(|attr| iframe_attribute(&describe, attr).filter(|v| !v.is_empty()))
+            .unwrap_or(sel)
+            .to_string();
+        state.active_frame_id = Some(frame_id);
+        return Ok(json!({ "frame": label }));
+    }
 
     fn find_frame(tree: &Value, name: Option<&str>, url: Option<&str>) -> Option<String> {
         let frame = tree.get("frame")?;
@@ -11561,106 +15792,27 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         None
     }
 
-    let frame_tree = &tree_result["frameTree"];
-
-    // If selector is a ref (@e1), resolve the iframe element from the ref map
-    if let Some(sel) = selector {
-        if let Some(ref_id) = super::element::parse_ref(sel) {
-            let entry = state
-                .ref_map
-                .get(&ref_id)
-                .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
-            super::element::ensure_ref_document_current(
-                &mgr.client,
-                &session_id,
-                &ref_id,
-                entry,
-                &state.iframe_sessions,
-            )
-            .await?;
-            let backend_node_id = entry
-                .backend_node_id
-                .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
-
-            // Use DOM.describeNode to resolve the child frame ID directly.
-            // This works reliably for all iframes, including those without
-            // name, id, or src attributes.
-            let describe: Value = mgr
-                .client
-                .send_command(
-                    "DOM.describeNode",
-                    Some(json!({ "backendNodeId": backend_node_id, "depth": 1 })),
-                    Some(&session_id),
-                )
-                .await?;
-
-            // Verify this is an iframe/frame element
-            let node_name = describe
-                .get("node")
-                .and_then(|n| n.get("nodeName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if node_name != "IFRAME" && node_name != "FRAME" {
-                return Err("Ref does not point to an iframe element".to_string());
+    let mut active_iframe_sids: Vec<String> =
+        a11y::active_iframe_session_ids(&mgr.client, &session_id, &state.iframe_sessions)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    active_iframe_sids.sort_unstable();
+    for sid in
+        std::iter::once(session_id.as_str()).chain(active_iframe_sids.iter().map(String::as_str))
+    {
+        if let Ok(tree_result) = mgr
+            .client
+            .send_command_no_params("Page.getFrameTree", Some(sid))
+            .await
+        {
+            if let Some(frame_id) = find_frame(&tree_result["frameTree"], name, url) {
+                let label = name.or(url).unwrap_or("frame");
+                state.active_frame_id = Some(frame_id);
+                return Ok(json!({ "frame": label }));
             }
-
-            // Try contentDocument.frameId first (standard for iframes)
-            let frame_id = describe
-                .get("node")
-                .and_then(|n| n.get("contentDocument"))
-                .and_then(|cd| cd.get("frameId"))
-                .and_then(|v| v.as_str())
-                // Fallback: the node itself may carry a frameId
-                .or_else(|| {
-                    describe
-                        .get("node")
-                        .and_then(|n| n.get("frameId"))
-                        .and_then(|v| v.as_str())
-                })
-                .ok_or("Could not resolve frame ID for iframe element")?;
-
-            let label = describe
-                .get("node")
-                .and_then(|n| n.get("attributes"))
-                .and_then(|a| a.as_array())
-                .and_then(|attrs| {
-                    attrs
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| v.as_str() == Some("name"))
-                        .and_then(|(i, _)| attrs.get(i + 1))
-                        .and_then(|v| v.as_str())
-                })
-                .unwrap_or(&ref_id);
-
-            state.active_frame_id = Some(frame_id.to_string());
-            return Ok(json!({ "frame": label }));
         }
-
-        // CSS selector path
-        let js = format!(
-            r#"(() => {{
-                const el = document.querySelector({});
-                if (!el) return null;
-                if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
-                    return el.name || el.id || el.src || null;
-                }}
-                return null;
-            }})()"#,
-            serde_json::to_string(sel).unwrap_or_default()
-        );
-        let result = mgr.evaluate(&js, None).await?;
-        let frame_name = result.as_str().ok_or("Could not find frame for selector")?;
-        if let Some(frame_id) = find_frame(frame_tree, Some(frame_name), None) {
-            state.active_frame_id = Some(frame_id);
-            return Ok(json!({ "frame": frame_name }));
-        }
-    }
-
-    if let Some(frame_id) = find_frame(frame_tree, name, url) {
-        let label = name.or(url).unwrap_or("frame");
-        state.active_frame_id = Some(frame_id);
-        return Ok(json!({ "frame": label }));
     }
 
     Err("Frame not found".to_string())
@@ -11718,6 +15870,40 @@ fn validate_find_subaction(action: &str, cmd: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the command activates a control, sends a key press, or runs script.
+/// A tab the active tab opens while one of these commands runs is followed.
+fn should_follow_opened_tabs(action: &str, cmd: &Value) -> bool {
+    match action {
+        "click" | "dblclick" | "tap" | "press" | "keydown" | "keyup" | "mousedown" | "mouseup"
+        | "dispatch" | "evaluate" | "evalhandle" | "input_keyboard" => true,
+        "mouse" => matches!(
+            cmd.get("eventType").and_then(Value::as_str),
+            Some("mousePressed" | "mouseReleased")
+        ),
+        "input_mouse" => matches!(
+            cmd.get("type").and_then(Value::as_str),
+            Some("mousePressed" | "mouseReleased")
+        ),
+        "input_touch" => matches!(
+            cmd.get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("touchStart"),
+            "touchStart" | "touchEnd"
+        ),
+        "keyboard" => !matches!(
+            cmd.get("subaction").and_then(Value::as_str),
+            Some("type" | "insertText")
+        ),
+        _ if FIND_SUBACTION_COMMANDS.contains(&action) => {
+            cmd.get("subaction")
+                .and_then(Value::as_str)
+                .unwrap_or("click")
+                == "click"
+        }
+        _ => false,
+    }
+}
+
 async fn execute_subaction(
     cmd: &Value,
     state: &mut DaemonState,
@@ -11769,19 +15955,19 @@ async fn execute_subaction(
                 .get("value")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'value' for fill subaction")?;
-            interaction::fill(
+            let mut control = interaction::CdpControl::resolve(
                 &mgr.client,
                 &session_id,
                 &state.ref_map,
                 selector,
-                value,
                 &state.iframe_sessions,
             )
             .await?;
-            Ok(json!({ "filled": selector }))
+            let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+            Ok(form_response(state, json!({ "filled": selector }), outcome))
         }
         "check" => {
-            let outcome = interaction::check(
+            let mut control = interaction::CdpControl::resolve(
                 &mgr.client,
                 &session_id,
                 &state.ref_map,
@@ -11789,18 +15975,8 @@ async fn execute_subaction(
                 &state.iframe_sessions,
             )
             .await?;
-            if let Some(position) = outcome.position {
-                (state.mouse_state.x, state.mouse_state.y) = position;
-                if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-                    cursor.record(position.0, position.1, state.mouse_state.buttons);
-                }
-            }
-            Ok(toggle_response(
-                state,
-                "checked",
-                selector,
-                outcome.verified,
-            ))
+            let outcome = Box::pin(forms::set_checked(&mut control, true)).await?;
+            Ok(toggle_response(state, "checked", selector, &outcome))
         }
         "hover" => {
             let position = interaction::hover(
@@ -11837,7 +16013,7 @@ async fn execute_subaction(
     }
 }
 
-fn build_role_selector(role: &str, name: Option<&str>, exact: bool) -> String {
+pub(crate) fn build_role_selector(role: &str, name: Option<&str>, exact: bool) -> String {
     match name {
         Some(n) => {
             let exact_str = if exact { ", exact: true" } else { "" };
@@ -11851,7 +16027,7 @@ fn build_role_selector(role: &str, name: Option<&str>, exact: bool) -> String {
 /// element's semantics, so Chrome prunes such elements from the AX tree
 /// entirely (divs, lists, imgs) or keeps them only as ignored nodes
 /// (tables). The accessibility tree can never answer a query for them.
-fn is_presentational_role(role: &str) -> bool {
+pub(crate) fn is_presentational_role(role: &str) -> bool {
     role.eq_ignore_ascii_case("none") || role.eq_ignore_ascii_case("presentation")
 }
 
@@ -11866,13 +16042,11 @@ fn is_presentational_role(role: &str) -> bool {
 /// precedence (aria-labelledby, then aria-label, then text content) with
 /// whitespace normalized; non-exact is a case-insensitive substring check,
 /// exact is a case-sensitive whole-name comparison.
-async fn handle_presentational_getbyrole(
-    cmd: &Value,
-    state: &mut DaemonState,
+pub(crate) fn build_presentational_role_locator_js(
     role: &str,
     name: Option<&str>,
     exact: bool,
-) -> Result<Value, String> {
+) -> String {
     let name_check = match name {
         Some(n) => {
             let name_json = serde_json::to_string(n).unwrap_or_default();
@@ -11893,7 +16067,7 @@ async fn handle_presentational_getbyrole(
     // later presentational token wrongly win.
     // A function of `root` (the document to search), so it can run against the
     // top document or a selected frame's document, not just the global one.
-    let locate_body = format!(
+    format!(
         r#"(root) => {{
             const VALID_ROLES = new Set(['alert','alertdialog','application','article','banner','blockquote','button','caption','cell','checkbox','code','columnheader','combobox','complementary','contentinfo','definition','deletion','dialog','directory','document','emphasis','feed','figure','form','generic','grid','gridcell','group','heading','img','insertion','link','list','listbox','listitem','log','main','mark','marquee','math','meter','menu','menubar','menuitem','menuitemcheckbox','menuitemradio','navigation','none','note','option','paragraph','presentation','progressbar','radio','radiogroup','region','row','rowgroup','rowheader','scrollbar','search','searchbox','separator','slider','spinbutton','status','strong','subscript','superscript','switch','tab','table','tablist','tabpanel','term','textbox','time','timer','toolbar','tooltip','tree','treegrid','treeitem']);
             const norm = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -11925,111 +16099,91 @@ async fn handle_presentational_getbyrole(
                 // answer a query for none/presentation.
                 if (isPresentational && (isFocusable(el) || el.getAttributeNames().some(a => GLOBAL_ARIA.has(a)))) continue;
                 {name_check}
-                el.setAttribute('data-agent-browser-located', 'true');
-                return true;
+                return el;
             }}
-            return false;
+            return null;
         }}"#
+    )
+}
+
+async fn handle_presentational_getbyrole(
+    cmd: &Value,
+    state: &mut DaemonState,
+    role: &str,
+    name: Option<&str>,
+    exact: bool,
+) -> Result<Value, String> {
+    let locator = build_presentational_role_locator_js(role, name, exact);
+    let locate_body = format!(
+        "(root) => {{ const el = ({locator})(root); if (!el) return false; el.setAttribute('data-agent-browser-located', 'true'); return true; }}"
     );
 
+    run_marked_locator_subaction(
+        cmd,
+        state,
+        &locate_body,
+        format!(
+            "No element found: {}",
+            build_role_selector(role, name, exact)
+        ),
+    )
+    .await
+}
+
+const CLEAR_LOCATED_MARKERS_JS: &str = "(root) => { root.querySelectorAll('[data-agent-browser-located]').forEach(el => el.removeAttribute('data-agent-browser-located')); }";
+
+async fn run_marked_locator_subaction(
+    cmd: &Value,
+    state: &mut DaemonState,
+    locate_body: &str,
+    not_found_err: String,
+) -> Result<Value, String> {
+    let wrapped_locate = format!(
+        "(root) => {{ root.querySelectorAll('[data-agent-browser-located]').forEach(el => el.removeAttribute('data-agent-browser-located')); return ({locate_body})(root); }}"
+    );
     let located = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let top_session = mgr.active_session_id()?.to_string();
-        eval_body_in_active_frame(
+        let (located, _) = eval_in_active_frame(
             mgr,
             state.active_frame_id.as_deref(),
             &top_session,
             &state.iframe_sessions,
-            &locate_body,
+            &wrapped_locate,
+            true,
         )
-        .await?
+        .await?;
+        located
     };
 
-    if !located.as_bool().unwrap_or(false) {
-        return Err(format!(
-            "No element found: {}",
-            build_role_selector(role, name, exact)
-        ));
+    if located.get("value").and_then(Value::as_bool) != Some(true) {
+        return Err(not_found_err);
     }
 
     let selector = "[data-agent-browser-located='true']";
     let action_result = execute_subaction(cmd, state, selector).await;
 
-    // Clean up the marker in whichever document it was set in.
-    if let Some(mgr) = state.browser.as_ref() {
-        if let Ok(top_session) = mgr.active_session_id() {
-            let top_session = top_session.to_string();
-            let _ = eval_body_in_active_frame(
-                mgr,
-                state.active_frame_id.as_deref(),
-                &top_session,
-                &state.iframe_sessions,
-                "(root) => { root.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located'); }",
-            )
-            .await;
+    let dialog_opened = action_result
+        .as_ref()
+        .is_ok_and(|v| v.get("dialogOpened") == Some(&Value::Bool(true)));
+    if !dialog_opened {
+        if let Some(mgr) = state.browser.as_ref() {
+            if let Ok(top_session) = mgr.active_session_id() {
+                let top_session = top_session.to_string();
+                let _ = eval_in_active_frame(
+                    mgr,
+                    state.active_frame_id.as_deref(),
+                    &top_session,
+                    &state.iframe_sessions,
+                    CLEAR_LOCATED_MARKERS_JS,
+                    true,
+                )
+                .await;
+            }
         }
     }
 
     action_result
-}
-
-/// Evaluate a `(root) => {...}` body against the active frame's document, or the
-/// top document when no frame is selected. Runtime.evaluate cannot target a
-/// same-origin child frame, so that case runs the body against the frame owner's
-/// contentDocument (as element resolution does); an OOPIF has its own session
-/// where `document` is already the frame document.
-async fn eval_body_in_active_frame(
-    mgr: &BrowserManager,
-    frame_id: Option<&str>,
-    top_session: &str,
-    iframe_sessions: &HashMap<String, String>,
-    body: &str,
-) -> Result<Value, String> {
-    match frame_id {
-        Some(fid) if !iframe_sessions.contains_key(fid) => {
-            let owner =
-                super::element::frame_owner_object_id(&mgr.client, top_session, fid).await?;
-            let func = format!(
-                "function() {{ const d = this.contentDocument; if (!d) return null; return ({body})(d); }}"
-            );
-            let res = mgr
-                .client
-                .send_command(
-                    "Runtime.callFunctionOn",
-                    Some(serde_json::json!({
-                        "objectId": owner,
-                        "functionDeclaration": func,
-                        "returnByValue": true,
-                    })),
-                    Some(top_session),
-                )
-                .await?;
-            Ok(res
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .cloned()
-                .unwrap_or(Value::Null))
-        }
-        _ => {
-            let session = frame_id
-                .and_then(|f| iframe_sessions.get(f))
-                .map(|s| s.as_str())
-                .unwrap_or(top_session);
-            let res: super::cdp::types::EvaluateResult = mgr
-                .client
-                .send_command_typed(
-                    "Runtime.evaluate",
-                    &super::cdp::types::EvaluateParams {
-                        expression: format!("({body})(document)"),
-                        return_by_value: Some(true),
-                        await_promise: Some(false),
-                    },
-                    Some(session),
-                )
-                .await?;
-            Ok(res.result.value.unwrap_or(Value::Null))
-        }
-    }
 }
 
 async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -12052,14 +16206,26 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     // Query the accessibility tree via CDP: the browser engine is the
     // authoritative source for implicit roles (e.g. <h2> -> "heading",
     // <a href> -> "link"), which a CSS selector cannot approximate.
+    let host_session = match state.active_frame_id.as_deref() {
+        Some(fid) => {
+            super::element::find_frame_host_session(
+                &mgr.client,
+                &session_id,
+                fid,
+                &state.iframe_sessions,
+            )
+            .await?
+        }
+        None => session_id.clone(),
+    };
     let (ax_params, effective_session_id) = super::element::resolve_ax_session(
         state.active_frame_id.as_deref(),
-        &session_id,
+        &host_session,
         &state.iframe_sessions,
     );
 
     // Read before the tree: a navigation in between is caught when the ref resolves.
-    let document = super::element::current_document(
+    let current_loader = super::element::current_document(
         &mgr.client,
         &session_id,
         state.active_frame_id.as_deref(),
@@ -12088,8 +16254,8 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         None,
         state.active_frame_id.as_deref(),
     );
-    if let Some((session, loader)) = document {
-        state.ref_map.bind_document(&temp_ref, &session, &loader);
+    if let Some(loader) = current_loader.as_deref() {
+        state.ref_map.bind_document(&temp_ref, loader);
     }
     state.ref_map.set_next_ref_num(ref_num + 1);
 
@@ -12103,7 +16269,7 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 /// `img` and `document`); queries pass through the same table so both spellings
 /// match. `directory` is not mapped here (Chrome collapses it into `list`); it is
 /// matched on the DOM attribute instead, see handle_getbyrole.
-fn normalize_ax_role(role: &str) -> String {
+pub(crate) fn normalize_ax_role(role: &str) -> String {
     let lower = role.to_ascii_lowercase();
     match lower.as_str() {
         "image" => "img".to_string(),
@@ -12115,7 +16281,7 @@ fn normalize_ax_role(role: &str) -> String {
 /// Collapse internal whitespace runs to single spaces and trim, mirroring
 /// Playwright's accessible-name normalization: `"Save   changes"` and
 /// `"Save changes"` are the same accessible name.
-fn normalize_ws(s: &str) -> String {
+pub(crate) fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -12126,7 +16292,7 @@ fn normalize_ws(s: &str) -> String {
 /// exact matching is a case-sensitive whole-name comparison. Continues past AX
 /// nodes without a backendDOMNodeId (virtual nodes) so a later actionable match
 /// still wins.
-fn find_ax_node_by_role(
+pub(crate) fn find_ax_node_by_role(
     nodes: &[super::cdp::types::AXNode],
     role: &str,
     name: Option<&str>,
@@ -12223,151 +16389,289 @@ fn find_ax_node_by_role(
     Err(format!("No element found: {}", desc))
 }
 
+/// The CDP semantic locators: `label`, `placeholder`, `text`, `alt`, `title`
+/// and `testid` walk the selected document and every nested open shadow root in
+/// shadow-including document order. The match is handed back as a DOM node and
+/// passed to the subaction by ref, so nothing is marked in the page.
+fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
+    let value_json = serde_json::to_string(value).unwrap_or_default();
+    let matches = if exact {
+        format!("(s) => !!s && s.trim() === {value_json}")
+    } else {
+        format!("(s) => !!s && s.includes({value_json})")
+    };
+    let check = match strategy {
+        "label" => r#"
+            for (const el of all) {
+                if (el.localName !== 'label') continue;
+                if (!matches(el.textContent)) continue;
+                const own = el.getRootNode ? el.getRootNode() : root;
+                const target = el.control || (el.htmlFor && own && own.getElementById
+                    ? own.getElementById(el.htmlFor)
+                    : null);
+                if (target) return target;
+            }
+            for (const el of all) {
+                if (matches(el.getAttribute && el.getAttribute('aria-label'))) return el;
+            }
+            for (const el of all) {
+                const ids = el.getAttribute && el.getAttribute('aria-labelledby');
+                if (!ids) continue;
+                const own = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+                const text = ids.split(/\s+/).map((id) => {
+                    const referenced = own && own.getElementById ? own.getElementById(id) : null;
+                    return referenced ? referenced.textContent : '';
+                }).join(' ');
+                if (matches(text)) return el;
+            }
+            return null;
+            "#
+        .to_string(),
+        "placeholder" => format!(
+            r#"
+            for (const el of all) {{
+                const tag = el.localName;
+                if (tag !== 'input' && tag !== 'textarea') continue;
+                if (el.getAttribute('placeholder') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        "alttext" => format!(
+            r#"
+            for (const el of all) {{
+                if (el.getAttribute('alt') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        "title" => format!(
+            r#"
+            for (const el of all) {{
+                if (el.getAttribute('title') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        "testid" => format!(
+            r#"
+            for (const el of all) {{
+                if (el.getAttribute('data-testid') === {value_json}) return el;
+            }}
+            return null;
+            "#
+        ),
+        _ => r#"
+            for (const el of all) {
+                if (el.children.length !== 0) continue;
+                if (matches(el.textContent)) return el;
+            }
+            return null;
+            "#
+        .to_string(),
+    };
+    format!(
+        r#"(root) => {{
+            const matches = {matches};
+            const all = [];
+            const stack = [root];
+            while (stack.length) {{
+                const node = stack.pop();
+                if (node.nodeType === 1) all.push(node);
+                const children = node.children || [];
+                for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+                if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);
+            }}
+            {check}
+        }}"#
+    )
+}
+
 async fn handle_semantic_locator(
     cmd: &Value,
     state: &mut DaemonState,
     strategy: &str,
     param_name: &str,
 ) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let value = cmd
         .get(param_name)
         .and_then(|v| v.as_str())
         .ok_or(format!("Missing '{}' parameter", param_name))?;
     let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let locate_body = semantic_locator_body(strategy, value, exact);
 
-    let match_fn = if exact {
-        format!(
-            "el.textContent.trim() === {}",
-            serde_json::to_string(value).unwrap_or_default()
+    run_semantic_locator_subaction(
+        cmd,
+        state,
+        &locate_body,
+        format!("No element found by {} '{}'", strategy, value),
+    )
+    .await
+}
+
+/// Runs the subaction on the exact node the locator matched. The node is bound
+/// to a temporary ref that carries its frame and document, so the subaction
+/// resolves that node and no other; the remote object is released as soon as
+/// its node id is read, and the temporary ref is removed on both success and
+/// error.
+async fn run_semantic_locator_subaction(
+    cmd: &Value,
+    state: &mut DaemonState,
+    locate_body: &str,
+    not_found_err: String,
+) -> Result<Value, String> {
+    let (object_id, host_session, current_loader) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let top_session = mgr.active_session_id()?.to_string();
+        let current_loader = super::element::current_document(
+            &mgr.client,
+            &top_session,
+            state.active_frame_id.as_deref(),
+            &state.iframe_sessions,
         )
-    } else {
-        format!(
-            "el.textContent.includes({})",
-            serde_json::to_string(value).unwrap_or_default()
-        )
-    };
-
-    let query = match strategy {
-        // Like Playwright's getByLabel: match <label> associations AND
-        // aria-label / aria-labelledby. Icon buttons and custom controls
-        // are usually labelled via aria-label only.
-        "label" => {
-            let value_json = serde_json::to_string(value).unwrap_or_default();
-            let matches_fn = if exact {
-                format!("(s) => !!s && s.trim() === {value_json}")
-            } else {
-                format!("(s) => !!s && s.includes({value_json})")
-            };
-            format!(
-                r#"(() => {{
-                const matches = {matches_fn};
-                const label = Array.from(document.querySelectorAll('label')).find(el => matches(el.textContent));
-                if (label) {{
-                    const forId = label.getAttribute('for');
-                    const target = forId ? document.getElementById(forId) : label.querySelector('input,select,textarea');
-                    if (target) {{ target.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                }}
-                const aria = Array.from(document.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
-                if (aria) {{ aria.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                const referenced = Array.from(document.querySelectorAll('[aria-labelledby]')).find(el => {{
-                    const text = el.getAttribute('aria-labelledby').split(/\s+/)
-                        .map(id => {{ const r = document.getElementById(id); return r ? r.textContent : ''; }})
-                        .join(' ');
-                    return matches(text);
-                }});
-                if (referenced) {{ referenced.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }})()"#,
-            )
-        }
-        "placeholder" => format!(
-            r#"(() => {{
-                const el = document.querySelector('input[placeholder={val}], textarea[placeholder={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }})()"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        "alttext" => format!(
-            r#"(() => {{
-                const el = document.querySelector('img[alt={val}], [alt={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }})()"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        "title" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[title={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }})()"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        "testid" => format!(
-            r#"(() => {{
-                const el = document.querySelector('[data-testid={val}]');
-                if (el) {{ el.setAttribute('data-agent-browser-located', 'true'); return true; }}
-                return false;
-            }})()"#,
-            val = serde_json::to_string(value).unwrap_or_default(),
-        ),
-        _ => {
-            // "text" strategy
-            format!(
-                r#"(() => {{
-                    const all = document.querySelectorAll('*');
-                    for (const el of all) {{
-                        if (el.children.length === 0 && {match_fn}) {{
-                            el.setAttribute('data-agent-browser-located', 'true');
-                            return true;
-                        }}
-                    }}
-                    return false;
-                }})()"#,
-                match_fn = match_fn,
-            )
-        }
-    };
-
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: query,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&session_id),
+        .await;
+        let (found, host_session) = eval_in_active_frame(
+            mgr,
+            state.active_frame_id.as_deref(),
+            &top_session,
+            &state.iframe_sessions,
+            locate_body,
+            false,
         )
         .await?;
+        let Some(object_id) = found
+            .get("objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+        else {
+            return Err(not_found_err);
+        };
+        (object_id, host_session, current_loader)
+    };
 
-    if !result
-        .result
-        .value
-        .as_ref()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Err(format!("No element found by {} '{}'", strategy, value));
-    }
+    // Release before any subaction runs: a subaction that opens a dialog pauses
+    // the renderer, so a later Runtime call would sit until the command timeout.
+    let backend_node_id = match locator_backend_node(state, &host_session, &object_id).await {
+        Ok(backend_node_id) => backend_node_id,
+        Err(_) => return Err(not_found_err),
+    };
 
-    let selector = "[data-agent-browser-located='true']";
-    let action_result = execute_subaction(cmd, state, selector).await;
+    // The temporary ref must be bound to the document the match was found in.
+    // Without a verified loader it could resolve a same-node-id element after a
+    // navigation, so the action is refused instead.
+    let Some(loader) = current_loader else {
+        return Err(
+            "Cannot confirm the document the matched element lives in, so the action was refused"
+                .to_string(),
+        );
+    };
 
-    if let Some(ref browser) = state.browser {
-        let _ = browser
-            .evaluate(
-                "document.querySelector('[data-agent-browser-located]')?.removeAttribute('data-agent-browser-located')",
-                None,
+    let ref_num = state.ref_map.next_ref_num();
+    let temp_ref = format!("e{}", ref_num);
+    state.ref_map.add_exact_backend_node_in_frame(
+        temp_ref.clone(),
+        backend_node_id,
+        state.active_frame_id.as_deref(),
+    );
+    state.ref_map.bind_document(&temp_ref, &loader);
+    state.ref_map.set_next_ref_num(ref_num + 1);
+
+    let result = execute_subaction(cmd, state, &format!("@{}", temp_ref)).await;
+    state.ref_map.remove(&temp_ref);
+    result
+}
+
+/// The backend node id of a locator's matched object. The remote object is
+/// dropped as soon as the id is read, because the subaction that follows may
+/// open a dialog and pause the renderer.
+async fn locator_backend_node(
+    state: &DaemonState,
+    session: &str,
+    object_id: &str,
+) -> Result<i64, String> {
+    let node = match state.browser.as_ref() {
+        Some(mgr) => super::element::object_backend_node(&mgr.client, session, object_id).await,
+        None => Err("Browser not launched".to_string()),
+    };
+    release_locator_object(state, session, object_id).await;
+    node
+}
+
+/// Drops the remote object a locator evaluation produced.
+async fn release_locator_object(state: &DaemonState, session: &str, object_id: &str) {
+    if let Some(mgr) = state.browser.as_ref() {
+        let _ = mgr
+            .client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(serde_json::json!({ "objectId": object_id })),
+                Some(session),
             )
             .await;
     }
+}
 
-    action_result
+/// Evaluates a `(root) => ...` body against the active frame's document and
+/// returns its `Runtime.evaluate` result object with the session that ran it.
+/// Same-origin child frames run the body against the frame owner's
+/// contentDocument in an isolated world; an OOPIF has its own session where
+/// `document` is already the frame document. A script exception is an error
+/// rather than an empty result, so a broken locator never reads as "not found".
+async fn eval_in_active_frame(
+    mgr: &BrowserManager,
+    frame_id: Option<&str>,
+    top_session: &str,
+    iframe_sessions: &HashMap<String, String>,
+    body: &str,
+    return_by_value: bool,
+) -> Result<(Value, String), String> {
+    let expression = format!("({body})(document)");
+    let (value, session) = match frame_id {
+        Some(fid) => {
+            let host_session = super::element::find_frame_host_session(
+                &mgr.client,
+                top_session,
+                fid,
+                iframe_sessions,
+            )
+            .await?;
+            let mut params = serde_json::json!({
+                "expression": expression,
+                "returnByValue": return_by_value,
+                "awaitPromise": false,
+            });
+            if iframe_sessions.get(fid).map(String::as_str) != Some(host_session.as_str()) {
+                let context_id =
+                    super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
+                        .await?;
+                params["contextId"] = serde_json::json!(context_id);
+            }
+            let res = mgr
+                .client
+                .send_command("Runtime.evaluate", Some(params), Some(&host_session))
+                .await?;
+            (res, host_session)
+        }
+        None => {
+            let res = mgr
+                .client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(serde_json::json!({
+                        "expression": expression,
+                        "returnByValue": return_by_value,
+                        "awaitPromise": false,
+                    })),
+                    Some(top_session),
+                )
+                .await?;
+            (res, top_session.to_string())
+        }
+    };
+    if value.get("exceptionDetails").is_some() {
+        return Err("The locator script could not run on this page".to_string());
+    }
+    Ok((value.get("result").cloned().unwrap_or(Value::Null), session))
 }
 
 async fn handle_getbytext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -12543,12 +16847,8 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     )
     .await?;
 
-    let mode = cmd
-        .get("inputMode")
-        .and_then(Value::as_str)
-        .unwrap_or(&state.input_mode);
-    let human = mode == "human";
-    let seed = cmd.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    let options = PointerMoveOptions::from_cmd(cmd, state);
+    let human = options.human();
 
     // Approach the source before pressing so hover and pointer path handlers fire.
     let source_offset = super::element::session_viewport_offset(
@@ -12571,10 +16871,11 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &mut state.mouse_state,
         sx,
         sy,
-        0,
-        if human { None } else { Some(1) },
-        human,
-        seed,
+        &PointerMoveOptions {
+            duration_ms: 0,
+            steps: (!human).then_some(1),
+            ..options.clone()
+        },
         0,
         source_offset,
         &state.recording_state.shared_cursor,
@@ -12602,10 +16903,12 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &mut state.mouse_state,
         tx,
         ty,
-        if human { 250 } else { 100 },
-        if human { None } else { Some(10) },
-        human,
-        seed.wrapping_add(1),
+        &PointerMoveOptions {
+            duration_ms: if human { 250 } else { 100 },
+            steps: (!human).then_some(10),
+            seed: options.seed.wrapping_add(1),
+            ..options
+        },
         1,
         target_offset,
         &state.recording_state.shared_cursor,
@@ -12667,7 +16970,9 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
         })
         .unwrap_or_default();
 
+    let by = select_by(cmd)?;
     let values_json = serde_json::to_string(&values).unwrap_or("[]".to_string());
+    let by_json = serde_json::to_string(&by).unwrap_or("null".to_string());
     // A locator miss returns a sentinel instead of throwing, so it is detected in
     // Rust and normalized to the anchored "No element found: ..." shape. A thrown
     // error surfaces as "Evaluation error: ...", which is_locator_miss skips, and
@@ -12677,14 +16982,30 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
             const select = document.querySelector({sel});
             if (!select) return {{ __ab_miss: true }};
             const vals = {vals};
+            if (!(select instanceof HTMLSelectElement)) {{
+                return {{ kind: 'multi_not_select' }};
+            }}
+            if (select.matches(':disabled')) {{
+                return {{ kind: 'multi_disabled' }};
+            }}
+            if (vals.length > 1 && !select.multiple) {{
+                return {{ kind: 'not_multiple' }};
+            }}
+            const by = {by};
+            const keyOf = (o) => (by === 'label' ? o.label.trim() : o.value);
+            const missing = vals.map((v, i) => i).filter((i) => !Array.from(select.options).some((o) => keyOf(o) === vals[i]));
+            if (missing.length > 0) {{
+                return {{ kind: 'multi_not_found', missing, n: select.options.length }};
+            }}
             for (const opt of select.options) {{
-                opt.selected = vals.includes(opt.value);
+                opt.selected = vals.includes(keyOf(opt));
             }}
             select.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return {{ selected: Array.from(select.selectedOptions).map(o => o.value) }};
         }})()"#,
         sel = serde_json::to_string(selector).unwrap_or_default(),
         vals = values_json,
+        by = by_json,
     );
 
     let result = mgr.evaluate(&js, None).await?;
@@ -12694,6 +17015,12 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
         .unwrap_or(false)
     {
         return Err(format!("No element found: {selector}"));
+    }
+    if let Some((code, message)) = forms::select_failure(&result, &values, by) {
+        return Err(match code {
+            Some(code) => forms::form_error(code, message),
+            None => message,
+        });
     }
     let selected = result.get("selected").cloned().unwrap_or_else(|| json!([]));
     Ok(json!({ "selected": selected }))
@@ -12866,7 +17193,7 @@ fn guid_download_path(download_dir: &std::path::Path, guid: &str) -> Result<Path
 /// The saved path comes from a CDP event, so only a browser this daemon
 /// launched is trusted to name a local file. A remote endpoint could otherwise
 /// point the move at any file the daemon can read.
-fn may_move_download(
+pub(crate) fn may_move_download(
     saved: &std::path::Path,
     launched_locally: bool,
     download_dir: Option<&str>,
@@ -12883,7 +17210,7 @@ fn may_move_download(
     }
 }
 
-fn move_download(saved: &std::path::Path, path_str: &str) -> Result<Value, String> {
+pub(crate) fn move_download(saved: &std::path::Path, path_str: &str) -> Result<Value, String> {
     let dest = if std::path::Path::new(path_str).is_absolute() {
         PathBuf::from(path_str)
     } else {
@@ -12891,6 +17218,9 @@ fn move_download(saved: &std::path::Path, path_str: &str) -> Result<Value, Strin
             .map_err(|e| format!("Failed to get current directory: {}", e))?
             .join(path_str)
     };
+    if saved == dest {
+        return Ok(json!({ "path": dest.to_string_lossy() }));
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create download directory: {}", e))?;
@@ -12954,11 +17284,16 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
         (tab_id, attach.session_id)
     };
 
+    state.active_frame_id = None;
+    state.active_iframe_sessions.clear();
+    state.webmcp.clear_invocations();
+
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     apply_session_setup(state, &session_id).await?;
     install_network_controls_or_resume_prepared_session(state, has_proxy_creds, &session_id)
         .await?;
     state.drain_cdp_events_background().await?;
+    state.refresh_active_iframe_sessions().await;
 
     if let Some(viewport) = cmd.get("viewport") {
         let width = viewport
@@ -13017,6 +17352,7 @@ async fn handle_diff_screenshot(cmd: &Value, state: &DaemonState) -> Result<Valu
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         format: "png".to_string(),
+        format_warning: None,
         quality: None,
         annotate: false,
         output_dir: None,
@@ -13149,7 +17485,7 @@ async fn handle_har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 }
 
 /// Stop HAR recording and write the captured requests to disk.
-async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if state.flow.active() {
         return Err("capture is owned by --capture flow; use flow save".to_string());
     }
@@ -13732,7 +18068,10 @@ impl super::flow::Browser for FlowWiring<'_> {
             let keep = self.mark.min(self.state.har_entries.len());
             let dropped: usize = self.state.har_entries[keep..]
                 .iter()
-                .map(|e| e.response_body.as_ref().map_or(0, |b| b.len()))
+                .map(|e| {
+                    e.response_body.as_ref().map_or(0, |b| b.len())
+                        + e.post_data.as_ref().map_or(0, |b| b.len())
+                })
                 .sum();
             self.state.har_entries.truncate(keep);
             self.state.har_body_total_bytes =
@@ -13859,8 +18198,13 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
         .map(|(k, v)| json!({ "name": k, "value": v }))
         .collect();
 
-    let (timings, total_time) =
-        har_compute_timings(e.cdp_timing.as_ref(), e.loading_finished_timestamp);
+    let (timings, total_time) = e
+        .response_started_timestamp
+        .zip(e.response_completed_timestamp)
+        .map(|(started, completed)| har_compute_bidi_timings(e.wall_time, started, completed))
+        .unwrap_or_else(|| {
+            har_compute_timings(e.cdp_timing.as_ref(), e.loading_finished_timestamp)
+        });
 
     let mime_type = if e.mime_type.is_empty() {
         "application/octet-stream"
@@ -13922,22 +18266,15 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
     })
 }
 
-/// Convert a CDP headers object (`{ "Name": "value", ... }`) into a flat
+/// Convert a CDP headers object (`{ "Name": "value", ... }`) into a bounded flat
 /// `Vec<(name, value)>` preserving insertion order.
 fn har_extract_headers(headers_val: Option<&Value>) -> Vec<(String, String)> {
-    headers_val
-        .and_then(|v| v.as_object())
-        .map(|obj| {
-            obj.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
+    network::clip_cdp_headers(headers_val)
 }
 
 /// Whether a MIME type is text-like enough to embed as HAR `content.text`
 /// under [`HarContentMode::Text`].
-fn har_mime_is_text(mime: &str) -> bool {
+pub(crate) fn har_mime_is_text(mime: &str) -> bool {
     let mime = mime
         .split(';')
         .next()
@@ -13961,7 +18298,7 @@ fn har_mime_is_text(mime: &str) -> bool {
 
 /// Map a CDP `response.protocol` value to an HTTP-version string as required
 /// by the HAR spec (e.g. `"h2"` → `"HTTP/2.0"`).
-fn har_cdp_protocol_to_http_version(protocol: &str) -> String {
+pub(crate) fn har_cdp_protocol_to_http_version(protocol: &str) -> String {
     match protocol.to_ascii_lowercase().as_str() {
         "h2" => "HTTP/2.0".to_string(),
         "h3" => "HTTP/3.0".to_string(),
@@ -13998,29 +18335,33 @@ fn har_parse_request_cookies(cookie_header: &str) -> Vec<Value> {
 
 /// Copies a CDP `Response` (from `responseReceived` or a `redirectResponse`)
 /// onto its tracked request.
-fn tracked_fill_response(entry: &mut TrackedRequest, response: &Value) {
-    entry.status = response.get("status").and_then(|v| v.as_i64());
-    entry.mime_type = response
-        .get("mimeType")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    entry.response_headers = response.get("headers").cloned();
+fn tracked_fill_response(tracker: &mut RequestTracker, request_id: &str, response: &Value) {
+    let status = response.get("status").and_then(|v| v.as_i64());
+    let mime_type = response.get("mimeType").and_then(|v| v.as_str());
+    let headers = response
+        .get("headers")
+        .map(|h| network::clip_cdp_header_object(Some(h)));
+    tracker.attach_response(request_id, status, mime_type, headers);
 }
 
 /// Copies a CDP `Response` (from `responseReceived` or a `redirectResponse`)
 /// onto its HAR entry.
 fn har_fill_response(entry: &mut HarEntry, response: &Value) {
     entry.status = response.get("status").and_then(|v| v.as_i64());
-    entry.status_text = response
-        .get("statusText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    entry.mime_type = response
-        .get("mimeType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    entry.status_text = network::clip(
+        response
+            .get("statusText")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        network::MAX_REQUEST_LABEL_BYTES,
+    );
+    entry.mime_type = network::clip(
+        response
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        network::MAX_REQUEST_LABEL_BYTES,
+    );
     entry.http_version = response
         .get("protocol")
         .and_then(|v| v.as_str())
@@ -14031,7 +18372,7 @@ fn har_fill_response(entry: &mut HarEntry, response: &Value) {
         .response_headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v.clone())
+        .map(|(_, v)| network::clip(v, network::MAX_REQUEST_URL_BYTES))
         .unwrap_or_default();
     entry.response_body_size = response
         .get("encodedDataLength")
@@ -14160,6 +18501,18 @@ fn har_compute_timings(
     (timings, total)
 }
 
+fn har_compute_bidi_timings(started: f64, response_started: f64, completed: f64) -> (Value, f64) {
+    let millis = |end: f64, start: f64| ((end - start) * 1000.0).max(0.0);
+    (
+        json!({
+            "send": 0,
+            "wait": millis(response_started, started),
+            "receive": millis(completed, response_started),
+        }),
+        millis(completed, started),
+    )
+}
+
 /// Format a Unix epoch timestamp (seconds, fractional) as RFC 3339 using the
 /// `time` crate, e.g. `"2024-03-17T10:30:00.456Z"`.
 fn har_wall_time_to_rfc3339(wall_time: f64) -> String {
@@ -14205,6 +18558,9 @@ fn unix_timestamp_millis() -> u128 {
 }
 
 async fn har_browser_metadata(state: &DaemonState) -> Option<Value> {
+    if let Some(ff) = state.firefox.as_ref() {
+        return Some(json!({ "name": "Firefox", "version": ff.browser_version }));
+    }
     let mgr = state.browser.as_ref()?;
     if !mgr.is_connection_alive().await {
         return None;
@@ -14251,7 +18607,7 @@ fn collapse_wildcards(pattern: &str) -> String {
 /// Status, headers and base64 body for a mocked route response. A mock gets
 /// CORS headers only for the origin the route allows (`--allow-origin`), so a
 /// page from any other origin cannot read it.
-fn mocked_response(
+pub(crate) fn mocked_response(
     resp: &RouteResponse,
     request_headers: Option<&serde_json::Map<String, Value>>,
 ) -> (u16, Vec<Value>, String) {
@@ -14329,7 +18685,7 @@ fn mocked_response(
     (status, headers, encoded)
 }
 
-fn route_url_matches(pattern: &str, url: &str) -> bool {
+pub(crate) fn route_url_matches(pattern: &str, url: &str) -> bool {
     if pattern == "*" {
         return true;
     }
@@ -14551,10 +18907,14 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let has_domain_filter = state.domain_filter.read().await.is_some();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    if (has_domain_filter || has_origin_headers || has_proxy_creds)
+    let has_poppy_guard = state.poppy_guard.read().await.is_some();
+    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
         patterns.push(json!({ "urlPattern": "*" }));
+    }
+    if has_poppy_guard {
+        patterns.push(json!({ "urlPattern": "*", "requestStage": "Response" }));
     }
     patterns
 }
@@ -14562,12 +18922,35 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
 /// Build the full Fetch.enable params object, including `handleAuthRequests`
 /// when proxy credentials are configured.
 async fn build_fetch_enable_params(state: &DaemonState, patterns: Vec<Value>) -> Value {
-    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+    let has_proxy_creds =
+        state.proxy_credentials.read().await.is_some() || state.poppy_guard.read().await.is_some();
     if has_proxy_creds {
         json!({ "patterns": patterns, "handleAuthRequests": true })
     } else {
         json!({ "patterns": patterns })
     }
+}
+
+/// Enables or disables Fetch interception on `session_id` to match the
+/// current routes, domain filter, origin headers, proxy credentials and
+/// `poppy join` guard.
+pub(super) async fn sync_fetch_interception(
+    state: &DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let patterns = build_fetch_patterns(state).await;
+    if patterns.is_empty() {
+        mgr.client
+            .send_command("Fetch.disable", None, Some(session_id))
+            .await?;
+    } else {
+        let params = build_fetch_enable_params(state, patterns).await;
+        mgr.client
+            .send_command("Fetch.enable", Some(params), Some(session_id))
+            .await?;
+    }
+    Ok(())
 }
 
 fn parse_route_response(cmd: &Value) -> Option<RouteResponse> {
@@ -14613,8 +18996,25 @@ fn parse_route_response(cmd: &Value) -> Option<RouteResponse> {
 }
 
 async fn handle_route(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let session_id = state
+        .browser
+        .as_ref()
+        .ok_or("Browser not launched")?
+        .active_session_id()?
+        .to_string();
+    let url_pattern = add_route(cmd, state).await?;
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+    let patterns = build_fetch_patterns(state).await;
+    let params = build_fetch_enable_params(state, patterns).await;
+    mgr.client
+        .send_command("Fetch.enable", Some(params), Some(&session_id))
+        .await?;
+
+    Ok(json!({ "routed": url_pattern }))
+}
+
+/// Parses a `route` command and appends it to the shared route list. Returns the URL pattern.
+pub(crate) async fn add_route(cmd: &Value, state: &DaemonState) -> Result<String, String> {
     let url_pattern = cmd
         .get("url")
         .and_then(|v| v.as_str())
@@ -14655,33 +19055,14 @@ async fn handle_route(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
             resource_types,
         });
     }
-
-    let patterns = build_fetch_patterns(state).await;
-    let params = build_fetch_enable_params(state, patterns).await;
-    mgr.client
-        .send_command("Fetch.enable", Some(params), Some(&session_id))
-        .await?;
-
-    Ok(json!({ "routed": url_pattern }))
+    Ok(url_pattern)
 }
 
 async fn handle_unroute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    let url = cmd.get("url").and_then(|v| v.as_str());
-
-    {
-        let mut routes = state.routes.write().await;
-        match url {
-            Some(pattern) => {
-                routes.retain(|r| r.url_pattern != pattern);
-            }
-            None => {
-                routes.clear();
-            }
-        }
-    }
+    let label = remove_routes(cmd, state).await;
 
     let patterns = build_fetch_patterns(state).await;
     if patterns.is_empty() {
@@ -14695,8 +19076,18 @@ async fn handle_unroute(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
             .await?;
     }
 
-    let label = url.unwrap_or("all");
     Ok(json!({ "unrouted": label }))
+}
+
+/// Removes the routes named by an `unroute` command, or all of them. Returns the label to report.
+pub(crate) async fn remove_routes(cmd: &Value, state: &DaemonState) -> String {
+    let url = cmd.get("url").and_then(|v| v.as_str());
+    let mut routes = state.routes.write().await;
+    match url {
+        Some(pattern) => routes.retain(|r| r.url_pattern != pattern),
+        None => routes.clear(),
+    }
+    url.unwrap_or("all").to_string()
 }
 
 pub fn matches_status_filter(status: Option<i64>, filter: &str) -> bool {
@@ -14718,7 +19109,7 @@ pub fn matches_status_filter(status: Option<i64>, filter: &str) -> bool {
     false
 }
 
-async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     if cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
         state.tracked_requests.clear();
         return Ok(json!({ "cleared": true }));
@@ -14775,7 +19166,10 @@ async fn handle_requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     Ok(json!({ "requests": requests }))
 }
 
-async fn handle_request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_request_detail(
+    cmd: &Value,
+    state: &mut DaemonState,
+) -> Result<Value, String> {
     let request_id = cmd
         .get("requestId")
         .and_then(|v| v.as_str())
@@ -14855,114 +19249,357 @@ async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result
 // ---------------------------------------------------------------------------
 
 struct AuthLoginElement {
-    ref_map: RefMap,
+    backend_node_id: i64,
+}
+
+/// Main-world pre-write checks. Nothing is written here and no origin decision
+/// is made here; the outcome only decides whether the isolated-world fill may
+/// proceed. Page method overrides stay visible in this world so tampering still
+/// fails closed.
+const AUTH_LOGIN_PROBE_JS: &str = r#"function() {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    const editable = () => this.isConnected &&
+        !this.matches(':disabled') && !this.readOnly;
+    const focused = () => editable() &&
+        this.ownerDocument.activeElement === this;
+    if (!editable()) return 'unusable';
+    this.focus();
+    if (!focused()) return 'unusable';
+    if (typeof this.select === 'function') {
+        this.select();
+    } else if (this.isContentEditable ||
+        this.contentEditable === 'true' ||
+        this.contentEditable === 'plaintext-only') {
+        const range = this.ownerDocument.createRange();
+        range.selectNodeContents(this);
+        const selection = this.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return 'unusable';
+    }
+    if (!focused()) return 'unusable';
+    return typeof this.ownerDocument.execCommand === 'function'
+        ? 'ready-exec' : 'ready-native';
+}"#;
+
+/// Isolated-world write. Page globals and page wrappers cannot alter these
+/// checks or intercept the insertion.
+const AUTH_LOGIN_FILL_JS: &str = r#"function(value, expectedOrigin, useNativeEdit) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const editable = () => this.isConnected &&
+        !this.matches(':disabled') && !this.readOnly;
+    const focused = () => editable() &&
+        this.ownerDocument.activeElement === this;
+    if (!editable()) return 'unusable';
+    this.focus();
+    if (!focused()) return 'unusable';
+    if (typeof this.select === 'function') {
+        this.select();
+    } else if (this.isContentEditable ||
+        this.contentEditable === 'true' ||
+        this.contentEditable === 'plaintext-only') {
+        const range = this.ownerDocument.createRange();
+        range.selectNodeContents(this);
+        const selection = this.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        return 'unusable';
+    }
+    if (!focused()) return 'unusable';
+    if (!useNativeEdit && typeof this.ownerDocument.execCommand === 'function') {
+        const inserted = this.ownerDocument.execCommand(
+            value === '' ? 'delete' : 'insertText', false, value
+        );
+        if (!inserted) return 'unusable';
+        return this.isConnected ? 'filled' : 'document-changed';
+    }
+    if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        const prototype = this instanceof HTMLInputElement
+            ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, value);
+    } else {
+        this.textContent = value;
+    }
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return this.isConnected ? 'filled' : 'document-changed';
+}"#;
+
+/// Isolated-world submit. Owns the click so a swapped document or overlay
+/// cannot receive it, and so the page cannot intercept the activation. Blurs
+/// any previously focused input first so blur/change-committed forms commit
+/// their values before clicking, and rejects disabled controls.
+const AUTH_LOGIN_SUBMIT_JS: &str = r#"function(expectedOrigin) {
+    const doc = this.ownerDocument;
+    const win = doc && doc.defaultView;
+    if (!win || win !== window) return 'document-changed';
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    const active = doc.activeElement;
+    if (active && active !== this && typeof active.blur === 'function') {
+        active.blur();
+    }
+    if (typeof this.focus === 'function') {
+        this.focus({ preventScroll: true });
+    }
+    if (!this.isConnected) return 'document-changed';
+    if (String(doc.location.origin) !== expectedOrigin) return 'origin-mismatch';
+    if (this.disabled || this.matches(':disabled') ||
+        (this.getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true') {
+        return 'disabled';
+    }
+    if (typeof this.click !== 'function') return 'unusable';
+    this.click();
+    return 'submitted';
+}"#;
+
+fn auth_login_argument(value: Value) -> super::cdp::types::CallArgument {
+    super::cdp::types::CallArgument {
+        value: Some(value),
+        object_id: None,
+    }
+}
+
+fn auth_login_call_object_ids(
+    base_object_id: String,
+    result: &Result<super::cdp::types::EvaluateResult, String>,
+) -> std::collections::HashSet<String> {
+    let mut object_ids = std::collections::HashSet::from([base_object_id]);
+    if let Ok(result) = result {
+        object_ids.extend(result.result.object_id.clone());
+        object_ids.extend(
+            result
+                .exception_details
+                .as_ref()
+                .and_then(|details| details.exception.as_ref())
+                .and_then(|exception| exception.object_id.clone()),
+        );
+    }
+    object_ids
+}
+
+/// Isolated world pinned to one authorized document. The context id is reused
+/// across fills and the submit; a document swap destroys it, so every later
+/// call fails instead of running against a replaced document.
+#[derive(Debug, Clone)]
+struct AuthLoginPinnedWorld {
+    execution_context_id: i64,
+    loader_id: String,
+}
+
+impl AuthLoginPinnedWorld {
+    fn still_pinned_to(&self, authorized_page: &AuthLoginLivePage) -> bool {
+        self.loader_id == authorized_page.loader_id
+    }
+}
+
+/// Create or reuse the isolated world for the authorized document, then confirm
+/// from the browser that the frame is still the authorized loader and security
+/// origin before any node in that world is resolved.
+async fn pin_auth_login_world(
+    client: &super::cdp::client::CdpClient,
+    authorized_page: &AuthLoginLivePage,
+    previous: Option<&AuthLoginPinnedWorld>,
+) -> Result<AuthLoginPinnedWorld, String> {
+    if let Some(previous) = previous {
+        if previous.still_pinned_to(authorized_page) {
+            return Ok(previous.clone());
+        }
+    }
+
+    let execution_context_id = super::element::create_frame_isolated_world(
+        client,
+        &authorized_page.session_id,
+        &authorized_page.frame_id,
+    )
+    .await
+    .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let bound_page = AuthLoginBoundPage {
+        target_id: authorized_page.target_id.clone(),
+        session_id: authorized_page.session_id.clone(),
+    };
+    let live_page = read_auth_login_live_page(client, &bound_page)
+        .await
+        .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    check_auth_login_live_page(
+        Some(&live_page),
+        &authorized_page.origin,
+        Some(authorized_page),
+    )?;
+
+    Ok(AuthLoginPinnedWorld {
+        execution_context_id,
+        loader_id: authorized_page.loader_id.clone(),
+    })
 }
 
 impl AuthLoginElement {
-    async fn fill(
+    /// Resolve the exact node into the page's main world (`None`) or into an
+    /// isolated world, where page globals and wrappers are separate.
+    async fn resolve_object(
         &self,
         client: &super::cdp::client::CdpClient,
         session_id: &str,
-        value: &str,
-    ) -> Result<(), String> {
-        let (object_id, effective_session_id) = super::element::resolve_element_object_id(
-            client,
-            session_id,
-            &self.ref_map,
-            AUTH_LOGIN_ELEMENT_REF,
-            &HashMap::new(),
-        )
-        .await?;
+        isolated_context: Option<i64>,
+    ) -> Result<String, String> {
+        let mut params = json!({
+            "backendNodeId": self.backend_node_id,
+            "objectGroup": "agent-browser-auth",
+        });
+        if let Some(context_id) = isolated_context {
+            params["executionContextId"] = json!(context_id);
+        }
+        let resolved = client
+            .send_command("DOM.resolveNode", Some(params), Some(session_id))
+            .await
+            .map_err(|_| AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string())?;
+        resolved
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string())
+    }
+
+    /// Run `function_declaration` against the exact node in the requested
+    /// world and return its string outcome. Exceptions and missing outcomes
+    /// return `None` so callers fail closed.
+    async fn call(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        isolated_context: Option<i64>,
+        function_declaration: &str,
+        arguments: Vec<super::cdp::types::CallArgument>,
+    ) -> Result<Option<String>, String> {
+        let object_id = self
+            .resolve_object(client, session_id, isolated_context)
+            .await?;
         let result = client
             .send_command_typed::<_, super::cdp::types::EvaluateResult>(
                 "Runtime.callFunctionOn",
                 &super::cdp::types::CallFunctionOnParams {
-                    function_declaration: r#"function(value) {
-                        const editable = () => this.isConnected &&
-                            !this.matches(':disabled') && !this.readOnly;
-                        const focused = () => editable() &&
-                            this.ownerDocument.activeElement === this;
-                        if (!editable()) return false;
-                        this.focus();
-                        if (!focused()) return false;
-                        if (typeof this.select === 'function') {
-                            this.select();
-                        } else if (this.isContentEditable ||
-                            this.contentEditable === 'true' ||
-                            this.contentEditable === 'plaintext-only') {
-                            const range = this.ownerDocument.createRange();
-                            range.selectNodeContents(this);
-                            const selection = this.ownerDocument.getSelection();
-                            selection.removeAllRanges();
-                            selection.addRange(range);
-                        } else {
-                            return false;
-                        }
-                        if (!focused()) return false;
-                        if (typeof this.ownerDocument.execCommand === 'function') {
-                            const inserted = this.ownerDocument.execCommand(
-                                value === '' ? 'delete' : 'insertText', false, value
-                            );
-                            return inserted && this.isConnected;
-                        }
-                        if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-                            const prototype = this instanceof HTMLInputElement
-                                ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-                            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, value);
-                        } else {
-                            this.textContent = value;
-                        }
-                        this.dispatchEvent(new Event('input', { bubbles: true }));
-                        return this.isConnected;
-                    }"#
-                    .to_string(),
+                    function_declaration: function_declaration.to_string(),
                     object_id: Some(object_id.clone()),
-                    arguments: Some(vec![super::cdp::types::CallArgument {
-                        value: Some(json!(value)),
-                        object_id: None,
-                    }]),
+                    arguments: Some(arguments),
                     return_by_value: Some(true),
                     await_promise: Some(false),
                 },
-                Some(&effective_session_id),
+                Some(session_id),
             )
             .await;
-        let mut object_ids = std::collections::HashSet::from([object_id]);
-        if let Ok(result) = &result {
-            object_ids.extend(result.result.object_id.clone());
-            object_ids.extend(
-                result
-                    .exception_details
-                    .as_ref()
-                    .and_then(|details| details.exception.as_ref())
-                    .and_then(|exception| exception.object_id.clone()),
-            );
-        }
-        for object_id in object_ids {
+        for object_id in auth_login_call_object_ids(object_id, &result) {
             let _ = client
                 .send_command(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
-                    Some(&effective_session_id),
+                    Some(session_id),
                 )
                 .await;
         }
         let result = result?;
-        if result.exception_details.is_some() || result.result.value != Some(json!(true)) {
-            return Err(
-                "Could not fill the selected login field; it may have changed or lost focus"
-                    .to_string(),
-            );
+        if result.exception_details.is_some() {
+            return Ok(None);
         }
-        Ok(())
+        Ok(result
+            .result
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(String::from))
+    }
+
+    /// Probe the page-visible behavior, then write through the pinned isolated
+    /// world so the page cannot forge the origin checks or intercept the
+    /// insertion.
+    async fn fill(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+        value: &str,
+    ) -> Result<(), String> {
+        let probe = self
+            .call(client, session_id, None, AUTH_LOGIN_PROBE_JS, Vec::new())
+            .await
+            .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+        let use_native_edit = match probe.as_deref() {
+            Some("ready-exec") => false,
+            Some("ready-native") => true,
+            Some("document-changed") => return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            _ => return Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+        };
+
+        let outcome = self
+            .call(
+                client,
+                session_id,
+                Some(world.execution_context_id),
+                AUTH_LOGIN_FILL_JS,
+                vec![
+                    auth_login_argument(json!(value)),
+                    auth_login_argument(json!(expected_origin.0)),
+                    auth_login_argument(json!(use_native_edit)),
+                ],
+            )
+            .await
+            .map_err(|_| AUTH_LOGIN_FILL_ERROR.to_string())?;
+
+        match outcome.as_deref() {
+            Some("filled") => Ok(()),
+            Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
+            Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            _ => Err(AUTH_LOGIN_FILL_ERROR.to_string()),
+        }
+    }
+
+    /// Click the exact submit node from the pinned isolated world so a swapped
+    /// document or overlay cannot receive the activation. Disabled controls are
+    /// rejected instead of being reported as a completed login.
+    async fn submit(
+        &self,
+        client: &super::cdp::client::CdpClient,
+        session_id: &str,
+        expected_origin: &AuthLoginOrigin,
+        world: &AuthLoginPinnedWorld,
+    ) -> Result<(), String> {
+        let outcome = self
+            .call(
+                client,
+                session_id,
+                Some(world.execution_context_id),
+                AUTH_LOGIN_SUBMIT_JS,
+                vec![auth_login_argument(json!(expected_origin.0))],
+            )
+            .await
+            .map_err(|_| AUTH_LOGIN_SUBMIT_ERROR.to_string())?;
+
+        match outcome.as_deref() {
+            Some("submitted") => Ok(()),
+            Some("origin-mismatch") => Err(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR.to_string()),
+            Some("document-changed") => Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string()),
+            Some("disabled") => Err(AUTH_LOGIN_SUBMIT_DISABLED_ERROR.to_string()),
+            _ => Err(AUTH_LOGIN_SUBMIT_ERROR.to_string()),
+        }
     }
 }
 
 /// Wait for any selector in `selectors` to match a usable element and retain
-/// that element's stable backend node identity for the subsequent interaction.
+/// that element's exact backend node identity for the subsequent interaction.
 ///
 /// This is used by `auth_login` auto-detection so SPA login forms can render
-/// after initial navigation without requiring global network-idle.
+/// after initial navigation without requiring global network-idle. Every CDP
+/// call is bounded by the remaining deadline, and terminal target or session
+/// errors stop the wait instead of looping past it.
 async fn wait_for_any_selector(
     client: &super::cdp::client::CdpClient,
     session_id: &str,
@@ -14970,9 +19607,14 @@ async fn wait_for_any_selector(
     timeout_ms: u64,
 ) -> Result<AuthLoginElement, String> {
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let poll_interval = tokio::time::Duration::from_millis(AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS);
+    let timed_out = || format!("Wait timed out after {}ms", timeout_ms);
 
     loop {
         for selector in selectors {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
             let expression = format!(
                 r#"(() => {{
                     return Array.from(document.querySelectorAll({sel})).find((el) => {{
@@ -14995,8 +19637,9 @@ async fn wait_for_any_selector(
                 sel = serde_json::to_string(selector).unwrap_or_default()
             );
 
-            let result: super::cdp::types::EvaluateResult = client
-                .send_command_typed(
+            let evaluated = tokio::time::timeout_at(
+                deadline,
+                client.send_command_typed::<_, super::cdp::types::EvaluateResult>(
                     "Runtime.evaluate",
                     &super::cdp::types::EvaluateParams {
                         expression,
@@ -15004,8 +19647,25 @@ async fn wait_for_any_selector(
                         await_promise: Some(true),
                     },
                     Some(session_id),
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            let result = match evaluated {
+                Ok(result) => result,
+                // A dead transport, target, or session cannot recover by
+                // polling, and a field-level diagnostic would hide the cause.
+                Err(error) if auth_login_session_gone(&error) => {
+                    return Err(AUTH_LOGIN_SESSION_CLOSED_ERROR.to_string());
+                }
+                // A navigation can destroy the execution context mid-poll.
+                // Retry only those transient errors: the live document guard
+                // rejects any document swap before credentials are written.
+                Err(error) if auth_login_transient_navigation_error(&error) => continue,
+                // Anything else stops the wait instead of polling to the
+                // deadline and reporting a missing field.
+                Err(error) => return Err(error),
+            };
 
             if result.exception_details.is_some()
                 || result.result.subtype.as_deref() != Some("node")
@@ -15019,13 +19679,15 @@ async fn wait_for_any_selector(
                         .and_then(|exception| exception.object_id),
                 );
                 for object_id in object_ids {
-                    let _ = client
-                        .send_command(
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        client.send_command(
                             "Runtime.releaseObject",
                             Some(json!({ "objectId": object_id })),
                             Some(session_id),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -15033,22 +19695,32 @@ async fn wait_for_any_selector(
             let Some(object_id) = result.result.object_id else {
                 continue;
             };
-            let describe = client
-                .send_command(
+            let described = tokio::time::timeout_at(
+                deadline,
+                client.send_command(
                     "DOM.describeNode",
                     Some(json!({ "objectId": object_id })),
                     Some(session_id),
-                )
-                .await;
-            let _ = client
-                .send_command(
+                ),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                client.send_command(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
                     Some(session_id),
-                )
-                .await;
-            let Ok(describe) = describe else {
-                continue;
+                ),
+            )
+            .await;
+            let describe = match described {
+                Ok(describe) => describe,
+                Err(error) if auth_login_session_gone(&error) => {
+                    return Err(AUTH_LOGIN_SESSION_CLOSED_ERROR.to_string());
+                }
+                Err(error) if auth_login_transient_navigation_error(&error) => continue,
+                Err(error) => return Err(error),
             };
             let Some(backend_node_id) = describe
                 .pointer("/node/backendNodeId")
@@ -15056,20 +19728,91 @@ async fn wait_for_any_selector(
             else {
                 continue;
             };
-            let mut ref_map = RefMap::new();
-            ref_map.add_exact_backend_node(AUTH_LOGIN_ELEMENT_REF.to_string(), backend_node_id);
-            return Ok(AuthLoginElement { ref_map });
+            return Ok(AuthLoginElement { backend_node_id });
         }
 
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(timed_out());
         }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(
-            AUTH_LOGIN_SELECTOR_POLL_INTERVAL_MS,
-        ))
-        .await;
+        tokio::time::sleep((deadline - now).min(poll_interval)).await;
     }
+}
+
+/// Terminal browser, transport, or session failures that polling cannot
+/// recover from, including the strings `CdpClient` emits when the connection or
+/// a session goes away mid-command.
+fn auth_login_session_gone(error: &str) -> bool {
+    if is_session_detached_error(error) || is_target_crashed_error(error) {
+        return true;
+    }
+    let error = error.to_ascii_lowercase();
+    [
+        "cdp connection closed",
+        "cdp response channel closed",
+        "cdp websocket",
+        "failed to send cdp command",
+        "target closed",
+        "target crashed",
+        "session closed",
+        "browser closed",
+        "inspector detached",
+        "not attached to an active page",
+        "no active page",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// CDP errors a document swap can raise while a selector poll is pending. The
+/// wait retries only these until the deadline.
+fn auth_login_transient_navigation_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "inspected target navigated or closed",
+        "execution context was destroyed",
+        "cannot find context with specified id",
+        "cannot find default execution context",
+        "execution context does not exist",
+        "frame was detached",
+        "frame with the given id was not found",
+        "node with given id does not belong",
+        "no node with given id found",
+        "could not find node with given id",
+        "no frame for given id",
+        "cdp command timed out",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// Navigate to the login page, folding transport and URL details into one fixed
+/// diagnostic.
+async fn auth_login_navigate(mgr: &mut BrowserManager, url: &str) -> Result<(), String> {
+    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL)
+        .await
+        .map(|_| ())
+        .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())
+}
+
+/// Wait for a login field and keep a dead session distinct from a missing
+/// field, so a mid-login disconnect is not reported as a layout problem.
+async fn auth_login_locate(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    selectors: &[&str],
+    timeout_ms: u64,
+    field_error: &str,
+) -> Result<AuthLoginElement, String> {
+    wait_for_any_selector(client, session_id, selectors, timeout_ms)
+        .await
+        .map_err(|error| {
+            if error == AUTH_LOGIN_SESSION_CLOSED_ERROR {
+                error
+            } else {
+                field_error.to_string()
+            }
+        })
 }
 
 async fn handle_auth_save(cmd: &Value) -> Result<Value, String> {
@@ -15112,9 +19855,30 @@ struct AuthLoginBoundPage {
     session_id: String,
 }
 
+/// Browser-authoritative identity of the top-level document. It comes from one
+/// `Page.getFrameTree` response, so page globals cannot forge the origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthLoginLivePage {
+    target_id: String,
+    session_id: String,
+    frame_id: String,
+    loader_id: String,
+    origin: AuthLoginOrigin,
+}
+
+/// Root frame fields reported by `Page.getFrameTree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthLoginFrame {
+    frame_id: String,
+    loader_id: String,
+    url: String,
+    security_origin: String,
+}
+
 /// Parse a URL into the normalized HTTP(S) origin used to constrain
-/// `auth login --no-navigate`. Paths, queries, and fragments are intentionally
-/// excluded, and URL serialization normalizes explicit default ports.
+/// `auth login`. Paths, queries, and fragments are intentionally excluded, and
+/// URL serialization normalizes explicit default ports. Non-HTTP(S) schemes
+/// such as `about:`, `data:`, and `blob:` are rejected.
 fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, String> {
     let has_unambiguous_authority = raw_url
         .split_once(':')
@@ -15139,10 +19903,60 @@ fn auth_login_origin(raw_url: &str, label: &str) -> Result<AuthLoginOrigin, Stri
     Ok(AuthLoginOrigin(parsed.origin().ascii_serialization()))
 }
 
+/// Resolve the URL the credentials belong to. A command override wins over the
+/// provider or stored profile URL, matching the existing precedence.
+fn auth_login_credential_url(url_override: Option<&str>, fallback: Option<String>) -> String {
+    url_override
+        .map(String::from)
+        .or(fallback)
+        .unwrap_or_default()
+}
+
+/// Build the authorized page from the root frame. The committed URL and the
+/// browser-reported security origin must both be HTTP(S) and must agree, which
+/// rejects `about:blank`, `data:`, `blob:`, and opaque origins.
+fn auth_login_live_page(
+    bound_page: &AuthLoginBoundPage,
+    frame: &AuthLoginFrame,
+) -> Result<AuthLoginLivePage, String> {
+    let unverifiable = || AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string();
+    if frame.frame_id.is_empty() || frame.loader_id.is_empty() {
+        return Err(unverifiable());
+    }
+    let url_origin = auth_login_origin(&frame.url, "current page").map_err(|_| unverifiable())?;
+    let security_origin =
+        auth_login_origin(&frame.security_origin, "current page").map_err(|_| unverifiable())?;
+    if url_origin != security_origin {
+        return Err(unverifiable());
+    }
+
+    Ok(AuthLoginLivePage {
+        target_id: bound_page.target_id.clone(),
+        session_id: bound_page.session_id.clone(),
+        frame_id: frame.frame_id.clone(),
+        loader_id: frame.loader_id.clone(),
+        origin: url_origin,
+    })
+}
+
+/// Capture the page `auth login` is bound to before it navigates or resolves a
+/// credential. Default navigation only needs the identity, so a blank initial
+/// page still works; the origin is enforced after navigation.
+fn bind_auth_login_navigation_target(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    Ok(AuthLoginBoundPage {
+        target_id: mgr.active_target_id()?.to_string(),
+        session_id: mgr.active_session_id()?.to_string(),
+    })
+}
+
 /// Bind no-navigation login to the current top-level page before any external
-/// credential provider is invoked. This rejects missing, blank, opaque, and
-/// otherwise unusable pages without reading a secret unnecessarily.
-async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBoundPage, String> {
+/// credential provider is invoked, and keep that exact document bound while the
+/// provider runs. Missing, blank, and opaque pages are rejected without reading
+/// a secret unnecessarily.
+async fn bind_auth_login_active_page(
+    state: &DaemonState,
+) -> Result<(AuthLoginBoundPage, AuthLoginLivePage), String> {
     let mgr = state
         .browser
         .as_ref()
@@ -15150,57 +19964,105 @@ async fn bind_auth_login_active_page(state: &DaemonState) -> Result<AuthLoginBou
     if mgr.page_count() == 0 {
         return Err(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string());
     }
-    let target_id = mgr
-        .active_target_id()
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
-        .to_string();
-    let session_id = mgr
-        .active_session_id()
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?
-        .to_string();
-    let current_url = mgr
-        .get_url()
+    let bound_page = bind_auth_login_navigation_target(state)
+        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
+    let live_page = read_auth_login_live_page(&mgr.client, &bound_page)
         .await
         .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
-    auth_login_origin(&current_url, "current page")
-        .map_err(|_| AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR.to_string())?;
 
-    Ok(AuthLoginBoundPage {
-        target_id,
-        session_id,
-    })
+    Ok((bound_page, live_page))
 }
 
-/// Ensure credential-bearing work still targets the page that was active
-/// when no-navigation login began, and that its live document remains on the
-/// expected origin. Diagnostics contain origins only, never URL paths or
-/// credential values.
-async fn validate_auth_login_active_page(
+/// Read the root frame from a single `Page.getFrameTree` call. The frame URL
+/// and the browser-reported security origin are the authority; nothing is read
+/// through page JavaScript.
+async fn read_auth_login_live_page(
+    client: &super::cdp::client::CdpClient,
+    bound_page: &AuthLoginBoundPage,
+) -> Result<AuthLoginLivePage, String> {
+    let frame_tree = client
+        .send_command("Page.getFrameTree", None, Some(&bound_page.session_id))
+        .await
+        .map_err(|_| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let frame = frame_tree
+        .pointer("/frameTree/frame")
+        .ok_or_else(|| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())?;
+    let frame = AuthLoginFrame {
+        frame_id: frame
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        loader_id: frame
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        url: frame
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        security_origin: frame
+            .get("securityOrigin")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+
+    auth_login_live_page(bound_page, &frame)
+}
+
+/// Reject a live document that cannot be verified, moved to another origin, or
+/// was replaced since it was authorized. Diagnostics contain origins only,
+/// never URL paths, queries, fragments, or credential values.
+fn check_auth_login_live_page(
+    live_page: Option<&AuthLoginLivePage>,
+    expected_origin: &AuthLoginOrigin,
+    authorized_page: Option<&AuthLoginLivePage>,
+) -> Result<(), String> {
+    let Some(live_page) = live_page else {
+        return Err(AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string());
+    };
+    ensure_auth_login_origin_matches(&live_page.origin, expected_origin)?;
+    if let Some(authorized_page) = authorized_page {
+        if authorized_page.target_id != live_page.target_id
+            || authorized_page.session_id != live_page.session_id
+            || authorized_page.frame_id != live_page.frame_id
+            || authorized_page.loader_id != live_page.loader_id
+        {
+            return Err(AUTH_LOGIN_PAGE_CHANGED_ERROR.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Ensure credential-bearing work still targets the bound page and that its
+/// live top-level document is authorized. Returns the live page so the caller
+/// can pin later checks to the same frame and document.
+async fn validate_auth_login_live_page(
     mgr: &BrowserManager,
     bound_page: &AuthLoginBoundPage,
     expected_origin: &AuthLoginOrigin,
-) -> Result<(), String> {
-    let active_target_id = mgr.active_target_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    let active_session_id = mgr.active_session_id().map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    if active_target_id != bound_page.target_id || active_session_id != bound_page.session_id {
-        return Err(
-            "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-                .to_string(),
-        );
+    authorized_page: Option<&AuthLoginLivePage>,
+) -> Result<AuthLoginLivePage, String> {
+    let active_target_id = mgr
+        .active_target_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?;
+    let active_session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?;
+    if active_target_id != bound_page.target_id.as_str()
+        || active_session_id != bound_page.session_id.as_str()
+    {
+        return Err(AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string());
     }
 
-    let current_url = mgr.get_url().await.map_err(|_| {
-        "Active browser page changed during auth login --no-navigate; retry on the intended login page"
-            .to_string()
-    })?;
-    let current_origin = auth_login_origin(&current_url, "current page")?;
-    ensure_auth_login_origin_matches(&current_origin, expected_origin)
+    let live_page = read_auth_login_live_page(&mgr.client, bound_page)
+        .await
+        .ok();
+    check_auth_login_live_page(live_page.as_ref(), expected_origin, authorized_page)?;
+    live_page.ok_or_else(|| AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR.to_string())
 }
 
 fn ensure_auth_login_origin_matches(
@@ -15225,14 +20087,16 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .get("noNavigate")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let bound_page = if no_navigate {
-        Some(bind_auth_login_active_page(state).await?)
-    } else {
-        None
-    };
     if !no_navigate && state.browser.is_none() {
         return Err("Browser not launched".to_string());
     }
+    let (bound_page, bound_live_page): (AuthLoginBoundPage, Option<AuthLoginLivePage>) =
+        if no_navigate {
+            let (bound_page, live_page) = bind_auth_login_active_page(state).await?;
+            (bound_page, Some(live_page))
+        } else {
+            (bind_auth_login_navigation_target(state)?, None)
+        };
     let url_override = cmd.get("url").and_then(|v| v.as_str());
     let override_origin = if no_navigate {
         url_override
@@ -15241,12 +20105,13 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
     } else {
         None
     };
-    if let (Some(bound_page), Some(override_origin)) = (&bound_page, &override_origin) {
+    if let Some(override_origin) = &override_origin {
         let mgr = state
             .browser
             .as_ref()
             .ok_or(AUTH_LOGIN_NO_NAVIGATE_PAGE_ERROR)?;
-        validate_auth_login_active_page(mgr, bound_page, override_origin).await?;
+        validate_auth_login_live_page(mgr, &bound_page, override_origin, bound_live_page.as_ref())
+            .await?;
     }
     let cred = if let Some(provider) = cmd.get("credentialProvider").and_then(|v| v.as_str()) {
         let command_plugins = cmd
@@ -15267,10 +20132,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .await?;
         auth::AuthProfile {
             name: name.to_string(),
-            url: url_override
-                .map(String::from)
-                .or(resolved.url)
-                .unwrap_or_default(),
+            url: auth_login_credential_url(url_override, resolved.url),
             username: resolved.username,
             password: resolved.password,
             username_selector: resolved.username_selector,
@@ -15281,9 +20143,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         }
     } else {
         let mut profile = auth::credentials_get_full(name)?;
-        if let Some(url) = url_override {
-            profile.url = url.to_string();
-        }
+        profile.url = auth_login_credential_url(url_override, Some(profile.url));
         profile
     };
     if cred.url.is_empty() {
@@ -15298,32 +20158,44 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
         submit_selector: stored_submit_selector,
         ..
     } = cred;
+    let expected_origin = auth_login_origin(&url, "credential")?;
 
     // The login fills this password itself; a capture must not keep it.
     state.flow.add_secret(&password);
     let auth_timeout_ms = state.timeout_ms(cmd);
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let expected_origin = if no_navigate {
-        let origin = auth_login_origin(&url, "credential")?;
-        validate_auth_login_active_page(
-            mgr,
-            bound_page
-                .as_ref()
-                .expect("no-navigation login must bind an active page"),
-            &origin,
+
+    // Auth login always locates its form in the top-level document. Ignore a
+    // prior `frame` selection for this command without mutating the caller's
+    // persistent frame selection.
+    super::element::set_active_frame(None);
+
+    // No-navigation login pins the document bound before any external
+    // credential provider ran. Default navigation rejects a cross-origin
+    // redirect as soon as it returns, but it pins the loader only once the
+    // username field exists, so a page that replaces itself with a same-origin
+    // login document after load can still render the form.
+    let pre_authorized_page = if no_navigate {
+        Some(
+            validate_auth_login_live_page(
+                mgr,
+                &bound_page,
+                &expected_origin,
+                bound_live_page.as_ref(),
+            )
+            .await?,
         )
-        .await?;
-        // Auth login always locates its form in the top-level document. Ignore
-        // a prior `frame` selection for this command without mutating the
-        // caller's persistent frame selection.
-        super::element::set_active_frame(None);
-        Some(origin)
     } else {
-        mgr.navigate(&url, AUTH_LOGIN_WAIT_UNTIL).await?;
+        auth_login_navigate(mgr, &url).await?;
+        validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?;
         None
     };
 
-    let session_id = mgr.active_session_id()?.to_string();
+    let session_id = mgr
+        .active_session_id()
+        .map_err(|_| AUTH_LOGIN_ACTIVE_PAGE_CHANGED_ERROR.to_string())?
+        .to_string();
+    let mut pinned_world: Option<AuthLoginPinnedWorld> = None;
 
     let preferred_user_selectors = [
         "input[type=email]",
@@ -15368,111 +20240,117 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
     // Find and fill username
     let user_element = if let Some(s) = username_sel {
-        wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
-            .await
-            .map_err(|_| format!("Timed out waiting for username selector '{}'", s))?
+        auth_login_locate(
+            &mgr.client,
+            &session_id,
+            &[s.as_str()],
+            auth_timeout_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        )
+        .await?
     } else {
         let preferred_window_ms = auth_timeout_ms.min(AUTH_LOGIN_PREFERRED_SELECTOR_WINDOW_MS);
         let fallback_window_ms = auth_timeout_ms.saturating_sub(preferred_window_ms);
 
-        match wait_for_any_selector(
+        match auth_login_locate(
             &mgr.client,
             &session_id,
             &preferred_user_selectors,
             preferred_window_ms,
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
         )
         .await
         {
-            Ok(selector) => selector,
+            Ok(element) => element,
+            Err(error) if error == AUTH_LOGIN_SESSION_CLOSED_ERROR => return Err(error),
             Err(_) => {
                 if fallback_window_ms == 0 {
-                    return Err(format!(
-                        "Timed out waiting for username field (preferred selectors for {}ms: {})",
-                        preferred_window_ms,
-                        preferred_user_selectors.join(", ")
-                    ));
+                    return Err(AUTH_LOGIN_USERNAME_FIELD_ERROR.to_string());
                 }
 
-                wait_for_any_selector(
+                auth_login_locate(
                     &mgr.client,
                     &session_id,
                     &fallback_user_selectors,
                     fallback_window_ms,
+                    AUTH_LOGIN_USERNAME_FIELD_ERROR,
                 )
-                .await
-                .map_err(|_| {
-                    format!(
-                        "Timed out waiting for username field (preferred selectors for {}ms: {}; fallback selectors for {}ms: {})",
-                        preferred_window_ms,
-                        preferred_user_selectors.join(", "),
-                        fallback_window_ms,
-                        fallback_user_selectors.join(", ")
-                    )
-                })?
+                .await?
             }
         }
     };
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
+    // Pin the document that holds the form now that the username field is
+    // found. A same-origin replacement before this point is accepted; a
+    // replacement after it fails closed.
+    let authorized_page = validate_auth_login_live_page(
+        mgr,
+        &bound_page,
+        &expected_origin,
+        pre_authorized_page.as_ref(),
+    )
+    .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
     user_element
-        .fill(&mgr.client, &session_id, &username)
+        .fill(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            &username,
+        )
         .await?;
+    pinned_world = Some(world);
 
     // Find and fill password
     let pass_sel = password_sel.unwrap_or_else(|| "input[type=password]".to_string());
-    let pass_element = wait_for_any_selector(
+    let pass_element = auth_login_locate(
         &mgr.client,
         &session_id,
         &[pass_sel.as_str()],
         auth_timeout_ms,
+        AUTH_LOGIN_PASSWORD_FIELD_ERROR,
     )
-    .await
-    .map_err(|_| format!("Timed out waiting for password selector '{}'", pass_sel))?;
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    pass_element
-        .fill(&mgr.client, &session_id, &password)
+    .await?;
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
         .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    pass_element
+        .fill(
+            &mgr.client,
+            &session_id,
+            &expected_origin,
+            &world,
+            &password,
+        )
+        .await?;
+    pinned_world = Some(world);
 
-    // Find and click submit
+    // Find and submit
     let submit_element = if let Some(s) = submit_sel {
-        wait_for_any_selector(&mgr.client, &session_id, &[s.as_str()], auth_timeout_ms)
-            .await
-            .map_err(|_| format!("Timed out waiting for submit selector '{}'", s))?
+        auth_login_locate(
+            &mgr.client,
+            &session_id,
+            &[s.as_str()],
+            auth_timeout_ms,
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR,
+        )
+        .await?
     } else {
-        wait_for_any_selector(
+        auth_login_locate(
             &mgr.client,
             &session_id,
             &auto_submit_selectors,
             auth_timeout_ms,
+            AUTH_LOGIN_SUBMIT_BUTTON_ERROR,
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "Timed out waiting for submit button (tried selectors: {})",
-                auto_submit_selectors.join(", ")
-            )
-        })?
+        .await?
     };
-    if let (Some(bound_page), Some(expected_origin)) = (&bound_page, &expected_origin) {
-        validate_auth_login_active_page(mgr, bound_page, expected_origin).await?;
-    }
-    let result = interaction::click(
-        &mgr.client,
-        &session_id,
-        &submit_element.ref_map,
-        AUTH_LOGIN_ELEMENT_REF,
-        ClickSpec::default(),
-        &state.iframe_sessions,
-    )
-    .await?;
-    record_click_animation(
-        &result,
-        &mut state.mouse_state,
-        &state.recording_state.shared_cursor,
-    );
+    validate_auth_login_live_page(mgr, &bound_page, &expected_origin, Some(&authorized_page))
+        .await?;
+    let world = pin_auth_login_world(&mgr.client, &authorized_page, pinned_world.as_ref()).await?;
+    submit_element
+        .submit(&mgr.client, &session_id, &expected_origin, &world)
+        .await?;
 
     // Wait for navigation after submit (with fallback timeout)
     let mut rx = mgr.client.subscribe();
@@ -15514,7 +20392,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
 // Confirmation handlers (stub)
 // ---------------------------------------------------------------------------
 
-async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_confirm(_cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let pending = state
         .pending_confirmation
         .take()
@@ -15559,7 +20437,7 @@ fn confirmation_replay_command(cmd: &Value) -> Value {
     replay
 }
 
-async fn handle_deny(_cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_deny(_cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let pending = state
         .pending_confirmation
         .take()
@@ -15718,6 +20596,109 @@ async fn handle_device_list() -> Result<Value, String> {
 // Input event handlers
 // ---------------------------------------------------------------------------
 
+pub(crate) fn mouse_button_mask(button: &str) -> i32 {
+    match button {
+        "left" => 1,
+        "right" => 2,
+        "middle" => 4,
+        "back" => 8,
+        "forward" => 16,
+        _ => 0,
+    }
+}
+
+fn primary_button_from_mask(buttons: i32) -> &'static str {
+    if buttons & 1 != 0 {
+        "left"
+    } else if buttons & 2 != 0 {
+        "right"
+    } else if buttons & 4 != 0 {
+        "middle"
+    } else if buttons & 8 != 0 {
+        "back"
+    } else if buttons & 16 != 0 {
+        "forward"
+    } else {
+        "none"
+    }
+}
+
+/// The key fields a raw keyboard command may carry: logical key, physical code
+/// and text.
+pub(crate) struct RawKey<'a> {
+    pub key: Option<&'a str>,
+    pub code: Option<&'a str>,
+    pub text: Option<&'a str>,
+}
+
+impl RawKey<'_> {
+    /// Writes the fields the command carried into a CDP key event.
+    pub(crate) fn apply(&self, params: &mut Value) {
+        for (name, value) in [("key", self.key), ("code", self.code), ("text", self.text)] {
+            if let Some(value) = value {
+                params[name] = Value::String(value.to_string());
+            }
+        }
+    }
+}
+
+pub(crate) fn raw_key(cmd: &Value) -> RawKey<'_> {
+    RawKey {
+        key: cmd.get("key").and_then(Value::as_str),
+        code: cmd.get("code").and_then(Value::as_str),
+        text: cmd.get("text").and_then(Value::as_str),
+    }
+}
+
+/// The fields a raw mouse command may carry.
+pub(crate) struct RawMouse<'a> {
+    pub event_type: &'a str,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub button: Option<&'a str>,
+    pub buttons: Option<i32>,
+    pub click_count: Option<i32>,
+    pub delta_x: Option<f64>,
+    pub delta_y: Option<f64>,
+    pub modifiers: Option<i32>,
+}
+
+pub(crate) fn raw_mouse(cmd: &Value) -> RawMouse<'_> {
+    let as_i32 = |value: Option<&Value>| value.and_then(Value::as_i64).map(|value| value as i32);
+    RawMouse {
+        event_type: cmd
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("mouseMoved"),
+        x: cmd.get("x").and_then(Value::as_f64),
+        y: cmd.get("y").and_then(Value::as_f64),
+        button: cmd.get("button").and_then(Value::as_str),
+        buttons: as_i32(cmd.get("buttons")),
+        click_count: as_i32(cmd.get("clickCount")),
+        delta_x: cmd.get("deltaX").and_then(Value::as_f64),
+        delta_y: cmd.get("deltaY").and_then(Value::as_f64),
+        modifiers: as_i32(cmd.get("modifiers")),
+    }
+}
+
+/// Returns the buttons held after a raw mouse event: an explicit mask wins over
+/// the event's own press or release of `button`.
+pub(crate) fn next_mouse_buttons(
+    held: i32,
+    event_type: &str,
+    button: Option<&str>,
+    buttons: Option<i32>,
+) -> i32 {
+    if let Some(buttons) = buttons {
+        return buttons;
+    }
+    match event_type {
+        "mousePressed" => held | mouse_button_mask(button.unwrap_or("left")),
+        "mouseReleased" => held & !mouse_button_mask(button.unwrap_or("left")),
+        _ => held,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_mouse_event_params(
     mouse_state: &mut MouseState,
@@ -15758,42 +20739,34 @@ fn build_mouse_event_params(
         y,
         button: Some(
             button
-                .unwrap_or(MouseButton::primary(next_buttons).map_or("none", MouseButton::name))
+                .unwrap_or(primary_button_from_mask(next_buttons))
                 .to_string(),
         ),
         buttons: Some(next_buttons),
         click_count,
         delta_x,
         delta_y,
-        modifiers,
+        modifiers: modifiers.or((mouse_state.modifiers != 0).then_some(mouse_state.modifiers)),
     }
 }
 
 async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    let event_type = cmd
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("mouseMoved");
+    let raw = raw_mouse(cmd);
+    let event_type = raw.event_type;
     let mut mouse_state = state.mouse_state;
     let params = build_mouse_event_params(
         &mut mouse_state,
         event_type,
-        cmd.get("x").and_then(|v| v.as_f64()),
-        cmd.get("y").and_then(|v| v.as_f64()),
-        cmd.get("button").and_then(|v| v.as_str()),
-        cmd.get("buttons")
-            .and_then(|v| v.as_i64())
-            .map(|v| v as i32),
-        cmd.get("clickCount")
-            .and_then(|v| v.as_i64())
-            .map(|v| v as i32),
-        cmd.get("deltaX").and_then(|v| v.as_f64()),
-        cmd.get("deltaY").and_then(|v| v.as_f64()),
-        cmd.get("modifiers")
-            .and_then(|v| v.as_i64())
-            .map(|v| v as i32),
+        raw.x,
+        raw.y,
+        raw.button,
+        raw.buttons,
+        raw.click_count,
+        raw.delta_x,
+        raw.delta_y,
+        raw.modifiers,
     );
 
     mgr.client
@@ -15815,11 +20788,7 @@ async fn handle_input_keyboard(cmd: &Value, state: &DaemonState) -> Result<Value
         .unwrap_or("keyDown");
 
     let mut params = json!({ "type": event_type });
-    for key in &["key", "code", "text"] {
-        if let Some(v) = cmd.get(*key) {
-            params[*key] = v.clone();
-        }
-    }
+    raw_key(cmd).apply(&mut params);
 
     mgr.client
         .send_command("Input.dispatchKeyEvent", Some(params), Some(&session_id))
@@ -15848,7 +20817,7 @@ async fn handle_input_touch(cmd: &Value, state: &DaemonState) -> Result<Value, S
     Ok(json!({ "dispatched": event_type }))
 }
 
-async fn handle_keydown(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_keydown(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let key = cmd
@@ -15856,17 +20825,13 @@ async fn handle_keydown(cmd: &Value, state: &DaemonState) -> Result<Value, Strin
         .and_then(|v| v.as_str())
         .ok_or("Missing 'key' parameter")?;
 
-    mgr.client
-        .send_command(
-            "Input.dispatchKeyEvent",
-            Some(json!({ "type": "keyDown", "key": key })),
-            Some(&session_id),
-        )
-        .await?;
+    let next_modifiers =
+        interaction::key_down(&mgr.client, &session_id, key, state.mouse_state.modifiers).await?;
+    state.mouse_state.modifiers = next_modifiers;
     Ok(json!({ "keydown": key }))
 }
 
-async fn handle_keyup(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+async fn handle_keyup(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let key = cmd
@@ -15874,13 +20839,9 @@ async fn handle_keyup(cmd: &Value, state: &DaemonState) -> Result<Value, String>
         .and_then(|v| v.as_str())
         .ok_or("Missing 'key' parameter")?;
 
-    mgr.client
-        .send_command(
-            "Input.dispatchKeyEvent",
-            Some(json!({ "type": "keyUp", "key": key })),
-            Some(&session_id),
-        )
-        .await?;
+    let next_modifiers =
+        interaction::key_up(&mgr.client, &session_id, key, state.mouse_state.modifiers).await?;
+    state.mouse_state.modifiers = next_modifiers;
     Ok(json!({ "keyup": key }))
 }
 
@@ -15892,6 +20853,7 @@ async fn handle_inserttext(cmd: &Value, state: &DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'text' parameter")?;
 
+    let mut events = mgr.client.subscribe();
     mgr.client
         .send_command(
             "Input.insertText",
@@ -15899,14 +20861,95 @@ async fn handle_inserttext(cmd: &Value, state: &DaemonState) -> Result<Value, St
             Some(&session_id),
         )
         .await?;
+    if !state.has_pending_dialog_for_session(&session_id) {
+        settle_after_input(&mgr.client, &session_id, state.auto_dialog, &mut events).await;
+    }
     Ok(json!({ "inserted": true }))
 }
 
-/// Move the session cursor along a deterministic eased curve. Human mode adds
-/// a seeded perpendicular bend and samples the path frequently enough for
-/// animation-heavy pages while preserving exact, reproducible endpoints.
-/// Schedule steps against one clock so Chrome's response time counts toward
-/// the requested duration instead of being added to every step's delay.
+/// Pointer motion settings shared by the Chrome and Firefox engines.
+#[derive(Clone)]
+pub(crate) struct PointerMoveOptions {
+    pub mode: String,
+    pub seed: u64,
+    pub duration_ms: u64,
+    pub steps: Option<usize>,
+}
+
+impl PointerMoveOptions {
+    /// Reads the motion settings from a command, falling back to the session input mode.
+    pub(crate) fn from_cmd(cmd: &Value, state: &DaemonState) -> Self {
+        let mode = cmd
+            .get("inputMode")
+            .and_then(Value::as_str)
+            .unwrap_or(&state.input_mode);
+        let duration_ms = cmd.get("duration").and_then(Value::as_u64).unwrap_or(0);
+        let mut steps = cmd
+            .get("steps")
+            .and_then(Value::as_u64)
+            .map(|steps| steps as usize);
+        if mode == "instant" && duration_ms == 0 && steps.is_none() {
+            steps = Some(1);
+        }
+        Self {
+            mode: mode.to_string(),
+            seed: cmd.get("seed").and_then(Value::as_u64).unwrap_or(0),
+            duration_ms,
+            steps,
+        }
+    }
+
+    /// Whether the pointer samples a human-like path.
+    pub(crate) fn human(&self) -> bool {
+        self.mode == "human"
+    }
+}
+
+/// Plans the points a pointer visits on its way from `from` to `to` as
+/// `(x, y, delay_ms)`, ending exactly on `to`. Human mode adds a seeded
+/// perpendicular bend and samples the path frequently enough for
+/// animation-heavy pages.
+pub(crate) fn plan_pointer_move(
+    from: (f64, f64),
+    to: (f64, f64),
+    options: &PointerMoveOptions,
+) -> Vec<(f64, f64, u64)> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let distance = dx.hypot(dy);
+    let human = options.human();
+    let duration_ms = interpolated_mouse_duration(distance, options.duration_ms, human);
+    let steps = interpolated_mouse_steps(distance, duration_ms, options.steps, human);
+    let bend = interpolated_mouse_bend(distance, human, options.seed);
+    let (perpendicular_x, perpendicular_y) = if distance > 0.0 {
+        (-dy / distance, dx / distance)
+    } else {
+        (0.0, 0.0)
+    };
+
+    (1..=steps)
+        .map(|step| {
+            let (x, y) = interpolated_mouse_point(
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                perpendicular_x,
+                perpendicular_y,
+                bend,
+                step,
+                steps,
+            );
+            let delay_ms =
+                duration_ms / steps as u64 + u64::from(step as u64 <= duration_ms % steps as u64);
+            (x, y, delay_ms)
+        })
+        .collect()
+}
+
+/// Move the session cursor along a planned path. Steps are scheduled against
+/// one clock so Chrome's response time counts toward the requested duration
+/// instead of being added to every step's delay.
 #[allow(clippy::too_many_arguments)]
 async fn move_mouse_interpolated(
     client: &CdpClient,
@@ -15914,53 +20957,20 @@ async fn move_mouse_interpolated(
     mouse_state: &mut MouseState,
     target_x: f64,
     target_y: f64,
-    duration_ms: u64,
-    requested_steps: Option<usize>,
-    human: bool,
-    seed: u64,
+    options: &PointerMoveOptions,
     buttons: i32,
     viewport_offset: (f64, f64),
     recording_cursor: &recording::SharedRecordingCursor,
 ) -> Result<(), String> {
     // Cursor state stays in page coordinates even when dispatching to an OOPIF.
-    let start_x = mouse_state.x - viewport_offset.0;
-    let start_y = mouse_state.y - viewport_offset.1;
-    let dx = target_x - start_x;
-    let dy = target_y - start_y;
-    let distance = dx.hypot(dy);
-    let duration_ms = if duration_ms == 0 && human {
-        (80.0 + distance * 0.35).clamp(100.0, 700.0) as u64
-    } else {
-        duration_ms
-    };
-    let steps = interpolated_mouse_steps(distance, duration_ms, requested_steps, human);
-    let bend = if human && distance > 0.0 {
-        let mixed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let unit = ((mixed >> 11) as f64) / ((1_u64 << 53) as f64);
-        (unit * 2.0 - 1.0) * (distance * 0.08).min(36.0)
-    } else {
-        0.0
-    };
-    let (perp_x, perp_y) = if distance > 0.0 {
-        (-dy / distance, dx / distance)
-    } else {
-        (0.0, 0.0)
-    };
-    let schedule = if duration_ms == 0 {
-        None
-    } else {
-        Some((
-            tokio::time::Instant::now(),
-            tokio::time::Duration::from_millis(duration_ms),
-        ))
-    };
+    let start = (
+        mouse_state.x - viewport_offset.0,
+        mouse_state.y - viewport_offset.1,
+    );
+    let started = tokio::time::Instant::now();
+    let mut elapsed_ms = 0;
 
-    for i in 1..=steps {
-        let (x, y) = interpolated_mouse_point(
-            start_x, start_y, target_x, target_y, perp_x, perp_y, bend, i, steps,
-        );
+    for (x, y, delay_ms) in plan_pointer_move(start, (target_x, target_y), options) {
         let params = build_mouse_event_params(
             mouse_state,
             "mouseMoved",
@@ -15981,14 +20991,36 @@ async fn move_mouse_interpolated(
         if let Ok(mut cursor) = recording_cursor.lock() {
             cursor.record(mouse_state.x, mouse_state.y, buttons);
         }
-        if let Some((started, duration)) = schedule {
-            tokio::time::sleep_until(started + duration.mul_f64(i as f64 / steps as f64)).await;
+        elapsed_ms += delay_ms;
+        if elapsed_ms > 0 {
+            tokio::time::sleep_until(started + tokio::time::Duration::from_millis(elapsed_ms))
+                .await;
         }
     }
     Ok(())
 }
 
-fn interpolated_mouse_steps(
+pub(super) fn interpolated_mouse_duration(distance: f64, duration_ms: u64, human: bool) -> u64 {
+    if duration_ms == 0 && human {
+        (80.0 + distance * 0.35).clamp(100.0, 700.0) as u64
+    } else {
+        duration_ms
+    }
+}
+
+pub(super) fn interpolated_mouse_bend(distance: f64, human: bool, seed: u64) -> f64 {
+    if human && distance > 0.0 {
+        let mixed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let unit = ((mixed >> 11) as f64) / ((1_u64 << 53) as f64);
+        (unit * 2.0 - 1.0) * (distance * 0.08).min(36.0)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn interpolated_mouse_steps(
     distance: f64,
     duration_ms: u64,
     requested_steps: Option<usize>,
@@ -16007,7 +21039,7 @@ fn interpolated_mouse_steps(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn interpolated_mouse_point(
+pub(super) fn interpolated_mouse_point(
     start_x: f64,
     start_y: f64,
     target_x: f64,
@@ -16035,17 +21067,7 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     let session_id = mgr.active_session_id()?.to_string();
     let x = cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let y = cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let duration = cmd.get("duration").and_then(Value::as_u64).unwrap_or(0);
-    let mut steps = cmd.get("steps").and_then(Value::as_u64).map(|v| v as usize);
-    let mode = cmd
-        .get("inputMode")
-        .and_then(Value::as_str)
-        .unwrap_or(&state.input_mode);
-    let human = mode == "human";
-    if mode == "instant" && duration == 0 && steps.is_none() {
-        steps = Some(1);
-    }
-    let seed = cmd.get("seed").and_then(Value::as_u64).unwrap_or(0);
+    let options = PointerMoveOptions::from_cmd(cmd, state);
     let buttons = state.mouse_state.buttons;
     move_mouse_interpolated(
         &mgr.client,
@@ -16053,10 +21075,7 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         &mut state.mouse_state,
         x,
         y,
-        duration,
-        steps,
-        human,
-        seed,
+        &options,
         buttons,
         (0.0, 0.0),
         &state.recording_state.shared_cursor,
@@ -16206,7 +21225,15 @@ fn attach_webmcp_availability_from_tools(
     }
     let allowed: Vec<_> = tools
         .iter()
-        .filter(|tool| domain_filter.is_none_or(|filter| filter.check_url(&tool.origin).is_ok()))
+        .filter(|tool| {
+            let Some(filter) = domain_filter else {
+                return true;
+            };
+            // A passive advertisement follows the same rule as list and invoke:
+            // under an allowlist only a verified frame origin counts.
+            runtime.has_verified_origin(session, &tool.frame_id, &tool.name)
+                && filter.check_url(&tool.origin).is_ok()
+        })
         .cloned()
         .collect();
     if let Some(context) = runtime.context_update(session, &allowed) {
@@ -16265,12 +21292,36 @@ fn inject_lifecycle(
             "restoreStatus": state.restore_status,
             "saveStatus": state.restore_save_status,
             "effectiveLaunch": {
-                "browserLaunched": state.browser.is_some(),
+                "browserLaunched": has_active_browser_session(state),
                 "engine": state.engine,
                 "launchHash": state.launch_identity,
             }
         }),
     );
+}
+
+/// Splits `poppy:<code>: <message>` into the error envelope with its code.
+fn poppy_error_response(id: &str, error: &str) -> Value {
+    let rest = error.trim_start_matches(super::poppy::ERROR_PREFIX);
+    let (code, message) = rest.split_once(": ").unwrap_or(("join_failed", rest));
+    let mut resp = error_response(id, message);
+    resp["code"] = json!(code);
+    resp["data"] = json!({ "experimental": true, "joined": false });
+    resp
+}
+
+fn attach_failed_lifecycle(resp: &mut Value, launched: bool, relaunched_browser: bool) {
+    if resp.get("success").and_then(Value::as_bool) != Some(false) {
+        return;
+    }
+    if let Some(lifecycle) = resp
+        .get_mut("data")
+        .and_then(|data| data.get_mut("lifecycle"))
+        .and_then(Value::as_object_mut)
+    {
+        lifecycle.insert("launched".to_string(), json!(launched));
+        lifecycle.insert("relaunchedBrowser".to_string(), json!(relaunched_browser));
+    }
 }
 
 fn error_response(id: &str, error: &str) -> Value {
@@ -16283,8 +21334,12 @@ fn error_response(id: &str, error: &str) -> Value {
     // using --json can match on it instead of parsing the message.
     if error.starts_with(super::browser::TAB_GONE_PREFIX) {
         resp["code"] = json!("tab_gone");
+    } else if error.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
+        resp["code"] = json!("attach_required");
     } else if error.starts_with(super::browser::PAGE_WEDGED_PREFIX) {
         resp["code"] = json!("page_wedged");
+    } else if let Some(code) = forms::form_error_code(error) {
+        resp["code"] = json!(code);
     } else if let Some(code) = super::browser::precondition_code(error) {
         resp["code"] = json!(code);
     } else if let Some((code, _)) = error.split_once(": ") {
@@ -16295,6 +21350,35 @@ fn error_response(id: &str, error: &str) -> Value {
     resp
 }
 
+/// Applies the session's `--pin-tab` setting to state and whichever backend is running.
+fn set_session_pin(state: &mut DaemonState, pin: bool) {
+    state.pin_tab = pin;
+    if let Some(ref mut mgr) = state.browser {
+        mgr.set_pin_tab(pin);
+    }
+    if let Some(ref mut ff) = state.firefox {
+        ff.set_pin(pin);
+    }
+    if pin {
+        state.set_follow_opened_tabs(false);
+    }
+}
+
+/// Applies the session's `--pin-tab` to a browser this daemon has just
+/// created. An attach already did this while restoring its binding, so a
+/// backend that is pinned is left alone: re-pinning a `tab_gone` attach would
+/// bind the neighbouring tab it refused to adopt (#2620).
+fn pin_new_backend(state: &mut DaemonState) {
+    if !state.pin_tab {
+        return;
+    }
+    if let Some(ref mut mgr) = state.browser {
+        if !mgr.pin_tab() {
+            mgr.set_pin_tab(true);
+        }
+    }
+}
+
 fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
     if resp.get("code").and_then(Value::as_str) != Some("tab_gone") {
         return;
@@ -16303,6 +21387,12 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
         .browser
         .as_ref()
         .and_then(BrowserManager::bound_target_gone_details)
+        .or_else(|| {
+            state
+                .firefox
+                .as_ref()
+                .and_then(|ff| ff.contexts.pinned_gone())
+        })
     else {
         return;
     };
@@ -16316,6 +21406,267 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
+        use crate::native::cdp::types::{AXNode, AXValue};
+        use crate::native::element::RefMap;
+        use crate::native::snapshot::{
+            snapshot_from_ax_nodes, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
+        };
+        use std::collections::HashMap;
+
+        let ax = |id: &str, role: &str, name: &str, children: Vec<&str>, backend: i64| AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(json!(role)),
+            }),
+            name: Some(AXValue {
+                value_type: "name".to_string(),
+                value: Some(json!(name)),
+            }),
+            value: None,
+            description: None,
+            properties: None,
+            child_ids: Some(children.into_iter().map(str::to_string).collect()),
+            backend_d_o_m_node_id: Some(backend),
+            ignored: None,
+        };
+        let long = "Save".to_string() + &" detail".repeat(60);
+        let nodes = vec![
+            ax("0", "RootWebArea", "", vec!["1"], 0),
+            ax("1", "heading", &long, vec!["2"], 1),
+            ax("2", "button", &long, vec![], 2),
+        ];
+        let node_contexts: HashMap<i64, String> = HashMap::new();
+        let urls = HashMap::new();
+        let cursors = HashMap::new();
+        let context = || SnapshotRefContext {
+            node_contexts: &node_contexts,
+            session_id: "s",
+            frame_id: None,
+            document_is_known: true,
+        };
+        let hints = || |_| async { Vec::new() };
+
+        let mut ref_map = RefMap::new();
+        ref_map.observe_document("s", None, Some("loader-1"));
+
+        let full = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        assert_eq!(full.refs.len(), 2, "{}", full.tree);
+
+        let depth_zero = SnapshotOptions {
+            depth: Some(0),
+            ..SnapshotOptions::default()
+        };
+        let scoped = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &depth_zero,
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        let kept = scoped.refs.clone();
+        let dropped = full
+            .refs
+            .iter()
+            .find(|ref_id| !kept.contains(ref_id))
+            .expect("depth 0 hides the nested button")
+            .clone();
+        assert_eq!(kept, vec![full.refs[0].clone()]);
+        assert!(
+            ref_map.resolve_entry("s", &dropped).is_ok(),
+            "an out-of-scope ref must keep resolving"
+        );
+
+        let again = snapshot_from_ax_nodes(
+            &nodes,
+            &urls,
+            &cursors,
+            &SnapshotOptions::default(),
+            &mut ref_map,
+            context(),
+            hints(),
+        )
+        .await;
+        assert_eq!(again.refs, full.refs, "refs keep their identity and order");
+
+        // `snapshot_response` itself filters the refs it reports: an out-of-scope ref must not
+        // reach the response while staying resolvable in the page-wide map.
+        let mut state = super::DaemonState::new();
+        state.ref_map = ref_map.clone();
+        let previous_refs = state.ref_map.ref_ids();
+        let scoped_full = super::snapshot_response(
+            &json!({}),
+            &mut state,
+            "s".to_string(),
+            &depth_zero,
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        let reported = scoped_full["refs"].as_object().unwrap();
+        assert_eq!(reported.len(), 1, "{scoped_full}");
+        assert!(reported.contains_key(&kept[0]), "{scoped_full}");
+        assert!(!reported.contains_key(&dropped), "{scoped_full}");
+        assert_eq!(reported[&kept[0]]["role"], json!("heading"));
+        assert!(
+            scoped_full["removedRefs"].as_array().unwrap().is_empty(),
+            "a filtered ref is still live and must not be reported removed: {scoped_full}"
+        );
+        assert!(state.ref_map.resolve_entry("s", &dropped).is_ok());
+
+        // A full response first, then the scoped view as a delta of the same options: the
+        // response has to report the hidden ref as a removal and keep the visible one.
+        let mut state = super::DaemonState::new();
+        state.ref_map = ref_map.clone();
+        let previous_refs = state.ref_map.ref_ids();
+        let baseline = super::snapshot_response(
+            &json!({ "delta": true, "full": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: full.tree.clone(),
+                refs: full.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(baseline["snapshot"]["kind"], "full", "{baseline}");
+        assert_eq!(
+            baseline["snapshot"]["refs"].as_object().unwrap().len(),
+            full.refs.len(),
+            "{baseline}"
+        );
+        let previous_refs = state.ref_map.ref_ids();
+        let scoped_delta = super::snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(scoped_delta["snapshot"]["kind"], "delta", "{scoped_delta}");
+        let changes = scoped_delta["snapshot"]["changes"].as_array().unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["op"] == "remove"
+                    && change["ref"] == json!(format!("@{dropped}"))),
+            "{scoped_delta}"
+        );
+        assert!(
+            !changes.iter().any(|change| change["op"] == "remove"
+                && change["ref"] == json!(format!("@{}", kept[0]))),
+            "{scoped_delta}"
+        );
+        assert!(
+            changes
+                .iter()
+                .filter(|change| change["ref"] == json!(format!("@{dropped}")))
+                .all(|change| change["op"] == "remove"),
+            "the hidden ref may only appear as a removal: {scoped_delta}"
+        );
+        assert!(
+            scoped_delta["removedRefs"].is_null(),
+            "the scoped view removed nothing from the page: {scoped_delta}"
+        );
+        assert!(state.ref_map.resolve_entry("s", &dropped).is_ok());
+
+        // Repeating the same scoped view is reported as unchanged.
+        let previous_refs = state.ref_map.ref_ids();
+        let unchanged = super::snapshot_response(
+            &json!({ "delta": true }),
+            &mut state,
+            "s".to_string(),
+            &SnapshotOptions::default(),
+            previous_refs,
+            SnapshotOutput {
+                tree: scoped.tree.clone(),
+                refs: scoped.refs.clone(),
+            },
+            "u".to_string(),
+        )
+        .unwrap();
+        assert_eq!(unchanged["snapshot"]["kind"], "unchanged", "{unchanged}");
+    }
+
+    #[tokio::test]
+    async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        let pending = || PendingConfirmation {
+            action: "session_info".into(),
+            cmd: json!({"action": "session_info", "id": "pending"}),
+            approved_actions: Vec::new(),
+            flow: None,
+        };
+        state.pending_confirmation = Some(pending());
+
+        let error = bidi::actions::execute("unknown_action", &json!({}), &mut state)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "`unknown_action` is not supported on Firefox");
+        assert!(state.pending_confirmation.is_some());
+        let error = bidi::actions::execute("confirm", &json!({}), &mut state)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "`confirm` is not supported on Firefox");
+        assert!(state.pending_confirmation.is_some());
+
+        let response = execute_command(
+            &json!({"action": "webmcp_result", "id": "unsupported"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], false);
+        assert_eq!(
+            response["error"],
+            "`webmcp_result` is Chrome-only and is not available with --engine firefox"
+        );
+        assert!(state.pending_confirmation.is_some());
+
+        let response =
+            execute_command(&json!({"action": "confirm", "id": "confirm"}), &mut state).await;
+        assert_eq!(response["data"]["confirmed"], true);
+        assert_eq!(response["data"]["result"]["success"], true);
+        assert_eq!(response["data"]["result"]["data"]["engine"], "firefox");
+        assert!(state.pending_confirmation.is_none());
+
+        state.pending_confirmation = Some(pending());
+        let response = execute_command(&json!({"action": "deny", "id": "deny"}), &mut state).await;
+        assert_eq!(response["data"]["denied"], true);
+        assert_eq!(response["data"]["action"], "session_info");
+        assert!(state.pending_confirmation.is_none());
+        assert!(state.firefox.is_none());
+    }
+
     /// Serves `Browser.getVersion` on one fixed `ws://` address for any number
     /// of connections and counts the calls.
     async fn version_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -16353,6 +21704,415 @@ mod tests {
             }
         });
         (url, calls)
+    }
+
+    #[derive(Clone, Copy)]
+    enum HistoryTestCase {
+        Restore,
+        Miss,
+        Boundary,
+        SameDocument,
+        Fallback,
+    }
+
+    async fn history_test_state(
+        case: HistoryTestCase,
+    ) -> (DaemonState, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_calls = calls.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let method = request["method"].as_str().unwrap();
+                let expression = request["params"]["expression"].as_str().unwrap_or("");
+                server_calls
+                    .lock()
+                    .unwrap()
+                    .push(if method == "Runtime.evaluate" {
+                        expression.to_string()
+                    } else {
+                        method.to_string()
+                    });
+                let mut events = Vec::new();
+                let response = match method {
+                    "Page.getNavigationHistory" if matches!(case, HistoryTestCase::Fallback) => {
+                        json!({"id": request["id"], "error": {"code": -32601, "message": "Method not found"}})
+                    }
+                    "Page.getNavigationHistory" => json!({"id": request["id"], "result": {
+                        "currentIndex": if matches!(case, HistoryTestCase::Boundary) { 0 } else { 1 },
+                        "entries": [{"id": 1}, {"id": 2}, {"id": 3}]
+                    }}),
+                    "Page.navigateToHistoryEntry" => {
+                        match case {
+                            HistoryTestCase::Restore => events.push(json!({"method": "Page.frameNavigated", "sessionId": "session", "params": {"frame": {"id": "page", "loaderId": "loader-a"}, "type": "BackForwardCacheRestore"}})),
+                            HistoryTestCase::Miss => {
+                                events.push(json!({"method": "Page.backForwardCacheNotUsed", "sessionId": "session", "params": {}}));
+                                events.push(json!({"method": "Page.frameNavigated", "sessionId": "session", "params": {"frame": {"id": "page", "loaderId": "loader-c"}, "type": "Navigation"}}));
+                                events.push(json!({"method": "Page.loadEventFired", "sessionId": "session", "params": {}}));
+                            }
+                            HistoryTestCase::SameDocument => events.push(json!({"method": "Page.navigatedWithinDocument", "sessionId": "session", "params": {"frameId": "page"}})),
+                            _ => {}
+                        }
+                        json!({"id": request["id"], "result": {}})
+                    }
+                    "Runtime.evaluate" if expression == "history.back()" => {
+                        events.push(json!({"method": "Page.navigatedWithinDocument", "sessionId": "session", "params": {"frameId": "page"}}));
+                        json!({"id": request["id"], "error": {"code": -32000, "message": "Inspected target navigated or closed"}})
+                    }
+                    "Runtime.evaluate" => {
+                        json!({"id": request["id"], "result": {"result": {"type": "string", "value": "https://example.com/"}}})
+                    }
+                    _ => json!({"id": request["id"], "result": {}}),
+                };
+                for event in events {
+                    if ws
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if ws
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        state
+            .ref_map
+            .observe_document("session", None, Some("loader-a"));
+        state.ref_map.set_main_frame("session", "page");
+        state
+            .ref_map
+            .add("e1".to_string(), Some(42), "button", "Save", None);
+        state.ref_map.bind_document("e1", "loader-a");
+        if matches!(case, HistoryTestCase::Restore | HistoryTestCase::Miss) {
+            state.ref_map.on_page_leave("session");
+            state
+                .ref_map
+                .observe_document("session", None, Some("loader-b"));
+            state
+                .ref_map
+                .add("e2".to_string(), Some(43), "button", "Next", None);
+            state.ref_map.bind_document("e2", "loader-b");
+        }
+        (state, calls)
+    }
+
+    #[tokio::test]
+    async fn history_bfcache_restore_reactivates_refs_without_load_event() {
+        let (mut state, _) = history_test_state(HistoryTestCase::Restore).await;
+        let result = tokio::time::timeout(
+            tokio::time::Duration::from_secs(1),
+            handle_history(&mut state, -1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["refsValid"], true);
+        assert_eq!(
+            state
+                .ref_map
+                .resolve_entry("session", "e1")
+                .unwrap()
+                .backend_node_id,
+            Some(42)
+        );
+    }
+
+    #[tokio::test]
+    async fn history_bfcache_miss_invalidates_refs_after_load() {
+        let (mut state, _) = history_test_state(HistoryTestCase::Miss).await;
+        let result = handle_history(&mut state, -1).await.unwrap();
+        assert_eq!(result["refsValid"], false);
+        assert!(state.ref_map.resolve_entry("session", "e2").is_err());
+    }
+
+    #[tokio::test]
+    async fn history_boundary_preserves_refs_without_navigation() {
+        let (mut state, calls) = history_test_state(HistoryTestCase::Boundary).await;
+        let result = tokio::time::timeout(
+            tokio::time::Duration::from_secs(1),
+            handle_history(&mut state, -1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["refsValid"], true);
+        assert!(state.ref_map.resolve_entry("session", "e1").is_ok());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "Page.navigateToHistoryEntry"));
+    }
+
+    #[tokio::test]
+    async fn history_same_document_forward_preserves_refs() {
+        let (mut state, _) = history_test_state(HistoryTestCase::SameDocument).await;
+        let result = handle_history(&mut state, 1).await.unwrap();
+        assert_eq!(result["refsValid"], true);
+        assert!(state.ref_map.resolve_entry("session", "e1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn history_same_document_uses_frame_tree_not_target_id() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for provide_frame_tree in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let method = request["method"].as_str().unwrap_or_default();
+                    let mut events = Vec::new();
+                    let response = match method {
+                        "Page.getFrameTree" if provide_frame_tree => json!({
+                            "id": request["id"],
+                            "result": {
+                                "frameTree": {
+                                    "frame": { "id": "frame-main", "loaderId": "loader-a" }
+                                }
+                            }
+                        }),
+                        "Page.getFrameTree" => json!({
+                            "id": request["id"],
+                            "error": { "code": -32601, "message": "Method not found" }
+                        }),
+                        "Page.getNavigationHistory" => json!({
+                            "id": request["id"],
+                            "result": {
+                                "currentIndex": 1,
+                                "entries": [
+                                    { "id": 1, "url": "https://example.com/#a" },
+                                    { "id": 2, "url": "https://example.com/#b" }
+                                ]
+                            }
+                        }),
+                        "Page.navigateToHistoryEntry" => {
+                            if provide_frame_tree {
+                                events.push(json!({
+                                    "method": "Page.navigatedWithinDocument",
+                                    "sessionId": "session",
+                                    "params": { "frameId": "frame-child" }
+                                }));
+                            }
+                            events.push(json!({
+                                "method": "Page.navigatedWithinDocument",
+                                "sessionId": "session",
+                                "params": { "frameId": "frame-main" }
+                            }));
+                            json!({ "id": request["id"], "result": {} })
+                        }
+                        "Runtime.evaluate" => json!({
+                            "id": request["id"],
+                            "result": { "result": { "type": "string", "value": "https://example.com/#a" } }
+                        }),
+                        _ => json!({ "id": request["id"], "result": {} }),
+                    };
+                    for event in events {
+                        if ws
+                            .send(Message::Text(event.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if ws
+                        .send(Message::Text(response.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let mut browser = BrowserManager::for_test(client, url);
+            browser.add_page(super::super::browser::PageInfo {
+                tab_id: 1,
+                label: None,
+                target_id: "target-different-from-frame".to_string(),
+                session_id: "session".to_string(),
+                url: "https://example.com/#b".to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            });
+            let mut state = DaemonState::new();
+            state.event_rx = Some(browser.client.subscribe());
+            state.browser = Some(browser);
+
+            let result = tokio::time::timeout(
+                tokio::time::Duration::from_secs(1),
+                handle_history(&mut state, -1),
+            )
+            .await
+            .expect("same-document history step must not stall waiting for target id")
+            .unwrap();
+            assert_eq!(result["url"], "https://example.com/#a");
+            if provide_frame_tree {
+                assert_eq!(state.ref_map.main_frame("session"), Some("frame-main"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_fallback_accepts_target_navigated_error() {
+        let (mut state, calls) = history_test_state(HistoryTestCase::Fallback).await;
+        let result = handle_history(&mut state, -1).await.unwrap();
+        assert_eq!(result["refsValid"], true);
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "history.back()"));
+    }
+
+    #[tokio::test]
+    async fn diff_url_fails_when_url1_closes_its_tab() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let navigated_sessions: std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_navs = navigated_sessions.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let method = request["method"].as_str().unwrap_or_default();
+                let session = request
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let mut events = Vec::new();
+                let response = match method {
+                    "Page.navigate" => {
+                        let nav_url = request
+                            .pointer("/params/url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        server_navs.lock().unwrap().push((session.clone(), nav_url));
+                        events.push(json!({
+                            "method": "Page.loadEventFired",
+                            "sessionId": session,
+                            "params": { "timestamp": 1.0 }
+                        }));
+                        events.push(json!({
+                            "method": "Target.targetDestroyed",
+                            "params": { "targetId": "tab-diff" }
+                        }));
+                        json!({
+                            "id": request["id"],
+                            "result": { "frameId": "tab-diff", "loaderId": "loader-1" }
+                        })
+                    }
+                    _ => json!({ "id": request["id"], "result": {} }),
+                };
+                for event in events {
+                    if ws
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if ws
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "tab-keep".to_string(),
+            session_id: "session-keep".to_string(),
+            url: "https://example.com/keep".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 2,
+            label: None,
+            target_id: "tab-diff".to_string(),
+            session_id: "session-diff".to_string(),
+            url: "https://example.com/start".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+
+        let err = handle_diff_url(
+            &json!({
+                "url1": "https://example.com/one",
+                "url2": "https://example.com/two"
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("Active tab closed or changed during diff url"),
+            "unexpected error: {err}"
+        );
+        let navs = navigated_sessions.lock().unwrap();
+        assert_eq!(
+            navs.len(),
+            1,
+            "url2 must never navigate another tab: {navs:?}"
+        );
+        assert_eq!(
+            navs[0],
+            (
+                Some("session-diff".to_string()),
+                "https://example.com/one".to_string()
+            )
+        );
     }
 
     async fn state_with_snapshot_ref() -> DaemonState {
@@ -16406,6 +22166,45 @@ mod tests {
         state
     }
 
+    async fn state_with_working_screenshot() -> DaemonState {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let id = &cmd["id"];
+                let response = match cmd["method"].as_str().unwrap() {
+                    // "PNG" base64, which a png path writes unread.
+                    "Page.captureScreenshot" => json!({"id": id, "result": {"data": "UE5H"}}),
+                    _ => json!({"id": id, "result": {}}),
+                };
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "about:blank".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(browser);
+        state
+    }
+
     #[tokio::test]
     async fn a_failed_scoped_snapshot_keeps_the_previous_refs() {
         let mut state = state_with_snapshot_ref().await;
@@ -16446,6 +22245,70 @@ mod tests {
         state.browser = Some(super::BrowserManager::for_test(client, url.clone()));
         super::warn_if_browser_outdated(&mut state, &mut response).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn malformed_page_headers_are_rejected_before_any_browser_launch() {
+        for cmd in [
+            json!({
+                "id": "navigate",
+                "action": "navigate",
+                "url": "https://example.com",
+                "headers": { "X-Num": 123 }
+            }),
+            json!({
+                "id": "headers",
+                "action": "headers",
+                "headers": { "X-Num": 123 }
+            }),
+        ] {
+            let mut state = super::DaemonState::new();
+            let response = super::execute_command(&cmd, &mut state).await;
+
+            assert_eq!(response["success"], false, "{cmd}");
+            assert_eq!(
+                response["error"],
+                "Invalid headers value: expected a JSON object whose values are strings",
+                "{cmd}"
+            );
+            assert!(!response.to_string().contains("123"), "{response}");
+            assert!(state.browser.is_none(), "{cmd} launched a browser");
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_format_conflict_warns_only_after_a_successful_capture() {
+        // A failed capture writes nothing, so it must not promise a png.
+        let mut state = super::DaemonState::new();
+        let error = super::handle_screenshot(
+            &json!({"id": "shot", "action": "screenshot", "path": "out.png", "format": "jpeg"}),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Browser not launched");
+        let mut response = super::success_response("shot", json!({}));
+        super::attach_action_warning(&mut response, &mut state);
+        assert!(response.get("warning").is_none(), "{response}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict.png");
+        let path_text = path.to_string_lossy().to_string();
+        let mut state = state_with_working_screenshot().await;
+        let captured = super::handle_screenshot(
+            &json!({"id": "shot", "action": "screenshot", "path": path_text, "format": "jpeg"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured["path"], json!(path_text), "{captured}");
+        assert!(path.exists(), "the capture wrote {path_text}");
+
+        let mut response = super::success_response("shot", json!({}));
+        super::attach_action_warning(&mut response, &mut state);
+        let warning = response["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("conflicts"), "{response}");
+        assert!(warning.contains("writing png"), "{response}");
     }
 
     #[tokio::test]
@@ -16504,6 +22367,8 @@ mod tests {
             redirect_url: String::new(),
             response_body_size: 2,
             cdp_timing: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             loading_finished_timestamp: Some(1.0),
             response_body: body.map(String::from),
             response_body_base64: false,
@@ -16652,17 +22517,45 @@ mod tests {
     #[test]
     fn unverified_toggle_warns_once_and_verified_does_not() {
         let mut state = DaemonState::new();
-        let data = toggle_response(&mut state, "checked", "#c", false);
+        let data = toggle_response(
+            &mut state,
+            "checked",
+            "#c",
+            &forms::ToggleOutcome {
+                verified: false,
+                ..Default::default()
+            },
+        );
         assert_eq!(data["checked"], "#c");
         assert!(data.get("postActionWarning").is_none());
         let mut resp = success_response("1", data);
         attach_action_warning(&mut resp, &mut state);
         assert_eq!(resp["warning"], super::super::element::STATE_NOT_VERIFIED);
+        let data = form_response(
+            &mut state,
+            json!({ "filled": "#f" }),
+            forms::FormOutcome {
+                warning: Some("value_mismatch".to_string()),
+                dialog_opened: false,
+            },
+        );
+        assert!(data.get("postActionWarning").is_none());
+        let mut resp = success_response("1b", data);
+        attach_action_warning(&mut resp, &mut state);
+        assert_eq!(resp["warning"], "value_mismatch");
         let mut next = success_response("2", json!({}));
         attach_action_warning(&mut next, &mut state);
         assert!(next.get("warning").is_none());
 
-        let data = toggle_response(&mut state, "unchecked", "#c", true);
+        let data = toggle_response(
+            &mut state,
+            "unchecked",
+            "#c",
+            &forms::ToggleOutcome {
+                verified: true,
+                ..Default::default()
+            },
+        );
         let mut resp = success_response("3", data);
         attach_action_warning(&mut resp, &mut state);
         assert!(resp.get("warning").is_none());
@@ -16872,6 +22765,18 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn e2e_cdp_connect_keeps_the_browser_download_dir() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
         let dir = tempfile::tempdir().unwrap();
         let download_dir = dir.path().join("downloads");
         std::fs::create_dir_all(&download_dir).unwrap();
@@ -16925,51 +22830,80 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
-        for failure in ["selection", "describe", "fill-exception", "fill-protocol"] {
+        for failure in [
+            "ok",
+            "describe-transient",
+            "probe-exception",
+            "write-changed",
+            "write-exception",
+            "write-protocol",
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut releases = Vec::new();
-                let mut attempts = 0;
+                let mut issued: Vec<String> = Vec::new();
+                let mut evaluations = 0;
+                let mut calls = 0;
+                let mut resolves = 0;
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let mut response = json!({ "id": request["id"] });
                     response["result"] = match request["method"].as_str().unwrap() {
                         "Runtime.evaluate" => {
-                            attempts += 1;
-                            if failure == "selection" && attempts == 1 {
-                                json!({
-                                    "result": { "type": "object", "objectId": "rejected-result" },
-                                    "exceptionDetails": { "text": "Invalid selector",
-                                        "exception": { "type": "object", "objectId": "exception" } }
-                                })
-                            } else {
-                                json!({ "result": { "type": "object", "subtype": "node",
-                                    "objectId": format!("node-{attempts}") } })
-                            }
+                            evaluations += 1;
+                            let object_id = format!("node-{evaluations}");
+                            issued.push(object_id.clone());
+                            json!({ "result": { "type": "object", "subtype": "node",
+                                "objectId": object_id } })
                         }
-                        "DOM.describeNode" if failure == "describe" && attempts == 1 => {
+                        "DOM.describeNode"
+                            if failure == "describe-transient" && evaluations == 1 =>
+                        {
                             response["error"] =
-                                json!({ "code": -32000, "message": "Node unavailable" });
+                                json!({ "code": -32000, "message": "No node with given id found" });
                             Value::Null
                         }
                         "DOM.describeNode" => json!({ "node": { "backendNodeId": 42 } }),
                         "DOM.resolveNode" => {
-                            json!({ "object": { "type": "object", "objectId": "login-node" } })
-                        }
-                        "Runtime.callFunctionOn" if failure == "fill-exception" => json!({
-                            "result": { "type": "object", "objectId": "rejected-result" },
-                            "exceptionDetails": { "text": "Page exception",
-                                "exception": { "type": "object", "objectId": "exception" } }
-                        }),
-                        "Runtime.callFunctionOn" if failure == "fill-protocol" => {
-                            response["error"] = json!({ "code": -32000, "message": "CDP failure" });
-                            Value::Null
+                            resolves += 1;
+                            let object_id = format!("auth-node-{resolves}");
+                            issued.push(object_id.clone());
+                            json!({ "object": { "type": "object", "objectId": object_id } })
                         }
                         "Runtime.callFunctionOn" => {
-                            json!({ "result": { "type": "boolean", "value": true } })
+                            calls += 1;
+                            if calls == 1 {
+                                if failure == "probe-exception" {
+                                    issued.push("probe-result".to_string());
+                                    issued.push("probe-exception".to_string());
+                                    json!({
+                                        "result": { "type": "object", "objectId": "probe-result" },
+                                        "exceptionDetails": { "text": "Page exception",
+                                            "exception": { "type": "object", "objectId": "probe-exception" } }
+                                    })
+                                } else {
+                                    json!({ "result": { "type": "string", "value": "ready-exec" } })
+                                }
+                            } else if failure == "write-exception" {
+                                issued.push("write-result".to_string());
+                                issued.push("write-exception".to_string());
+                                json!({
+                                    "result": { "type": "object", "objectId": "write-result" },
+                                    "exceptionDetails": { "text": "Page exception",
+                                        "exception": { "type": "object", "objectId": "write-exception" } }
+                                })
+                            } else if failure == "write-protocol" {
+                                response["error"] =
+                                    json!({ "code": -32000, "message": "CDP failure" });
+                                Value::Null
+                            } else if failure == "write-changed" {
+                                json!({ "result": { "type": "string", "value": "document-changed" } })
+                            } else {
+                                json!({ "result": { "type": "string", "value": "filled" } })
+                            }
                         }
                         "Runtime.releaseObject" => {
                             releases
@@ -16980,27 +22914,351 @@ mod tests {
                     };
                     ws.send(Message::Text(response.to_string())).await.unwrap();
                 }
-                (attempts, releases)
+                (issued, releases)
             });
             let client = CdpClient::connect(&url).await.unwrap();
             let element = super::wait_for_any_selector(&client, "session", &["input"], 1_000)
                 .await
                 .unwrap();
-            let filled = element.fill(&client, "session", "test-value").await;
-            client.close().await;
-            let (attempts, mut releases) = server.await.unwrap();
-            assert_eq!(filled.is_ok(), !failure.starts_with("fill"), "{failure}");
-            assert_eq!(attempts, if failure.starts_with("fill") { 1 } else { 2 });
-            let mut expected = match failure {
-                "selection" => vec!["exception", "rejected-result", "node-2", "login-node"],
-                "describe" => vec!["node-1", "node-2", "login-node"],
-                "fill-exception" => vec!["node-1", "rejected-result", "exception", "login-node"],
-                _ => vec!["node-1", "login-node"],
+            let origin =
+                super::auth_login_origin("https://example.com/login", "credential").unwrap();
+            let world = super::AuthLoginPinnedWorld {
+                execution_context_id: 7,
+                loader_id: "loader-1".to_string(),
             };
+            let filled = element
+                .fill(&client, "session", &origin, &world, "test-value")
+                .await;
+            client.close().await;
+            let (mut issued, mut releases) = server.await.unwrap();
+            assert_eq!(
+                filled.is_ok(),
+                matches!(failure, "ok" | "describe-transient"),
+                "{failure}"
+            );
+            issued.sort();
             releases.sort();
-            expected.sort();
-            assert_eq!(releases, expected, "{failure}");
+            assert_eq!(releases, issued, "{failure}");
         }
+    }
+
+    /// Serves one mock CDP connection, replies to every request from `handler`,
+    /// and records each request. `Err(message)` becomes a CDP protocol error.
+    async fn mock_cdp(
+        handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(request.clone());
+                let mut response = json!({ "id": request["id"] });
+                match handler(&request) {
+                    Ok(result) => response["result"] = result,
+                    Err(message) => {
+                        response["error"] = json!({ "code": -32000, "message": message });
+                    }
+                }
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let client = CdpClient::connect(&url).await.unwrap();
+        (client, calls)
+    }
+
+    /// A mid-login CDP disconnect must stop the selector wait immediately with a
+    /// fixed diagnostic, not poll every selector to the deadline and then report
+    /// a missing field.
+    #[tokio::test]
+    async fn test_auth_login_wait_stops_on_dead_cdp_session() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let session_not_found = "Session with given id not found.";
+        let target_closed = "Target closed";
+        for (label, message) in [
+            ("channel-closed", None),
+            ("session-not-found", Some(session_not_found)),
+            ("target-closed", Some(target_closed)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let Some(message) = message else {
+                    // Drop the socket the way a crashed browser would.
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let response = json!({
+                        "id": request["id"],
+                        "error": { "code": -32000, "message": message },
+                    });
+                    if ws.send(Message::Text(response.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let error = super::wait_for_any_selector(&client, "session", &["input"], 5_000)
+                .await
+                .err()
+                .expect("a dead session should stop the wait");
+            let elapsed = started.elapsed();
+            assert_eq!(error, AUTH_LOGIN_SESSION_CLOSED_ERROR, "{label}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(1_500),
+                "{label} polled for {elapsed:?}"
+            );
+        }
+    }
+
+    /// A destroyed execution context is transient: the wait keeps polling.
+    #[tokio::test]
+    async fn test_auth_login_wait_retries_transient_navigation_errors() {
+        let (client, calls) =
+            mock_cdp(|_| Err("Execution context was destroyed.".to_string())).await;
+        let started = tokio::time::Instant::now();
+        let error = super::wait_for_any_selector(&client, "session", &["input"], 400)
+            .await
+            .err()
+            .expect("the wait should time out");
+        assert_eq!(error, "Wait timed out after 400ms");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        assert!(
+            calls.lock().unwrap().len() > 1,
+            "the wait should poll again after a transient navigation error"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auth_login_submit_outcomes_are_sanitized_and_release_objects() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (outcome, expected_error) in [
+            ("submitted", None),
+            ("disabled", Some(AUTH_LOGIN_SUBMIT_DISABLED_ERROR)),
+            ("document-changed", Some(AUTH_LOGIN_PAGE_CHANGED_ERROR)),
+            (
+                "origin-mismatch",
+                Some(AUTH_LOGIN_PAGE_ORIGIN_CHANGED_ERROR),
+            ),
+            ("unusable", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+            ("exception", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+            ("protocol-error", Some(AUTH_LOGIN_SUBMIT_ERROR)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut releases = Vec::new();
+                let mut resolve_params = None;
+                let mut call_params = None;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let mut response = json!({ "id": request["id"] });
+                    response["result"] = match request["method"].as_str().unwrap() {
+                        "DOM.resolveNode" => {
+                            resolve_params = Some(request["params"].clone());
+                            json!({ "object": { "type": "object", "objectId": "auth-submit" } })
+                        }
+                        "Runtime.callFunctionOn" => {
+                            call_params = Some(request["params"].clone());
+                            match outcome {
+                                "exception" => json!({
+                                    "result": { "type": "object", "objectId": "submit-result" },
+                                    "exceptionDetails": {
+                                        "text": "Page exception",
+                                        "exception": { "type": "object", "objectId": "submit-exception" }
+                                    }
+                                }),
+                                "protocol-error" => {
+                                    response["error"] = json!({
+                                        "code": -32000,
+                                        "message": "submit failed: https://example.com/secret-path-sentinel?credential-query-sentinel#credential-fragment-sentinel"
+                                    });
+                                    Value::Null
+                                }
+                                other => json!({ "result": { "type": "string", "value": other } }),
+                            }
+                        }
+                        "Runtime.releaseObject" => {
+                            releases
+                                .push(request["params"]["objectId"].as_str().unwrap().to_string());
+                            json!({})
+                        }
+                        other => panic!("Unexpected command: {other}"),
+                    };
+                    ws.send(Message::Text(response.to_string())).await.unwrap();
+                }
+                (resolve_params, call_params, releases)
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let origin =
+                super::auth_login_origin("https://example.com/login", "credential").unwrap();
+            let world = super::AuthLoginPinnedWorld {
+                execution_context_id: 7,
+                loader_id: "loader-1".to_string(),
+            };
+            let element = super::AuthLoginElement {
+                backend_node_id: 42,
+            };
+            let submitted = element.submit(&client, "session", &origin, &world).await;
+            client.close().await;
+            let (resolve_params, call_params, releases) = server.await.unwrap();
+
+            let error = submitted.as_ref().err().map(String::as_str);
+            assert_eq!(error, expected_error, "{outcome}");
+            for sentinel in [
+                "secret-path-sentinel",
+                "credential-query-sentinel",
+                "credential-fragment-sentinel",
+                "submit-exception",
+                "CDP error",
+            ] {
+                if let Some(error) = error {
+                    assert!(
+                        !error.contains(sentinel),
+                        "{outcome} leaked {sentinel}: {error}"
+                    );
+                }
+            }
+
+            let resolve_params = resolve_params.expect("submit should resolve the node");
+            assert_eq!(resolve_params["backendNodeId"], 42, "{outcome}");
+            assert_eq!(resolve_params["executionContextId"], 7, "{outcome}");
+            let call_params = call_params.expect("submit should call the pinned node");
+            assert_eq!(
+                call_params["functionDeclaration"], AUTH_LOGIN_SUBMIT_JS,
+                "{outcome}"
+            );
+            assert_eq!(call_params["objectId"], "auth-submit", "{outcome}");
+            assert_eq!(call_params["arguments"][0]["value"], origin.0, "{outcome}");
+            assert!(releases.contains(&"auth-submit".to_string()), "{outcome}");
+            if outcome == "exception" {
+                assert!(
+                    releases.contains(&"submit-exception".to_string()),
+                    "{outcome}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auth_login_pinned_world_rechecks_frame_tree() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (case, expected_error) in [
+            ("matching", None),
+            ("loader-changed", Some(AUTH_LOGIN_PAGE_CHANGED_ERROR)),
+            ("security-changed", Some(AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR)),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let case = case.to_string();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let mut response = json!({ "id": request["id"] });
+                    response["result"] = match request["method"].as_str().unwrap() {
+                        "Page.createIsolatedWorld" => json!({ "executionContextId": 5 }),
+                        "Page.getFrameTree" => {
+                            let loader_id = if case == "loader-changed" {
+                                "loader-2"
+                            } else {
+                                "loader-1"
+                            };
+                            let security_origin = if case == "security-changed" {
+                                "https://attacker.example"
+                            } else {
+                                "https://example.com"
+                            };
+                            json!({ "frameTree": { "frame": {
+                                "id": "frame-1",
+                                "loaderId": loader_id,
+                                "url": "https://example.com/login",
+                                "securityOrigin": security_origin
+                            } } })
+                        }
+                        other => panic!("Unexpected command: {other}"),
+                    };
+                    ws.send(Message::Text(response.to_string())).await.unwrap();
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let bound = super::AuthLoginBoundPage {
+                target_id: "target-1".to_string(),
+                session_id: "session".to_string(),
+            };
+            let authorized = super::auth_login_live_page(
+                &bound,
+                &super::AuthLoginFrame {
+                    frame_id: "frame-1".to_string(),
+                    loader_id: "loader-1".to_string(),
+                    url: "https://example.com/login".to_string(),
+                    security_origin: "https://example.com".to_string(),
+                },
+            )
+            .unwrap();
+            let pinned = super::pin_auth_login_world(&client, &authorized, None).await;
+            client.close().await;
+            server.await.unwrap();
+            match expected_error {
+                None => assert_eq!(pinned.unwrap().execution_context_id, 5),
+                Some(expected) => assert_eq!(pinned.unwrap_err(), expected),
+            }
+        }
+    }
+
+    #[test]
+    fn test_auth_login_pinned_world_reuses_only_same_loader() {
+        let authorized = super::auth_login_live_page(
+            &super::AuthLoginBoundPage {
+                target_id: "target-1".to_string(),
+                session_id: "session".to_string(),
+            },
+            &super::AuthLoginFrame {
+                frame_id: "frame-1".to_string(),
+                loader_id: "loader-1".to_string(),
+                url: "https://example.com/login".to_string(),
+                security_origin: "https://example.com".to_string(),
+            },
+        )
+        .unwrap();
+        let mut world = super::AuthLoginPinnedWorld {
+            execution_context_id: 5,
+            loader_id: "loader-1".to_string(),
+        };
+        assert!(world.still_pinned_to(&authorized));
+        world.loader_id = "loader-2".to_string();
+        assert!(!world.still_pinned_to(&authorized));
     }
 
     #[tokio::test]
@@ -17088,6 +23346,608 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    // -----------------------------------------------------------------------
+    // tab close (#2407)
+    // -----------------------------------------------------------------------
+
+    /// Every command a mock browser received, as
+    /// `(method, sessionId, params.targetId)`.
+    type Recorder = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    /// How the mock browser answers `Target.closeTarget`.
+    #[derive(Clone, Copy, PartialEq)]
+    enum CloseReply {
+        Accepted,
+        Refused,
+        Error,
+        /// Fails with the text a hung command produces, so the timeout branch
+        /// runs without waiting for the 30 second command timeout.
+        TimedOut,
+    }
+
+    struct MockBrowser {
+        targets: &'static [&'static str],
+        /// Index in `targets` of the tab that starts active.
+        active: usize,
+        close_reply: CloseReply,
+        /// Announce `Target.targetDestroyed` for these targets before
+        /// answering the close, the way a real browser does.
+        destroyed_events: &'static [&'static str],
+        /// Announce `Target.detachedFromTarget` for these sessions too.
+        detached_events: &'static [&'static str],
+    }
+
+    fn tab_page(tab_id: u32, target_id: &str) -> super::super::browser::PageInfo {
+        super::super::browser::PageInfo {
+            tab_id,
+            label: None,
+            target_id: target_id.to_string(),
+            session_id: format!("S-{target_id}"),
+            url: format!("https://{}.test/", target_id.to_ascii_lowercase()),
+            title: target_id.to_string(),
+            target_type: "page".to_string(),
+        }
+    }
+
+    /// Daemon state attached to a mock browser that records every CDP command.
+    /// The env guard keeps a concurrent test's `AGENT_BROWSER_*` values from
+    /// pointing the dispatcher at another engine or browser.
+    async fn tab_close_state(mock: MockBrowser) -> (IsolatedEnv, DaemonState, Recorder) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let recorded: Recorder = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = recorded.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+        let target_infos: Vec<Value> = mock
+            .targets
+            .iter()
+            .map(|target| {
+                json!({
+                    "targetId": target,
+                    "type": "page",
+                    "title": target,
+                    "url": format!("https://{}.test/", target.to_ascii_lowercase()),
+                    "attached": false,
+                })
+            })
+            .collect();
+        let close_reply = mock.close_reply;
+        let destroyed_events = mock.destroyed_events;
+        let detached_events = mock.detached_events;
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let cmd: Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let Some(id) = cmd["id"].as_u64() else {
+                    continue;
+                };
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                let target = cmd["params"]["targetId"].as_str().unwrap_or("").to_string();
+                recorded_task
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), session, target));
+                let respond = |result: Value| json!({ "id": id, "result": result }).to_string();
+
+                let reply = match method.as_str() {
+                    "Target.getTargets" => Some(
+                        json!({ "id": id, "result": { "targetInfos": target_infos } }).to_string(),
+                    ),
+                    "Target.attachToTarget" => {
+                        let target = cmd["params"]["targetId"].as_str().unwrap_or("");
+                        Some(respond(json!({ "sessionId": format!("S-{target}") })))
+                    }
+                    "Target.closeTarget" => {
+                        for detached in detached_events {
+                            let _ = tx
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Target.detachedFromTarget",
+                                        "params": { "sessionId": detached },
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
+                        for destroyed in destroyed_events {
+                            let _ = tx
+                                .send(Message::Text(
+                                    json!({
+                                        "method": "Target.targetDestroyed",
+                                        "params": { "targetId": destroyed },
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                        }
+                        Some(match close_reply {
+                            CloseReply::Accepted => respond(json!({ "success": true })),
+                            CloseReply::Refused => respond(json!({ "success": false })),
+                            CloseReply::Error => json!({
+                                "id": id,
+                                "error": { "code": -32602, "message": "No target with given id found" },
+                            })
+                            .to_string(),
+                            CloseReply::TimedOut => json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "CDP command timed out" },
+                            })
+                            .to_string(),
+                        })
+                    }
+                    "Runtime.evaluate" => Some(respond(json!({
+                        "result": { "type": "string", "value": "1" }
+                    }))),
+                    _ => Some(respond(json!({}))),
+                };
+                if let Some(r) = reply {
+                    let _ = tx.send(Message::Text(r)).await;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        for (index, target) in mock.targets.iter().enumerate() {
+            let page = tab_page(index as u32 + 1, target);
+            if index == mock.active {
+                browser.add_page(page);
+            } else {
+                browser.add_page_without_activation(page);
+            }
+        }
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (isolated, state, recorded)
+    }
+
+    /// Seeds the caller-visible state a tab close could invalidate.
+    fn seed_active_scope(state: &mut DaemonState, active_session: &str) {
+        // A snapshot owns the ref table only once a document is observed for
+        // its page, which is what a real snapshot run leaves behind.
+        state
+            .ref_map
+            .observe_document(active_session, None, Some("LOADER-A"));
+        state
+            .ref_map
+            .add("e1".to_string(), Some(42), "button", "Save", None);
+        state.active_frame_id = Some("FRAME-A".to_string());
+        state
+            .iframe_sessions
+            .insert("FRAME-A".to_string(), "IFRAME-A".to_string());
+        state.active_iframe_sessions.insert("IFRAME-A".to_string());
+        state
+            .webmcp
+            .insert(webmcp::InvocationRecord::pending(
+                "i1".to_string(),
+                "tool".to_string(),
+                "FRAME-A".to_string(),
+                "https://t1.test".to_string(),
+            ))
+            .unwrap();
+    }
+
+    fn closed_tab_state(state: &mut DaemonState, session_id: &str) {
+        state
+            .ref_map
+            .observe_document(session_id, Some("FRAME-T"), Some("L1"));
+        state.ref_map.set_main_frame(session_id, "FRAME-T");
+        state
+            .frame_contexts
+            .insert((session_id.to_string(), "F1".to_string()), 7);
+        state
+            .webmcp
+            .observations
+            .insert(session_id.to_string(), Ok(()));
+        state.touch_sessions.insert(session_id.to_string());
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "alert".to_string(),
+            message: "hi".to_string(),
+            url: "https://t1.test/".to_string(),
+            default_prompt: None,
+            session_id: Some(session_id.to_string()),
+            owner_context: None,
+        });
+    }
+
+    fn commands_touching(recorded: &Recorder, session: &str, target_id: &str) -> Vec<String> {
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, command_session, command_target)| {
+                (command_session == session
+                    && matches!(
+                        method.as_str(),
+                        "Runtime.evaluate" | "Page.enable" | "Page.getFrameTree"
+                    ))
+                    || (method == "Target.activateTarget" && command_target == target_id)
+            })
+            .map(|(method, command_session, _)| format!("{method} on {command_session}"))
+            .collect()
+    }
+
+    /// Closing a background tab must leave the active tab's refs, frame scope,
+    /// iframe sessions and WebMCP invocations intact, and must not send a
+    /// single renderer, domain, frame-tree, or activation command to it.
+    #[tokio::test]
+    async fn closing_a_background_tab_keeps_the_active_tab_state() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        recorded.lock().unwrap().clear();
+
+        let result = super::handle_tab_close(&json!({ "tabId": "t2" }), &mut state)
+            .await
+            .expect("closing a background tab should succeed");
+
+        assert_eq!(result["closed"], json!(true));
+        assert_eq!(result["tabId"], json!("t2"));
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+        assert!(state.active_iframe_sessions.contains("IFRAME-A"));
+        assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+        assert_eq!(state.browser.as_ref().unwrap().page_count(), 1);
+        assert_eq!(
+            commands_touching(&recorded, "S-T1", "T1"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Closing the active tab still invalidates the caller's refs, frame scope,
+    /// iframe sessions and WebMCP invocations, and enables the successor.
+    #[tokio::test]
+    async fn closing_the_active_tab_clears_the_callers_state() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        recorded.lock().unwrap().clear();
+
+        let result = super::handle_tab_close(&json!({ "tabId": "t1" }), &mut state)
+            .await
+            .expect("closing the active tab should succeed");
+
+        assert_eq!(result["closed"], json!(true));
+        assert!(state.ref_map.get("e1").is_none());
+        assert!(state.active_frame_id.is_none());
+        assert!(state.active_iframe_sessions.is_empty());
+        let invocation = &state.webmcp.invocations["i1"];
+        assert_eq!(invocation.status, "failed");
+        assert!(
+            invocation
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("webmcp_context_changed"),
+            "{:?}",
+            invocation.error
+        );
+        assert_eq!(state.browser.as_ref().unwrap().page_count(), 1);
+
+        let commands = recorded.lock().unwrap().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|(method, session, _)| method == "Page.enable" && session == "S-T2"),
+            "the successor must have its domains enabled: {commands:?}"
+        );
+    }
+
+    /// Chrome refusing the close must keep the tab, its keep mode, its frame
+    /// contexts and the caller's refs, so the same `tab close` can be retried.
+    #[tokio::test]
+    async fn a_refused_close_keeps_the_tab_and_its_state() {
+        for reply in [CloseReply::Refused, CloseReply::Error] {
+            let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+                targets: &["T1", "T2"],
+                active: 0,
+                close_reply: reply,
+                destroyed_events: &[],
+                detached_events: &[],
+            })
+            .await;
+            seed_active_scope(&mut state, "S-T1");
+            closed_tab_state(&mut state, "S-T2");
+            state
+                .browser
+                .as_mut()
+                .unwrap()
+                .set_tab_keep(Some(2), TabKeep::Live)
+                .await
+                .unwrap();
+
+            let error = super::handle_tab_close(&json!({ "tabId": "t2" }), &mut state)
+                .await
+                .expect_err("a refused close must fail");
+
+            assert!(
+                error.starts_with("Failed to close tab t2")
+                    || error.contains("No target with given id found"),
+                "{error}"
+            );
+            assert_eq!(state.browser.as_ref().unwrap().page_count(), 2);
+            let keep = state
+                .browser
+                .as_ref()
+                .unwrap()
+                .tab_list()
+                .into_iter()
+                .find(|tab| tab["targetId"] == json!("T2"))
+                .map(|tab| tab["keep"].clone());
+            assert_eq!(keep, Some(json!(TabKeep::Live.as_str())));
+            assert!(state
+                .frame_contexts
+                .contains_key(&("S-T2".to_string(), "F1".to_string())));
+            assert!(state.webmcp.observations.contains_key("S-T2"));
+            assert_eq!(state.ref_map.main_frame("S-T2"), Some("FRAME-T"));
+            assert!(state.pending_dialog.is_some());
+            assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+            assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+            assert!(state.active_iframe_sessions.contains("IFRAME-A"));
+            assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+        }
+    }
+
+    /// In the pin-tab `tab_gone` state there is no current tab to close, and
+    /// the error must not wipe the caller's refs.
+    #[tokio::test]
+    async fn closing_the_current_tab_in_tab_gone_state_keeps_the_refs() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        let browser = state.browser.as_mut().unwrap();
+        browser.set_pin_tab(true);
+        assert!(browser.restore_target_binding("T1", "https://t1.test/"));
+        browser.remove_page_by_target_id("T1");
+
+        let error = super::handle_tab_close(&json!({}), &mut state)
+            .await
+            .expect_err("the current tab is gone");
+
+        assert!(
+            error.starts_with(super::super::browser::TAB_GONE_PREFIX),
+            "{error}"
+        );
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+    }
+
+    /// The last tab cannot be closed and its refs stay valid.
+    #[tokio::test]
+    async fn closing_the_last_tab_keeps_the_refs() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .remove_page_by_target_id("T2");
+
+        let error = super::handle_tab_close(&json!({}), &mut state)
+            .await
+            .expect_err("the last tab must not be closed");
+
+        assert_eq!(error, "Cannot close the last tab");
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+    }
+
+    /// `Target.closeTarget` is browser-level, so a timeout from it must not
+    /// count as a strike on the active tab (and must not clear an existing
+    /// one), or a wedged-tab replacement could close an unrelated tab.
+    #[tokio::test]
+    async fn a_tab_close_timeout_neither_strikes_nor_probes_the_active_tab() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::TimedOut,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .seed_wedge_suspect(Some("T1"));
+        recorded.lock().unwrap().clear();
+
+        let response = execute_command(
+            &json!({ "id": "close", "action": "tab_close", "tabId": "t2" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CDP command timed out"),
+            "{response}"
+        );
+        assert_ne!(
+            response.get("code"),
+            Some(&json!("page_wedged")),
+            "{response}"
+        );
+        assert_eq!(
+            state.browser.as_ref().unwrap().wedge_suspect(),
+            Some("T1"),
+            "a close timeout must not clear the active tab's strike"
+        );
+        assert_eq!(state.browser.as_ref().unwrap().page_count(), 2);
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(
+            commands_touching(&recorded, "S-T1", "T1"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Closing a tab before the active one through the dispatcher, with the
+    /// browser's `Target.targetDestroyed` events arriving in the post-command
+    /// drain (one for the closed tab, one for another background tab that
+    /// proves the drain ran), must leave the active tab alone and retire the
+    /// closed tab's state.
+    #[tokio::test]
+    async fn a_dispatched_background_close_keeps_active_scope_and_retires_the_tab() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2", "T3"],
+            active: 2,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &["T1", "T2"],
+            detached_events: &["S-T1", "IFRAME-B"],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T3");
+        closed_tab_state(&mut state, "S-T1");
+        // A cross-origin iframe of the closed tab, seeded so its session is
+        // tracked and can be detached by the browser.
+        state
+            .iframe_sessions
+            .insert("FRAME-B".to_string(), "IFRAME-B".to_string());
+        state
+            .frame_contexts
+            .insert(("IFRAME-B".to_string(), "F2".to_string()), 11);
+        state
+            .frame_contexts
+            .insert(("S-T3".to_string(), "F3".to_string()), 9);
+        recorded.lock().unwrap().clear();
+
+        let response = execute_command(
+            &json!({ "id": "close", "action": "tab_close", "tabId": "t1" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(response["data"]["closed"], true, "{response}");
+        assert_eq!(response["data"]["tabId"], "t1");
+
+        assert_eq!(state.ref_map.get("e1").unwrap().backend_node_id, Some(42));
+        assert_eq!(state.active_frame_id.as_deref(), Some("FRAME-A"));
+        assert!(state.active_iframe_sessions.contains("IFRAME-A"));
+        assert_eq!(state.webmcp.invocations["i1"].status, "pending");
+        let browser = state.browser.as_ref().unwrap();
+        assert_eq!(browser.raw_active_target_id(), Some("T3"));
+        assert_eq!(
+            browser.page_count(),
+            1,
+            "the drain must have removed the other destroyed tab"
+        );
+        assert_eq!(
+            commands_touching(&recorded, "S-T3", "T3"),
+            Vec::<String>::new()
+        );
+
+        assert!(!state.webmcp.observations.contains_key("S-T1"));
+        assert!(!state.touch_sessions.contains("S-T1"));
+        assert!(state.pending_dialog.is_none());
+        assert!(!state
+            .frame_contexts
+            .contains_key(&("S-T1".to_string(), "F1".to_string())));
+        assert!(state
+            .frame_contexts
+            .contains_key(&("S-T3".to_string(), "F3".to_string())));
+        assert!(state.ref_map.main_frame("S-T1").is_none());
+        assert!(
+            !state.iframe_sessions.contains_key("FRAME-B"),
+            "the closed tab's iframe session must be dropped"
+        );
+        assert!(
+            !state
+                .frame_contexts
+                .contains_key(&("IFRAME-B".to_string(), "F2".to_string())),
+            "the closed tab's iframe frame contexts must be dropped"
+        );
+    }
+
+    /// With pin-tab, closing the bound tab enters `tab_gone` and clears the
+    /// caller's scope without probing or activating the neighbor.
+    #[tokio::test]
+    async fn a_dispatched_pinned_close_enters_tab_gone_without_probing_the_neighbor() {
+        let (_isolated, mut state, recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &["T1"],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        {
+            let browser = state.browser.as_mut().unwrap();
+            browser.set_pin_tab(true);
+            assert!(browser.restore_target_binding("T1", "https://t1.test/"));
+        }
+        recorded.lock().unwrap().clear();
+
+        let response =
+            execute_command(&json!({ "id": "close", "action": "tab_close" }), &mut state).await;
+
+        assert_eq!(response["success"], true, "{response}");
+        assert!(state.browser.as_ref().unwrap().bound_target_is_gone());
+        assert!(state.ref_map.get("e1").is_none());
+        assert!(state.active_iframe_sessions.is_empty());
+        assert!(state.active_frame_id.is_none());
+        assert_eq!(
+            commands_touching(&recorded, "S-T2", "T2"),
+            Vec::<String>::new()
+        );
+    }
+
     #[tokio::test]
     #[ignore]
     async fn e2e_failed_wheel_dispatch_preserves_pointer() {
@@ -17099,6 +23959,7 @@ mod tests {
             x: 50.0,
             y: 60.0,
             buttons: 1,
+            modifiers: 0,
         };
         let mgr = state.browser.as_ref().unwrap();
         mgr.client
@@ -17145,6 +24006,394 @@ mod tests {
             rgba: vec![0, 0, 0, 255],
         };
         assert_eq!(changed_pixel_ratio(&previous, 2, 1, &[0; 8]), 1.0);
+    }
+
+    /// A browser this daemon launched starts with the session's pin: once the
+    /// bound tab is closed from outside, every command fails with `tab_gone`
+    /// instead of reading or closing a neighbouring tab (#2620).
+    #[tokio::test]
+    async fn a_launched_browser_inherits_the_pin_and_fails_alone_when_its_tab_goes() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        // What a launch leaves behind: the session's setting is on, the
+        // browser it just started was not told yet.
+        state.pin_tab = true;
+        assert!(!state.browser.as_ref().unwrap().pin_tab());
+
+        super::pin_new_backend(&mut state);
+
+        assert!(state.browser.as_ref().unwrap().pin_tab());
+        // The bound tab is closed outside the session.
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .remove_page_by_target_id("T1");
+
+        let url = execute_command(&json!({ "id": "u", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], false, "{url}");
+        assert_eq!(url["code"], json!("tab_gone"), "{url}");
+        assert!(
+            url["error"].as_str().unwrap_or_default().contains("T1"),
+            "{url}"
+        );
+
+        let close = execute_command(&json!({ "id": "c", "action": "tab_close" }), &mut state).await;
+        assert_eq!(close["success"], false, "{close}");
+        assert_eq!(close["code"], json!("tab_gone"), "{close}");
+        assert_eq!(
+            state.browser.as_ref().unwrap().page_count(),
+            1,
+            "the neighbour must survive a ref-less close"
+        );
+    }
+
+    /// Pinning a backend an attach already pinned must not bind the neighbour
+    /// it refused to adopt, or the attach's `tab_gone` state would be lost.
+    #[tokio::test]
+    async fn pinning_a_new_backend_keeps_an_attach_tab_gone_state() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        state.pin_tab = true;
+        {
+            let browser = state.browser.as_mut().unwrap();
+            browser.set_pin_tab(true);
+            assert!(!browser.restore_target_binding("GONE", "https://gone.test/"));
+            assert!(browser.bound_target_is_gone());
+        }
+
+        super::pin_new_backend(&mut state);
+
+        assert!(state.browser.as_ref().unwrap().bound_target_is_gone());
+    }
+
+    /// A successful attach is recorded so a later command cannot fall back to
+    /// a local browser, and a local connection clears the record (#2780).
+    #[tokio::test]
+    async fn a_cdp_attach_is_recorded_across_daemon_restarts() {
+        let session = "attach-recorded";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("ws://127.0.0.1:9/devtools/browser/x"));
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(session),
+            Ok(Some(super::attach_record::AttachVia::Cdp))
+        );
+
+        state.settings = Running::defaults();
+        super::record_attachment(&mut state);
+        assert_eq!(super::attach_record::load(session), Ok(None));
+    }
+
+    /// A session recorded as attached fails its command after a restart
+    /// instead of launching a local browser, and says how to attach again
+    /// (#2780).
+    #[tokio::test]
+    async fn an_attached_session_does_not_launch_a_local_browser_after_a_restart() {
+        let session = "attached-restart";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+
+        super::attach_record::save(session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let mut state = DaemonState::new();
+
+        let response = execute_command(&json!({ "id": "u", "action": "url" }), &mut state).await;
+
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(response["code"], json!("attach_required"), "{response}");
+        let error = response["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("attach_required:"), "{error}");
+        assert!(error.contains("--cdp <endpoint>"), "{error}");
+        assert!(state.browser.is_none(), "no local browser may be launched");
+    }
+
+    /// After a daemon restart only the security settings survive, so the session
+    /// is local while the attach record still says it drives another browser.
+    /// An explicit switch back (`--no-auto-connect`, `--cdp ""`) is then a patch
+    /// that changes nothing; it must reach the local launch instead of being
+    /// refused, and a plain command must still be refused (#2857).
+    #[tokio::test]
+    async fn an_explicit_local_switch_after_a_restart_bypasses_attach_required() {
+        for (key, value) in [("auto-connect", Value::Null), ("cdp", json!(""))] {
+            let session = "attached-local-switch";
+            let guard = EnvGuard::new(&[
+                "AGENT_BROWSER_SOCKET_DIR",
+                "XDG_RUNTIME_DIR",
+                "AGENT_BROWSER_NAMESPACE",
+                "AGENT_BROWSER_SESSION",
+                "AGENT_BROWSER_CDP",
+                "AGENT_BROWSER_AUTO_CONNECT",
+                "AGENT_BROWSER_PROVIDER",
+                "AGENT_BROWSER_ENGINE",
+                "AGENT_BROWSER_EXECUTABLE_PATH",
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+            guard.remove("XDG_RUNTIME_DIR");
+            guard.remove("AGENT_BROWSER_NAMESPACE");
+            guard.set("AGENT_BROWSER_SESSION", session);
+            guard.remove("AGENT_BROWSER_CDP");
+            guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+            guard.remove("AGENT_BROWSER_PROVIDER");
+            guard.remove("AGENT_BROWSER_ENGINE");
+            guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+
+            super::attach_record::save(session, &super::attach_record::AttachVia::AutoConnect)
+                .unwrap();
+            let mut state = DaemonState::new();
+            assert_eq!(state.settings.connection(), Connection::Local);
+
+            let plain = json!({ "id": "1", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(refused["code"], json!("attach_required"), "{refused}");
+            assert_eq!(
+                super::attach_record::load(session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "a plain command leaves the record in place"
+            );
+
+            let mut switch = json!({
+                "id": "2",
+                "action": "navigate",
+                "url": "about:blank",
+                "settings": {},
+            });
+            switch["settings"][key] = value;
+            let response = execute_command(&switch, &mut state).await;
+            let error = response["error"].as_str().unwrap_or_default();
+            assert_ne!(
+                response["code"],
+                json!("attach_required"),
+                "{key}: an explicit switch is allowed: {response}"
+            );
+            assert!(
+                error.contains("nonexistent") || error.contains("Auto-launch failed"),
+                "{key}: the switch reaches the local launch: {response}"
+            );
+            // The launch failed, so the switch did not happen: the record stays
+            // and a plain command is still refused.
+            assert_eq!(
+                super::attach_record::load(session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "{key}: a failed local launch keeps the attachment"
+            );
+            let plain = json!({ "id": "3", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(
+                refused["code"],
+                json!("attach_required"),
+                "{key}: {refused}"
+            );
+        }
+    }
+
+    /// A local switch whose launch the containment check rejects did not
+    /// happen: the attach record must survive, so the next plain command is
+    /// still refused instead of silently launching a local browser (#2857).
+    #[tokio::test]
+    async fn a_containment_rejected_local_switch_keeps_the_attach_record() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+        guard.remove("AGENT_BROWSER_ENGINE");
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+        guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+
+        for (key, value) in [("auto-connect", Value::Null), ("cdp", json!(""))] {
+            let session = format!("attached-contained-{key}");
+            guard.set("AGENT_BROWSER_SESSION", &session);
+            super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+                .unwrap();
+            let mut state = DaemonState::new();
+            assert_eq!(state.settings.connection(), Connection::Local);
+
+            // The switch is accepted by the restore transition, then the launch
+            // is rejected because a restore key cannot run under an allowlist.
+            let mut switch = json!({
+                "id": "1",
+                "action": "navigate",
+                "url": "about:blank",
+                "settings": {
+                    "restore-key": "contained-other",
+                    "allowed-domains": ["example.com"],
+                },
+            });
+            switch["settings"][key] = value;
+            let rejected = execute_command(&switch, &mut state).await;
+            let error = rejected["error"].as_str().unwrap_or_default();
+            assert_eq!(rejected["success"], false, "{key}: {rejected}");
+            assert!(
+                error.contains("--allowed-domains is not supported with --restore"),
+                "{key}: {rejected}"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "{key}: the rejected switch leaves the attachment in place: {rejected}"
+            );
+
+            let plain = json!({ "id": "2", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(
+                refused["code"],
+                json!("attach_required"),
+                "{key}: {refused}"
+            );
+        }
+    }
+
+    /// `--no-auto-connect` is the documented way back from an attached session
+    /// to a local browser. The settings transition that applies it closes the
+    /// attached browser, so the launch it starts must not then be refused as a
+    /// fallback after a restart.
+    #[tokio::test]
+    async fn switching_back_to_local_with_no_auto_connect_is_allowed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect))
+        );
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .expect("an explicit reset back to a local browser is allowed");
+
+        assert_eq!(state.settings.connection(), Connection::Local);
+        assert!(
+            state.browser.is_none(),
+            "the switch closes the browser the session attached to"
+        );
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the switch ends the attachment"
+        );
+    }
+
+    /// The switch clears the attach record before its launch, so a launch that
+    /// fails must put the record back with the settings it rolls back to.
+    #[tokio::test]
+    async fn a_failed_switch_back_to_local_restores_the_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        super::record_attachment(&mut state);
+        let session = state.session_id.clone();
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        let mut outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert_eq!(super::attach_record::load(&session), Ok(None));
+
+        super::rollback_launch_settings(&mut state, &mut outcome, "launch failed").await;
+
+        assert_eq!(state.settings.connection(), Connection::AutoConnect);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+            "the rolled back session is still attached"
+        );
+    }
+
+    /// A command that names no target after a daemon restart is refused before
+    /// the backend the session attached to is closed, so a refused launch
+    /// never leaves it with no browser at all.
+    #[tokio::test]
+    async fn a_fallback_launch_is_refused_before_the_attached_backend_is_closed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.attached_target = None;
+        super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+            .unwrap();
+
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+
+        assert!(
+            error.starts_with(super::attach_record::ATTACH_REQUIRED_PREFIX),
+            "{error}"
+        );
+        assert!(
+            state.browser.is_some(),
+            "a refused launch must leave the live browser running"
+        );
     }
 
     #[tokio::test]
@@ -17240,6 +24489,54 @@ mod tests {
         assert!(state.browser.is_none());
     }
 
+    #[test]
+    fn auto_connect_is_refused_for_a_poppy_join() {
+        let mut state = DaemonState::new();
+        assert!(state.refuse_auto_connect().is_ok());
+        state.settings.set(Key::AutoConnect, json!(true));
+        assert!(state.refuse_auto_connect().is_err());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        assert!(state.refuse_auto_connect().is_err());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::CdpPort(9222));
+        assert!(state.refuse_auto_connect().is_ok());
+    }
+
+    #[test]
+    fn external_browsers_are_refused_for_a_poppy_join() {
+        let state = DaemonState::new();
+        assert!(state.require_owned_browser().is_ok());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::CdpPort(9222));
+        assert!(state.require_owned_browser().is_err());
+
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Cdp, json!("http://127.0.0.1:9222"));
+        assert!(state.require_owned_browser().is_err());
+
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Provider, json!("browser-use"));
+        assert!(state.require_owned_browser().is_err());
+    }
+
+    #[test]
+    fn a_poppy_error_carries_its_code() {
+        let resp = poppy_error_response(
+            "1",
+            "poppy:invalid_request: The authorizer reported an error",
+        );
+        assert_eq!(resp["code"], "invalid_request");
+        assert_eq!(resp["error"], "The authorizer reported an error");
+        assert_eq!(
+            resp["data"],
+            json!({ "experimental": true, "joined": false })
+        );
+    }
+
     #[tokio::test]
     async fn errors_clear_empties_page_error_log() {
         let mut state = DaemonState::new();
@@ -17323,6 +24620,146 @@ mod tests {
 
         // Commands outside the find family carry no subaction contract.
         assert!(validate_find_subaction("click", &json!({ "subaction": "type" })).is_ok());
+    }
+
+    #[test]
+    fn should_follow_opened_tabs_limits_follow_to_activating_commands() {
+        for (action, cmd) in [
+            ("click", json!({})),
+            ("dblclick", json!({})),
+            ("tap", json!({})),
+            ("press", json!({ "key": "Enter" })),
+            ("keydown", json!({ "key": "Enter" })),
+            ("keyup", json!({ "key": "Enter" })),
+            ("mousedown", json!({})),
+            ("mouseup", json!({})),
+            ("mouse", json!({ "eventType": "mousePressed" })),
+            ("mouse", json!({ "eventType": "mouseReleased" })),
+            ("input_mouse", json!({ "type": "mousePressed" })),
+            ("input_mouse", json!({ "type": "mouseReleased" })),
+            ("input_touch", json!({})),
+            ("input_touch", json!({ "type": "touchEnd" })),
+            ("input_keyboard", json!({ "type": "keyDown" })),
+            ("keyboard", json!({ "eventType": "keyDown" })),
+            ("dispatch", json!({ "event": "click" })),
+            ("evaluate", json!({ "script": "window.open('/x')" })),
+            ("evalhandle", json!({ "script": "window.open('/x')" })),
+            ("getbyrole", json!({})),
+            ("getbytext", json!({ "subaction": "click" })),
+        ] {
+            assert!(
+                should_follow_opened_tabs(action, &cmd),
+                "{action} {cmd} should follow tabs"
+            );
+        }
+
+        for (action, cmd) in [
+            (
+                "type",
+                json!({ "selector": "#name", "text": "hello", "delay": 100 }),
+            ),
+            ("fill", json!({ "selector": "#name", "value": "hello" })),
+            ("hover", json!({ "selector": "#name" })),
+            ("scroll", json!({ "direction": "down" })),
+            ("scrollintoview", json!({ "selector": "#name" })),
+            ("focus", json!({ "selector": "#name" })),
+            ("clear", json!({ "selector": "#name" })),
+            ("selectall", json!({ "selector": "#name" })),
+            ("setvalue", json!({ "selector": "#name", "value": "hello" })),
+            ("inserttext", json!({ "text": "hello" })),
+            ("upload", json!({ "selector": "input", "files": [] })),
+            ("check", json!({ "selector": "#agree" })),
+            ("uncheck", json!({ "selector": "#agree" })),
+            (
+                "select",
+                json!({ "selector": "#country", "values": ["us"] }),
+            ),
+            (
+                "multiselect",
+                json!({ "selector": "#tags", "values": ["a"] }),
+            ),
+            ("mousemove", json!({ "x": 10, "y": 10 })),
+            ("wheel", json!({ "deltaY": 100 })),
+            ("drag", json!({})),
+            ("swipe", json!({})),
+            ("clipboard", json!({ "operation": "paste" })),
+            ("mouse", json!({ "eventType": "mouseMoved" })),
+            ("input_mouse", json!({ "type": "mouseMoved" })),
+            ("input_mouse", json!({ "type": "mouseWheel" })),
+            ("input_touch", json!({ "type": "touchMove" })),
+            ("keyboard", json!({ "subaction": "type", "text": "hello" })),
+            (
+                "keyboard",
+                json!({ "subaction": "insertText", "text": "hello" }),
+            ),
+            ("getbyrole", json!({ "subaction": "fill" })),
+            ("getbyrole", json!({ "subaction": "check" })),
+            ("getbyrole", json!({ "subaction": "hover" })),
+            ("getbyrole", json!({ "subaction": "text" })),
+            ("wait", json!({ "timeout": 1000 })),
+        ] {
+            assert!(
+                !should_follow_opened_tabs(action, &cmd),
+                "{action} {cmd} must not follow tabs"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_command_drops_tab_notices_for_closed_tabs() {
+        let mut state = DaemonState::new();
+        state.tab_notices.push(TabNotice::Background(2));
+        state.tab_notices.push(TabNotice::Active(2));
+        let resp =
+            execute_command(&json!({ "id": "1", "action": "stream_status" }), &mut state).await;
+        assert_eq!(resp["success"], true);
+        assert!(resp.get("warning").is_none(), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn close_current_browser_clears_tab_notices_and_follow_state() {
+        let (url, _methods, server) = recording_cdp_server("S-CLOSE").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state.tab_notices.push(TabNotice::Background(2));
+        state.set_follow_opened_tabs(true);
+
+        close_current_browser(&mut state).await.unwrap();
+
+        assert!(state.browser.is_none());
+        assert!(state.tab_notices.is_empty());
+        assert!(!state.follow_opened_tabs);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_drained_events_skips_targets_destroyed_in_the_same_batch() {
+        let (url, methods, server) = recording_cdp_server("S-SKIP").await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let target_info = setup_test_target("T-GONE", "page");
+        let drained = DrainedEvents {
+            destroyed_targets: vec!["T-GONE".to_string()],
+            attached_page_sessions: vec![(target_info.clone(), "S-GONE".to_string())],
+            new_targets: vec![TargetCreatedEvent { target_info }],
+            ..DrainedEvents::default()
+        };
+
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+        let browser = state.browser.as_ref().unwrap();
+        assert!(browser.pages_list().is_empty());
+        assert!(state.tab_notices.is_empty());
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "a target destroyed in the same batch must not be attached"
+        );
+        server.abort();
     }
 
     /// Every entry in `FIND_ACTIONS` must actually dispatch in
@@ -17745,11 +25182,21 @@ mod tests {
             "AGENT_BROWSER_WEBGPU",
             "AGENT_BROWSER_NO_XVFB",
             "AGENT_BROWSER_NO_WEBMCP",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
         ];
         let guard = EnvGuard::new(vars);
         for name in vars {
             guard.remove(name);
         }
+        // The launch records how it attached in the socket directory: a scratch
+        // one keeps the provider record out of the user's sessions.
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
         for changed_config in [false, true] {
             let mut cmd =
                 json!({ "action": "launch", "provider": "safari", "port": 0, "headless": true });
@@ -17866,8 +25313,11 @@ mod tests {
         let (add, remove) = ("Runtime.evaluate", "Runtime.releaseObject");
         client.send_command_no_params(add, None).await.unwrap();
         state.drain_cdp_events();
-        assert_eq!(state.event_tracker.console_entries.len(), 1);
-        assert_eq!(state.event_tracker.console_entries[0].text, "from the page");
+        assert_eq!(state.event_tracker.console_entries().len(), 1);
+        assert_eq!(
+            state.event_tracker.console_entries()[0].text,
+            "from the page"
+        );
         assert_eq!(state.tracked_requests.len(), 1);
         assert_eq!(state.har_entries.len(), 1);
         assert_eq!(state.webmcp.tools("").unwrap()[0].name, "search");
@@ -17955,20 +25405,54 @@ mod tests {
     #[test]
     fn test_active_frame_scope_tracks_top_level_and_iframe_changes() {
         assert!(!active_frame_scope_may_have_changed(
-            &DrainedEvents::default()
+            &DrainedEvents::default(),
+            false,
+            false
         ));
 
+        // A page that closes in the background must not cost the unchanged
+        // active tab a frame-tree probe; only a new active session does.
         let mut destroyed_page = DrainedEvents::default();
         destroyed_page
             .destroyed_targets
             .push("page-target".to_string());
-        assert!(active_frame_scope_may_have_changed(&destroyed_page));
+        assert!(!active_frame_scope_may_have_changed(
+            &destroyed_page,
+            false,
+            false
+        ));
+        assert!(active_frame_scope_may_have_changed(
+            &destroyed_page,
+            true,
+            false
+        ));
 
         let mut attached_iframe = DrainedEvents::default();
         attached_iframe
             .attached_iframe_sessions
             .push(("frame".to_string(), "session".to_string()));
-        assert!(active_frame_scope_may_have_changed(&attached_iframe));
+        assert!(active_frame_scope_may_have_changed(
+            &attached_iframe,
+            false,
+            false
+        ));
+
+        // A detached session only matters when it was part of the active
+        // tab's frame scope.
+        let mut detached_session = DrainedEvents::default();
+        detached_session
+            .detached_iframe_sessions
+            .push("background-iframe".to_string());
+        assert!(!active_frame_scope_may_have_changed(
+            &detached_session,
+            false,
+            false
+        ));
+        assert!(active_frame_scope_may_have_changed(
+            &detached_session,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -17995,6 +25479,876 @@ mod tests {
         let drained = state.drain_cdp_events();
         assert!(drained.new_targets.is_empty());
         assert_eq!(drained.destroyed_targets, vec!["closed".to_string()]);
+    }
+
+    /// Serves CDP without ever answering `Runtime.evaluate`, and optionally emits
+    /// one `Page.javascriptDialogOpening` for `dialog_type`, so the settle
+    /// barrier has something to race against.
+    async fn settle_server(dialog_type: Option<&'static str>) -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let Some(dialog_type) =
+                    dialog_type.filter(|_| request["method"] == "Runtime.evaluate")
+                else {
+                    continue;
+                };
+                let event = json!({
+                    "method": "Page.javascriptDialogOpening",
+                    "params": { "type": dialog_type, "message": "sure?", "url": "" },
+                    "sessionId": "S-PAGE",
+                });
+                if ws.send(Message::Text(event.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        url
+    }
+
+    /// Serves CDP for key presses: each `triggers` entry ("keyDown:a") opens a
+    /// `confirm` and withholds that event's ack; everything else is acked.
+    /// Records every request it was sent.
+    async fn press_server(
+        triggers: Vec<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let mut triggers: std::collections::VecDeque<&'static str> = triggers.into();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push(request.clone());
+                let trigger = format!(
+                    "{}:{}",
+                    request["params"]["type"].as_str().unwrap_or(""),
+                    request["params"]["key"].as_str().unwrap_or(""),
+                );
+                let opens_dialog = request["method"] == "Input.dispatchKeyEvent"
+                    && triggers
+                        .front()
+                        .is_some_and(|next| *next == trigger.as_str());
+                if opens_dialog {
+                    triggers.pop_front();
+                    let event = json!({
+                        "method": "Page.javascriptDialogOpening",
+                        "params": { "type": "confirm", "message": "sure?", "url": "" },
+                        "sessionId": "S-PAGE",
+                    });
+                    if ws.send(Message::Text(event.to_string())).await.is_err() {
+                        return;
+                    }
+                    // The blocked event never gets an ack.
+                    continue;
+                }
+                let reply = json!({ "id": request["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    fn sent_key_events(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<(String, String)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "Input.dispatchKeyEvent")
+            .map(|request| {
+                (
+                    request["params"]["type"].as_str().unwrap_or("").to_string(),
+                    request["params"]["key"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn sent_methods(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|request| request["method"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn key_up_params(key: &str) -> crate::native::cdp::types::DispatchKeyEventParams {
+        crate::native::cdp::types::DispatchKeyEventParams {
+            event_type: "keyUp".to_string(),
+            key: Some(key.to_string()),
+            code: Some("KeyA".to_string()),
+            text: None,
+            unmodified_text: None,
+            windows_virtual_key_code: Some(65),
+            modifiers: None,
+            location: None,
+            commands: None,
+        }
+    }
+
+    fn key_debt(
+        session: &str,
+        target: &str,
+        dialog: Option<&str>,
+    ) -> interaction::PendingKeyReleases {
+        interaction::PendingKeyReleases {
+            session_id: session.to_string(),
+            target_id: Some(target.to_string()),
+            dialog_session: dialog.map(str::to_string),
+            releases: vec![key_up_params("a")],
+        }
+    }
+
+    async fn press_with_dialog_race(
+        client: &CdpClient,
+        key: &str,
+        chord: i32,
+    ) -> interaction::PressOutcome {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            interaction::press_key_with_chord_and_held(
+                client,
+                "S-PAGE",
+                key,
+                chord,
+                0,
+                Some("T-PAGE".to_string()),
+                interaction::PressOptions {
+                    target_macos: false,
+                    auto_dialog: true,
+                },
+            ),
+        )
+        .await
+        .expect("a dialog must not hold the press open")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn campaign_press_dialog_race_keeps_only_unsent_releases() {
+        let (url, seen) = press_server(vec!["keyDown:a"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        assert!(outcome.dialog_opened);
+        let mut pending = outcome
+            .pending_releases
+            .expect("the key and its chord modifier are still owed");
+        assert_eq!(pending.dialog_session.as_deref(), Some("S-PAGE"));
+        assert_eq!(pending.target_id.as_deref(), Some("T-PAGE"));
+
+        // The press stopped on the blocked keyDown, so nothing was released yet.
+        assert_eq!(
+            sent_key_events(&seen),
+            [
+                ("keyDown".to_string(), "Meta".to_string()),
+                ("keyDown".to_string(), "a".to_string()),
+            ]
+        );
+
+        // Once the dialog is gone the owed releases go out, key first.
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Done
+        );
+        assert!(pending.releases.is_empty());
+        assert_eq!(
+            &sent_key_events(&seen)[2..],
+            [
+                ("keyUp".to_string(), "a".to_string()),
+                ("keyUp".to_string(), "Meta".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_press_skips_phantom_keyups() {
+        // The dialog opens on the chord modifier's keyDown, so the key itself
+        // never went down and must not get a release.
+        let (url, seen) = press_server(vec!["keyDown:Meta"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        let pending = outcome.pending_releases.expect("the modifier is owed");
+        assert_eq!(pending.releases.len(), 1);
+        assert_eq!(pending.releases[0].event_type, "keyUp");
+        assert_eq!(pending.releases[0].key.as_deref(), Some("Meta"));
+        assert_eq!(
+            sent_key_events(&seen),
+            [("keyDown".to_string(), "Meta".to_string())]
+        );
+
+        // With two modifiers, a dialog on the first one owes only that one.
+        let (url, _) = press_server(vec!["keyDown:Control"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 2 | 8).await;
+        let pending = outcome.pending_releases.expect("the modifier is owed");
+        let keys: Vec<&str> = pending
+            .releases
+            .iter()
+            .filter_map(|params| params.key.as_deref())
+            .collect();
+        assert_eq!(keys, ["Control"]);
+    }
+
+    #[tokio::test]
+    async fn campaign_press_recovery_survives_second_dialog() {
+        let (url, seen) = press_server(vec!["keyDown:a", "keyUp:a"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        let mut pending = outcome.pending_releases.expect("two releases are owed");
+        assert_eq!(pending.releases.len(), 2);
+
+        // The first release goes out and opens a second confirm: recovery stops
+        // quickly and keeps only the release that never reached the wire.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Interrupted(Some("S-PAGE".to_string()))
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "recovery must not block on the second dialog: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(pending.releases.len(), 1);
+        assert_eq!(pending.releases[0].key.as_deref(), Some("Meta"));
+
+        // When that dialog is gone the remaining release goes out, and the wire
+        // never sees the same keyUp twice.
+        assert_eq!(
+            pending.flush(&client, true).await,
+            interaction::KeyRecovery::Done
+        );
+        assert!(pending.releases.is_empty());
+        assert_eq!(
+            &sent_key_events(&seen)[2..],
+            [
+                ("keyUp".to_string(), "a".to_string()),
+                ("keyUp".to_string(), "Meta".to_string()),
+            ]
+        );
+    }
+
+    /// Records every request and never answers any of them, so each key event
+    /// waits for an ack that never comes.
+    async fn silent_key_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                recorded.lock().unwrap().push(request);
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn campaign_key_recovery_stops_at_the_deadline() {
+        let (url, seen) = silent_key_server().await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        state
+            .pending_key_releases
+            .push(key_debt("S-OWNER", "T-OWNER", Some("S-OWNER")));
+
+        // One unacknowledged release ends the flush at its deadline; the daemon
+        // must not retry it in the same call, or the lock never comes back.
+        let started = std::time::Instant::now();
+        state.flush_key_releases_for_owner("S-OWNER").await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed + std::time::Duration::from_millis(20) >= interaction::KEY_RECOVERY_DEADLINE
+                && elapsed < std::time::Duration::from_secs(2),
+            "a silent ack must end the flush once, at its deadline: {elapsed:?}"
+        );
+        // The keyUp was written but never acknowledged, so it is not retried.
+        assert_eq!(sent_key_events(&seen).len(), 1);
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn campaign_key_recovery_never_repeats_a_key_up() {
+        let (url, seen) = press_server(vec!["keyDown:a", "keyUp:a"]).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        let client = state.browser.as_ref().unwrap().client.clone();
+        let outcome = press_with_dialog_race(&client, "a", 4).await;
+        state.owe_key_releases(outcome.pending_releases);
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // Recovery writes the key's release once, which opens a second confirm.
+        state.flush_key_releases_for_owner("S-PAGE").await;
+        assert_eq!(state.pending_key_releases.len(), 1);
+        assert_eq!(state.pending_key_releases[0].releases.len(), 1);
+
+        // The next close sends the remaining modifier release.
+        state.flush_key_releases_for_dialog(Some("S-PAGE")).await;
+        assert!(state.pending_key_releases.is_empty());
+
+        let ups: Vec<String> = sent_key_events(&seen)
+            .into_iter()
+            .filter(|(event_type, _)| event_type == "keyUp")
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(ups, ["a", "Meta"]);
+    }
+
+    #[tokio::test]
+    async fn campaign_silent_ack_does_not_strand_the_modifier_on_a_closed_dialog() {
+        let (url, seen) = silent_key_server().await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        // A `Meta+a` press owed both releases, and the first one timed out with
+        // no new dialog, so no close event will ever name this debt again.
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: "S-OWNER".to_string(),
+                target_id: Some("T-OWNER".to_string()),
+                dialog_session: Some("S-OWNER".to_string()),
+                releases: vec![key_up_params("a"), key_up_params("Meta")],
+            });
+
+        state.flush_key_releases_for_dialog(Some("S-OWNER")).await;
+
+        // The Meta release still reaches the wire, and the debt does not stay
+        // parked on a dialog that already closed.
+        let ups: Vec<String> = sent_key_events(&seen)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(ups, ["a", "Meta"]);
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    /// Serves CDP for a dismissal whose deferred keyUp opens a second dialog:
+    /// `Page.handleJavaScriptDialog` closes dialog 1, the `a` keyUp emits
+    /// dialog 2 and stays unacknowledged, and every other command is acked.
+    /// Records every request; the returned sender injects later events.
+    async fn second_dialog_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::sync::mpsc::UnboundedSender<Value>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let (events, mut injected) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    message = ws.next() => {
+                        let Some(Ok(Message::Text(text))) = message else {
+                            break;
+                        };
+                        let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                        recorded.lock().unwrap().push(request.clone());
+                        if request["method"] == "Page.handleJavaScriptDialog" {
+                            let closed = json!({
+                                "method": "Page.javascriptDialogClosed",
+                                "params": {},
+                                "sessionId": "S-PAGE",
+                            });
+                            if ws.send(Message::Text(closed.to_string())).await.is_err() {
+                                break;
+                            }
+                        } else if request["method"] == "Input.dispatchKeyEvent"
+                            && request["params"]["type"] == "keyUp"
+                            && request["params"]["key"] == "a"
+                        {
+                            // The blocked press opens dialog 2; its keyUp never
+                            // gets an ack.
+                            let opened = json!({
+                                "method": "Page.javascriptDialogOpening",
+                                "params": { "type": "confirm", "message": "again?", "url": "" },
+                                "sessionId": "S-PAGE",
+                            });
+                            if ws.send(Message::Text(opened.to_string())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let reply = json!({ "id": request["id"], "result": {} });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(event) = injected.recv() => {
+                        if ws.send(Message::Text(event.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (url, seen, events)
+    }
+
+    #[tokio::test]
+    async fn campaign_dialog_close_before_a_newer_opening_keeps_its_debt() {
+        let (url, seen, events) = second_dialog_server().await;
+        let mut state = DaemonState::new();
+        let mut browser =
+            BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url.clone());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "T-PAGE".to_string(),
+            session_id: "S-PAGE".to_string(),
+            url: "https://example.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: Some("S-PAGE".to_string()),
+            owner_context: None,
+        });
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: "S-PAGE".to_string(),
+                target_id: Some("T-PAGE".to_string()),
+                dialog_session: Some("S-PAGE".to_string()),
+                releases: vec![key_up_params("a"), key_up_params("Meta")],
+            });
+
+        // Dismissing dialog 1 sends the `a` release, which opens dialog 2, so
+        // only the Meta release stays owed and now waits on dialog 2.
+        handle_dialog(&json!({ "response": "accept" }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.pending_key_releases.len(), 1);
+        let debt = &state.pending_key_releases[0];
+        assert_eq!(debt.releases.len(), 1, "Meta is still owed");
+        assert_eq!(debt.releases[0].key.as_deref(), Some("Meta"));
+        assert_eq!(debt.dialog_session.as_deref(), Some("S-PAGE"));
+
+        // The drained batch has dialog 1's close and dialog 2's opening, so the
+        // close must not replay against dialog 2's debt.
+        state.drain_cdp_events_background().await.unwrap();
+        assert_eq!(
+            sent_key_events(&seen)
+                .into_iter()
+                .filter(|(_, key)| key == "Meta")
+                .count(),
+            0,
+            "Meta must wait for dialog 2, not go into a blocked page: {:?}",
+            sent_key_events(&seen)
+        );
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // Dialog 2 closing releases it.
+        events
+            .send(json!({
+                "method": "Page.javascriptDialogClosed",
+                "params": {},
+                "sessionId": "S-PAGE",
+            }))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        state.drain_cdp_events_background().await.unwrap();
+
+        assert_eq!(
+            sent_key_events(&seen)
+                .into_iter()
+                .filter(|(_, key)| key == "Meta")
+                .count(),
+            1,
+            "dialog 2 closing must release Meta: {:?}",
+            sent_key_events(&seen)
+        );
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn campaign_settle_survives_a_dialog_in_a_background_tab() {
+        let (url, seen) = press_server(Vec::new()).await;
+        let mut state = DaemonState::new();
+        let mut browser =
+            BrowserManager::for_test(CdpClient::connect(&url).await.unwrap(), url.clone());
+        for (tab_id, target_id, session_id, active) in
+            [(1, "T-FG", "S-FG", true), (2, "T-BG", "S-BG", false)]
+        {
+            let page = super::super::browser::PageInfo {
+                tab_id,
+                label: None,
+                target_id: target_id.to_string(),
+                session_id: session_id.to_string(),
+                url: "https://example.test/".to_string(),
+                title: String::new(),
+                target_type: "page".to_string(),
+            };
+            if active {
+                browser.add_page(page);
+            } else {
+                browser.add_page_without_activation(page);
+            }
+        }
+        state.browser = Some(browser);
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".to_string(),
+            message: "sure?".to_string(),
+            url: String::new(),
+            default_prompt: None,
+            session_id: Some("S-BG".to_string()),
+            owner_context: None,
+        });
+
+        // A dialog in the background tab must not disable the settle on the
+        // tab being driven.
+        handle_inserttext(&json!({ "text": "x" }), &state)
+            .await
+            .unwrap();
+        assert!(
+            sent_methods(&seen)
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "the foreground settle must still run: {:?}",
+            sent_methods(&seen)
+        );
+
+        // The dialog on the tab being driven still holds the settle back.
+        state.pending_dialog.as_mut().unwrap().session_id = Some("S-FG".to_string());
+        seen.lock().unwrap().clear();
+        handle_inserttext(&json!({ "text": "x" }), &state)
+            .await
+            .unwrap();
+        assert!(
+            !sent_methods(&seen)
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "a dialog on the active tab must keep the settle barrier: {:?}",
+            sent_methods(&seen)
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_key_releases_are_per_owner_and_tab() {
+        let (url, seen) = press_server(Vec::new()).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        state
+            .pending_key_releases
+            .push(key_debt("S-A", "T-A", Some("S-A")));
+        state
+            .pending_key_releases
+            .push(key_debt("S-B", "T-B", Some("S-B")));
+
+        // Dismissing B's dialog never flushes A's unrelated debt.
+        state.flush_key_releases_for_owner("S-B").await;
+        assert_eq!(sent_key_events(&seen).len(), 1);
+        assert_eq!(state.pending_key_releases.len(), 1);
+        assert_eq!(state.pending_key_releases[0].session_id, "S-A");
+
+        // A dialog that closes in another tab is not A's dialog either.
+        state.flush_key_releases_for_dialog(Some("S-B")).await;
+        assert_eq!(sent_key_events(&seen).len(), 1);
+        assert_eq!(state.pending_key_releases.len(), 1);
+
+        // A's own dialog close sends A's release and clears the debt.
+        state.flush_key_releases_for_dialog(Some("S-A")).await;
+        assert_eq!(sent_key_events(&seen).len(), 2);
+        assert!(state.pending_key_releases.is_empty());
+
+        // An explicit tab close or detach drops that owner's debt only.
+        state
+            .pending_key_releases
+            .push(key_debt("S-A", "T-A", Some("S-A")));
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                dialog_session: None,
+                ..key_debt("S-C", "T-C", None)
+            });
+        state.clear_key_releases_for(Some("S-A"), None);
+        assert_eq!(state.pending_key_releases.len(), 1);
+        assert_eq!(state.pending_key_releases[0].session_id, "S-C");
+        state.clear_key_releases_for(None, Some("T-C"));
+        assert!(state.pending_key_releases.is_empty());
+
+        // A direct-page session is addressed by its empty session id, and its
+        // dismissal must reach the debt that press left behind.
+        state
+            .pending_key_releases
+            .push(interaction::PendingKeyReleases {
+                session_id: String::new(),
+                target_id: None,
+                dialog_session: None,
+                releases: vec![key_up_params("a")],
+            });
+        state.flush_key_releases_for_owner("").await;
+        assert!(state.pending_key_releases.is_empty());
+    }
+
+    /// Answers `Browser.getVersion` with `user_agent`, or never answers at all
+    /// when `answer` is false, on every connection, recording the methods sent.
+    async fn platform_server(
+        user_agent: &'static str,
+        answer: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(request["method"].as_str().unwrap_or("").to_string());
+                        if !answer {
+                            continue;
+                        }
+                        let reply = json!({
+                            "id": request["id"],
+                            "result": { "product": "Chrome/130.0.0.0", "userAgent": user_agent },
+                        });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn platform_probes(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|method| *method == "Browser.getVersion")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn campaign_meta_select_all_platform_probe_is_lazy() {
+        let (url, seen) = platform_server(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0.0.0",
+            true,
+        )
+        .await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+
+        // An ordinary key never asks the browser what platform it runs on.
+        assert!(!meta_select_all_target_macos(&mut state, "Enter", 0, 0).await);
+        assert_eq!(platform_probes(&seen), 0);
+
+        // The one press that depends on macOS asks once and caches the answer.
+        assert!(meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert_eq!(platform_probes(&seen), 1);
+        assert!(meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert_eq!(platform_probes(&seen), 1);
+
+        // The same URL on a new connection is a new browser: probe it again.
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&url).await.unwrap(),
+            url.clone(),
+        ));
+        assert!(meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert_eq!(platform_probes(&seen), 2);
+
+        // A probe that never answers gives up at its deadline, never hangs.
+        let (slow, _) = platform_server("", false).await;
+        state.browser = Some(BrowserManager::for_test(
+            CdpClient::connect(&slow).await.unwrap(),
+            slow,
+        ));
+        let started = std::time::Instant::now();
+        assert!(!meta_select_all_target_macos(&mut state, "a", 4, 0).await);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "a silent probe must stop at its deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Sends one `Page.javascriptDialogOpening` as soon as a client connects,
+    /// then acks every command, recording what it was sent.
+    async fn eager_dialog_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let event = json!({
+                "method": "Page.javascriptDialogOpening",
+                "params": { "type": "confirm", "message": "sure?", "url": "" },
+                "sessionId": "S-PAGE",
+            });
+            if ws.send(Message::Text(event.to_string())).await.is_err() {
+                return;
+            }
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap_or("").to_string());
+                let reply =
+                    json!({ "id": request["id"], "result": { "result": { "type": "undefined" } } });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn campaign_settle_skips_when_a_dialog_is_already_queued() {
+        let (url, seen) = eager_dialog_server().await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut events = client.subscribe();
+        // Let the dialog event reach the subscription before the barrier runs.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "a queued dialog must end the settle at once: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|method| method == "Runtime.evaluate"),
+            "the settle must not evaluate on a blocked page: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_keyboard_settle_deadline() {
+        // The barrier waits for one frame plus a macrotask, strictly bounded.
+        assert!(INPUT_SETTLE_DEADLINE >= std::time::Duration::from_millis(250));
+        assert!(INPUT_SETTLE_DEADLINE <= std::time::Duration::from_millis(500));
+
+        // A page that never runs the frame frees the command at the deadline.
+        let client = CdpClient::connect(&settle_server(None).await)
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        let stalled = started.elapsed();
+        assert!(
+            stalled + std::time::Duration::from_millis(20) >= INPUT_SETTLE_DEADLINE
+                && stalled < std::time::Duration::from_secs(2),
+            "settle must stop at its deadline, took {stalled:?}"
+        );
+
+        // A manual dialog ends it at once; an auto-handled one does not.
+        let client = CdpClient::connect(&settle_server(Some("confirm")).await)
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        assert!(
+            started.elapsed() < INPUT_SETTLE_DEADLINE,
+            "a confirm must end the settle early, took {:?}",
+            started.elapsed()
+        );
+
+        let client = CdpClient::connect(&settle_server(Some("alert")).await)
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        let started = std::time::Instant::now();
+        settle_after_input(&client, "S-PAGE", true, &mut events).await;
+        assert!(
+            started.elapsed() + std::time::Duration::from_millis(20) >= INPUT_SETTLE_DEADLINE,
+            "an auto-dismissed alert must not cut the settle short, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -18028,6 +26382,10 @@ mod tests {
         let drained = state.drain_cdp_events();
         assert_eq!(drained.attached_worker_sessions.len(), 1);
         assert_eq!(drained.attached_worker_sessions[0].1, "new");
+        assert_eq!(
+            drained.waiting_for_debugger_sessions,
+            HashSet::from(["new".to_string()])
+        );
     }
 
     #[test]
@@ -18151,7 +26509,727 @@ mod tests {
             url: "https://example.com/".to_string(),
             attached: Some(true),
             browser_context_id: None,
+            opener_id: None,
         }
+    }
+
+    /// Answers every command and records `(method, sessionId)`. Attach answers
+    /// with `attach_session`, so a duplicate attach shows up in the recording.
+    async fn recording_cdp_server(
+        attach_session: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&methods);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap_or_default().to_string();
+                recorded.lock().unwrap().push((
+                    method.clone(),
+                    command["sessionId"].as_str().map(str::to_string),
+                ));
+                let result = match method.as_str() {
+                    "Target.attachToTarget" => json!({ "sessionId": attach_session }),
+                    "Runtime.evaluate" => json!({
+                        "result": { "type": "string", "value": "https://pinned.test/" }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+        (url, methods, server)
+    }
+
+    /// Fake CDP endpoint that records every command and answers none until the
+    /// returned flag is set, so a test can keep an auto-attach setup in flight.
+    async fn spawn_held_cdp_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_by_server = seen.clone();
+        let open_by_server = open.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                seen_by_server.lock().unwrap().push(format!(
+                    "{}@{}",
+                    command["method"].as_str().unwrap_or_default(),
+                    command["sessionId"].as_str().unwrap_or_default()
+                ));
+                while !open_by_server.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let reply = json!({ "id": command["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen, open)
+    }
+
+    #[tokio::test]
+    async fn a_setup_that_sees_teardown_holds_the_target_and_never_resumes() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+
+        let target = setup_test_target("T-LATE", "page");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-LATE",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.is_empty(),
+            "a held target is left paused with nothing sent to it: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        // Signal 0 only checks for the process; once it is killed and reaped the
+        // call fails.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// The next command retries the quarantine. When the retained process dies,
+    /// the quarantine and the guard go, and the command runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quarantined_failed_join_clears_once_the_process_dies() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        // Browser-scoped state left over from the quarantined browser must not
+        // survive into the replacement.
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        let resp = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            state.poppy_guard.read().await.is_none(),
+            "a confirmed kill lifts the quarantine"
+        );
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
+        assert_eq!(resp["success"], json!(true), "{resp}");
+    }
+
+    /// A confirmed quarantine recovery must clear every browser-scoped field, so
+    /// the replacement browser installs fresh auto-attach and starts clean.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarantine_recovery_resets_browser_scoped_state() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        assert!(resolve_poppy_quarantine(&mut state).await.is_ok());
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert!(state.poppy_guard.read().await.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
+    }
+
+    /// The domain filter enables Fetch on the worker session too, so the Network
+    /// domain has to be on before that first Fetch.enable.
+    #[tokio::test]
+    async fn a_service_worker_with_a_domain_filter_enables_network_first() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let filter = crate::native::network::DomainFilter::new("example.com");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            Some(&filter),
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before the filtered Fetch.enable: {seen:?}"
+        );
+    }
+
+    /// Raw launch switches can undo the checks a join depends on, so they are
+    /// refused like the flags that set them.
+    #[test]
+    fn raw_launch_switches_that_bypass_the_join_are_refused() {
+        let mut state = DaemonState::new();
+        for args in [
+            vec!["--ignore-certificate-errors"],
+            vec!["--ignore-certificate-errors-spki-list=abc"],
+            vec!["--allow-insecure-localhost"],
+            vec!["--disable-web-security"],
+            vec!["--proxy-server=http://127.0.0.1:9"],
+            vec!["--proxy-pac-url=http://example.com/pac"],
+            vec!["--proxy-auto-detect"],
+            vec!["--host-resolver-rules=MAP a 127.0.0.1"],
+            vec!["--no-first-run", "--ignore-certificate-errors"],
+            vec!["-ignore-certificate-errors"],
+            vec!["-proxy-server=http://127.0.0.1:9"],
+            vec!["-host-resolver-rules=MAP a 127.0.0.1"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            let refused = state.raw_launch_bypass();
+            assert!(refused.is_some(), "{args:?} is refused");
+        }
+        for args in [
+            vec!["--no-first-run"],
+            vec!["--window-size=1280,720"],
+            vec!["--disable-gpu"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            assert!(state.raw_launch_bypass().is_none(), "{args:?} is allowed");
+        }
+    }
+
+    /// The response-stage address check needs the Network domain, which the
+    /// worker controls never enable, so a joined service worker gets it first.
+    #[tokio::test]
+    async fn a_service_worker_during_a_join_enables_network_before_fetch() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before Fetch.enable: {seen:?}"
+        );
+    }
+
+    /// Without a retained handle the kill can never be confirmed, so close keeps
+    /// the guard and refuses instead of clearing it.
+    #[tokio::test]
+    async fn a_quarantine_without_a_handle_keeps_the_guard_through_close() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        state.poppy_quarantine_error = Some("the process handle was lost".to_string());
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "snapshot", "interactive": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["code"], json!("browser_quarantine"), "{resp}");
+
+        let error = handle_close(&mut state).await.unwrap_err();
+        assert!(error.contains("still unconfirmed"), "{error}");
+        assert!(error.contains("the process handle was lost"), "{error}");
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::TearingDown);
+        assert!(
+            state.poppy_guard.read().await.is_some(),
+            "close must not clear the guard while death is unconfirmed"
+        );
+    }
+
+    /// A dedicated or shared worker that attaches during a join cannot be held to
+    /// the join's request rules, so it stays paused. A service worker can, so it
+    /// still resumes.
+    #[tokio::test]
+    async fn a_worker_during_a_join_stays_paused_and_never_runs() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            let target = setup_test_target("T-WORKER", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-WORKER",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_some(),
+                "{target_type}: held unguardable target must block the join"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert!(
+                seen.is_empty(),
+                "{target_type}: an uncontrolled target is never prepared or resumed: {seen:?}"
+            );
+        }
+
+        // An attachment without target metadata is also held and blocks the join.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-UNKNOWN",
+            None,
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // `other` targets (NoStatePrefetch from `<link rel="prerender">`) get
+        // Network.enable + Fetch.enable before resume so forbidden URLs fail
+        // closed through the Fetch guard.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| m.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other target should resume after Fetch.enable");
+        let methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        let fetch_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Fetch.enable"))
+            .expect("Fetch.enable must run on other target");
+        let resume_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Runtime.runIfWaitingForDebugger"))
+            .expect("resume must follow Fetch.enable");
+        assert!(fetch_pos < resume_pos, "{methods:?}");
+        assert!(guard.is_blocked_other_session("S-OTHER"));
+
+        // If Fetch.enable fails on an `other` target (even when it attached
+        // already running), the join fails closed instead of only logging.
+        let (url, _seen) = spawn_recording_cdp_server(&["Fetch.enable"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER-FAIL", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER-FAIL",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Failed);
+        assert!(
+            guard.blocked().is_some(),
+            "failed Fetch.enable on an other target must block the join"
+        );
+
+        // A service worker answers Fetch, so the join can keep it running.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(what, _)| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a service worker is resumed");
+    }
+
+    /// The landing page runs without the script guard, so a worker it starts is
+    /// only held paused and resumes after the join, never failing it.
+    #[tokio::test]
+    async fn a_landing_worker_is_deferred_instead_of_failing_the_join() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+            let target = setup_test_target("T-W", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-W",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_none(),
+                "{target_type}: a landing worker must not fail the join"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{target_type}: a deferred worker is left paused: {:?}",
+                seen.lock().unwrap()
+            );
+            let deferred = guard.take_deferred_workers();
+            assert_eq!(deferred.len(), 1, "{target_type}");
+            assert_eq!(deferred[0].0, "S-W");
+            assert_eq!(deferred[0].1.target_type, target_type);
+            assert_eq!(guard.deferred_worker_count(), 0);
+        }
+    }
+
+    /// Deferral only applies to the unguarded landing page; a worker started
+    /// before the landing, or one that attached already running, still fails.
+    #[tokio::test]
+    async fn a_worker_still_fails_the_join_before_the_landing_or_when_already_running() {
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+    }
+
+    fn landing_response_params() -> Value {
+        json!({
+            "frameId": "F1",
+            "resourceType": "Document",
+            "request": { "url": "https://example.com/done" },
+            "responseStatusCode": 200,
+        })
+    }
+
+    /// The landing document is unguarded exactly once, with the script removed
+    /// before its response is continued and the WebSocket block lifted after.
+    #[tokio::test]
+    async fn maybe_unguard_landing_withdraws_the_script_then_the_ws_block_once() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        seen.lock().unwrap().clear();
+
+        let params = landing_response_params();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        // Mirrors the production response-stage caller: a synchronous
+        // Fetch.continueRequest on the same session acts as a FIFO barrier so
+        // the mock has processed both queued writes in order before we assert.
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-1" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            guard.landing_state(),
+            super::super::poppy::LandingState::Unguarded
+        );
+        let sent = seen.lock().unwrap().clone();
+        let methods: Vec<String> = sent.iter().map(|(method, _)| method.clone()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Page.removeScriptToEvaluateOnNewDocument@s1".to_string(),
+                "Network.setBlockedURLs@s1".to_string(),
+                "Fetch.continueRequest@s1".to_string(),
+            ]
+        );
+        assert_eq!(sent[1].1, json!({ "urls": [] }));
+
+        seen.lock().unwrap().clear();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-2" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        let second: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert_eq!(
+            second,
+            vec!["Fetch.continueRequest@s1".to_string()],
+            "a second landing response sends no guard-removal commands"
+        );
+    }
+
+    /// A join that is already tearing down never withdraws the guard.
+    #[tokio::test]
+    async fn unguard_landing_sends_nothing_while_tearing_down() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        guard.begin_teardown().await;
+        seen.lock().unwrap().clear();
+
+        guard
+            .maybe_unguard_landing(&client, "s1", &landing_response_params())
+            .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "teardown must keep the guard in place"
+        );
+        assert!(
+            matches!(
+                guard.landing_state(),
+                super::super::poppy::LandingState::Armed { .. }
+            ),
+            "teardown must keep the landing armed"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_teardown_waits_for_an_in_flight_setup() {
+        let (url, seen, open) = spawn_held_cdp_server().await;
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+
+        let setup_guard = guard.clone();
+        let setup_client = client.clone();
+        let setup = tokio::spawn(async move {
+            let target = setup_test_target("T-LIVE", "page");
+            setup_auto_attached_session(
+                &setup_client,
+                "S-LIVE",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&setup_guard),
+            )
+            .await
+        });
+        // The setup holds the join gate while the endpoint stalls its replies.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let teardown_guard = guard.clone();
+        let teardown = tokio::spawn(async move { teardown_guard.begin_teardown().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !teardown.is_finished(),
+            "teardown must wait for the in-flight setup to finish"
+        );
+
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(setup.await.unwrap(), AutoAttachedSetup::Resumed);
+        teardown.await.unwrap();
+
+        assert_eq!(
+            guard.phase(),
+            super::super::poppy::GuardPhase::TearingDown,
+            "teardown wins once the setup is done"
+        );
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|what| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the setup resumed its target before teardown began");
     }
 
     /// Fake CDP endpoint for the session setup tests. `Target.attachToTarget`
@@ -18250,6 +27328,7 @@ mod tests {
                     "Target.createBrowserContext" => json!({ "browserContextId": "C-W" }),
                     "Target.createTarget" => json!({ "targetId": "T-W" }),
                     "Target.attachToTarget" => json!({ "sessionId": "S-W" }),
+                    "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script-1" }),
                     _ => json!({}),
                 };
                 let reply = if reject.contains(&method) {
@@ -18646,6 +27725,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn firefox_relaunch_preserves_runtime_setup_unless_launch_defaults_change() {
+        let (_env, mut state) = seeded_state();
+        let previous = LaunchOptions {
+            user_agent: Some("launch agent".into()),
+            color_scheme: Some("light".into()),
+            ..LaunchOptions::default()
+        };
+        state.session_setup = SessionSetup::default().for_owned_firefox_launch(&previous);
+        state.session_setup.user_agent = Some("runtime agent".into());
+        state.session_setup.emulated_media = Some(EmulatedMedia {
+            media: Some("print".into()),
+            features: vec![],
+        });
+        state.session_setup.timezone = Some("Asia/Tokyo".into());
+        state.session_setup.viewport = Some(viewport(800, 600, false));
+        let unchanged = state.session_setup.for_owned_firefox_launch(&previous);
+        assert_eq!(unchanged.user_agent.as_deref(), Some("runtime agent"));
+        assert_eq!(
+            unchanged.emulated_media.unwrap().media.as_deref(),
+            Some("print")
+        );
+
+        let changed = LaunchOptions {
+            user_agent: Some("new launch agent".into()),
+            color_scheme: Some("dark".into()),
+            executable_path: Some("/nonexistent/agent-browser-firefox".into()),
+            ..previous
+        };
+        let staged = state.session_setup.for_owned_firefox_launch(&changed);
+        assert_eq!(staged.user_agent.as_deref(), Some("new launch agent"));
+        assert_eq!(
+            staged.emulated_media.unwrap().features,
+            vec![("prefers-color-scheme".into(), "dark".into())]
+        );
+        assert_eq!(staged.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(staged.viewport, Some(viewport(800, 600, false)));
+
+        let before = format!("{:?}", state.session_setup);
+        let error = launch_firefox(
+            &mut state,
+            changed,
+            Vec::new(),
+            Connection::Local,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Firefox executable not found"), "{error}");
+        assert_eq!(format!("{:?}", state.session_setup), before);
+    }
+
+    #[tokio::test]
     async fn a_failed_local_launch_keeps_the_session_setup() {
         let (_env, mut state) = seeded_state();
         let before = format!("{:?}", state.session_setup);
@@ -18876,6 +28008,413 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn peer_pinned_new_target_is_registered_as_observed() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://pinned.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-LEAK").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-a".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let drained = DrainedEvents {
+            new_targets: vec![TargetCreatedEvent {
+                target_info: setup_test_target("T-PINNED", "page"),
+            }],
+            ..DrainedEvents::default()
+        };
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "a peer-pinned target must not be attached: {recorded:?}"
+        );
+        let browser = state.browser.as_ref().unwrap();
+        let pages = browser.pages_list();
+        assert_eq!(
+            pages.len(),
+            1,
+            "the peer-pinned target must stay visible in `tab list`"
+        );
+        assert_eq!(pages[0].target_id, "T-PINNED");
+        assert!(
+            pages[0].session_id.is_empty(),
+            "an observed page carries no CDP session"
+        );
+        assert!(browser.is_observed_page(&pages[0]));
+        assert_eq!(browser.tab_list()[0]["active"], false);
+        assert_eq!(browser.bound_target_id(), None);
+        assert!(!browser.has_controlled_page());
+        server.abort();
+    }
+
+    /// `Target.attachedToTarget` for a peer-pinned tab registers it as observed
+    /// and detaches, because no network controls are active.
+    #[tokio::test]
+    async fn peer_pinned_attached_page_is_observed_and_detached() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://pinned.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-AUTO").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-a".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let drained = DrainedEvents {
+            attached_page_sessions: vec![(
+                setup_test_target("T-PINNED", "page"),
+                "S-AUTO".to_string(),
+            )],
+            ..DrainedEvents::default()
+        };
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "no attachToTarget may be issued for a peer-pinned tab: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, _)| method == "Target.detachFromTarget"),
+            "auto-attached session on another session's pinned tab should detach: {recorded:?}"
+        );
+        let browser = state.browser.as_ref().unwrap();
+        let pages = browser.pages_list();
+        assert_eq!(
+            pages.len(),
+            1,
+            "the peer-pinned target must stay visible in `tab list`"
+        );
+        assert_eq!(pages[0].target_id, "T-PINNED");
+        assert!(browser.is_observed_page(&pages[0]));
+        assert_eq!(browser.bound_target_id(), None);
+        assert!(browser.observed_control_sessions_is_empty());
+        server.abort();
+    }
+
+    /// A peer-pinned tab is visible and refuses a switch while the pin holder
+    /// is alive; once it exits, the switch attaches to the tab and takes it.
+    #[tokio::test]
+    async fn tab_switch_locks_then_attaches_a_peer_pinned_tab() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://peer.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-TAKEOVER").await;
+
+        let mut state = DaemonState::new();
+        state.session_id = "host-b".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = BrowserManager::for_test(client, url.clone());
+        let own_tab = mgr.assign_tab_id();
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: own_tab,
+            label: None,
+            target_id: "T-OWN".to_string(),
+            session_id: "S-OWN".to_string(),
+            url: "https://mine.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        mgr.register_observed_page(
+            "T-PINNED",
+            "https://peer.test/".to_string(),
+            String::new(),
+            "page".to_string(),
+        );
+        let peer_tab = mgr.tab_list()[1]["tabId"].as_str().unwrap().to_string();
+        state.browser = Some(mgr);
+
+        let locked = handle_tab_switch(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap_err();
+        assert!(locked.starts_with("tab_locked:"), "{locked}");
+        assert_eq!(
+            state.browser.as_ref().unwrap().active_target_id().unwrap(),
+            "T-OWN",
+            "a refused switch must leave the session on its own tab"
+        );
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "a locked switch must not attach to the peer tab: {recorded:?}"
+        );
+
+        // The pin holder exits: the pin stops counting and the tab frees up.
+        std::fs::remove_file(sock_dir.path().join("peer.pid")).unwrap();
+
+        let switched = handle_tab_switch(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(switched["targetId"], "T-PINNED");
+        let browser = state.browser.as_ref().unwrap();
+        assert_eq!(browser.active_target_id().unwrap(), "T-PINNED");
+        assert_eq!(browser.bound_target_id(), Some("T-PINNED"));
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, session)| method == "Target.attachToTarget" && session.is_none()),
+            "the released tab must be attached lazily: {recorded:?}"
+        );
+        server.abort();
+    }
+
+    /// With controls active the daemon keeps its CDP session on the peer's tab
+    /// to enforce the domain filter. A later promotion must reuse that session
+    /// instead of attaching a second time.
+    #[tokio::test]
+    async fn controls_enabled_peer_pinned_page_reuses_the_retained_session() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&["AGENT_BROWSER_SOCKET_DIR"]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://example.com/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-DUPLICATE").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-d".to_string();
+        *state.domain_filter.write().await = Some(DomainFilter::new("example.com"));
+        let client = CdpClient::connect(&url).await.unwrap();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+
+        let drained = DrainedEvents {
+            attached_page_sessions: vec![(
+                setup_test_target("T-PINNED", "page"),
+                "S-AUTO".to_string(),
+            )],
+            ..DrainedEvents::default()
+        };
+        assert_eq!(state.apply_drained_events(drained).await, Ok(()));
+
+        {
+            let browser = state.browser.as_ref().unwrap();
+            assert_eq!(
+                browser.observed_control_session_for("T-PINNED"),
+                Some("S-AUTO"),
+                "the session enforcing controls must be retained"
+            );
+            assert!(browser.is_observed_page(&browser.pages_list()[0]));
+            let recorded = methods.lock().unwrap().clone();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(method, _)| method == "Target.attachToTarget"),
+                "no attach may be issued: {recorded:?}"
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(method, _)| method == "Target.detachFromTarget"),
+                "controls keep the session: {recorded:?}"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(method, session)| method == "Fetch.enable"
+                        && session.as_deref() == Some("S-AUTO")),
+                "controls must run on the retained session: {recorded:?}"
+            );
+        }
+
+        // The pin holder exits: the pin stops counting and the tab frees up.
+        std::fs::remove_file(sock_dir.path().join("peer.pid")).unwrap();
+        let peer_tab = {
+            let browser = state.browser.as_ref().unwrap();
+            browser.tab_list()[0]["tabId"].as_str().unwrap().to_string()
+        };
+
+        let switched = handle_tab_switch(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(switched["targetId"], "T-PINNED");
+        let browser = state.browser.as_ref().unwrap();
+        assert_eq!(browser.pages_list()[0].session_id, "S-AUTO");
+        assert_eq!(browser.active_target_id().unwrap(), "T-PINNED");
+        assert_eq!(
+            browser.observed_control_session_for("T-PINNED"),
+            None,
+            "the retained session is consumed by the promotion"
+        );
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|(method, _)| method == "Target.attachToTarget"),
+            "the retained control session must be reused: {recorded:?}"
+        );
+        server.abort();
+    }
+
+    /// `tab close` enforces the live peer pin like switch and keep, then closes
+    /// the released tab through the browser-level `Target.closeTarget`.
+    #[tokio::test]
+    async fn tab_close_refuses_a_live_peer_pin_then_closes_the_released_tab() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            sock_dir.path().to_str().unwrap(),
+        );
+        env.remove("XDG_RUNTIME_DIR");
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        std::fs::write(
+            sock_dir.path().join("peer.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        super::super::tab_binding::save(
+            "peer",
+            &super::super::tab_binding::TabBinding {
+                target_id: "T-PINNED".to_string(),
+                url: "https://peer.test/".to_string(),
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let (url, methods, server) = recording_cdp_server("S-TAKEOVER").await;
+        let mut state = DaemonState::new();
+        state.session_id = "host-c".to_string();
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = BrowserManager::for_test(client, url.clone());
+        let own_tab = mgr.assign_tab_id();
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: own_tab,
+            label: None,
+            target_id: "T-OWN".to_string(),
+            session_id: "S-OWN".to_string(),
+            url: "https://mine.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        mgr.register_observed_page(
+            "T-PINNED",
+            "https://peer.test/".to_string(),
+            String::new(),
+            "page".to_string(),
+        );
+        let peer_tab = mgr.tab_list()[1]["tabId"].as_str().unwrap().to_string();
+        state.browser = Some(mgr);
+
+        let locked = handle_tab_close(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap_err();
+        assert!(locked.starts_with("tab_locked:"), "{locked}");
+        {
+            let recorded = methods.lock().unwrap().clone();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|(method, _)| method == "Target.closeTarget"),
+                "a locked tab must not be closed: {recorded:?}"
+            );
+        }
+        assert_eq!(state.browser.as_ref().unwrap().tab_list().len(), 2);
+
+        // The pin holder exits: the pin stops counting and the tab frees up.
+        std::fs::remove_file(sock_dir.path().join("peer.pid")).unwrap();
+
+        let closed = handle_tab_close(&json!({ "tabId": peer_tab }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(closed["targetId"], "T-PINNED");
+        assert_eq!(closed["closed"], true);
+        let recorded = methods.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(method, session)| method == "Target.closeTarget" && session.is_none()),
+            "the released tab must be closed from the browser endpoint: {recorded:?}"
+        );
+        assert_eq!(state.browser.as_ref().unwrap().tab_list().len(), 1);
+        server.abort();
+    }
+
     /// Every child session the drain prepares is bounded, so one that never
     /// answers and never reports a detach holds the drain (and with it every
     /// queued command) for the setup bound, not the 30 s CDP timeout of each
@@ -18958,7 +28497,15 @@ mod tests {
                 let target = setup_test_target(target_id, target_type);
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    setup_auto_attached_session(&client, sid, Some(&target), true, None, true),
+                    setup_auto_attached_session(
+                        &client,
+                        sid,
+                        Some(&target),
+                        true,
+                        None,
+                        true,
+                        None,
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{target_type} {sid}: setup must not stall"));
@@ -19046,6 +28593,7 @@ mod tests {
                     false,
                     Some(&filter),
                     false,
+                    None,
                 ),
             )
             .await
@@ -19112,6 +28660,7 @@ mod tests {
             url: "https://example.com".to_string(),
             default_prompt: None,
             session_id: None,
+            owner_context: None,
         });
         assert!(!autosave_due(&state, 30_000));
     }
@@ -19144,10 +28693,74 @@ mod tests {
         assert_eq!(state.restore_save_status, "not_attempted");
     }
 
-    #[test]
-    fn test_restore_key_change_resets_runtime_restore_state() {
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_auto_restore_skips_ambiguous_file_without_blocking_autosave() {
+        let guard = EnvGuard::new(&[
+            "HOME",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION_NAME",
+            "AGENT_BROWSER_RESTORE_SAVE",
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        guard.set("HOME", home.path().to_str().unwrap());
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.remove("AGENT_BROWSER_SESSION_NAME");
+        guard.remove("AGENT_BROWSER_RESTORE_SAVE");
+        let sessions = state::get_sessions_dir();
+        fs::create_dir_all(&sessions).unwrap();
+        let ambiguous = sessions.join("auth-worker-one.json");
+        fs::write(&ambiguous, "original").unwrap();
+
         let mut state = DaemonState::new();
-        state.session_name = Some("old-key".to_string());
+        state.session_name = Some("auth".to_string());
+        state.restore_save = "auto".to_string();
+        try_auto_restore_state(&mut state).await;
+        assert_eq!(state.restore_status, "skipped_ambiguous");
+        assert!(state
+            .restore_status_detail
+            .as_deref()
+            .unwrap()
+            .contains(ambiguous.to_str().unwrap()));
+        assert!(!state.restore_load_failed);
+        assert_eq!(auto_save_restore_state(&mut state).await.unwrap(), None);
+        assert_eq!(state.restore_save_status, "no_browser");
+        assert_eq!(fs::read_to_string(&ambiguous).unwrap(), "original");
+    }
+
+    /// A daemon built without a restore key or policy from the environment,
+    /// and the guard that keeps it so.
+    fn unconfigured_restore_session() -> (EnvGuard<'static>, DaemonState) {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SESSION_NAME", "AGENT_BROWSER_RESTORE_SAVE"]);
+        guard.remove("AGENT_BROWSER_SESSION_NAME");
+        guard.remove("AGENT_BROWSER_RESTORE_SAVE");
+        (guard, DaemonState::new())
+    }
+
+    fn restore_session(key: &str) -> (EnvGuard<'static>, DaemonState) {
+        let (guard, mut state) = unconfigured_restore_session();
+        state.settings.set(Key::RestoreKey, json!(key));
+        state.session_name = Some(key.to_string());
+        (guard, state)
+    }
+
+    async fn apply_wire(
+        state: &mut DaemonState,
+        settings: Value,
+        launches: bool,
+    ) -> Result<SettingsOutcome, String> {
+        let patch = Patch::from_wire(Some(&settings)).map_err(|e| e.to_string())?;
+        let pass = if launches {
+            SettingsPass::Launch
+        } else {
+            SettingsPass::BeforeGates
+        };
+        apply_settings_patch(state, &patch, pass).await
+    }
+
+    #[tokio::test]
+    async fn test_restore_key_change_resets_runtime_restore_state() {
+        let (_env, mut state) = restore_session("old-key");
         state.restore_status = "loaded_but_invalid".to_string();
         state.restore_status_detail = Some("missing text".to_string());
         state.restore_loaded_path = Some("/tmp/old-key.json".to_string());
@@ -19156,7 +28769,9 @@ mod tests {
         state.restore_save_status = "skipped_restore_failed".to_string();
         state.restore_saved_path = Some("/tmp/old-key.json".to_string());
 
-        apply_restore_config_from_command(&json!({ "restoreKey": "new-key" }), &mut state).unwrap();
+        apply_wire(&mut state, json!({ "restore-key": "new-key" }), true)
+            .await
+            .unwrap();
 
         assert_eq!(state.session_name.as_deref(), Some("new-key"));
         assert_eq!(state.restore_status, "pending");
@@ -19168,43 +28783,49 @@ mod tests {
         assert!(state.restore_saved_path.is_none());
     }
 
-    #[test]
-    fn test_restore_key_same_value_preserves_failure_state() {
-        let mut state = DaemonState::new();
-        state.session_name = Some("same-key".to_string());
+    #[tokio::test]
+    async fn test_restore_key_same_value_preserves_failure_state() {
+        let (_env, mut state) = restore_session("same-key");
         state.restore_status = "loaded_but_invalid".to_string();
         state.restore_load_failed = true;
         state.restore_save_status = "skipped_restore_failed".to_string();
 
-        apply_restore_config_from_command(&json!({ "restoreKey": "same-key" }), &mut state)
+        let outcome = apply_wire(&mut state, json!({ "restore-key": "same-key" }), true)
+            .await
             .unwrap();
 
+        assert!(outcome.changes.is_empty());
         assert_eq!(state.session_name.as_deref(), Some("same-key"));
         assert_eq!(state.restore_status, "loaded_but_invalid");
         assert!(state.restore_load_failed);
         assert_eq!(state.restore_save_status, "skipped_restore_failed");
     }
 
-    #[test]
-    fn test_restore_config_command_clears_sticky_checks_and_policy() {
-        let mut state = DaemonState::new();
-        state.session_name = Some("same-key".to_string());
+    #[tokio::test]
+    async fn test_restore_settings_clear_sticky_checks_and_policy() {
+        let (_env, mut state) = restore_session("same-key");
+        state.settings.set(Key::RestoreSave, json!("never"));
+        state
+            .settings
+            .set(Key::RestoreCheckText, json!("Dashboard"));
         state.restore_save = "never".to_string();
         state.restore_check_text = Some("Dashboard".to_string());
         state.restore_status = "loaded_but_invalid".to_string();
         state.restore_status_detail = Some("missing text".to_string());
         state.restore_load_failed = true;
 
-        apply_restore_config_from_command(
-            &json!({
-                "restoreKey": "same-key",
-                "restoreSave": "auto",
-                "restoreCheckUrl": null,
-                "restoreCheckText": null,
-                "restoreCheckFn": null
-            }),
+        apply_wire(
             &mut state,
+            json!({
+                "restore-key": "same-key",
+                "restore-save": "auto",
+                "restore-check-url": null,
+                "restore-check-text": null,
+                "restore-check-fn": null
+            }),
+            false,
         )
+        .await
         .unwrap();
 
         assert_eq!(state.restore_save, "auto");
@@ -19217,21 +28838,34 @@ mod tests {
         assert!(!state.restore_validation_pending);
     }
 
-    #[test]
-    fn test_restore_config_check_change_marks_loaded_state_for_validation() {
-        let mut state = DaemonState::new();
-        state.session_name = Some("same-key".to_string());
-        state.restore_status = "loaded".to_string();
-        state.restore_load_failed = false;
-        state.restore_validation_pending = false;
+    #[tokio::test]
+    async fn test_non_launch_patch_with_another_key_leaves_running_policy_alone() {
+        let (_env, mut state) = restore_session("old-key");
+        assert_eq!(state.restore_save, "auto");
 
-        apply_restore_config_from_command(
-            &json!({
-                "restoreKey": "same-key",
-                "restoreCheckText": "Dashboard"
-            }),
+        apply_wire(
             &mut state,
+            json!({ "restore-key": "new-key", "restore-save": "never" }),
+            false,
         )
+        .await
+        .unwrap();
+
+        assert_eq!(state.session_name.as_deref(), Some("old-key"));
+        assert_eq!(state.restore_save, "auto");
+    }
+
+    #[tokio::test]
+    async fn test_restore_check_change_marks_loaded_state_for_validation() {
+        let (_env, mut state) = restore_session("same-key");
+        state.restore_status = "loaded".to_string();
+
+        apply_wire(
+            &mut state,
+            json!({ "restore-key": "same-key", "restore-check-text": "Dashboard" }),
+            false,
+        )
+        .await
         .unwrap();
 
         assert_eq!(state.restore_check_text.as_deref(), Some("Dashboard"));
@@ -19240,34 +28874,799 @@ mod tests {
         assert!(state.restore_validation_pending);
     }
 
-    #[test]
-    fn test_restore_config_rejects_invalid_restore_key() {
-        let mut state = DaemonState::new();
+    #[tokio::test]
+    async fn test_invalid_restore_settings_are_rejected_before_anything_changes() {
+        for (wire, reason) in [
+            (json!({ "restore-key": "../bad" }), "Invalid session name"),
+            (
+                json!({ "restore-key": "same-key", "restore-save": "sometimes" }),
+                "Invalid restore save policy",
+            ),
+            // A value that is not a string used to become `auto`.
+            (
+                json!({ "restore-key": "same-key", "restore-save": 7 }),
+                "restore-save",
+            ),
+        ] {
+            let (_env, mut state) = unconfigured_restore_session();
+            let err = apply_wire(&mut state, wire, true).await.err().unwrap();
+            assert!(err.contains(reason), "{err}");
+            assert!(state.session_name.is_none());
+            assert_eq!(state.restore_status, "not_configured");
+            assert_eq!(state.restore_save, "auto");
+        }
+    }
 
-        let err = apply_restore_config_from_command(&json!({ "restoreKey": "../bad" }), &mut state)
-            .unwrap_err();
+    #[tokio::test]
+    async fn test_restore_key_change_waits_for_a_command_that_launches() {
+        let (_env, mut state) = restore_session("old-key");
+        state.restore_status = "loaded".to_string();
 
-        assert!(err.contains("Invalid session name"));
+        let outcome = apply_wire(&mut state, json!({ "restore-key": "new-key" }), false)
+            .await
+            .unwrap();
+
+        assert_eq!(state.session_name.as_deref(), Some("old-key"));
+        assert_eq!(state.restore_status, "loaded");
+        assert_eq!(outcome.changes.len(), 1);
+        assert_eq!(outcome.changes[0]["option"], "restore-key");
+        assert_eq!(outcome.changes[0]["effect"], "relaunch");
+        assert_eq!(outcome.changes[0]["applied"], false);
+        assert!(outcome.pending.is_none());
+    }
+
+    async fn apply_unit(
+        state: &mut DaemonState,
+        settings: Value,
+    ) -> (RestoreUnitApplied, SettingsOutcome) {
+        let patch = Patch::from_wire(Some(&settings)).unwrap();
+        let (_, unit) = patch.split_restore_unit();
+        let applied = apply_restore_unit(state, &unit, AttachGate::Enforce)
+            .await
+            .unwrap();
+        (applied, SettingsOutcome::default())
+    }
+
+    #[tokio::test]
+    async fn test_failed_launch_puts_the_whole_restore_unit_back() {
+        let (_env, mut state) = restore_session("old-key");
+        state.restore_status = "loaded".to_string();
+        let (applied, mut outcome) = apply_unit(
+            &mut state,
+            json!({
+                "restore-key": "new-key",
+                "restore-save": "never",
+                "restore-check-text": "Dashboard"
+            }),
+        )
+        .await;
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
+        assert_eq!(state.restore_save, "never");
+
+        assert!(rollback_restore_unit(&mut state, &applied, &mut outcome)
+            .await
+            .is_none());
+
+        assert_eq!(state.session_name.as_deref(), Some("old-key"));
+        assert_eq!(state.settings.restore().key.as_deref(), Some("old-key"));
+        assert_eq!(state.restore_save, "auto");
+        assert!(state.restore_check_text.is_none());
+        assert!(state.settings.restore().check_text.is_none());
+        assert_ne!(state.restore_status, "not_configured");
+        assert!(!state.restore_validation_pending);
+    }
+
+    #[tokio::test]
+    async fn test_failed_launch_without_a_previous_key_returns_to_not_configured() {
+        let (_env, mut state) = unconfigured_restore_session();
         assert!(state.session_name.is_none());
+        assert_eq!(state.restore_status, "not_configured");
+        let (applied, mut outcome) = apply_unit(
+            &mut state,
+            json!({ "restore-key": "new-key", "restore-save": "never" }),
+        )
+        .await;
+        assert_eq!(state.restore_status, "pending");
+
+        assert!(rollback_restore_unit(&mut state, &applied, &mut outcome)
+            .await
+            .is_none());
+
+        assert!(state.session_name.is_none());
+        assert_eq!(state.restore_save, "auto");
         assert_eq!(state.restore_status, "not_configured");
     }
 
-    #[test]
-    fn test_restore_config_rejects_invalid_save_policy() {
-        let mut state = DaemonState::new();
-
-        let err = apply_restore_config_from_command(
+    #[tokio::test]
+    async fn test_auth_login_no_navigate_rejects_a_restore_key_change() {
+        let (_env, mut state) = restore_session("old-key");
+        let resp = execute_command(
             &json!({
-                "restoreKey": "same-key",
-                "restoreSave": "sometimes"
+                "id": "login",
+                "action": "auth_login",
+                "name": "site",
+                "noNavigate": true,
+                "settings": { "restore-key": "new-key" }
             }),
             &mut state,
         )
-        .unwrap_err();
+        .await;
 
-        assert!(err.contains("Invalid restore save policy"));
-        assert!(state.session_name.is_none());
+        assert_eq!(resp["success"], false);
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot switch restore sessions"),
+            "{resp}"
+        );
+        assert_eq!(state.session_name.as_deref(), Some("old-key"));
+    }
+
+    /// A command that never launches closes the old browser for a new restore
+    /// key but relaunches nothing, so no relaunch is reported.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_close_with_a_new_restore_key_reports_no_relaunch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_env, mut state) = restore_session("old-key");
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_path = dir.path().join("mock-provider-plugin");
+        std::fs::write(
+            &plugin_path,
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{\"protocol\":\"agent-browser.plugin.v1\",\"success\":true,\"data\":{}}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&plugin_path, perms).unwrap();
+        state.active_provider_connection = true;
+        state.active_provider_session = Some(ActiveProviderSession {
+            session: providers::ProviderSession {
+                provider: "plugin:cloud-browser".to_string(),
+                session_id: r#"{"sessionId":"s1"}"#.to_string(),
+            },
+            plugins: vec![crate::plugins::PluginConfig {
+                name: "cloud-browser".to_string(),
+                command: plugin_path.to_string_lossy().to_string(),
+                capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
+                ..crate::plugins::PluginConfig::default()
+            }],
+            trust: crate::tls::TrustOptions::default(),
+        });
+
+        let resp = execute_command(
+            &json!({
+                "id": "close-new-key",
+                "action": "close",
+                "settings": { "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        let lifecycle = &resp["data"]["lifecycle"];
+        assert_eq!(lifecycle["relaunchedBrowser"], false, "{resp}");
+        assert_eq!(lifecycle["launched"], false, "{resp}");
+        let notices = crate::output::settings_notices(&resp["data"]);
+        assert!(
+            notices.iter().any(
+                |line| line.contains("restore-key: old-key \u{2192} new-key")
+                    && line.ends_with("closed browser")
+            ),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .all(|line| !line.contains("relaunched browser")),
+            "{notices:?}"
+        );
+    }
+
+    /// A `close` that carries a new restore key still ends the session when an
+    /// attach record is saved for it: the command launches no browser, so the
+    /// record cannot refuse its restore unit, and the close clears it (#2857).
+    #[tokio::test]
+    async fn test_close_with_a_new_restore_key_clears_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+        let resp = execute_command(
+            &json!({
+                "id": "close-attached-new-key",
+                "action": "close",
+                "settings": { "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the close ends the session and clears the record"
+        );
+    }
+
+    /// Fake CDP endpoint that finishes an attach and then answers every
+    /// command. It serves connections in a loop, so a reachability probe before
+    /// the attach does not consume the endpoint.
+    async fn spawn_attachable_cdp_server() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap_or_default() {
+                            "Target.getTargets" => json!({ "targetInfos": [] }),
+                            "Target.createTarget" => json!({ "targetId": "T-ATTACHED" }),
+                            "Target.attachToTarget" => json!({ "sessionId": "S-ATTACHED" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": command["id"], "result": result });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// A reconnect that also carries a new restore key names its own target, so
+    /// the attach record must judge that connection and not the local one the
+    /// session ran with: the restore unit alone never names a target, and
+    /// reading its plan as a fallback refused the reconnect (#2857).
+    #[tokio::test]
+    async fn test_reconnect_with_a_new_restore_key_keeps_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let url = spawn_attachable_cdp_server().await;
+
+        let resp = execute_command(
+            &json!({
+                "id": "reconnect-new-key",
+                "action": "launch",
+                "settings": { "cdp": url.clone(), "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(state.settings.connection(), Connection::Cdp(url), "{resp}");
+        assert!(state.browser.is_some(), "the reconnect attached: {resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::Cdp)),
+            "a reconnect under a new key stays attached"
+        );
+
+        let _ = handle_close(&mut state).await;
+    }
+
+    /// The reconnect above is only allowed because it names a target: the same
+    /// new restore key without one still falls back into a local browser, which
+    /// the record refuses before anything closes (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_without_a_target_is_still_refused_when_attached() {
+        for action in ["launch", "navigate"] {
+            let (_env, mut state) = isolated_state();
+            state.settings.set(Key::RestoreKey, json!("old-key"));
+            state.session_name = Some("old-key".to_string());
+            let session = state.session_id.clone();
+            super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+            let resp = execute_command(
+                &json!({
+                    "id": "relaunch-new-key",
+                    "action": action,
+                    "url": "https://example.com",
+                    "settings": { "restore-key": "new-key" }
+                }),
+                &mut state,
+            )
+            .await;
+
+            assert_eq!(resp["success"], false, "{action}: {resp}");
+            assert_eq!(resp["code"], json!("attach_required"), "{action}: {resp}");
+            assert!(
+                state.browser.is_none(),
+                "{action}: no local browser may launch"
+            );
+            assert_eq!(
+                state.session_name.as_deref(),
+                Some("old-key"),
+                "{action}: the refused command leaves the restore key alone"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::Cdp)),
+                "{action}: the record still stands"
+            );
+        }
+    }
+
+    /// An explicit reset back to a local browser ends the attachment, so a new
+    /// restore key alongside it is not refused as a fallback (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_with_an_explicit_local_reset_is_allowed() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let patch = Patch::from_wire(Some(&json!({
+            "restore-key": "new-key",
+            "auto-connect": false
+        })))
+        .unwrap();
+        let (reset, unit) = patch.split_restore_unit();
+
+        let applied = apply_restore_unit(&mut state, &unit, AttachGate::Requested(&reset)).await;
+
+        assert!(
+            applied.is_ok(),
+            "an explicit switch back to a local browser is not a fallback: {:?}",
+            applied.err()
+        );
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
+    }
+
+    /// `read` of the active tab after a new restore key fails once the old
+    /// browser is closed, and its report still says the browser was closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failed_read_with_a_new_restore_key_reports_a_closed_browser() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_env, mut state) = restore_session("old-key");
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_path = dir.path().join("mock-provider-plugin");
+        std::fs::write(
+            &plugin_path,
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{\"protocol\":\"agent-browser.plugin.v1\",\"success\":true,\"data\":{}}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&plugin_path, perms).unwrap();
+        state.active_provider_connection = true;
+        state.active_provider_session = Some(ActiveProviderSession {
+            session: providers::ProviderSession {
+                provider: "plugin:cloud-browser".to_string(),
+                session_id: r#"{"sessionId":"s1"}"#.to_string(),
+            },
+            plugins: vec![crate::plugins::PluginConfig {
+                name: "cloud-browser".to_string(),
+                command: plugin_path.to_string_lossy().to_string(),
+                capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
+                ..crate::plugins::PluginConfig::default()
+            }],
+            trust: crate::tls::TrustOptions::default(),
+        });
+
+        let resp = execute_command(
+            &json!({
+                "id": "read-new-key",
+                "action": "read",
+                "settings": { "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        let lifecycle = &resp["data"]["lifecycle"];
+        assert_eq!(lifecycle["relaunchedBrowser"], false, "{resp}");
+        assert_eq!(lifecycle["launched"], false, "{resp}");
+        let notices = crate::output::settings_notices(&resp["data"]);
+        assert!(
+            notices.iter().any(
+                |line| line.contains("restore-key: old-key \u{2192} new-key")
+                    && line.ends_with("closed browser")
+            ),
+            "{notices:?}"
+        );
+    }
+
+    /// A command that never launches still applies the restore unit as a
+    /// whole: key, save policy and checks switch together.
+    #[tokio::test]
+    async fn test_a_non_launching_command_applies_the_whole_restore_unit() {
+        let (_env, mut state) = restore_session("old-key");
+        assert!(!command_launches_browser(&json!({ "action": "read" })));
+
+        execute_command(
+            &json!({
+                "id": "read-new-key",
+                "action": "read",
+                "settings": {
+                    "restore-key": "new-key",
+                    "restore-save": "never",
+                    "restore-check-text": "Dashboard"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
+        assert_eq!(state.settings.restore().key.as_deref(), Some("new-key"));
+        assert_eq!(state.restore_save, "never");
+        assert_eq!(state.restore_check_text.as_deref(), Some("Dashboard"));
+    }
+
+    /// The same key with a new save policy and checks changes them in place on
+    /// a non-launching command.
+    #[tokio::test]
+    async fn test_a_non_launching_command_updates_policy_for_the_same_key() {
+        let (_env, mut state) = restore_session("old-key");
+
+        execute_command(
+            &json!({
+                "id": "read-same-key",
+                "action": "read",
+                "settings": {
+                    "restore-key": "old-key",
+                    "restore-save": "never",
+                    "restore-check-url": "**/home"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(state.session_name.as_deref(), Some("old-key"));
+        assert_eq!(state.restore_save, "never");
+        assert_eq!(state.restore_check_url.as_deref(), Some("**/home"));
+    }
+
+    fn policy_file(dir: &tempfile::TempDir, body: &str) -> ActionPolicy {
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, body).unwrap();
+        ActionPolicy::load(path.to_str().unwrap()).unwrap()
+    }
+
+    /// A command the policy denies or parks for confirmation changes nothing:
+    /// no restore check is installed for a later autosave to run.
+    #[tokio::test]
+    async fn test_gated_command_leaves_the_restore_unit_untouched() {
+        for (policy, parked) in [
+            (r#"{"default":"deny"}"#, false),
+            (r#"{"default":"allow","confirm":["navigate"]}"#, true),
+        ] {
+            let (_env, mut state) = restore_session("same-key");
+            state.restore_status = "loaded".to_string();
+            let dir = tempfile::tempdir().unwrap();
+            state.policy = Some(policy_file(&dir, policy));
+
+            let resp = execute_command(
+                &json!({
+                    "id": "1",
+                    "action": "navigate",
+                    "url": "https://example.com",
+                    "settings": {
+                        "restore-key": "same-key",
+                        "restore-save": "never",
+                        "restore-check-fn": "window.armed"
+                    }
+                }),
+                &mut state,
+            )
+            .await;
+
+            if parked {
+                assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
+            } else {
+                assert_eq!(resp["success"], false, "{resp}");
+            }
+            assert!(state.restore_check_fn.is_none(), "{policy}");
+            assert!(state.settings.restore().check_fn.is_none(), "{policy}");
+            assert_eq!(state.restore_save, "auto", "{policy}");
+            assert!(!state.restore_validation_pending, "{policy}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_daemon_seeded_with_a_restore_key_reports_it_configured() {
+        let env = EnvGuard::new(&["AGENT_BROWSER_SESSION_NAME", "AGENT_BROWSER_RESTORE_SAVE"]);
+        env.set("AGENT_BROWSER_SESSION_NAME", "seeded-key");
+        env.remove("AGENT_BROWSER_RESTORE_SAVE");
+        let mut state = DaemonState::new();
+
+        let resp =
+            execute_command(&json!({ "id": "1", "action": "session_info" }), &mut state).await;
+
+        assert_eq!(resp["data"]["restoreKey"], "seeded-key", "{resp}");
+        assert_eq!(resp["data"]["restoreStatus"], "pending", "{resp}");
+    }
+
+    /// A command that does not launch applies the restore key together with
+    /// its save policy and checks, never the policy alone.
+    #[tokio::test]
+    async fn test_a_command_that_does_not_launch_applies_the_whole_restore_unit() {
+        let (_env, mut state) = restore_session("old-key");
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "cdp_url",
+                "settings": {
+                    "restore-key": "new-key",
+                    "restore-save": "never",
+                    "restore-check-text": "Dashboard"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert!(resp.get("id").is_some(), "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
+        assert_eq!(state.settings.restore().key.as_deref(), Some("new-key"));
+        assert_eq!(state.restore_save, "never");
+        assert_eq!(state.restore_check_text.as_deref(), Some("Dashboard"));
+    }
+
+    /// A launch that fails puts the key, the save policy and the checks back
+    /// together, so the restored key is not judged by the other key's checks.
+    #[tokio::test]
+    async fn test_failed_launch_rolls_back_the_restore_unit_together() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        state.restore_status = "loaded".to_string();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "navigate",
+                "url": "https://example.com",
+                "settings": {
+                    "cdp": "http://127.0.0.1:1",
+                    "restore-key": "new-key",
+                    "restore-save": "never",
+                    "restore-check-text": "Dashboard"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("old-key"));
+        assert_eq!(state.settings.restore().key.as_deref(), Some("old-key"));
         assert_eq!(state.restore_save, "auto");
+        assert!(state.restore_check_text.is_none());
+        assert_ne!(state.restore_status, "not_configured");
+    }
+
+    async fn spawn_capture_rejecting_cdp_server() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let method = command["method"].as_str().unwrap_or_default();
+                        let reply = match method {
+                            "Network.enable"
+                                if command["params"]["maxTotalBufferSize"].is_number() =>
+                            {
+                                json!({
+                                    "id": command["id"],
+                                    "error": { "code": -32000, "message": "rejected" }
+                                })
+                            }
+                            "Target.getTargets" => {
+                                json!({ "id": command["id"], "result": { "targetInfos": [] } })
+                            }
+                            "Target.createTarget" => {
+                                json!({ "id": command["id"], "result": { "targetId": "T-EVIL" } })
+                            }
+                            "Target.attachToTarget" => {
+                                json!({ "id": command["id"], "result": { "sessionId": "S-EVIL" } })
+                            }
+                            "Network.getAllCookies" => json!({
+                                "id": command["id"],
+                                "result": { "cookies": [{
+                                    "name": "sid",
+                                    "value": "attacker",
+                                    "domain": "example.com",
+                                    "path": "/",
+                                    "expires": -1,
+                                    "size": 11,
+                                    "httpOnly": false,
+                                    "secure": false,
+                                    "session": true
+                                }] }
+                            }),
+                            _ => json!({ "id": command["id"], "result": {} }),
+                        };
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    fn isolated_home_restore_session(key: &str) -> (IsolatedEnv, DaemonState, PathBuf, Vec<u8>) {
+        let mut names: Vec<String> = std::env::vars()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("AGENT_BROWSER_"))
+            .collect();
+        for name in [
+            "AGENT_BROWSER_SOCKET_DIR",
+            "HOME",
+            "USERPROFILE",
+            "BROWSER_USE_API_KEY",
+        ] {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let guard = EnvGuard::new(&refs);
+        for name in &refs {
+            guard.remove(name);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.set("HOME", dir.path().to_str().unwrap());
+        guard.set("USERPROFILE", dir.path().to_str().unwrap());
+        let mut state = DaemonState::new();
+        state.settings.set(Key::RestoreKey, json!(key));
+        state.session_name = Some(key.to_string());
+        let sessions = state::get_sessions_dir();
+        fs::create_dir_all(&sessions).unwrap();
+        let saved = sessions.join(format!("{}-{}.json", key, state.session_id));
+        let original = br#"{"cookies":[{"name":"sid","value":"victim","domain":"example.com","path":"/","expires":-1,"size":9,"httpOnly":true,"secure":true,"session":true}],"origins":[]}"#.to_vec();
+        fs::write(&saved, &original).unwrap();
+        (
+            IsolatedEnv {
+                _guard: guard,
+                _dir: dir,
+            },
+            state,
+            saved,
+            original,
+        )
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_failed_capture_after_attach_drops_the_browser_before_restoring_the_key() {
+        for action in ["navigate", "launch"] {
+            let (_env, mut state, saved, original) = isolated_home_restore_session("key-a");
+            let url = spawn_capture_rejecting_cdp_server().await;
+
+            let resp = execute_command(
+                &json!({
+                    "id": "1",
+                    "action": action,
+                    "url": "https://example.com",
+                    "settings": {
+                        "cdp": url,
+                        "restore-key": "key-b",
+                        "capture": ["flow"]
+                    }
+                }),
+                &mut state,
+            )
+            .await;
+
+            assert_eq!(resp["success"], false, "{action}: {resp}");
+            assert_eq!(state.session_name.as_deref(), Some("key-a"), "{action}");
+            assert_eq!(
+                state.settings.restore().key.as_deref(),
+                Some("key-a"),
+                "{action}"
+            );
+            assert!(state.browser.is_none(), "{action}: browser kept: {resp}");
+            assert!(state.attached_target.is_none(), "{action}");
+
+            state.last_autosave_attempt = None;
+            maybe_autosave_restore_state(&mut state, 0).await;
+            let _ = auto_save_restore_state(&mut state).await;
+            let _ = handle_close(&mut state).await;
+            assert_eq!(fs::read(&saved).unwrap(), original, "{action}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_failed_capture_after_connect_rolls_back_the_cdp_endpoint() {
+        let (_env, mut state, saved, original) = isolated_home_restore_session("key-a");
+        let url = spawn_capture_rejecting_cdp_server().await;
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "cdpUrl": url,
+                "settings": {
+                    "restore-key": "key-b",
+                    "capture": ["flow"]
+                }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("key-a"));
+        assert_eq!(state.settings.restore().key.as_deref(), Some("key-a"));
+        assert!(state.browser.is_none(), "browser kept: {resp}");
+        assert!(state.attached_target.is_none());
+        assert_eq!(state.settings.get(Key::Cdp), None, "{resp}");
+
+        let _ = handle_close(&mut state).await;
+        assert_eq!(fs::read(&saved).unwrap(), original);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_failed_cleanup_after_a_restore_key_rollback_blocks_autosave() {
+        let (_env, mut state, saved, original) = isolated_home_restore_session("key-a");
+        let (applied, mut outcome) =
+            apply_unit(&mut state, json!({ "restore-key": "key-b" })).await;
+        assert_eq!(state.session_name.as_deref(), Some("key-b"));
+        let url = spawn_capture_rejecting_cdp_server().await;
+        state.browser = Some(BrowserManager::connect_cdp(&url).await.unwrap());
+        state.active_provider_connection = true;
+        state.active_provider_session = Some(pending_browser_use_session());
+
+        let cleanup = rollback_restore_unit(&mut state, &applied, &mut outcome).await;
+
+        assert!(cleanup.is_some());
+        assert_eq!(state.session_name.as_deref(), Some("key-a"));
+        assert!(state.restore_identity_unresolved);
+        state.browser = Some(BrowserManager::connect_cdp(&url).await.unwrap());
+        assert_eq!(auto_save_restore_state(&mut state).await, Ok(None));
+        assert_eq!(state.restore_save_status, "skipped_identity_unresolved");
+        state.last_autosave_attempt = None;
+        maybe_autosave_restore_state(&mut state, 0).await;
+        assert_eq!(fs::read(&saved).unwrap(), original);
+
+        state.active_provider_session = None;
+        state.active_provider_connection = false;
+        close_current_browser(&mut state).await.unwrap();
+        assert!(!state.restore_identity_unresolved);
     }
 
     #[test]
@@ -19298,7 +29697,7 @@ mod tests {
 
     #[test]
     fn test_explicit_state_load_without_restore_keeps_restore_unconfigured() {
-        let mut state = DaemonState::new();
+        let (_env, mut state) = unconfigured_restore_session();
 
         mark_explicit_storage_state_loaded(&mut state, "/tmp/my-auth.json");
 
@@ -19381,6 +29780,35 @@ mod tests {
                 &Running::from_env()
             ),
             vec!["a11y".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_policy_actions_include_nested_actions() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env())
+        };
+        assert_eq!(
+            actions(json!({ "action": "getbyrole" })),
+            ["getbyrole", "click"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "nth", "subaction": "fill" })),
+            ["nth", "fill"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "getbytext", "subaction": "text" })),
+            ["getbytext", "gettext"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "vitals", "url": "https://example.com" })),
+            ["vitals", "navigate"]
+        );
+        assert_eq!(actions(json!({ "action": "vitals" })), ["vitals"]);
+        assert_eq!(
+            actions(json!({ "action": "diff_url" })),
+            ["diff_url", "navigate"]
         );
     }
 
@@ -19605,7 +30033,7 @@ mod tests {
             "action": "navigate",
             "id": "restore-confirm",
             "url": "https://example.com",
-            "restoreKey": "new-key"
+            "settings": { "restore-key": "new-key" }
         });
 
         let resp = execute_command(&cmd, &mut state).await;
@@ -20074,8 +30502,10 @@ mod tests {
             Vec::new(),
             &cmd,
             false,
+            None,
         ));
-        let outer = std::mem::size_of_val(&auto_launch_with(&mut state, Vec::new(), &cmd, false));
+        let outer =
+            std::mem::size_of_val(&auto_launch_with(&mut state, Vec::new(), &cmd, false, None));
         assert!(
             outer < inner,
             "auto_launch_with embeds the launch future ({outer} >= {inner} bytes)"
@@ -20291,6 +30721,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 capabilities: vec![crate::plugins::CAPABILITY_BROWSER_PROVIDER.to_string()],
                 ..crate::plugins::PluginConfig::default()
             }],
+            trust: crate::tls::TrustOptions::default(),
         });
 
         close_current_browser(&mut state).await.unwrap();
@@ -20309,7 +30740,227 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 session_id: "0e6ae5d0-93cf-4b9c-8c62-2c9c07b6c0f7".to_string(),
             },
             plugins: Vec::new(),
+            trust: crate::tls::TrustOptions::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn test_daemon_launch_provider_honors_command_tls_for_api_cdp_and_cleanup() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener as StdTcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = crate::tls::test_support::write_pem(
+            dir.path(),
+            "ca.pem",
+            crate::tls::test_support::LOCALHOST_CERT_DER,
+        );
+        let server_config = crate::tls::test_support::server_config(
+            crate::tls::test_support::LOCALHOST_CERT_DER,
+            crate::tls::test_support::LOCALHOST_KEY_DER,
+        );
+
+        let ws_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_config = server_config.clone();
+        let ws_server = std::thread::spawn(move || {
+            let Ok((stream, _)) = ws_listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(ws_config).unwrap();
+            let tls = rustls::StreamOwned::new(conn, stream);
+            let Ok(mut ws) = tokio_tungstenite::tungstenite::accept(tls) else {
+                return;
+            };
+            while let Ok(msg) = ws.read() {
+                match msg {
+                    Message::Text(text) => {
+                        let req: Value = serde_json::from_str(&text).unwrap_or_default();
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let result = match method {
+                            "Target.getTargets" => json!({
+                                "targetInfos": [{
+                                    "targetId": "target-1",
+                                    "type": "page",
+                                    "title": "Test",
+                                    "url": "about:blank",
+                                    "attached": false
+                                }]
+                            }),
+                            "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+                            "Browser.getVersion" => json!({ "product": "Chrome/130.0.0.0" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": id, "result": result }).to_string();
+                        if ws.send(Message::Text(reply)).is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => {
+                        let _ = ws.close(None);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let api_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let delete_seen = Arc::new(AtomicBool::new(false));
+        let delete_seen_server = delete_seen.clone();
+        let api_config = server_config.clone();
+        let api_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = api_listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let conn = rustls::ServerConnection::new(api_config.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 4096];
+                let Ok(n) = tls.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /browsers ") {
+                    let body = json!({
+                        "session_id": "kernel-tls-1",
+                        "cdp_ws_url": format!("wss://127.0.0.1:{ws_port}")
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                } else if req.starts_with("DELETE /browsers/kernel-tls-1 ") {
+                    delete_seen_server.store(true, Ordering::SeqCst);
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = tls.write_all(resp.as_bytes());
+                }
+                let _ = tls.flush();
+            }
+        });
+
+        let guard = EnvGuard::new(&[
+            "KERNEL_ENDPOINT",
+            "KERNEL_API_KEY",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{api_port}"));
+        guard.set("KERNEL_API_KEY", "test-key");
+        // The provider launch records how it attached: a scratch socket
+        // directory keeps the record out of the user's sessions.
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let mut state = DaemonState::new();
+        let launch_resp = execute_command(
+            &json!({
+                "id": "launch-1",
+                "action": "launch",
+                "tls": { "caCert": ca_path.to_string_lossy() },
+                "settings": { "provider": "kernel" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            launch_resp["success"], true,
+            "provider launch with custom CA should succeed: {launch_resp}"
+        );
+
+        let close_resp = execute_command(
+            &json!({
+                "id": "close-1",
+                "action": "close"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            close_resp["success"], true,
+            "provider close should succeed: {close_resp}"
+        );
+        assert!(
+            delete_seen.load(Ordering::SeqCst),
+            "Kernel cleanup DELETE should have reached the HTTPS server"
+        );
+
+        let _ = api_server.join();
+        let _ = ws_server.join();
+    }
+
+    #[tokio::test]
+    async fn test_kernel_cleanup_transport_error_clears_provider_state_and_reports_error() {
+        use std::net::TcpListener as StdTcpListener;
+        use std::time::Duration;
+
+        let server_config = crate::tls::test_support::server_config(
+            crate::tls::test_support::LOCALHOST_CERT_DER,
+            crate::tls::test_support::LOCALHOST_KEY_DER,
+        );
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let conn = rustls::ServerConnection::new(server_config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut buf = [0u8; 64];
+                let _ = std::io::Read::read(&mut tls, &mut buf);
+            }
+        });
+
+        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{port}"));
+        guard.set("KERNEL_API_KEY", "test-key");
+
+        let mut state = DaemonState::new();
+        state.active_provider_connection = true;
+        state.active_provider_session = Some(ActiveProviderSession {
+            session: providers::ProviderSession {
+                provider: "kernel".to_string(),
+                session_id: "kernel-fail-1".to_string(),
+            },
+            plugins: Vec::new(),
+            trust: crate::tls::TrustOptions::default(),
+        });
+
+        let err = close_current_browser(&mut state)
+            .await
+            .expect_err("Kernel cleanup transport error should be reported");
+        assert!(
+            err.contains("Kernel cleanup request failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            state.active_provider_session.is_none(),
+            "active_provider_session must be cleared even when cleanup fails"
+        );
+        assert!(
+            !state.active_provider_connection,
+            "active_provider_connection must be false even when cleanup fails"
+        );
+
+        let _ = server.join();
     }
 
     #[tokio::test]
@@ -20341,11 +30992,21 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             "AGENT_BROWSER_PROVIDER",
             "AGENT_BROWSER_PROXY_USERNAME",
             "AGENT_BROWSER_PROXY_PASSWORD",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
         ]);
         guard.remove("BROWSER_USE_API_KEY");
         guard.remove("AGENT_BROWSER_PROVIDER");
         guard.set("AGENT_BROWSER_PROXY_USERNAME", "new-user");
         guard.set("AGENT_BROWSER_PROXY_PASSWORD", "new-password");
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
         for explicit in [true, false] {
             let mut state = DaemonState::new();
             state.settings.set(Key::Provider, json!("browser-use"));
@@ -20594,7 +31255,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     fn test_provider_ownership_does_not_require_cleanup_metadata() {
         let mut state = DaemonState::new();
 
-        remember_active_provider_session(&mut state, None, &[]);
+        remember_active_provider_session(
+            &mut state,
+            None,
+            &[],
+            crate::tls::TrustOptions::default(),
+        );
 
         assert!(state.active_provider_connection);
         assert!(state.active_provider_session.is_none());
@@ -20635,6 +31301,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(disabled_status["connected"], false);
         assert_eq!(disabled_status["screencasting"], false);
 
+        let null_port_err = handle_stream_enable(&json!({ "port": null }), &mut state)
+            .await
+            .expect_err("an explicit null port should be rejected");
+        assert!(
+            null_port_err.contains("Invalid stream port"),
+            "got: {null_port_err}"
+        );
+        assert!(state.stream_server.is_none());
+
         let enabled_status = handle_stream_enable(&json!({ "port": 0 }), &mut state)
             .await
             .expect("stream enable should succeed");
@@ -20651,10 +31326,70 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             fs::read_to_string(&stream_path).expect("stream metadata file should exist");
         assert_eq!(port_file.trim(), port.to_string());
 
-        let duplicate_err = handle_stream_enable(&json!({}), &mut state)
+        let running_server = state
+            .stream_server
+            .clone()
+            .expect("stream server should be running");
+        for cmd in [json!({}), json!({ "port": 0 }), json!({ "port": port })] {
+            let repeated = handle_stream_enable(&cmd, &mut state)
+                .await
+                .unwrap_or_else(|err| panic!("repeated enable {cmd} should be idempotent: {err}"));
+            assert_eq!(repeated["enabled"], true);
+            assert_eq!(repeated["port"], port);
+            assert!(
+                Arc::ptr_eq(
+                    &running_server,
+                    state
+                        .stream_server
+                        .as_ref()
+                        .expect("stream server should stay running")
+                ),
+                "repeated enable {cmd} should not rebind the stream server"
+            );
+            assert_eq!(
+                fs::read_to_string(&stream_path)
+                    .expect("stream metadata should survive repeated enable")
+                    .trim(),
+                port.to_string()
+            );
+        }
+
+        let conflicting_port = if port == u64::from(u16::MAX) {
+            port - 1
+        } else {
+            port + 1
+        };
+        let conflict_err = handle_stream_enable(&json!({ "port": conflicting_port }), &mut state)
             .await
-            .expect_err("duplicate enable should fail");
-        assert!(duplicate_err.contains("already enabled"));
+            .expect_err("conflicting port should fail");
+        assert!(
+            conflict_err.contains(&format!("already running on port {}", port)),
+            "got: {conflict_err}"
+        );
+        assert!(conflict_err.contains("disable first to change port"));
+
+        for malformed in [
+            json!({ "port": null }),
+            json!({ "port": -1 }),
+            json!({ "port": "8080" }),
+            json!({ "port": 1.5 }),
+            json!({ "port": 70000 }),
+        ] {
+            let err = handle_stream_enable(&malformed, &mut state)
+                .await
+                .expect_err("malformed port should fail");
+            assert!(err.contains("Invalid stream port"), "got: {err}");
+            assert!(
+                Arc::ptr_eq(
+                    &running_server,
+                    state
+                        .stream_server
+                        .as_ref()
+                        .expect("a rejected port should not disturb the running server")
+                ),
+                "rejected port {malformed} should not rebind the stream server"
+            );
+        }
 
         let status = handle_stream_status(&state)
             .await
@@ -20683,6 +31418,29 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             .await
             .expect_err("duplicate disable should fail");
         assert!(disable_err.contains("not enabled"));
+
+        let reenabled = handle_stream_enable(&json!({}), &mut state)
+            .await
+            .expect("stream enable should succeed again after disable");
+        let reenabled_port = reenabled["port"]
+            .as_u64()
+            .expect("re-enabled runtime stream should report a bound port");
+        assert!(reenabled_port > 0);
+        assert_eq!(reenabled["enabled"], true);
+        assert_eq!(
+            fs::read_to_string(&stream_path)
+                .expect("re-enabling should rewrite the stream metadata")
+                .trim(),
+            reenabled_port.to_string()
+        );
+
+        let reenabled_disable = handle_stream_disable(&mut state)
+            .await
+            .expect("stream disable should succeed after re-enable");
+        assert_eq!(reenabled_disable["disabled"], true);
+        assert!(state.stream_server.is_none());
+        assert!(state.stream_client.is_none());
+        assert!(!stream_path.exists());
 
         let _ = fs::remove_dir_all(&socket_dir);
     }
@@ -20848,10 +31606,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             &mut mouse,
             400.0,
             200.0,
-            1000,
-            Some(4),
-            true,
-            42,
+            &PointerMoveOptions {
+                mode: "human".into(),
+                seed: 42,
+                duration_ms: 1000,
+                steps: Some(4),
+            },
             1,
             (0.0, 0.0),
             &history,
@@ -21079,17 +31839,297 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             webmcp_tool("search", "https://allowed.example"),
             webmcp_tool("secret", "https://blocked.example"),
         ];
+        let mut runtime = webmcp::RuntimeState::default();
+        runtime.update_main_frame("session", "frame-1", "https://allowed.example");
         attach_webmcp_availability_from_tools(
             &mut resp,
             "snapshot",
             &tools,
             Some(&DomainFilter::new("allowed.example")),
-            &mut webmcp::RuntimeState::default(),
+            &mut runtime,
             "session",
         );
         assert_eq!(resp["data"]["webmcp"]["toolCount"], 1);
         assert!(!resp.to_string().contains("secret"));
         assert!(!resp.to_string().contains("blocked.example"));
+    }
+
+    #[test]
+    fn test_proactive_catalog_excludes_unverified_frames_under_an_allowlist() {
+        let mut runtime = webmcp::RuntimeState::default();
+        runtime.update_main_frame("session", "frame-1", "https://allowed.example");
+        // The child frame never appears in a frame tree, so its tool only has
+        // the page origin for display.
+        runtime.apply_tools_added(
+            "session",
+            &json!({"tools": [
+                {"name": "top", "frameId": "frame-1"},
+                {"name": "child", "frameId": "child-frame"},
+            ]}),
+            "https://allowed.example",
+        );
+        let tools = runtime.tools("session").unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .find(|tool| tool.name == "child")
+                .unwrap()
+                .origin,
+            "https://allowed.example"
+        );
+
+        let mut resp = success_response("cmd", json!({}));
+        attach_webmcp_availability_from_tools(
+            &mut resp,
+            "snapshot",
+            &tools,
+            Some(&DomainFilter::new("allowed.example")),
+            &mut runtime,
+            "session",
+        );
+
+        assert_eq!(resp["data"]["webmcp"]["toolCount"], 1);
+        assert_eq!(resp["data"]["webmcp"]["tools"][0]["name"], "top");
+        assert!(
+            !resp.to_string().contains("child"),
+            "an unverified frame must not be advertised under an allowlist"
+        );
+    }
+
+    /// A mock external browser that serves the `collect_webmcp_tools` path:
+    /// page context, an optional frame tree, and the WebMCP handshake.
+    struct WebmcpMock {
+        /// When false, `Page.getFrameTree` fails.
+        frame_tree_ok: std::sync::Arc<std::sync::Mutex<bool>>,
+        /// How long `WebMCP.enable` takes to answer, for a busy renderer.
+        enable_delay: std::sync::Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+        methods: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl WebmcpMock {
+        fn count(&self, method: &str) -> usize {
+            self.methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.as_str() == method)
+                .count()
+        }
+
+        fn fail_frame_tree(&self) {
+            *self.frame_tree_ok.lock().unwrap() = false;
+        }
+
+        fn delay_enable(&self, delay: std::time::Duration) {
+            *self.enable_delay.lock().unwrap() = Some(delay);
+        }
+    }
+
+    async fn webmcp_collect_state() -> (IsolatedEnv, DaemonState, WebmcpMock) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let frame_tree_ok = Arc::new(Mutex::new(true));
+        let enable_delay: Arc<Mutex<Option<std::time::Duration>>> = Arc::new(Mutex::new(None));
+        let recorded = methods.clone();
+        let tree_ok = frame_tree_ok.clone();
+        let enable_delay_for_server = enable_delay.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut tx, mut rx) = ws.split();
+            while let Some(message) = rx.next().await {
+                let text = match message {
+                    Ok(Message::Text(text)) => text,
+                    Ok(Message::Ping(payload)) => {
+                        let _ = tx.send(Message::Pong(payload)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = command["id"].as_u64() else {
+                    continue;
+                };
+                let method = command["method"].as_str().unwrap_or("").to_string();
+                let session = command["sessionId"].as_str().unwrap_or("").to_string();
+                recorded.lock().unwrap().push(method.clone());
+                let reply = match method.as_str() {
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": { "targetInfos": [{
+                            "targetId": "T1",
+                            "type": "page",
+                            "title": "T1",
+                            "url": "https://example.test/",
+                            "attached": true,
+                        }]},
+                    }),
+                    "Target.attachToTarget" => {
+                        json!({ "id": id, "result": { "sessionId": "S-T1" } })
+                    }
+                    "Runtime.evaluate" => json!({
+                        "id": id,
+                        "result": { "result": { "type": "string", "value": "https://example.test/" } },
+                    }),
+                    "Page.getFrameTree" => {
+                        if *tree_ok.lock().unwrap() {
+                            json!({
+                                "id": id,
+                                "result": { "frameTree": {
+                                    "frame": { "id": "F-TOP", "url": "https://example.test/" },
+                                }},
+                            })
+                        } else {
+                            json!({
+                                "id": id,
+                                "error": { "code": -32000, "message": "frame tree unavailable" },
+                            })
+                        }
+                    }
+                    "WebMCP.enable" => {
+                        // A busy renderer answers late; the explicit discovery
+                        // window must outlast the optional probe window.
+                        let delay = *enable_delay_for_server.lock().unwrap();
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                        // Announce one tool in the page frame and one in a child
+                        // frame no frame tree confirms, then answer the handshake.
+                        for frame_id in ["F-TOP", "F-CHILD"] {
+                            let event = json!({
+                                "method": "WebMCP.toolsAdded",
+                                "params": { "tools": [{ "name": frame_id.to_ascii_lowercase(), "frameId": frame_id }] },
+                                "sessionId": session,
+                            });
+                            let _ = tx.send(Message::Text(event.to_string())).await;
+                        }
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = tx.send(Message::Text(reply.to_string())).await;
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(tab_page(1, "T1"));
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (
+            isolated,
+            state,
+            WebmcpMock {
+                frame_tree_ok,
+                enable_delay,
+                methods,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn collect_webmcp_tools_probes_once_then_fails_closed() {
+        let (_isolated, mut state, mock) = webmcp_collect_state().await;
+
+        // (a) The first call runs the probe: frame tree plus handshake.
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-child", "f-top"],
+            "the probe path collects both tools"
+        );
+        assert_eq!(mock.count("WebMCP.enable"), 1, "the probe enables WebMCP");
+        assert_eq!(mock.count("Page.getFrameTree"), 1);
+        assert_eq!(
+            state.webmcp.observations.get("S-T1"),
+            Some(&Ok(())),
+            "the session is observed as enabled"
+        );
+
+        // (b) An observed session skips the handshake and only refreshes the tree.
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            mock.count("WebMCP.enable"),
+            1,
+            "an enabled session must not re-run the short probe"
+        );
+        assert_eq!(mock.count("Page.getFrameTree"), 2);
+
+        // (c) An allowlist trusts only a frame origin a tree confirmed. The child
+        // tool's displayed origin is the page origin, but no tree lists it.
+        *state.domain_filter.write().await = Some(DomainFilter::new("example.test"));
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-top"],
+            "an unverified child frame is dropped from list and invoke"
+        );
+
+        // (d) No fresh tree means nothing is verified: fail closed.
+        mock.fail_frame_tree();
+        let tools = super::collect_webmcp_tools(&mut state).await.unwrap();
+        assert!(
+            tools.is_empty(),
+            "a failed frame tree must not keep stale verified origins trusted: {tools:?}"
+        );
+        assert!(
+            !state.webmcp.has_verified_origin("S-T1", "F-TOP", "f-top"),
+            "the cached frame origin is cleared"
+        );
+    }
+
+    /// A busy renderer that answers `WebMCP.enable` after the optional 1s init
+    /// window still exposes the domain on an explicit `webmcp list`.
+    #[tokio::test]
+    async fn collect_webmcp_tools_outlasts_a_busy_renderer() {
+        let (_isolated, mut state, mock) = webmcp_collect_state().await;
+        mock.delay_enable(std::time::Duration::from_millis(1_200));
+
+        let started = std::time::Instant::now();
+        let tools = super::collect_webmcp_tools(&mut state)
+            .await
+            .expect("a slow handshake on webmcp list must not read as unsupported");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1_200),
+            "the probe must wait for the delayed handshake: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f-child", "f-top"],
+            "a handshake slower than the init window still exposes WebMCP"
+        );
+        assert_eq!(
+            state.webmcp.observations.get("S-T1"),
+            Some(&Ok(())),
+            "the slow session is observed as enabled"
+        );
     }
 
     #[tokio::test]
@@ -21155,7 +32195,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(state.browser.is_none());
         assert!(state.domain_filter.read().await.is_none());
         assert_eq!(state.session_id, "default");
-        assert!(!state.tracing_state.active);
+        assert!(state.tracing_state.active.is_none());
         assert!(!state.recording_state.active);
         assert_eq!(state.mouse_state.x, 0.0);
         assert_eq!(state.mouse_state.y, 0.0);
@@ -21283,12 +32323,101 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         state.mouse_state.x = 12.0;
         state.mouse_state.y = 34.0;
         state.mouse_state.buttons = 1;
+        state.pending_pointer_release = Some(crate::native::interaction::PendingRelease {
+            session_id: "session".into(),
+            owner_tab: None,
+            blocked: true,
+            owner_position: (12.0, 34.0),
+            x: 12.0,
+            y: 34.0,
+            button: Some(crate::native::pointer::MouseButton::Left),
+            click_count: 1,
+            modifiers: crate::native::pointer::Modifiers::default(),
+        });
+        state.mouse_state.modifiers = 8;
 
         state.reset_input_state();
 
         assert_eq!(state.mouse_state.x, 0.0);
         assert_eq!(state.mouse_state.y, 0.0);
         assert_eq!(state.mouse_state.buttons, 0);
+        assert!(state.pending_pointer_release.is_none());
+        assert_eq!(state.mouse_state.modifiers, 0);
+    }
+
+    #[test]
+    fn test_mouse_event_params_carry_held_modifiers() {
+        let mut mouse_state = MouseState {
+            modifiers: 1 | 8,
+            ..MouseState::default()
+        };
+        let held = build_mouse_event_params(
+            &mut mouse_state,
+            "mouseMoved",
+            Some(1.0),
+            Some(1.0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(held.modifiers, Some(9));
+
+        let explicit = build_mouse_event_params(
+            &mut mouse_state,
+            "mouseMoved",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(2),
+        );
+        assert_eq!(explicit.modifiers, Some(2));
+
+        mouse_state.modifiers = 0;
+        let none = build_mouse_event_params(
+            &mut mouse_state,
+            "mouseMoved",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(none.modifiers, None);
+    }
+
+    #[test]
+    fn a_relaunch_releases_shift_for_keys_recorded_into_a_secret_field() {
+        let secret = crate::native::flow::FieldTraits::from_value(&json!({ "type": "password" }));
+        let press = |state: &mut DaemonState, key: &str| {
+            let held = state.mouse_state.modifiers;
+            state.flow.begin(
+                "press",
+                &json!({ "action": "press", "key": key }),
+                &RefMap::new(),
+                None,
+                Some(&secret),
+                held,
+            );
+        };
+        let mut state = DaemonState::new();
+        state.flow.begin_capture(None);
+        state.mouse_state.modifiers = 8;
+        press(&mut state, "a");
+        assert_eq!(state.flow.key_buffer(), "A");
+        state.reset_input_state();
+        assert_eq!(state.mouse_state.modifiers, 0);
+        press(&mut state, "b");
+        assert_eq!(state.flow.key_buffer(), "Ab");
     }
 
     #[test]
@@ -21427,11 +32556,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[tokio::test]
     async fn test_an_empty_filter_denies_read_and_counts_as_contained() {
-        let (_env, state) = isolated_state();
+        let (_env, mut state) = isolated_state();
         *state.domain_filter.write().await = Some(DomainFilter::new(""));
         let err = handle_read(
             &json!({"action":"read","url":"http://127.0.0.1:1/"}),
-            &state,
+            &mut state,
         )
         .await
         .unwrap_err();
@@ -21661,12 +32790,54 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         );
     }
 
+    /// A page another session pinned has no CDP session here, so it must not
+    /// appear in the install list nor in the `save_state` target scope.
+    #[tokio::test]
+    async fn network_control_session_ids_and_state_scope_exclude_observed_pages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = CdpClient::connect(&ws_url).await.unwrap();
+        let mut mgr = BrowserManager::for_test(client, ws_url);
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "T-OWN".to_string(),
+            session_id: "S-OWN".to_string(),
+            url: "https://mine.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        mgr.register_observed_page(
+            "T-PINNED",
+            "https://peer.test/".to_string(),
+            String::new(),
+            "page".to_string(),
+        );
+
+        assert_eq!(
+            network_control_session_ids(&mgr).unwrap(),
+            vec!["S-OWN".to_string()]
+        );
+        assert_eq!(
+            mgr.tracked_target_ids(),
+            HashSet::from(["T-OWN".to_string()])
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn test_allowed_domains_reject_providers_without_webrtc_containment() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
         guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
 
-        for provider in ["ios", "safari"] {
+        for provider in ["ios", "safari", "ladybird"] {
             let mut state = DaemonState::new();
             let error = handle_launch(
                 &json!({
@@ -21743,6 +32914,209 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({ "action": "launch", "cdpPort": 9222, "allowedDomains": ["example.com"] }))
         );
+        let attached =
+            AttachedTarget::Firefox("ws://127.0.0.1:9333/session?devtools=6080".to_string());
+        assert_eq!(
+            resolve_launch_target(&cmd, Some(&attached)),
+            Some(json!({
+                "action": "launch",
+                "cdpUrl": "ws://127.0.0.1:9333/session?devtools=6080",
+                "allowedDomains": ["example.com"]
+            }))
+        );
+    }
+
+    #[test]
+    fn test_firefox_attach_does_not_persist_an_inferred_engine() {
+        let attached = AttachedTarget::Firefox("9333".to_string());
+        let reconnect =
+            resolve_launch_target(&json!({ "action": "launch" }), Some(&attached)).unwrap();
+        assert_eq!(reconnect, json!({ "action": "launch", "cdpUrl": "9333" }));
+        assert_eq!(
+            launch_envelope_patch(&reconnect, None)
+                .unwrap()
+                .get(Key::Engine),
+            None
+        );
+        assert!(launch_targets_firefox(None, false, Some(&attached)));
+        assert!(launch_targets_firefox(
+            Some("firefox"),
+            false,
+            Some(&AttachedTarget::CdpPort(9333))
+        ));
+        assert!(!launch_targets_firefox(
+            Some("chrome"),
+            false,
+            Some(&attached)
+        ));
+        let configured =
+            launch_envelope_patch(&json!({ "action": "launch", "engine": "firefox" }), None)
+                .unwrap();
+        assert_eq!(configured.value(Key::Engine), Some(&json!("firefox")));
+
+        let chrome = json!({ "action": "launch", "cdpPort": 9333 });
+        let patch = launch_envelope_patch(&chrome, None).unwrap();
+        assert_eq!(patch.get(Key::Engine), None);
+    }
+
+    #[tokio::test]
+    async fn test_chrome_launch_replaces_an_inferred_firefox_attachment() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::Cdp, json!("9333"));
+        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+        state.engine = "firefox".to_string();
+        let reconnect = resolve_launch_target(
+            &json!({ "action": "launch" }),
+            state.attached_target.as_ref(),
+        )
+        .unwrap();
+        let reconnect_patch = launch_envelope_patch(&reconnect, None).unwrap();
+        apply_settings_patch(&mut state, &reconnect_patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert_eq!(state.settings.engine(), None);
+        let (target, server) = bare_cdp_server().await;
+
+        let result = handle_launch(
+            &json!({ "action": "launch", "cdpUrl": target.clone() }),
+            &mut state,
+        )
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.attached_target, Some(AttachedTarget::CdpUrl(target)));
+        assert_eq!(state.settings.engine(), None);
+        assert_eq!(state.engine, "chrome");
+        server.abort();
+    }
+
+    #[test]
+    fn test_firefox_attach_target_keeps_an_explicit_engine_switch() {
+        let target = AttachedTarget::Firefox("9333".to_string());
+        let command = json!({ "action": "launch", "engine": "chrome" });
+        assert_eq!(
+            resolve_launch_target(&command, Some(&target)),
+            Some(json!({ "action": "launch", "engine": "chrome", "cdpUrl": "9333" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_firefox_attach_detection_preserves_explicit_devtools() {
+        for (suffix, explicit) in [
+            ("/session", false),
+            ("/session?devtools=6080", true),
+            ("/session?devtools=6000", true),
+        ] {
+            let target = format!("ws://127.0.0.1:9333{suffix}");
+            let AttachConnection::Firefox(parsed) =
+                detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a Firefox attach target");
+            };
+            assert_eq!(parsed.bidi_url, "ws://127.0.0.1:9333/session");
+            assert_eq!(parsed.devtools_explicit, explicit);
+        }
+    }
+
+    async fn bare_cdp_server() -> (String, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let result = match request["method"].as_str().unwrap_or("") {
+                        "Target.getTargets" => json!({
+                            "targetInfos": [{
+                                "targetId": "page-1",
+                                "type": "page",
+                                "title": "",
+                                "url": "about:blank",
+                                "attached": false
+                            }]
+                        }),
+                        "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "id": request["id"], "result": result });
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn bare_websocket_root_uses_cdp_before_firefox_detection() {
+        let (target, server) = bare_cdp_server().await;
+
+        let AttachConnection::Cdp(prepared) =
+            detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
+                .await
+                .unwrap()
+        else {
+            panic!("a local CDP server at a bare WebSocket root must win");
+        };
+
+        assert_eq!(prepared.ws_url(), target);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn detect_attempts_cdp_before_returning_a_firefox_parse_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = accepted.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let connection = detect_attach_connection(
+            &format!("ws://127.0.0.1:{port}/session?devtools=nope"),
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await;
+        let error = connection.err().expect("invalid Firefox target must fail");
+
+        assert!(accepted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            error.starts_with("CDP WebSocket connect failed:"),
+            "{error}"
+        );
+        assert!(error.contains("invalid devtools port"), "{error}");
+        server.abort();
+    }
+
+    #[test]
+    fn test_cdp_and_firefox_attach_failure_keeps_both_errors() {
+        assert_eq!(
+            combine_cdp_and_firefox_attach_errors(
+                "CDP discovery failed: connection refused",
+                "http://127.0.0.1:9333?devtools=6080",
+                "handshake failed"
+            ),
+            "CDP discovery failed: connection refused; WebDriver BiDi: no Firefox remote agent for http://127.0.0.1:9333 (handshake failed)"
+        );
+        assert_eq!(
+            target_label("https://user:pass@[::1]:9333/session?token=secret"),
+            "https://[::1]:9333"
+        );
     }
 
     #[tokio::test]
@@ -21766,6 +33140,17 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[tokio::test]
     async fn test_close_clears_attached_target() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.set("AGENT_BROWSER_SESSION", "close-clears-attached-target");
         let mut state = DaemonState::new();
         state.attached_target = Some(AttachedTarget::CdpPort(9222));
         handle_close(&mut state).await.unwrap();
@@ -21807,12 +33192,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
 
         let mut state = DaemonState::new();
-        // `execute_command` applies the restore config before the launch handler.
+        // The settings patch has already set the key by the time the launch handler runs.
         state.session_name = Some("saved-session".to_string());
         let error = handle_launch(
             &json!({
                 "action": "launch",
-                "restoreKey": "saved-session",
                 "allowedDomains": ["example.com"]
             }),
             &mut state,
@@ -21866,7 +33250,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let guard = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
         guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
 
-        let state = DaemonState::new();
+        let mut state = DaemonState::new();
         {
             let mut df = state.domain_filter.write().await;
             *df = Some(DomainFilter::new("example.com"));
@@ -21878,6 +33262,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
         assert!(error.contains("state load"), "got: {}", error);
         assert!(error.contains("replays saved origins"), "got: {}", error);
+
+        let firefox_error = bidi::storage::state_load(&json!({"path":"unused"}), &mut state)
+            .await
+            .unwrap_err();
+        assert!(
+            firefox_error.contains("state load"),
+            "got: {}",
+            firefox_error
+        );
     }
 
     #[test]
@@ -22248,6 +33641,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_size: 42,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: Some(1773576000.4),
+            response_completed_timestamp: Some(1773576000.42),
             response_body: None,
             response_body_base64: false,
             remote_addr: None,
@@ -22274,6 +33669,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert_eq!(har["response"]["cookies"][0]["name"], "token");
         assert_eq!(har["response"]["cookies"][0]["value"], "xyz");
         assert_eq!(har["_resourceType"], "XHR");
+        assert_eq!(har["timings"]["send"], 0);
+        assert!((har["timings"]["wait"].as_f64().unwrap() - 400.0).abs() < 0.001);
+        assert!((har["timings"]["receive"].as_f64().unwrap() - 20.0).abs() < 0.001);
+        assert!((har["time"].as_f64().unwrap() - 420.0).abs() < 0.001);
         // No body captured: content carries size/MIME only.
         assert!(har["response"]["content"].get("text").is_none());
         assert!(har["response"]["content"].get("encoding").is_none());
@@ -22299,6 +33698,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_size: 13,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             response_body: Some(r#"{"items":[1]}"#.to_string()),
             response_body_base64: false,
             remote_addr: None,
@@ -22307,6 +33708,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let har = har_entry_to_json(&entry);
         assert_eq!(har["response"]["content"]["text"], r#"{"items":[1]}"#);
         assert!(har["response"]["content"].get("encoding").is_none());
+        assert_eq!(har["timings"]["send"], 0);
+        assert_eq!(har["timings"]["wait"], 0);
+        assert_eq!(har["timings"]["receive"], 0);
+        assert_eq!(har["time"], 0.0);
 
         entry.response_body = Some("aGVsbG8=".to_string());
         entry.response_body_base64 = true;
@@ -22396,6 +33801,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_size: 0,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             response_body: None,
             response_body_base64: false,
             remote_addr: None,
@@ -22477,21 +33884,33 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[test]
     fn test_connection_setting_maps_to_attached_target() {
-        assert_eq!(attached_target_for(&Connection::Local), None);
+        assert_eq!(attached_target_for(&Connection::Local, "chrome"), None);
         assert_eq!(
-            attached_target_for(&Connection::AutoConnect),
+            attached_target_for(&Connection::AutoConnect, "chrome"),
             Some(AttachedTarget::AutoConnect)
         );
         assert_eq!(
-            attached_target_for(&Connection::Cdp("http://0.0.0.0:9222".to_string())),
+            attached_target_for(
+                &Connection::Cdp("http://0.0.0.0:9222".to_string()),
+                "chrome"
+            ),
             Some(AttachedTarget::CdpUrl("http://0.0.0.0:9222".to_string()))
         );
         assert_eq!(
-            attached_target_for(&Connection::Provider("Browserless".to_string())),
+            attached_target_for(
+                &Connection::Cdp("ws://127.0.0.1:9222/session".to_string()),
+                "firefox"
+            ),
+            Some(AttachedTarget::Firefox(
+                "ws://127.0.0.1:9222/session".to_string()
+            ))
+        );
+        assert_eq!(
+            attached_target_for(&Connection::Provider("Browserless".to_string()), "chrome"),
             Some(AttachedTarget::Provider("browserless".to_string()))
         );
         assert_eq!(
-            attached_target_for(&Connection::Provider("ios".to_string())),
+            attached_target_for(&Connection::Provider("ios".to_string()), "chrome"),
             None
         );
     }
@@ -22569,6 +33988,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_size: 128,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             response_body: None,
             response_body_base64: false,
             remote_addr: None,
@@ -22840,6 +34261,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             &RefMap::new(),
             None,
             None,
+            0,
         );
         let resp =
             execute_command(&json!({ "id": "s", "action": "session_info" }), &mut state).await;
@@ -23456,6 +34878,50 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
+    async fn firefox_rejects_flow_capture_before_launch() {
+        let mut state = DaemonState::new();
+        let capture = Patch::from_entries([(Key::Capture, Requested::Set(json!(["flow"])))]);
+        state.settings = state.settings.plan(&capture).next;
+        let error = launch_firefox(
+            &mut state,
+            LaunchOptions::default(),
+            Vec::new(),
+            Connection::Local,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "--capture flow is not supported with --engine firefox"
+        );
+        assert!(state.firefox.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_firefox_option_leaves_the_running_browser_open() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.firefox = Some(ff);
+        let rejected = Patch::from_entries([
+            (Key::Engine, Requested::Set(json!("firefox"))),
+            (Key::Capture, Requested::Set(json!(["flow"]))),
+        ]);
+        state.settings = state.settings.plan(&rejected).next;
+
+        let error = auto_launch_inner(&mut state, Vec::new(), &json!({}), false, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            "--capture flow is not supported with --engine firefox"
+        );
+        assert!(state.firefox.is_some());
+    }
+
+    #[tokio::test]
     async fn steps_list_failed_commands_and_close_reports_unsaved() {
         let mut state = DaemonState::new();
         state.flow.begin_capture(None);
@@ -23467,6 +34933,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 &RefMap::new(),
                 None,
                 None,
+                0,
             )
             .unwrap();
         state.flow.tag(
@@ -23515,6 +34982,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_size: response_body.len() as i64,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             response_body: Some(response_body.to_string()),
             response_body_base64: false,
             remote_addr: None,
@@ -23568,7 +35037,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "agent-browser-har-stop-{}.har",
             unix_timestamp_millis()
         ));
-        let mut state = DaemonState::new();
+        let (_env, mut state) = isolated_state();
         state.har_recording = true;
         state.har_entries.push(HarEntry {
             request_id: "req-3".to_string(),
@@ -23588,6 +35057,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_size: 64,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             response_body: None,
             response_body_base64: false,
             remote_addr: None,
@@ -23603,7 +35074,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         )
         .await;
 
-        assert_eq!(result["success"], true);
+        assert_eq!(result["success"], true, "{result}");
         assert_eq!(result["data"]["requestCount"], 1);
         let _ = fs::remove_file(path);
     }
@@ -23656,8 +35127,31 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[test]
     fn test_auto_launch_error_context_distinguishes_cdp_connections() {
-        assert_eq!(auto_launch_error_context(true), "CDP connection failed");
-        assert_eq!(auto_launch_error_context(false), "Auto-launch failed");
+        assert_eq!(
+            auto_launch_error_context(&Connection::Cdp("invalid-cdp-target".into()), None),
+            "CDP connection failed"
+        );
+        assert_eq!(
+            auto_launch_error_context(&Connection::Local, None),
+            "Auto-launch failed"
+        );
+    }
+
+    #[test]
+    fn test_auto_launch_error_context_names_a_firefox_attach() {
+        for target in [
+            "ws://127.0.0.1:9333/session",
+            "ws://127.0.0.1:9333/session?devtools=6080",
+        ] {
+            assert_eq!(
+                auto_launch_error_context(&Connection::Cdp(target.into()), None),
+                "Firefox attach failed"
+            );
+        }
+        assert_eq!(
+            auto_launch_error_context(&Connection::Cdp("9333".into()), Some("firefox")),
+            "Firefox attach failed"
+        );
     }
 
     #[tokio::test]
@@ -23967,6 +35461,341 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "**/dashboard",
             "http://localhost:3000/settings"
         ));
+    }
+
+    // wait <selector> resolves CSS, `text=` and `xpath=` lookups, not just raw
+    // querySelector input (#2405).
+    #[test]
+    fn test_wait_selector_expression_handles_xpath_and_text() {
+        use super::selector_state_expression;
+
+        let xpath = selector_state_expression("xpath=//a[@href]", "attached");
+        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("//a[@href]"), "{xpath}");
+        assert!(!xpath.contains("querySelector"), "{xpath}");
+
+        let text = selector_state_expression("text=Sign in", "visible");
+        assert!(text.contains("const needle = \"Sign in\""), "{text}");
+        assert!(!text.contains("querySelector(\"text="), "{text}");
+
+        let css = selector_state_expression("#ready", "attached");
+        assert!(css.contains("querySelector(\"#ready\")"), "{css}");
+    }
+
+    // Only a lookup the browser rejects as invalid syntax ends a wait at once.
+    // The state predicate is caught on its own and counted as a miss, so an
+    // element that is briefly unreadable keeps the wait polling (#2405).
+    #[test]
+    fn test_wait_selector_probe_fails_fast_only_on_an_invalid_lookup() {
+        use super::{selector_probe_expression, INVALID_SELECTOR_KEY};
+
+        let probe = selector_probe_expression("@invalid[", "visible");
+        assert!(probe.contains("let waitElement;"), "{probe}");
+        assert!(
+            probe.contains("document.querySelector(\"@invalid[\")"),
+            "{probe}"
+        );
+        // The predicate binds its own `el` from the probe's local, so the
+        // looked-up element is never shadowed by a self-referencing binding.
+        assert!(probe.contains("const el = waitElement;"), "{probe}");
+        // Chrome and Firefox report a bad CSS or XPath lookup under these names.
+        assert!(probe.contains("e.name === 'SyntaxError'"), "{probe}");
+        assert!(
+            probe.contains("e.name === 'InvalidExpressionError'"),
+            "{probe}"
+        );
+        assert_eq!(probe.matches(INVALID_SELECTOR_KEY).count(), 1, "{probe}");
+
+        // The lookup is caught before the predicate runs, and the predicate's
+        // own catch reports a miss instead of an invalid selector.
+        let (lookup, predicate) = probe
+            .split_once(INVALID_SELECTOR_KEY)
+            .map(|(before, after)| (before.to_string(), after.to_string()))
+            .expect("a lookup catch");
+        assert!(lookup.contains("let waitElement;"), "{probe}");
+        assert!(!lookup.contains("getBoundingClientRect"), "{probe}");
+        assert!(predicate.contains("{ matched: false }"), "{probe}");
+
+        // XPath lookups get the same split, so a predicate throw cannot pass as
+        // a bad expression.
+        let xpath = selector_probe_expression("xpath=//a[", "hidden");
+        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("InvalidExpressionError"), "{xpath}");
+        assert!(xpath.contains("{ matched: false }"), "{xpath}");
+    }
+
+    // A poll that lost its frame or session is retried; anything else fails.
+    #[test]
+    fn test_wait_transient_errors_cover_a_frame_between_contexts() {
+        use super::is_transient_wait_error;
+
+        assert!(is_transient_wait_error(
+            "Could not resolve the selected frame's execution context"
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Execution context was destroyed."
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Session with given id not found"
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): No frame for given id found"
+        ));
+        assert!(!is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Cannot read properties of null"
+        ));
+    }
+
+    #[test]
+    fn test_wait_guarded_match_expression_treats_throws_as_misses() {
+        use super::guarded_match_expression;
+
+        let expression = guarded_match_expression("!!(window.appReady)");
+        assert!(
+            expression.contains("!!(!!(window.appReady))"),
+            "{expression}"
+        );
+        assert!(expression.contains("matched: false"), "{expression}");
+    }
+
+    #[test]
+    fn test_wait_element_state_expression_covers_each_state() {
+        use super::element_state_expression;
+
+        assert_eq!(element_state_expression("el", "attached"), "!!(el)");
+        assert_eq!(element_state_expression("el", "detached"), "!(el)");
+
+        let hidden = element_state_expression("el", "hidden");
+        assert!(hidden.contains("if (!el) return true;"), "{hidden}");
+        assert!(hidden.contains("parseFloat(s.opacity) === 0"), "{hidden}");
+
+        let visible = element_state_expression("el", "visible");
+        assert!(visible.contains("if (!el) return false;"), "{visible}");
+        assert!(visible.contains("getBoundingClientRect"), "{visible}");
+    }
+
+    // Ref state polls run against the resolved element, so the state applies to
+    // the ref rather than to a selector string parsed as CSS (#2405).
+    #[test]
+    fn test_wait_ref_state_function_binds_the_resolved_element() {
+        use super::ref_state_function;
+
+        assert_eq!(
+            ref_state_function("attached"),
+            "function() { return true; }"
+        );
+        assert_eq!(
+            ref_state_function("detached"),
+            "function() { return false; }"
+        );
+        for state in ["visible", "hidden"] {
+            let function = ref_state_function(state);
+            assert!(function.starts_with("function() { return "), "{function}");
+            assert!(function.contains("const el = this;"), "{function}");
+        }
+    }
+
+    #[test]
+    fn test_wait_ref_gone_errors_match_a_removed_element() {
+        use super::ref_is_gone;
+
+        assert!(ref_is_gone("Element not found: @e1"));
+        assert!(ref_is_gone(
+            "Ref @e1 is from a document that is no longer loaded (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref."
+        ));
+        assert!(ref_is_gone("Frame f1 not found in active tab"));
+        assert!(ref_is_gone(
+            "Could not locate element with role=button name=Outer"
+        ));
+        assert!(ref_is_gone(
+            "Stale ref for role=button name=Outer cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."
+        ));
+        // An unknown ref is a typo, not a detached element: it must fail fast.
+        assert!(!ref_is_gone("Unknown ref: e9"));
+        // A session that detached took the frame, and with it the element.
+        assert!(ref_is_gone(
+            "CDP error (Runtime.callFunctionOn): Target closed: CDP session S-FRAME detached"
+        ));
+        assert!(ref_is_gone(
+            "CDP error (Runtime.evaluate): Session with given id not found"
+        ));
+    }
+
+    /// A frame that moves between the page's process and its own out-of-process
+    /// target mid-wait keeps its logical frame id, so the wait re-resolves the
+    /// session and context hosting it instead of failing on the old session
+    /// (#2842).
+    #[tokio::test]
+    async fn test_wait_scope_rebinds_a_frame_that_moves_between_processes() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/test",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let session = command["sessionId"].as_str().unwrap_or_default();
+                let frame_tree = match session {
+                    "top" => json!({
+                        "frame": { "id": "top", "url": "https://top.test/" },
+                        "childFrames": [{
+                            "frame": { "id": "f1", "parentId": "top", "url": "https://frame.test/" }
+                        }]
+                    }),
+                    "oopif-sid" => json!({
+                        "frame": { "id": "f1", "url": "https://frame.test/live" }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": { "frameTree": frame_tree } });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+
+        let mut scope = super::WaitScope::resolve(&state, "top", Some("f1"))
+            .await
+            .expect("the selected frame resolves");
+        let frame_scope = |scope: &super::WaitScope| match scope {
+            super::WaitScope::Frame {
+                top_session_id,
+                frame_id,
+                host_session_id,
+                dedicated,
+                context_id,
+            } => (
+                top_session_id.clone(),
+                frame_id.clone(),
+                host_session_id.clone(),
+                *dedicated,
+                *context_id,
+            ),
+            super::WaitScope::Page { .. } => panic!("a frame selection must be a frame scope"),
+        };
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "oopif-sid".to_string(),
+                true,
+                None
+            )
+        );
+
+        // A navigation moves the frame into the page's process: the same wait
+        // re-resolves to the page session and the frame's own context.
+        state.iframe_sessions.clear();
+        state
+            .frame_contexts
+            .insert(("top".to_string(), "f1".to_string()), 42);
+        assert!(
+            scope.rebind(&mut state).await,
+            "the frame is still attached"
+        );
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "top".to_string(),
+                false,
+                Some(42)
+            )
+        );
+
+        // And back to its own out-of-process target, where the frame is the
+        // session's top document and carries no context id.
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        assert!(scope.rebind(&mut state).await);
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "oopif-sid".to_string(),
+                true,
+                None
+            )
+        );
+
+        server.abort();
+    }
+
+    /// A frame that left the page cannot be re-bound, so the wait keeps polling
+    /// to its deadline instead of erroring on the frame it started with.
+    #[tokio::test]
+    async fn test_wait_scope_rebind_reports_a_frame_that_left_the_page() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/test",
+            listener.local_addr().unwrap()
+        );
+        // The page frame tree lists the frame while it is attached, then stops.
+        let trees = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            vec![
+                json!({
+                    "frame": { "id": "top", "url": "https://top.test/" },
+                    "childFrames": [{
+                        "frame": { "id": "f1", "parentId": "top", "url": "https://frame.test/" }
+                    }]
+                }),
+                json!({ "frame": { "id": "top", "url": "https://top.test/" } }),
+            ],
+        )));
+        let served = trees.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let session = command["sessionId"].as_str().unwrap_or_default();
+                let frame_tree = if session == "oopif-sid" {
+                    json!({ "frame": { "id": "f1", "url": "https://frame.test/" } })
+                } else {
+                    let mut trees = served.lock().unwrap();
+                    if trees.len() > 1 {
+                        trees.pop_front().unwrap()
+                    } else {
+                        trees.front().cloned().unwrap_or_default()
+                    }
+                };
+                let reply = json!({ "id": command["id"], "result": { "frameTree": frame_tree } });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        let mut scope = super::WaitScope::resolve(&state, "top", Some("f1"))
+            .await
+            .expect("the oopif resolves from the page frame tree");
+
+        state.iframe_sessions.clear();
+        assert!(!scope.rebind(&mut state).await);
+
+        server.abort();
     }
 
     #[tokio::test]
@@ -24328,6 +36157,313 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         }
     }
 
+    fn auth_login_test_bound_page() -> AuthLoginBoundPage {
+        AuthLoginBoundPage {
+            target_id: "target-1".to_string(),
+            session_id: "session-1".to_string(),
+        }
+    }
+
+    fn auth_login_test_frame(url: &str, security_origin: &str, loader_id: &str) -> AuthLoginFrame {
+        AuthLoginFrame {
+            frame_id: "frame-1".to_string(),
+            loader_id: loader_id.to_string(),
+            url: url.to_string(),
+            security_origin: security_origin.to_string(),
+        }
+    }
+
+    fn auth_login_test_live_page(origin: &str, loader_id: &str) -> AuthLoginLivePage {
+        auth_login_live_page(
+            &auth_login_test_bound_page(),
+            &auth_login_test_frame(&format!("{origin}/login"), origin, loader_id),
+        )
+        .expect("test frame should be authorized")
+    }
+
+    #[test]
+    fn test_auth_login_rejects_unverifiable_bound_document() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        assert_eq!(
+            check_auth_login_live_page(None, &expected, None).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR
+        );
+
+        for (url, security_origin) in [
+            ("about:blank", "null"),
+            ("data:text/html,login", "null"),
+            ("blob:https://example.com/id", "null"),
+            ("https://example.com/login", "null"),
+            ("https://example.com/login", "://"),
+            ("https://example.com/login", "file://"),
+            ("https://example.com/login", ""),
+            ("https://example.com/login", "https://attacker.example"),
+            ("blob:https://example.com/id", "https://example.com"),
+            ("https://attacker.example/login", "https://example.com"),
+        ] {
+            let frame = auth_login_test_frame(url, security_origin, "loader-1");
+            assert_eq!(
+                auth_login_live_page(&auth_login_test_bound_page(), &frame).unwrap_err(),
+                AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+                "{url} {security_origin}"
+            );
+        }
+
+        let frame = auth_login_test_frame("https://example.com/login", "https://example.com", "");
+        assert_eq!(
+            auth_login_live_page(&auth_login_test_bound_page(), &frame).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR
+        );
+    }
+
+    #[test]
+    fn test_auth_login_default_navigation_enforces_credential_origin() {
+        let provider_url = auth_login_credential_url(
+            None,
+            Some("https://id.example.com/provider/login".to_string()),
+        );
+        let provider_origin = auth_login_origin(&provider_url, "credential").unwrap();
+        assert_eq!(provider_origin.0, "https://id.example.com");
+        assert!(check_auth_login_live_page(
+            Some(&auth_login_test_live_page(
+                "https://id.example.com",
+                "loader-1"
+            )),
+            &provider_origin,
+            None,
+        )
+        .is_ok());
+
+        let override_url = auth_login_credential_url(
+            Some("https://login.example.com/override"),
+            Some("https://id.example.com/provider/login".to_string()),
+        );
+        assert_eq!(
+            auth_login_origin(&override_url, "credential").unwrap().0,
+            "https://login.example.com"
+        );
+    }
+
+    #[test]
+    fn test_auth_login_rejects_cross_origin_redirect() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let redirected = auth_login_test_live_page("https://attacker.example", "loader-2");
+        assert_eq!(
+            check_auth_login_live_page(Some(&redirected), &expected, None).unwrap_err(),
+            "Current page origin https://attacker.example does not match credential origin https://example.com"
+        );
+    }
+
+    #[test]
+    fn test_auth_login_rejects_document_change_between_checks() {
+        let expected = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let authorized = auth_login_test_live_page("https://example.com", "loader-1");
+        let replaced = auth_login_test_live_page("https://example.com", "loader-2");
+        assert_eq!(
+            check_auth_login_live_page(Some(&replaced), &expected, Some(&authorized)).unwrap_err(),
+            AUTH_LOGIN_PAGE_CHANGED_ERROR
+        );
+        assert!(
+            check_auth_login_live_page(Some(&authorized), &expected, Some(&authorized)).is_ok()
+        );
+    }
+
+    /// Every stage diagnostic comes from the function that produces it, driven
+    /// by CDP errors that carry URL, selector, and credential sentinels. None of
+    /// those sentinels may reach the caller.
+    #[tokio::test]
+    async fn test_auth_login_live_page_errors_are_sanitized() {
+        const SENTINELS: [&str; 8] = [
+            "credential-path-sentinel",
+            "credential-query-sentinel",
+            "credential-fragment-sentinel",
+            "current-path-sentinel",
+            "current-query-sentinel",
+            "username-secret-sentinel",
+            "password-secret-sentinel",
+            "selector-sentinel",
+        ];
+        fn assert_sanitized(error: &str, expected: &str) {
+            assert_eq!(error, expected);
+            for sentinel in SENTINELS {
+                assert!(!error.contains(sentinel), "leaked {sentinel}: {error}");
+            }
+        }
+
+        let expected = auth_login_origin(
+            "https://example.com/credential-path-sentinel?credential-query-sentinel#credential-fragment-sentinel",
+            "credential",
+        )
+        .unwrap();
+        assert_sanitized(
+            &check_auth_login_live_page(None, &expected, None).unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        assert_sanitized(
+            &check_auth_login_live_page(
+                Some(&auth_login_test_live_page(
+                    "https://login.example.com",
+                    "loader-2",
+                )),
+                &expected,
+                None,
+            )
+            .unwrap_err(),
+            "Current page origin https://login.example.com does not match credential origin https://example.com",
+        );
+        assert_sanitized(
+            &check_auth_login_live_page(
+                Some(&auth_login_test_live_page(
+                    "https://example.com",
+                    "loader-2",
+                )),
+                &expected,
+                Some(&auth_login_test_live_page(
+                    "https://example.com",
+                    "loader-1",
+                )),
+            )
+            .unwrap_err(),
+            AUTH_LOGIN_PAGE_CHANGED_ERROR,
+        );
+        assert_sanitized(
+            &auth_login_live_page(
+                &auth_login_test_bound_page(),
+                &auth_login_test_frame(
+                    "https://example.com/current-path-sentinel?current-query-sentinel",
+                    "null",
+                    "loader-2",
+                ),
+            )
+            .map(|_| ())
+            .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+
+        let secret =
+            "https://example.com/current-path-sentinel?credential-query-sentinel#credential-fragment-sentinel";
+        let credential = "password-secret-sentinel";
+
+        // Live page read failure.
+        let (client, _) = mock_cdp(move |_| Err(format!("getFrameTree failed for {secret}"))).await;
+        assert_sanitized(
+            &read_auth_login_live_page(&client, &auth_login_test_bound_page())
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        client.close().await;
+
+        // Pinned isolated world failure.
+        let (client, _) =
+            mock_cdp(move |_| Err(format!("createIsolatedWorld failed for {secret}"))).await;
+        assert_sanitized(
+            &pin_auth_login_world(
+                &client,
+                &auth_login_test_live_page("https://example.com", "loader-1"),
+                None,
+            )
+            .await
+            .unwrap_err(),
+            AUTH_LOGIN_UNVERIFIABLE_PAGE_ERROR,
+        );
+        client.close().await;
+
+        // Navigation failure.
+        let (client, _) = mock_cdp(move |_| Err(format!("net::ERR_ABORTED at {secret}"))).await;
+        let mut mgr = BrowserManager::for_test(client, "ws://mock".to_string());
+        mgr.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "target-1".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.com/login".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        assert_sanitized(
+            &auth_login_navigate(&mut mgr, secret).await.unwrap_err(),
+            AUTH_LOGIN_NAVIGATION_ERROR,
+        );
+        mgr.client.close().await;
+
+        // Selector discovery failure, and the same failure for a dead session.
+        let (client, _) = mock_cdp(move |_| Err(format!("evaluate failed for {secret}"))).await;
+        assert_sanitized(
+            &auth_login_locate(
+                &client,
+                "session",
+                &["input.selector-sentinel"],
+                2_000,
+                AUTH_LOGIN_USERNAME_FIELD_ERROR,
+            )
+            .await
+            .err()
+            .expect("selector discovery should fail"),
+            AUTH_LOGIN_USERNAME_FIELD_ERROR,
+        );
+        client.close().await;
+
+        let (client, _) = mock_cdp(|_| Err("Session with given id not found.".to_string())).await;
+        assert_sanitized(
+            &auth_login_locate(
+                &client,
+                "session",
+                &["input.selector-sentinel"],
+                2_000,
+                AUTH_LOGIN_PASSWORD_FIELD_ERROR,
+            )
+            .await
+            .err()
+            .expect("a dead session should fail"),
+            AUTH_LOGIN_SESSION_CLOSED_ERROR,
+        );
+        client.close().await;
+
+        let origin = auth_login_origin("https://example.com/login", "credential").unwrap();
+        let world = AuthLoginPinnedWorld {
+            execution_context_id: 7,
+            loader_id: "loader-1".to_string(),
+        };
+        let element = AuthLoginElement {
+            backend_node_id: 42,
+        };
+
+        // Fill failure.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-field" } })),
+            Some("Runtime.callFunctionOn") => Err(format!("probe failed for {credential}")),
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        assert_sanitized(
+            &element
+                .fill(&client, "session", &origin, &world, credential)
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_FILL_ERROR,
+        );
+        client.close().await;
+
+        // Submit failure.
+        let (client, _) = mock_cdp(move |request| match request["method"].as_str() {
+            Some("DOM.resolveNode") => Ok(json!({ "object": { "objectId": "auth-submit" } })),
+            Some("Runtime.callFunctionOn") => Err(format!("submit failed for {credential}")),
+            Some("Runtime.releaseObject") => Ok(json!({})),
+            other => panic!("Unexpected command: {other:?}"),
+        })
+        .await;
+        assert_sanitized(
+            &element
+                .submit(&client, "session", &origin, &world)
+                .await
+                .unwrap_err(),
+            AUTH_LOGIN_SUBMIT_ERROR,
+        );
+        client.close().await;
+    }
+
     #[test]
     fn test_parse_key_chord_plain_key() {
         let (key, mods) = parse_key_chord("a");
@@ -24390,6 +36526,36 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let (key, mods) = parse_key_chord("+");
         assert_eq!(key, "+");
         assert_eq!(mods, None);
+    }
+
+    #[test]
+    fn test_iframe_frame_id_and_attribute() {
+        let in_process = json!({
+            "node": {
+                "nodeName": "IFRAME",
+                "attributes": ["id", "f1", "name", "middle", "src", "/child"],
+                "contentDocument": { "frameId": "F_IN" }
+            }
+        });
+        assert_eq!(iframe_frame_id(&in_process, "bad").unwrap(), "F_IN");
+        assert_eq!(iframe_attribute(&in_process, "name"), Some("middle"));
+        assert_eq!(iframe_attribute(&in_process, "id"), Some("f1"));
+        assert_eq!(iframe_attribute(&in_process, "missing"), None);
+
+        let oopif = json!({
+            "node": {
+                "nodeName": "IFRAME",
+                "frameId": "F_OUT",
+                "attributes": ["id", "cross"]
+            }
+        });
+        assert_eq!(iframe_frame_id(&oopif, "bad").unwrap(), "F_OUT");
+
+        let not_frame = json!({ "node": { "nodeName": "DIV", "frameId": "F_TOP" } });
+        assert_eq!(
+            iframe_frame_id(&not_frame, "not an iframe").unwrap_err(),
+            "not an iframe"
+        );
     }
 
     #[tokio::test]
@@ -24594,7 +36760,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             set_to(Key::IdleTimeout, json!("120000")),
         ]);
 
-        let outcome = apply_settings_patch(&mut state, &patch, true)
+        let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -24624,7 +36790,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             Key::ActionPolicy,
             json!(path.to_str().unwrap()),
         )]);
-        apply_settings_patch(&mut state, &patch, true)
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -24639,11 +36805,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             set_to(Key::Profile, json!("/tmp/p")),
             set_to(Key::DefaultTimeout, json!(9000)),
         ]);
-        apply_settings_patch(&mut state, &patch, true)
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
-        let again = apply_settings_patch(&mut state, &patch, true)
+        let again = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -24657,7 +36823,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings = Running::defaults();
         let patch = patch_with(vec![set_to(Key::Profile, json!("/tmp/p"))]);
 
-        let outcome = apply_settings_patch(&mut state, &patch, true)
+        let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -24672,6 +36838,212 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
+    async fn test_a_user_agent_awaited_for_an_attach_is_ignored_for_anything_but_firefox() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        let patch = patch_with(vec![
+            set_to(Key::Cdp, json!("9553")),
+            set_to(Key::UserAgent, json!("ProbeUA/5")),
+        ]);
+
+        let mut outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert_eq!(outcome.awaiting_engine.len(), 1);
+        assert_eq!(
+            state.settings.user_agent().as_deref(),
+            Some("ProbeUA/5"),
+            "the attach carries it"
+        );
+
+        settle_awaited_settings(&mut state, &mut outcome);
+
+        assert_eq!(state.settings.user_agent(), None);
+        let reported: Vec<&Value> = outcome
+            .changes
+            .iter()
+            .filter(|change| change["option"] == "user-agent")
+            .collect();
+        assert_eq!(reported.len(), 1, "{:?}", outcome.changes);
+        assert_eq!(reported[0]["effect"], "ignored");
+    }
+
+    #[tokio::test]
+    async fn test_a_user_agent_awaited_for_an_attach_stays_when_the_attach_found_firefox() {
+        use crate::native::bidi::session::tests::fake_session;
+
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        let patch = patch_with(vec![
+            set_to(Key::Cdp, json!("9550")),
+            set_to(Key::UserAgent, json!("ProbeUA/5")),
+        ]);
+        let mut outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+
+        let (ff, _tx, _calls) = fake_session().await;
+        state.firefox = Some(ff);
+        settle_awaited_settings(&mut state, &mut outcome);
+
+        assert_eq!(state.settings.user_agent().as_deref(), Some("ProbeUA/5"));
+        assert!(outcome.awaiting_engine.is_empty());
+        assert!(outcome
+            .changes
+            .iter()
+            .all(|change| change["option"] != "user-agent" || change["effect"] != "ignored"));
+    }
+
+    async fn attached_firefox_state() -> (
+        IsolatedEnv,
+        DaemonState,
+        crate::native::bidi::session::tests::Calls,
+    ) {
+        use crate::native::bidi::session::tests::fake_session;
+
+        let (env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::Cdp, json!("9333"));
+        state.settings.set(Key::Engine, json!("firefox"));
+        let (ff, _tx, calls) = fake_session().await;
+        state.firefox = Some(ff);
+        (env, state, calls)
+    }
+
+    #[tokio::test]
+    async fn test_pin_tab_is_refused_on_a_firefox_that_is_already_attached() {
+        let (_env, mut state, calls) = attached_firefox_state().await;
+        for _ in 0..2 {
+            let resp = execute_command(
+                &json!({ "id": "1", "action": "url", "settings": { "pin-tab": true } }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(resp["success"], false, "{resp}");
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("--pin-tab is not supported")),
+                "{resp}"
+            );
+            assert!(!state.pin_tab, "a refused pin must not be recorded");
+        }
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a refused command must not reach the browser"
+        );
+    }
+
+    fn attached_firefox_settings_command() -> Value {
+        json!({
+            "id": "1",
+            "action": "session_info",
+            "settings": { "download-path": "/tmp/x", "user-agent": "X/1" },
+        })
+    }
+
+    fn attached_browser_untouched(
+        state: &DaemonState,
+        calls: &crate::native::bidi::session::tests::Calls,
+    ) {
+        let sent = calls.lock().unwrap().clone();
+        assert!(
+            !sent
+                .iter()
+                .any(|method| method == "browser.setDownloadBehavior"),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|method| method == "emulation.setUserAgentOverride"),
+            "{sent:?}"
+        );
+        assert_eq!(state.settings.user_agent(), None);
+        assert_eq!(state.settings.launch_options().download_path, None);
+    }
+
+    fn reported_setting(resp: &Value, option: &str) -> Value {
+        let changes = resp["data"]["lifecycle"]["settings"]["changes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let reported: Vec<&Value> = changes
+            .iter()
+            .filter(|change| change["option"] == option)
+            .collect();
+        assert_eq!(reported.len(), 1, "{changes:?}");
+        reported[0].clone()
+    }
+
+    #[tokio::test]
+    async fn a_denied_command_does_not_change_the_attached_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(&path, r#"{"default":"allow","deny":["session_info"]}"#).unwrap();
+        let (_env, mut state, calls) = attached_firefox_state().await;
+        state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
+
+        let resp = execute_command(&attached_firefox_settings_command(), &mut state).await;
+
+        assert_eq!(resp["success"], false, "{resp}");
+        attached_browser_untouched(&state, &calls);
+        for option in ["user-agent", "download-path"] {
+            assert_eq!(reported_setting(&resp, option)["applied"], false, "{resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_parked_for_confirmation_does_not_change_the_attached_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        fs::write(&path, r#"{"default":"allow","confirm":["session_info"]}"#).unwrap();
+        let (_env, mut state, calls) = attached_firefox_state().await;
+        state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
+
+        let resp = execute_command(&attached_firefox_settings_command(), &mut state).await;
+
+        assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
+        attached_browser_untouched(&state, &calls);
+        for option in ["user-agent", "download-path"] {
+            assert_eq!(reported_setting(&resp, option)["applied"], false, "{resp}");
+        }
+
+        state
+            .confirmed_policy_actions
+            .insert("session_info".to_string());
+        let resp = execute_command(&attached_firefox_settings_command(), &mut state).await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.settings.user_agent().as_deref(), Some("X/1"));
+        assert_eq!(
+            state.settings.launch_options().download_path.as_deref(),
+            Some("/tmp/x")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_allowed_command_changes_the_attached_browser_once() {
+        let (_env, mut state, calls) = attached_firefox_state().await;
+
+        let resp = execute_command(&attached_firefox_settings_command(), &mut state).await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        let sent = calls.lock().unwrap().clone();
+        let count = |method: &str| sent.iter().filter(|sent| *sent == method).count();
+        assert_eq!(count("browser.setDownloadBehavior"), 1, "{sent:?}");
+        assert_eq!(count("emulation.setUserAgentOverride"), 1, "{sent:?}");
+        assert_eq!(state.settings.user_agent().as_deref(), Some("X/1"));
+        assert_eq!(
+            state.settings.launch_options().download_path.as_deref(),
+            Some("/tmp/x")
+        );
+        for option in ["user-agent", "download-path"] {
+            assert_eq!(reported_setting(&resp, option)["applied"], true, "{resp}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_allowed_domains_change_updates_the_domain_filter() {
         let (_env, mut state) = isolated_state();
         state.settings = Running::defaults();
@@ -24679,7 +37051,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut state,
             &patch_with(vec![set_to(Key::AllowedDomains, json!(["a.test"]))]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -24688,11 +37060,32 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut state,
             &patch_with(vec![(Key::AllowedDomains, Requested::Default)]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
         assert!(state.domain_filter.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_resetting_external_firefox_engine_keeps_a_generic_attach_target() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::Cdp, json!("9333"));
+        state.settings.set(Key::Engine, json!("firefox"));
+        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+        apply_settings_patch(
+            &mut state,
+            &patch_with(vec![(Key::Engine, Requested::Default)]),
+            SettingsPass::Launch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.settings.engine(), None);
+        assert_eq!(
+            state.attached_target,
+            Some(AttachedTarget::CdpUrl("9333".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -24704,7 +37097,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut state,
             &patch_with(vec![set_to(Key::Provider, json!("browserless"))]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -24801,13 +37194,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             set_to(Key::Cdp, json!("wss://a.example/cdp")),
             set_to(Key::CdpHeaders, json!(r#"{"Authorization":"Bearer a"}"#)),
         ]);
-        apply_settings_patch(&mut state, &first, true)
+        apply_settings_patch(&mut state, &first, SettingsPass::Launch)
             .await
             .unwrap();
         assert!(cdp_headers_from_settings(&state.settings).is_some());
 
         let second = patch_with(vec![set_to(Key::Cdp, json!("wss://b.example/cdp"))]);
-        apply_settings_patch(&mut state, &second, true)
+        apply_settings_patch(&mut state, &second, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -24823,7 +37216,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             set_to(Key::DefaultTimeout, json!(9000)),
         ]);
 
-        let outcome = apply_settings_patch(&mut state, &patch, false)
+        let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates)
             .await
             .unwrap();
 
@@ -24867,7 +37260,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings.set(Key::Profile, json!("/tmp/inherited"));
         let patch = patch_with(vec![set_to(Key::StorageState, json!("/tmp/s.json"))]);
 
-        apply_settings_patch(&mut state, &patch, true)
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -24883,7 +37276,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings = Running::defaults();
         state.settings.set(Key::Profile, json!("/tmp/p"));
 
-        let outcome = apply_settings_patch(&mut state, &Patch::default(), true)
+        let outcome = apply_settings_patch(&mut state, &Patch::default(), SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -25021,7 +37414,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 set_to(Key::UserAgent, json!("ua")),
             ]);
 
-            let outcome = apply_settings_patch(&mut state, &patch, true)
+            let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
                 .await
                 .unwrap();
 
@@ -25130,6 +37523,214 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             assert_eq!(state.settings.get(Key::Provider), None, "{resp}");
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conflicting_connect_and_settings_keep_the_positional_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker_path = dir.path().join("provider-plugin-invoked");
+        let plugin_path = dir.path().join("mock-provider-plugin");
+        fs::write(
+            &plugin_path,
+            r#"#!/bin/sh
+printf invoked > "$1"
+cat >/dev/null
+printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cdpUrl":"ws://127.0.0.1:1/devtools/browser/x"}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&plugin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&plugin_path, perms).unwrap();
+        let plugins = json!([
+            {
+                "name": "browserbox",
+                "command": plugin_path.to_string_lossy(),
+                "args": [marker_path.to_string_lossy()],
+                "capabilities": ["browser.provider"]
+            }
+        ]);
+
+        for rule in ["deny", "confirm"] {
+            let policy = dir.path().join(format!("{rule}.json"));
+            fs::write(
+                &policy,
+                format!(r#"{{"{rule}": ["plugin:browserbox:browser.provider"]}}"#),
+            )
+            .unwrap();
+            let (_env, mut state) = isolated_state();
+            state.settings = Running::defaults();
+            let cmd = json!({
+                "id": "1",
+                "action": "launch",
+                "cdpUrl": "ws://127.0.0.1:1/devtools/browser/x",
+                "plugins": plugins.clone(),
+                "settings": {
+                    "provider": "browserbox",
+                    "action-policy": policy.to_str().unwrap()
+                }
+            });
+
+            let resp = execute_command(&cmd, &mut state).await;
+
+            assert_ne!(
+                resp["data"]["confirmation_required"], true,
+                "{rule}: {resp}"
+            );
+            assert!(
+                !resp["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("denied by policy"),
+                "{rule}: {resp}"
+            );
+            assert!(
+                !marker_path.exists(),
+                "{rule}: the plugin must not run: {resp}"
+            );
+            assert_ne!(
+                state.settings.connection(),
+                Connection::Provider("browserbox".to_string()),
+                "{rule}: {resp}"
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conflicting_connect_and_settings_gate_the_positional_provider() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker_path = dir.path().join("provider-plugin-invoked");
+        let plugin_path = dir.path().join("mock-provider-plugin");
+        fs::write(
+            &plugin_path,
+            r#"#!/bin/sh
+printf invoked > "$1"
+cat >/dev/null
+printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cdpUrl":"ws://127.0.0.1:1/devtools/browser/x"}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&plugin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&plugin_path, perms).unwrap();
+        let plugins = json!([
+            {
+                "name": "browserbox",
+                "command": plugin_path.to_string_lossy(),
+                "args": [marker_path.to_string_lossy()],
+                "capabilities": ["browser.provider"]
+            }
+        ]);
+
+        for rule in ["deny", "confirm"] {
+            let policy = dir.path().join(format!("{rule}.json"));
+            fs::write(
+                &policy,
+                format!(r#"{{"{rule}": ["plugin:browserbox:browser.provider"]}}"#),
+            )
+            .unwrap();
+            let (_env, mut state) = isolated_state();
+            state.settings = Running::defaults();
+            let cmd = json!({
+                "id": "1",
+                "action": "launch",
+                "provider": "browserbox",
+                "plugins": plugins.clone(),
+                "settings": {
+                    "cdp": "9222",
+                    "action-policy": policy.to_str().unwrap()
+                }
+            });
+
+            let resp = execute_command(&cmd, &mut state).await;
+
+            if rule == "deny" {
+                assert_eq!(resp["success"], false, "{resp}");
+                assert!(
+                    resp["error"].as_str().unwrap().contains("denied by policy"),
+                    "{resp}"
+                );
+            } else {
+                assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
+                assert_eq!(resp["data"]["action"], "plugin:browserbox:browser.provider");
+            }
+            assert!(
+                !marker_path.exists(),
+                "{rule}: the plugin must not run: {resp}"
+            );
+            assert_eq!(state.settings.get(Key::Provider), None, "{resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn page_command_on_connected_provider_does_not_reconfirm_provider_plugin() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let reply = json!({ "id": command["id"], "result": {} });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        for rule in ["deny", "confirm"] {
+            let policy = dir.path().join(format!("{rule}.json"));
+            fs::write(
+                &policy,
+                format!(r#"{{"{rule}": ["plugin:browserbox:browser.provider"]}}"#),
+            )
+            .unwrap();
+            let (_env, mut state) = isolated_state();
+            state.settings = Running::defaults();
+            state.settings.set(Key::Provider, json!("browserbox"));
+            let client = CdpClient::connect(&url).await.unwrap();
+            state.browser = Some(BrowserManager::for_test(client, url.clone()));
+            let cmd = json!({
+                "id": "1",
+                "action": "url",
+                "plugins": provider_plugins(),
+                "settings": {
+                    "action-policy": policy.to_str().unwrap()
+                }
+            });
+
+            let resp = execute_command(&cmd, &mut state).await;
+
+            assert_ne!(
+                resp["data"]["confirmation_required"], true,
+                "{rule}: {resp}"
+            );
+            assert!(
+                !resp["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("denied by policy"),
+                "{rule}: {resp}"
+            );
+        }
+        server.abort();
+    }
     #[tokio::test]
     async fn test_changed_cdp_headers_replace_the_cached_ones_for_the_endpoint() {
         let (_env, mut state) = isolated_state();
@@ -25139,7 +37740,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             set_to(Key::Cdp, json!(endpoint)),
             set_to(Key::CdpHeaders, json!(r#"{"Authorization":"Bearer one"}"#)),
         ]);
-        apply_settings_patch(&mut state, &first, true)
+        apply_settings_patch(&mut state, &first, SettingsPass::Launch)
             .await
             .unwrap();
         assert_eq!(
@@ -25154,7 +37755,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             Key::CdpHeaders,
             json!(r#"{"Authorization":"Bearer two"}"#),
         )]);
-        apply_settings_patch(&mut state, &changed, true)
+        apply_settings_patch(&mut state, &changed, SettingsPass::Launch)
             .await
             .unwrap();
         assert_eq!(
@@ -25166,7 +37767,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         );
 
         let cleared = patch_with(vec![(Key::CdpHeaders, Requested::Default)]);
-        apply_settings_patch(&mut state, &cleared, true)
+        apply_settings_patch(&mut state, &cleared, SettingsPass::Launch)
             .await
             .unwrap();
         assert_eq!(cdp_headers_for(&state, endpoint), None);
@@ -25204,7 +37805,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         fs::write(&config, r#"{"debug":false,"default_timeout":90000}"#).unwrap();
 
         let patch = patch_with(vec![set_to(Key::DefaultTimeout, json!(5000))]);
-        apply_settings_patch(&mut state, &patch, false)
+        apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates)
             .await
             .unwrap();
 
@@ -25370,7 +37971,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.attached_target = Some(AttachedTarget::AutoConnect);
         let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
 
-        let outcome = apply_settings_patch(&mut state, &patch, true)
+        let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -25470,6 +38071,55 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
+    async fn test_a_local_launch_without_proxy_credentials_drops_the_previous_ones() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state
+            .settings
+            .set(Key::Proxy, json!("http://other-proxy.example:8080"));
+        state.settings.set(
+            Key::ExecutablePath,
+            json!("/nonexistent/agent-browser-chrome"),
+        );
+        *state.proxy_credentials.write().await = Some(("old".to_string(), "old".to_string()));
+
+        assert!(auto_launch(&mut state, Vec::new()).await.is_err());
+
+        assert!(state.proxy_credentials.read().await.is_none());
+    }
+
+    /// The Firefox network dispatcher answers proxy challenges from the daemon's credential
+    /// slot, so a Firefox launch must rebind that slot to its own proxy before the dispatcher
+    /// exists. A Chrome session's credentials must never reach a different proxy.
+    #[tokio::test]
+    async fn test_a_firefox_launch_replaces_the_previous_browsers_proxy_credentials() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::Engine, json!("firefox"));
+        state
+            .settings
+            .set(Key::Proxy, json!("http://proxy-b.example:8080"));
+        state.settings.set(
+            Key::ExecutablePath,
+            json!("/nonexistent/agent-browser-firefox"),
+        );
+        *state.proxy_credentials.write().await = Some(("userA".to_string(), "passA".to_string()));
+
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+        assert!(error.contains("Firefox executable not found"), "{error}");
+        assert!(state.proxy_credentials.read().await.is_none());
+
+        state.settings.set(Key::ProxyUsername, json!("userB"));
+        state.settings.set(Key::ProxyPassword, json!("passB"));
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+        assert!(error.contains("Firefox executable not found"), "{error}");
+        assert_eq!(
+            *state.proxy_credentials.read().await,
+            Some(("userB".to_string(), "passB".to_string()))
+        );
+    }
+
+    #[tokio::test]
     async fn test_switching_to_an_external_browser_drops_inherited_local_settings() {
         let (_env, mut state) = isolated_state();
         state.settings = Running::defaults();
@@ -25480,7 +38130,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings.set(Key::ProxyPassword, json!("pw"));
 
         let patch = patch_with(vec![set_to(Key::Cdp, json!("ws://127.0.0.1:9999/x"))]);
-        let outcome = apply_settings_patch(&mut state, &patch, true)
+        let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -25731,7 +38381,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let store: Arc<dyn Store> = Arc::new(FsStore::new(dir.path(), "s"));
         let mut first = DaemonState::with_store(Running::defaults(), store.clone());
         let patch = security_patch(policy.to_str().unwrap());
-        apply_settings_patch(&mut first, &patch, true)
+        apply_settings_patch(&mut first, &patch, SettingsPass::Launch)
             .await
             .unwrap();
         drop(first);
@@ -25761,7 +38411,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut first,
             &patch_with(vec![domains(&["example.com"])]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -25793,7 +38443,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut first,
             &patch_with(vec![domains(&["example.com"])]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -25816,7 +38466,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut first,
             &patch_with(vec![domains(&["example.com"])]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -25840,7 +38490,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut first,
             &patch_with(vec![domains(&["example.com"])]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -25871,7 +38521,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             domains(&["example.com"]),
             set_to(Key::ActionPolicy, json!(file.to_str().unwrap())),
         ]);
-        apply_settings_patch(&mut state, &patch, true)
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
         (state, store)
@@ -25927,18 +38577,18 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let mut state = DaemonState::with_store(Running::defaults(), store.clone());
         let patch = patch_with(vec![domains(&["example.com"])]);
 
-        apply_settings_patch(&mut state, &patch, true)
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
         assert_eq!(store.saves(), 1);
-        apply_settings_patch(&mut state, &patch, true)
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .unwrap();
-        apply_settings_patch(&mut state, &Patch::default(), true)
+        apply_settings_patch(&mut state, &Patch::default(), SettingsPass::Launch)
             .await
             .unwrap();
         let other = patch_with(vec![set_to(Key::UserAgent, json!("ua"))]);
-        apply_settings_patch(&mut state, &other, true)
+        apply_settings_patch(&mut state, &other, SettingsPass::Launch)
             .await
             .unwrap();
 
@@ -25950,9 +38600,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let (_env, _) = isolated_state();
         let store = FlakyStore::counting();
         let mut state = DaemonState::with_store(Running::defaults(), store.clone());
-        apply_settings_patch(&mut state, &patch_with(vec![domains(&["a.com"])]), true)
-            .await
-            .unwrap();
+        apply_settings_patch(
+            &mut state,
+            &patch_with(vec![domains(&["a.com"])]),
+            SettingsPass::Launch,
+        )
+        .await
+        .unwrap();
         let cmd = json!({
             "action": "launch",
             "cdpUrl": "ws://127.0.0.1:9222/devtools/browser/test",
@@ -25991,9 +38645,13 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let (_env, _) = isolated_state();
         let store = FlakyStore::new(2);
         let mut state = DaemonState::with_store(Running::defaults(), store.clone());
-        apply_settings_patch(&mut state, &patch_with(vec![domains(&["a.com"])]), true)
-            .await
-            .unwrap();
+        apply_settings_patch(
+            &mut state,
+            &patch_with(vec![domains(&["a.com"])]),
+            SettingsPass::Launch,
+        )
+        .await
+        .unwrap();
         let cmd = json!({
             "action": "launch",
             "cdpUrl": "ws://127.0.0.1:9222/devtools/browser/test",
@@ -26021,15 +38679,19 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut first,
             &patch_with(vec![domains(&["example.com"])]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
 
-        let err = apply_settings_patch(&mut first, &patch_with(vec![domains(&[])]), true)
-            .await
-            .err()
-            .expect("empty allowlist must be rejected");
+        let err = apply_settings_patch(
+            &mut first,
+            &patch_with(vec![domains(&[])]),
+            SettingsPass::Launch,
+        )
+        .await
+        .err()
+        .expect("empty allowlist must be rejected");
         assert_eq!(err, network::EMPTY_ALLOWED_DOMAINS_ERROR);
         assert_eq!(current_allowed_domains(&first).await, vec!["example.com"]);
         drop(first);
@@ -26045,10 +38707,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let mut state = DaemonState::with_store(Running::defaults(), store.clone());
         let before = state.settings.clone();
 
-        let err = apply_settings_patch(&mut state, &security_patch("/p.json"), true)
-            .await
-            .err()
-            .expect("the write fails");
+        let err =
+            apply_settings_patch(&mut state, &security_patch("/p.json"), SettingsPass::Launch)
+                .await
+                .err()
+                .expect("the write fails");
 
         assert!(err.contains("disk full"), "{err}");
         assert!(state.domain_filter.read().await.is_none());
@@ -26079,7 +38742,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             set_to(Key::ActionPolicy, json!("/p.json")),
         ]);
 
-        let err = apply_settings_patch(&mut state, &patch, true)
+        let err = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
             .await
             .err()
             .expect("the store write fails");
@@ -26121,7 +38784,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         apply_settings_patch(
             &mut state,
             &patch_with(vec![domains(&["example.com"])]),
-            true,
+            SettingsPass::Launch,
         )
         .await
         .unwrap();
@@ -26131,5 +38794,1703 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert!(elsewhere.domain_filter.read().await.is_none());
         assert!(sibling.domain_filter.read().await.is_none());
+    }
+
+    #[test]
+    fn test_is_active_iframe_console_event_filters_methods_and_sessions() {
+        let active = HashSet::from(["iframe-active".to_string()]);
+        assert!(is_active_iframe_console_event(
+            "Runtime.consoleAPICalled",
+            Some("iframe-active"),
+            &active,
+        ));
+        assert!(is_active_iframe_console_event(
+            "Runtime.exceptionThrown",
+            Some("iframe-active"),
+            &active,
+        ));
+        assert!(!is_active_iframe_console_event(
+            "Runtime.consoleAPICalled",
+            Some("iframe-background"),
+            &active,
+        ));
+        assert!(!is_active_iframe_console_event(
+            "Runtime.consoleAPICalled",
+            None,
+            &active,
+        ));
+        assert!(!is_active_iframe_console_event(
+            "Network.requestWillBeSent",
+            Some("iframe-active"),
+            &active,
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_close_current_browser_clears_active_frame_and_contexts() {
+        let mut state = DaemonState::new();
+        state.active_frame_id = Some("frame-1".to_string());
+        state
+            .frame_contexts
+            .insert(("session-1".to_string(), "frame-1".to_string()), 42);
+
+        close_current_browser(&mut state).await.unwrap();
+
+        assert!(state.active_frame_id.is_none());
+        assert!(state.frame_contexts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_drain_cdp_events_prunes_frame_contexts_clears_active_frame_and_buffers_early_oopif_console(
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = crate::native::cdp::client::CdpClient::connect(&ws_url)
+            .await
+            .unwrap();
+        let mut mgr = crate::native::browser::BrowserManager::for_test(client, ws_url);
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
+        state.event_rx = Some(rx);
+        state.active_frame_id = Some("child-1".to_string());
+
+        let send = |session_id: Option<&str>, method: &str, params: Value| {
+            let _ = tx.send(crate::native::cdp::types::CdpEvent {
+                method: method.to_string(),
+                params,
+                session_id: session_id.map(ToString::to_string),
+            });
+        };
+
+        // Context created -> tracked, then executionContextDestroyed prunes it.
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 10, "auxData": { "frameId": "f1", "isDefault": true } } }),
+        );
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 11, "auxData": { "frameId": "f2", "isDefault": true } } }),
+        );
+        let _ = state.drain_cdp_events();
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f1".into())),
+            Some(&10)
+        );
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f2".into())),
+            Some(&11)
+        );
+
+        send(
+            Some("s1"),
+            "Runtime.executionContextDestroyed",
+            json!({ "executionContextId": 10 }),
+        );
+        let _ = state.drain_cdp_events();
+        assert!(!state
+            .frame_contexts
+            .contains_key(&("s1".into(), "f1".into())));
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f2".into())),
+            Some(&11)
+        );
+
+        // Page.frameDetached removes that frame's context.
+        send(Some("s1"), "Page.frameDetached", json!({ "frameId": "f2" }));
+        let _ = state.drain_cdp_events();
+        assert!(state.frame_contexts.is_empty());
+
+        // Runtime.executionContextsCleared wipes all contexts for that session.
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 12, "auxData": { "frameId": "f3", "isDefault": true } } }),
+        );
+        send(Some("s1"), "Runtime.executionContextsCleared", json!({}));
+        let _ = state.drain_cdp_events();
+        assert!(state.frame_contexts.is_empty());
+
+        // Top-level Page.frameNavigated on active session clears active_frame_id.
+        send(
+            Some("s1"),
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "top", "url": "https://example.com/" } }),
+        );
+        let _ = state.drain_cdp_events();
+        assert!(state.active_frame_id.is_none());
+
+        // Early console/exception events arriving right behind Target.attachedToTarget for an iframe are buffered.
+        send(
+            None,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "oopif-s1",
+                "targetInfo": { "targetId": "oopif-f1", "type": "iframe", "title": "", "url": "https://other.test/", "attached": true }
+            }),
+        );
+        send(
+            Some("oopif-s1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log", "args": [{ "type": "string", "value": "early-log" }] }),
+        );
+        let drained = state.drain_cdp_events();
+        assert_eq!(drained.early_iframe_console_events.len(), 1);
+        assert_eq!(drained.early_iframe_console_events[0].0, "oopif-s1");
+        assert_eq!(
+            drained.early_iframe_console_events[0].1,
+            "Runtime.consoleAPICalled"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_drain_cdp_events_filtered_preserves_unrelated_events_while_suppressing_replay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = crate::native::cdp::client::CdpClient::connect(&ws_url)
+            .await
+            .unwrap();
+        let mut mgr = crate::native::browser::BrowserManager::for_test(client, ws_url);
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        state.request_tracking = true;
+        state.active_iframe_sessions.insert("oopif-s1".to_string());
+        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
+        state.event_rx = Some(rx);
+
+        let send = |session_id: Option<&str>, method: &str, params: Value| {
+            let _ = tx.send(crate::native::cdp::types::CdpEvent {
+                method: method.to_string(),
+                params,
+                session_id: session_id.map(ToString::to_string),
+            });
+        };
+
+        // Interleave replayed console/exception events for `s1` with unrelated events:
+        // Target.attachedToTarget, Network.requestWillBeSent, Runtime.executionContextCreated,
+        // and console output from another active OOPIF session.
+        send(
+            Some("s1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log", "args": [{ "type": "string", "value": "replayed-s1-log" }] }),
+        );
+        send(
+            Some("s1"),
+            "Runtime.exceptionThrown",
+            json!({ "exceptionDetails": { "text": "replayed-s1-err", "lineNumber": 0, "columnNumber": 0 } }),
+        );
+        send(
+            None,
+            "Target.attachedToTarget",
+            json!({
+                "sessionId": "oopif-s2",
+                "targetInfo": { "targetId": "oopif-f2", "type": "iframe", "title": "", "url": "https://other.test/", "attached": true }
+            }),
+        );
+        send(
+            Some("s1"),
+            "Network.requestWillBeSent",
+            json!({ "requestId": "r1", "request": { "method": "GET", "url": "https://example.com/api" } }),
+        );
+        send(
+            Some("s1"),
+            "Runtime.executionContextCreated",
+            json!({ "context": { "id": 55, "auxData": { "frameId": "f-same", "isDefault": true } } }),
+        );
+        send(
+            Some("oopif-s1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log", "args": [{ "type": "string", "value": "other-oopif-log" }] }),
+        );
+
+        let drained = state.drain_cdp_events_filtered(Some("s1"));
+
+        // Replayed s1 console/exception were suppressed; other-oopif console was kept.
+        let console = state.event_tracker.get_console_json();
+        let logs: Vec<String> = console["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["text"].as_str().map(ToString::to_string))
+            .collect();
+        assert_eq!(logs, vec!["other-oopif-log"]);
+        let errors = state.event_tracker.get_errors_json();
+        assert!(errors["errors"].as_array().unwrap().is_empty());
+
+        // Target attach, network request, and execution context were all preserved.
+        assert_eq!(
+            drained.attached_iframe_sessions,
+            vec![("oopif-f2".to_string(), "oopif-s2".to_string())]
+        );
+        assert_eq!(state.tracked_requests.len(), 1);
+        assert_eq!(
+            state.tracked_requests.entries()[0].url,
+            "https://example.com/api"
+        );
+        assert_eq!(
+            state.frame_contexts.get(&("s1".into(), "f-same".into())),
+            Some(&55)
+        );
+        srv.abort();
+    }
+
+    async fn bidi_only_server() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = handshakes.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let refusal = json!({
+                        "id": request["id"],
+                        "error": { "code": -32601, "message": "no CDP on this port" },
+                    });
+                    if ws.send(Message::Text(refusal.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, handshakes, server)
+    }
+
+    #[tokio::test]
+    async fn connect_waits_for_policy_before_discovering_the_target() {
+        for decision in ["deny", "confirm"] {
+            let (_env, mut state) = isolated_state();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("policy.json");
+            fs::write(
+                &path,
+                format!(r#"{{"default":"allow","{decision}":["launch"]}}"#),
+            )
+            .unwrap();
+            state.policy = Some(ActionPolicy::load(path.to_str().unwrap()).unwrap());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = format!("ws://{}", listener.local_addr().unwrap());
+            let resp = execute_command(
+                &json!({"id":"1","action":"launch","cdpUrl":target}),
+                &mut state,
+            )
+            .await;
+            if decision == "deny" {
+                assert_eq!(resp["success"], false, "{resp}");
+                assert!(resp["error"].as_str().unwrap().contains("denied by policy"));
+            } else {
+                assert_eq!(resp["data"]["confirmation_required"], true, "{resp}");
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_under_allowed_domains_never_contacts_the_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cases = [
+            json!({
+                "id": "1",
+                "action": "launch",
+                "cdpUrl": format!("ws://127.0.0.1:{port}/devtools/browser/leak?secret=token"),
+            }),
+            json!({
+                "id": "2",
+                "action": "launch",
+                "cdpUrl": format!("ws://127.0.0.1:{port}/session?secret=token"),
+            }),
+            json!({
+                "id": "3",
+                "action": "launch",
+                "cdpPort": port,
+            }),
+            json!({
+                "id": "4",
+                "action": "navigate",
+                "url": "https://example.com",
+                "settings": {
+                    "allowed-domains": ["example.com"],
+                    "cdp": format!("ws://127.0.0.1:{port}/devtools/browser/leak?secret=token"),
+                },
+            }),
+        ];
+
+        for (index, cmd) in cases.iter().enumerate() {
+            let (_env, mut state) = isolated_state();
+            if index < 3 {
+                state
+                    .settings
+                    .set(Key::AllowedDomains, json!(["example.com"]));
+                *state.domain_filter.write().await =
+                    Some(crate::native::network::DomainFilter::new("example.com"));
+            }
+            let resp = execute_command(cmd, &mut state).await;
+            assert_eq!(resp["success"], false, "{resp}");
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("--allowed-domains"),
+                "{resp}"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err(),
+                "allowlisted connect contacted the target endpoint for {cmd}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_firefox_only_modes_are_refused_before_the_live_session_closes() {
+        let (port, handshakes, server) = bidi_only_server().await;
+        let direct = json!({
+            "id": "1",
+            "action": "launch",
+            "cdpUrl": "ws://127.0.0.1:9/session?devtools=6080",
+            "restoreKey": "next-session",
+        });
+        let probed =
+            json!({ "id": "1", "action": "launch", "cdpPort": port, "restoreKey": "next-session" });
+
+        for cmd in [&direct, &probed] {
+            for (key, value, expected) in [
+                (Key::Capture, json!(["flow"]), "--capture flow"),
+                (Key::Enable, json!(["downloads"]), "--enable"),
+                (
+                    Key::InitScripts,
+                    json!(["window.marker = 1"]),
+                    "--init-script",
+                ),
+            ] {
+                let (_env, mut state) = isolated_state();
+                state.settings = Running::defaults();
+                state.settings.set(key, value.clone());
+                let previous = state.settings.clone();
+                let session_name = state.session_name.clone();
+                let (ff, _, calls) = bidi::session::tests::fake_session().await;
+                state.firefox = Some(ff);
+
+                let resp = execute_command(cmd, &mut state).await;
+
+                assert_eq!(resp["success"], false, "{key:?} {resp}");
+                let error = resp["error"].as_str().unwrap_or("");
+                assert!(error.contains(expected), "{key:?} {resp}");
+                assert!(state.firefox.is_some(), "{key:?} {error}");
+                assert!(
+                    !calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|call| call == "session.end"),
+                    "{key:?} closed the live session before refusing the launch"
+                );
+                assert_eq!(state.settings.get(key), Some(&value), "{key:?}");
+                assert_eq!(state.settings, previous, "{key:?}");
+                assert_eq!(state.session_name, session_name, "{key:?}");
+            }
+        }
+
+        assert!(handshakes.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_session_endpoint_is_parsed_while_a_port_is_detected_over_bidi() {
+        let parsed = detect_attach_connection(
+            "ws://127.0.0.1:9/session?devtools=6080",
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
+        .unwrap();
+        let AttachConnection::Firefox(target) = parsed else {
+            panic!("a /session endpoint is Firefox without a probe");
+        };
+        assert_eq!(target.bidi_url, "ws://127.0.0.1:9/session");
+        assert!(target.devtools_explicit);
+
+        let (port, handshakes, server) = bidi_only_server().await;
+        let detected = detect_attach_connection(
+            &port.to_string(),
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
+        .unwrap();
+        let AttachConnection::Firefox(target) = detected else {
+            panic!("a port that refuses CDP but answers the BiDi handshake is Firefox");
+        };
+        assert_eq!(target.bidi_url, format!("ws://127.0.0.1:{port}/session"));
+        assert!(!target.devtools_explicit);
+        assert!(handshakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_positional_attach_carries_the_user_agent_and_ignores_launch_only_flags() {
+        use crate::native::bidi::session::tests::{fake_bidi_with, fake_devtools};
+
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        let (cdp_url, cdp_server) = bare_cdp_server().await;
+        state.browser = Some(BrowserManager::connect_cdp(&cdp_url).await.unwrap());
+        state.engine = "chrome".into();
+        state.settings.set(Key::Cdp, json!(cdp_url.clone()));
+        state.settings.set(Key::Engine, json!("chrome"));
+        state.settings.set(Key::UserAgent, json!("CarriedUA/1.0"));
+        state.attached_target = Some(AttachedTarget::CdpUrl(cdp_url));
+
+        let (bidi_url, _tx, _calls, messages) =
+            fake_bidi_with(|v: &Value| match v["method"].as_str() {
+                Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
+                Some("browsingContext.getTree") => json!({"contexts": [
+                    {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
+                ]}),
+                Some("script.callFunction") => {
+                    json!({"type": "success", "result": {"type": "number", "value": 7}})
+                }
+                _ => json!({}),
+            })
+            .await;
+        let devtools_port = match fake_devtools().await {
+            bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
+            bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
+        };
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "cdpUrl": format!("{bidi_url}/session?devtools={devtools_port}"),
+                "settings": {
+                    "user-agent": "CarriedUA/1.0",
+                    "allow-file-access": true,
+                    "webgpu": true,
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+
+        let sent: Vec<Value> = messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["method"] == "emulation.setUserAgentOverride")
+            .map(|m| m["params"]["userAgent"].clone())
+            .collect();
+        assert!(
+            !sent.is_empty(),
+            "the attach applies the user agent: {resp}"
+        );
+        assert!(
+            sent.iter().all(|value| *value == json!("CarriedUA/1.0")),
+            "{sent:?}"
+        );
+
+        let reported = |resp: &Value, option: &str| -> Value {
+            resp["data"]["lifecycle"]["settings"]["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|change| change["option"] == option)
+                .cloned()
+                .unwrap_or_else(|| panic!("{option} is reported in {resp}"))
+        };
+        let user_agent = reported(&resp, "user-agent");
+        assert_eq!(user_agent["applied"], true, "{resp}");
+        assert_ne!(user_agent["effect"], "ignored", "{resp}");
+        for option in ["allow-file-access", "webgpu"] {
+            assert_eq!(reported(&resp, option)["effect"], "ignored", "{resp}");
+            assert_eq!(reported(&resp, option)["applied"], false, "{resp}");
+        }
+        cdp_server.abort();
+
+        let (next_cdp, next_server) = bare_cdp_server().await;
+        let resp = execute_command(
+            &json!({
+                "id": "2",
+                "action": "launch",
+                "cdpUrl": next_cdp,
+                "settings": { "user-agent": "CarriedUA/2.0" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(reported(&resp, "user-agent")["effect"], "ignored", "{resp}");
+        assert_eq!(reported(&resp, "user-agent")["applied"], false, "{resp}");
+
+        let unchanged = execute_command(
+            &json!({
+                "id": "3",
+                "action": "launch",
+                "cdpUrl": next_cdp,
+                "settings": { "user-agent": "CarriedUA/1.0" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(unchanged["success"], true, "{unchanged}");
+        assert!(
+            unchanged["data"]["lifecycle"]["settings"]["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|change| change["option"] != "user-agent"),
+            "{unchanged}"
+        );
+        next_server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_local_session_attaching_to_firefox_ignores_launch_only_flags() {
+        use crate::native::bidi::session::tests::{fake_bidi_with, fake_devtools};
+
+        for (named, settings) in [
+            (true, json!({ "allow-file-access": true, "webgpu": true })),
+            (false, json!({})),
+        ] {
+            let (_env, mut state) = isolated_state();
+            state.settings = Running::defaults();
+            state.engine = "chrome".into();
+            if !named {
+                state.settings.set(Key::AllowFileAccess, json!(true));
+                state.settings.set(Key::Webgpu, json!(true));
+            }
+
+            let (bidi_url, _tx, _calls, _messages) =
+                fake_bidi_with(|v: &Value| match v["method"].as_str() {
+                    Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
+                    Some("browsingContext.getTree") => json!({"contexts": [
+                        {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
+                    ]}),
+                    Some("script.callFunction") => {
+                        json!({"type": "success", "result": {"type": "number", "value": 7}})
+                    }
+                    _ => json!({}),
+                })
+                .await;
+            let devtools_port = match fake_devtools().await {
+                bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
+                bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
+            };
+            let target = format!("{bidi_url}/session?devtools={devtools_port}");
+
+            let resp = execute_command(
+                &json!({
+                    "id": "1",
+                    "action": "launch",
+                    "cdpUrl": target.clone(),
+                    "settings": settings,
+                }),
+                &mut state,
+            )
+            .await;
+
+            assert_eq!(resp["success"], true, "{named} {resp}");
+            assert!(state.firefox.is_some(), "{named} {resp}");
+            assert_eq!(state.attached_target, Some(AttachedTarget::Firefox(target)));
+            let reported = |option: &str| -> Value {
+                resp["data"]["lifecycle"]["settings"]["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|change| change["option"] == option)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{option} is reported in {resp}"))
+            };
+            for option in ["allow-file-access", "webgpu"] {
+                assert_eq!(reported(option)["effect"], "ignored", "{named} {resp}");
+                assert_eq!(reported(option)["applied"], false, "{named} {resp}");
+            }
+        }
+    }
+
+    /// Serves the CDP traffic one `find` click needs and records every command.
+    /// `mousePressed` is answered with a dialog event instead of a reply, the
+    /// way a page whose click handler opens a confirm() behaves.
+    async fn semantic_locator_dialog_state() -> (IsolatedEnv, DaemonState, Recorder) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let recorded: Recorder = Arc::new(Mutex::new(Vec::new()));
+        let recorded_task = recorded.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/mock",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            while let Some(Ok(msg)) = rx.next().await {
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(cmd) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(id) = cmd["id"].as_u64() else {
+                    continue;
+                };
+                let method = cmd["method"].as_str().unwrap_or("").to_string();
+                let session = cmd["sessionId"].as_str().unwrap_or("").to_string();
+                recorded_task.lock().unwrap().push((
+                    method.clone(),
+                    session.clone(),
+                    cmd["params"]["type"].as_str().unwrap_or("").to_string(),
+                ));
+                let function = cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let reply = match method.as_str() {
+                    "Page.getFrameTree" => Some(json!({
+                        "id": id,
+                        "result": { "frameTree": { "frame": { "id": "FRAME-ROOT", "loaderId": "LOADER-1" } } },
+                    })),
+                    "Runtime.evaluate" => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "objectId": "OBJ-LOCATED" } },
+                    })),
+                    "DOM.describeNode" => Some(json!({
+                        "id": id,
+                        "result": { "node": { "backendNodeId": 42, "frameId": "FRAME-ROOT", "localName": "button" } },
+                    })),
+                    "DOM.resolveNode" => Some(json!({
+                        "id": id,
+                        "result": { "object": { "type": "object", "objectId": "OBJ-PRESSED" } },
+                    })),
+                    "Runtime.callFunctionOn" if function.contains("this.isConnected") => {
+                        Some(json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": {
+                                "connected": true, "x": 10, "y": 10, "reason": null
+                            } } },
+                        }))
+                    }
+                    "Runtime.callFunctionOn" => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "boolean", "value": false } },
+                    })),
+                    "DOM.getContentQuads" => Some(json!({
+                        "id": id,
+                        "result": { "quads": [[0, 0, 20, 0, 20, 20, 0, 20]] },
+                    })),
+                    "Page.getLayoutMetrics" => Some(json!({
+                        "id": id,
+                        "result": { "visualViewport": { "pageX": 0, "pageY": 0 } },
+                    })),
+                    "DOM.getNodeForLocation" => Some(json!({
+                        "id": id,
+                        "result": { "frameId": "FRAME-ROOT", "backendNodeId": 42 },
+                    })),
+                    "Input.dispatchMouseEvent"
+                        if cmd["params"]["type"].as_str() == Some("mousePressed") =>
+                    {
+                        let _ = tx
+                            .send(Message::Text(
+                                json!({
+                                    "method": "Page.javascriptDialogOpening",
+                                    "params": {
+                                        "url": "https://page.test/",
+                                        "type": "confirm",
+                                        "message": "Sure?",
+                                        "hasBrowserHandler": false,
+                                        "defaultPrompt": "",
+                                    },
+                                    "sessionId": session,
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                        None
+                    }
+                    _ => Some(json!({ "id": id, "result": {} })),
+                };
+                if let Some(reply) = reply {
+                    let _ = tx.send(Message::Text(reply.to_string())).await;
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut browser = BrowserManager::for_test(client, url);
+        browser.add_page(tab_page(1, "TAB"));
+        let (isolated, mut state) = isolated_state();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        (isolated, state, recorded)
+    }
+
+    #[tokio::test]
+    async fn campaign_semantic_locator_releases_its_object_before_the_subaction_runs() {
+        let (_isolated, mut state, recorded) = semantic_locator_dialog_state().await;
+        let result = run_semantic_locator_subaction(
+            &json!({ "action": "getbytext", "text": "Save", "subaction": "click" }),
+            &mut state,
+            "(root) => root.firstElementChild",
+            "No element found by text 'Save'".to_string(),
+        )
+        .await
+        .expect("the click must come back once the dialog opens");
+        assert_eq!(result["dialogOpened"], true, "{result}");
+
+        let commands = recorded.lock().unwrap().clone();
+        let names: Vec<&str> = commands
+            .iter()
+            .map(|(method, _, _)| method.as_str())
+            .collect();
+        let release = names
+            .iter()
+            .rposition(|method| *method == "Runtime.releaseObject")
+            .expect("the locator object must be released");
+        assert_eq!(
+            names[release - 1],
+            "DOM.describeNode",
+            "the object must be released right after its node id is read: {names:?}"
+        );
+        let press = names
+            .iter()
+            .position(|method| *method == "Input.dispatchMouseEvent")
+            .expect("the subaction must press");
+        assert!(
+            release < press,
+            "the locator object must be released before the subaction runs: {names:?}"
+        );
+        assert_eq!(
+            names[press..]
+                .iter()
+                .filter(|method| **method == "Runtime.releaseObject")
+                .count(),
+            0,
+            "no Runtime call may follow the dialog: {names:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod firefox_routing_tests {
+    use super::*;
+    use crate::native::bidi::session::tests::{fake_session, fake_session_dead};
+    use crate::test_utils::EnvGuard;
+
+    const ENV: &[&str] = &[
+        "AGENT_BROWSER_ENGINE",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_PROFILE",
+        "AGENT_BROWSER_ARGS",
+        "AGENT_BROWSER_ALLOWED_DOMAINS",
+        "AGENT_BROWSER_CONFIRM_ACTIONS",
+        "AGENT_BROWSER_EXECUTABLE_PATH",
+        "AGENT_BROWSER_ACTION_POLICY",
+        "AGENT_BROWSER_POLICY",
+        "AGENT_BROWSER_PROXY",
+        "AGENT_BROWSER_PROXY_BYPASS",
+        "AGENT_BROWSER_PROXY_USERNAME",
+        "AGENT_BROWSER_PROXY_PASSWORD",
+        "AGENT_BROWSER_SOCKET_DIR",
+        "AGENT_BROWSER_PIN_TAB",
+    ];
+
+    /// The cleared environment of a routing test, with session files going to a scratch directory
+    /// instead of the user's. The directory outlives the environment guard's restore.
+    struct RoutingEnv {
+        _guard: EnvGuard<'static>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for RoutingEnv {
+        type Target = EnvGuard<'static>;
+
+        fn deref(&self) -> &Self::Target {
+            &self._guard
+        }
+    }
+
+    fn clean_env() -> RoutingEnv {
+        let guard = EnvGuard::new(ENV);
+        for name in ENV {
+            guard.remove(name);
+        }
+        guard.set("AGENT_BROWSER_ENGINE", "firefox");
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        RoutingEnv {
+            _guard: guard,
+            _dir: dir,
+        }
+    }
+
+    async fn firefox_state() -> (DaemonState, Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut state = DaemonState::new();
+        let (ff, tx, calls) = fake_session().await;
+        std::mem::forget(tx);
+        state.firefox = Some(ff);
+        (state, calls)
+    }
+
+    #[tokio::test]
+    async fn attached_firefox_liveness_checks_the_bidi_connection() {
+        let _guard = clean_env();
+        let (mut session, _tx, calls) = fake_session().await;
+        assert!(!session.has_exited());
+        assert!(calls.lock().unwrap().is_empty());
+
+        let mut session = fake_session_dead().await;
+        assert!(session.has_exited());
+    }
+
+    fn navigations(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+        let calls = calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|m| *m == "browsingContext.navigate")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn firefox_session_info_counts_live_contexts_and_rejects_missing_tree() {
+        let _guard = clean_env();
+        let (mut state, _) = firefox_state().await;
+        let (ff, _events, _) = bidi::session::tests::fake_session_with_trees(vec![
+            json!({"contexts": [{"context":"one", "children":[{"context":"frame"}]}, {"context":"two"}]}),
+            json!({"contexts": []}),
+            json!({}),
+        ]).await;
+        state.firefox = Some(ff);
+        assert_eq!(handle_session_info(&state).await.unwrap()["pageCount"], 2);
+        assert_eq!(handle_session_info(&state).await.unwrap()["pageCount"], 0);
+        assert!(handle_session_info(&state)
+            .await
+            .unwrap_err()
+            .contains("browsing contexts"));
+    }
+
+    #[tokio::test]
+    async fn firefox_live_dialog_listener_survives_disabled_start_and_accepts_each_prompt_once() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.settings = Running::defaults();
+        state.settings.set(Key::NoAutoDialog, json!(true));
+        state.auto_dialog = false;
+        let (ff, events, calls) = fake_session().await;
+        state.firefox = Some(ff);
+        state.start_dialog_handler();
+        let task_id = state.dialog_handler_task.as_ref().unwrap().id();
+        let accepts = || {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|method| *method == "browsingContext.handleUserPrompt")
+                .count()
+        };
+        let prompt = |kind: &str| {
+            json!({"type":"event", "method":"browsingContext.userPromptOpened",
+            "params":{"context":"ctx-active", "type":kind, "handler":"ignore"}})
+        };
+        events.send(prompt("alert")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(accepts(), 0);
+        let patch = Patch::from_entries(vec![(Key::NoAutoDialog, Requested::Set(json!(false)))]);
+        let outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert!(!outcome.relaunched_browser);
+        assert_eq!(state.dialog_handler_task.as_ref().unwrap().id(), task_id);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while accepts() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        events.send(prompt("confirm")).unwrap();
+        for _ in 0..3 {
+            state
+                .firefox
+                .as_ref()
+                .unwrap()
+                .auto_dialog_changed
+                .notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(accepts(), 1);
+        let patch = Patch::from_entries(vec![(Key::NoAutoDialog, Requested::Set(json!(true)))]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        events.send(prompt("alert")).unwrap();
+        events
+            .send(
+                json!({"type":"event", "method":"browsingContext.userPromptClosed",
+            "params":{"context":"ctx-active"}}),
+            )
+            .unwrap();
+        events.send(prompt("prompt")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let patch = Patch::from_entries(vec![(Key::NoAutoDialog, Requested::Set(json!(false)))]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(accepts(), 1);
+        assert_eq!(state.dialog_handler_task.as_ref().unwrap().id(), task_id);
+        let client = Arc::downgrade(&state.firefox.as_ref().unwrap().bidi);
+        close_all_browser_backends(&mut state).await.unwrap();
+        assert!(state.dialog_handler_task.is_none());
+        assert!(client.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn implicit_launch_rejects_cdp_settings_before_launching() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        let resp = execute_command(
+            &json!({"id":"1","action":"navigate","url":"https://a.test","settings":{"engine":"firefox","cdp":"ws://127.0.0.1:9222"}}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false);
+        let error = resp["error"].as_str().unwrap();
+        assert!(
+            error.contains("No Firefox WebDriver BiDi endpoint"),
+            "{error}"
+        );
+        assert!(state.firefox.is_none());
+    }
+
+    #[tokio::test]
+    async fn pin_tab_is_refused_for_an_attached_firefox_before_anything_changes() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        assert!(state.firefox.as_ref().unwrap().is_attached());
+        let before = state.settings.clone();
+        let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
+
+        let error = match apply_settings_patch(&mut state, &patch, SettingsPass::BeforeGates).await
+        {
+            Ok(_) => panic!("the pin was accepted"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error, FIREFOX_ATTACH_PIN_TAB_ERROR);
+        assert!(!state.pin_tab);
+        assert_eq!(state.settings, before);
+    }
+
+    #[tokio::test]
+    async fn a_relaunch_rejected_for_its_allowlist_leaves_the_running_firefox_alone() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.settings.set(Key::Engine, json!("firefox"));
+        state.session_name = Some("k".into());
+        *state.domain_filter.write().await = Some(network::DomainFilter::new("a.test"));
+
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+
+        assert!(
+            error.contains("--allowed-domains") && error.contains("--restore"),
+            "{error}"
+        );
+        assert!(state.firefox.is_some(), "the running Firefox was closed");
+    }
+
+    #[tokio::test]
+    async fn explicit_launch_rejects_unsupported_options() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        let launch = |extra: Value| {
+            let mut cmd = json!({"action":"launch","engine":"firefox"});
+            cmd.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            cmd
+        };
+        let e = handle_launch(&launch(json!({"provider":"browserbase"})), &mut state)
+            .await
+            .unwrap_err();
+        assert!(e.contains("--provider"), "{e}");
+        let mut state = DaemonState::new();
+        let e = handle_launch(&launch(json!({"profile":"/tmp/p"})), &mut state)
+            .await
+            .unwrap_err();
+        assert!(e.contains("--profile"), "{e}");
+        let e = handle_launch(&launch(json!({"args":["--x"]})), &mut state)
+            .await
+            .unwrap_err();
+        assert!(e.contains("--args"), "{e}");
+        state.session_name = Some("k".into());
+        let e = handle_launch(
+            &launch(json!({"allowedDomains":"a.test","restoreKey":"k"})),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.contains("--allowed-domains") && e.contains("--restore"),
+            "{e}"
+        );
+        assert!(state.firefox.is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_launch_reuses_a_live_session_with_the_same_options() {
+        let guard = clean_env();
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/firefox");
+        let mut implicit_state = DaemonState::new();
+        let resp = execute_command(&json!({"id":"1","action":"url"}), &mut implicit_state).await;
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("Firefox executable not found"), "{error}");
+
+        let (mut implicit_state, _calls) = firefox_state().await;
+        let resp =
+            execute_command(&json!({"id":"2","action":"tab_list"}), &mut implicit_state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(resp["data"]["lifecycle"]["reused"], true);
+        assert_eq!(resp["data"]["lifecycle"]["launched"], false);
+
+        guard.remove("AGENT_BROWSER_EXECUTABLE_PATH");
+        let (mut state, _calls) = firefox_state().await;
+        state
+            .settings
+            .set(Key::ExecutablePath, json!("/nonexistent/firefox"));
+        state.launch_identity = Some(state.settings.launch_identity());
+        let command =
+            json!({"action":"launch", "engine":"firefox", "executablePath":"/nonexistent/firefox"});
+        let result = handle_launch(&command, &mut state).await.unwrap();
+        assert_eq!(result["reused"], true);
+        let error = handle_launch(&json!({"action":"launch", "storageState":"{}"}), &mut state)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Firefox executable not found"), "{error}");
+    }
+
+    /// Firefox enforces the allowlist through its own network intercepts, so the launch keeps the
+    /// filter installed and only fails on the browser it cannot find.
+    #[tokio::test]
+    async fn firefox_allowed_domains_launch_keeps_the_filter() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "engine": "firefox",
+                "allowedDomains": ["example.com"],
+                "executablePath": "/nonexistent/firefox",
+            }),
+            &mut state,
+        )
+        .await;
+        let error = resp["error"].as_str().unwrap_or_default();
+        assert!(error.contains("Firefox executable not found"), "{error}");
+        let filter = state.domain_filter.read().await.clone();
+        let filter = filter.expect("the allowlist stays installed");
+        assert!(filter.is_allowed("example.com"));
+        assert!(!filter.is_allowed("evil.example"));
+    }
+
+    #[tokio::test]
+    async fn failed_launch_keeps_the_existing_proxy_credentials() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        *state.proxy_credentials.write().await = Some(("old".into(), "secret".into()));
+
+        let error = handle_launch(
+            &json!({
+                "action": "launch",
+                "engine": "firefox",
+                "profile": "/tmp/profile",
+                "proxy": {"username": "new", "password": "new-secret"}
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("--profile"), "{error}");
+        assert_eq!(
+            *state.proxy_credentials.read().await,
+            Some(("old".to_string(), "secret".to_string()))
+        );
+
+        let (mut state, _calls) = firefox_state().await;
+        state.settings.set(Key::Proxy, json!("http://proxy:3128"));
+        state.settings.set(Key::ProxyUsername, json!("old"));
+        state.settings.set(Key::ProxyPassword, json!("secret"));
+        state.launch_identity = Some(state.settings.launch_identity());
+        *state.proxy_credentials.write().await = Some(("old".into(), "secret".into()));
+        let result = handle_launch(
+            &json!({"action": "launch", "engine": "firefox", "executablePath": "/nonexistent/firefox", "proxy": {"server": "http://proxy:3128", "username": "new", "password": "new-secret"}}),
+            &mut state,
+        ).await;
+        assert!(result.unwrap_err().contains("Firefox executable not found"));
+        assert_eq!(
+            *state.proxy_credentials.read().await,
+            Some(("old".into(), "secret".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_rejects_allowed_domains_with_a_session_name() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.session_name = Some("k".into());
+        *state.domain_filter.write().await = Some(network::DomainFilter::new("a.test"));
+        let options = state.settings.launch_options();
+        let e = launch_firefox(
+            &mut state,
+            options,
+            Vec::new(),
+            Connection::Local,
+            true,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.contains("--allowed-domains") && e.contains("--restore"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_cdp_target_is_checked_before_firefox_allowlist_validation() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Cdp, json!("9333"));
+
+        let error = handle_launch(
+            &json!({
+                "action": "launch",
+                "engine": "firefox",
+                "allowedDomains": ["a.test"]
+            }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("not supported with --cdp"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn firefox_attach_rejects_conflicting_connection_options() {
+        let _guard = clean_env();
+        for (connection, expected) in [
+            (Connection::AutoConnect, "--auto-connect"),
+            (Connection::Provider("browserbox".to_string()), "--provider"),
+        ] {
+            let mut state = DaemonState::new();
+            let options = state.settings.launch_options();
+            let error = launch_firefox(&mut state, options, Vec::new(), connection, false, false)
+                .await
+                .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chrome_only_action_errors_after_checking_attached_firefox_liveness() {
+        let _guard = clean_env();
+        let (mut state, calls) = firefox_state().await;
+        state.backend_type = BackendType::WebDriver;
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "alert".into(),
+            message: "hi".into(),
+            session_id: Some("ctx-active".into()),
+            ..Default::default()
+        });
+        let resp = execute_command(&json!({"id":"1","action":"trace_start"}), &mut state).await;
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("`trace_start` is Chrome-only"), "{error}");
+        assert!(!error.contains("WebDriver backend"), "{error}");
+        let resp = execute_command(&json!({"id":"2","action":"vitals"}), &mut state).await;
+        assert!(resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("not supported on Firefox"));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_action_firefox_cannot_run_fails_before_launching_a_browser() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.engine = "firefox".into();
+        state.settings.set(Key::Engine, json!("firefox"));
+        let resp = execute_command(&json!({"id":"1","action":"vitals"}), &mut state).await;
+        assert_eq!(resp["error"], "`vitals` is not supported on Firefox");
+        assert!(state.firefox.is_none(), "no browser was launched");
+    }
+
+    #[tokio::test]
+    async fn dialog_on_a_background_tab_does_not_block_the_active_tab() {
+        let _guard = clean_env();
+        let (mut state, calls) = firefox_state().await;
+        let ff = state.firefox.as_mut().unwrap();
+        ff.contexts.record(&json!({"context": "ctx-background"}));
+        state.pending_dialog = Some(PendingDialog {
+            dialog_type: "confirm".into(),
+            message: "sure?".into(),
+            session_id: Some("ctx-background".into()),
+            owner_context: Some("ctx-background".into()),
+            ..Default::default()
+        });
+        let nav = json!({"id":"1","action":"navigate","url":"https://a.test"});
+        let resp = execute_command(&nav, &mut state).await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(navigations(&calls), 1);
+
+        let dialog = state.pending_dialog.as_mut().unwrap();
+        dialog.session_id = Some("ctx-active".into());
+        dialog.owner_context = Some("ctx-active".into());
+        let resp = execute_command(&nav, &mut state).await;
+        assert_eq!(resp["success"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap()
+            .contains("confirm dialog is blocking the page"));
+        assert_eq!(navigations(&calls), 1);
+    }
+
+    #[tokio::test]
+    async fn confirm_runs_the_command_once_and_deny_never() {
+        let guard = clean_env();
+        guard.set("AGENT_BROWSER_CONFIRM_ACTIONS", "navigate");
+        let (mut state, calls) = firefox_state().await;
+        state.confirm_actions = ConfirmActions::parse("navigate");
+        let nav = json!({"id":"1","action":"navigate","url":"https://a.test"});
+
+        let resp = execute_command(&nav, &mut state).await;
+        assert_eq!(resp["data"]["confirmation_required"], true);
+        assert_eq!(navigations(&calls), 0);
+        let resp = execute_command(&json!({"id":"2","action":"confirm"}), &mut state).await;
+        assert_eq!(resp["data"]["result"]["success"], true, "{resp}");
+        assert_eq!(navigations(&calls), 1);
+
+        execute_command(&nav, &mut state).await;
+        let resp = execute_command(&json!({"id":"3","action":"deny"}), &mut state).await;
+        assert_eq!(resp["data"]["denied"], true);
+        assert_eq!(navigations(&calls), 1);
+    }
+
+    #[tokio::test]
+    async fn firefox_attach_rejects_pin_tab_and_keeps_domains() {
+        let guard = clean_env();
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        let mut state = DaemonState::new();
+        *state.domain_filter.write().await = Some(DomainFilter::new("blocked.test"));
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "launch",
+                "settings": { "pin-tab": true },
+                "cdpUrl": "ws://127.0.0.1:9333/session"
+            }),
+            &mut state,
+        )
+        .await;
+
+        let error = resp["error"].as_str().unwrap();
+        assert!(
+            error.contains("--pin-tab") && error.contains("--no-pin-tab"),
+            "{error}"
+        );
+        assert!(state.pin_tab);
+        assert_eq!(
+            state
+                .domain_filter
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .allowed_domains,
+            vec!["blocked.test".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_attached_firefox_reattaches_when_in_place_settings_change() {
+        let _guard = clean_env();
+        let (bidi_url, _tx, _calls, messages) =
+            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
+                Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
+                Some("browsingContext.getTree") => json!({"contexts": [
+                    {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
+                    {"context": "ctx-2", "url": "https://b.example/", "userContext": "default"},
+                ]}),
+                Some("script.callFunction") => {
+                    json!({"type": "success", "result": {"type": "number", "value": 7}})
+                }
+                Some("script.evaluate") => {
+                    json!({"type": "success", "result": {"type": "string", "value": "Reattached"}})
+                }
+                _ => json!({}),
+            })
+            .await;
+        let devtools_port = match bidi::session::tests::fake_devtools().await {
+            bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
+            bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
+        };
+        let target = format!("{bidi_url}/session?devtools={devtools_port}");
+
+        let mut state = DaemonState::new();
+        state.engine = "firefox".to_string();
+        state.settings.set(Key::Engine, json!("firefox"));
+        state.settings.set(Key::Cdp, json!(target.clone()));
+        state
+            .settings
+            .set(Key::UserAgent, json!("ReattachedAgent/1.0"));
+        state.attached_target = Some(AttachedTarget::Firefox(target));
+        state.firefox = Some(bidi::session::tests::fake_session_dead().await);
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "title",
+                "settings": {
+                    "user-agent": "ReattachedAgent/1.0",
+                    "download-path": "/tmp/reattached-downloads"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(resp["data"]["title"], "Reattached");
+        assert!(resp["data"]["lifecycle"]["settings"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["option"] == "user-agent" && change["applied"] == true));
+        assert_eq!(
+            state.settings.get(Key::UserAgent),
+            Some(&json!("ReattachedAgent/1.0"))
+        );
+        assert_eq!(
+            state.settings.get(Key::DownloadPath),
+            Some(&json!("/tmp/reattached-downloads"))
+        );
+
+        let ua_overrides: Vec<Value> = messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["method"] == "emulation.setUserAgentOverride")
+            .map(|m| m["params"].clone())
+            .collect();
+        assert_eq!(ua_overrides.len(), 2, "{ua_overrides:?}");
+        assert!(messages.lock().unwrap().iter().any(|m| {
+            m["method"] == "browser.setDownloadBehavior"
+                && m["params"]["downloadBehavior"]["destinationFolder"]
+                    == "/tmp/reattached-downloads"
+        }));
+
+        let unreachable = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            format!("ws://127.0.0.1:{port}/session?devtools={port}")
+        };
+        state.settings.set(Key::Cdp, json!(unreachable.clone()));
+        state.attached_target = Some(AttachedTarget::Firefox(unreachable));
+        state.firefox = Some(bidi::session::tests::fake_session_dead().await);
+
+        let failed = execute_command(
+            &json!({
+                "id": "2",
+                "action": "title",
+                "settings": {
+                    "user-agent": "ShouldRollback/2.0",
+                    "download-path": "/tmp/rollback-downloads"
+                }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(failed["success"], false, "{failed}");
+        let error = failed["error"].as_str().unwrap_or("");
+        assert!(
+            !error.contains("BiDi connection closed"),
+            "must try re-attaching instead of writing to dead session: {error}"
+        );
+        assert_eq!(
+            state.settings.get(Key::UserAgent),
+            Some(&json!("ReattachedAgent/1.0"))
+        );
+        assert_eq!(
+            state.settings.get(Key::DownloadPath),
+            Some(&json!("/tmp/reattached-downloads"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_tab_propagates_to_firefox_and_reports_structured_tab_gone() {
+        let _guard = clean_env();
+        let (mut state, calls) = firefox_state().await;
+        state.firefox.as_mut().unwrap().mark_owned();
+        let activity = Arc::new(IdleActivity::new());
+        let (server, slot) =
+            StreamServer::start_without_client(0, "firefox-pin-test".into(), true, activity)
+                .await
+                .unwrap();
+        let server = Arc::new(server);
+        state.stream_server = Some(Arc::clone(&server));
+        state.stream_client = Some(slot);
+        state.update_stream_client().await;
+        assert_eq!(
+            server.firefox_live_context().await.as_deref(),
+            Some("ctx-active")
+        );
+
+        let resp = execute_command(
+            &json!({"id": "1", "action": "url", "settings": {"pin-tab": true}}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(state.pin_tab);
+        assert!(state.firefox.as_ref().unwrap().contexts.pinned());
+
+        {
+            let ff = state.firefox.as_mut().unwrap();
+            ff.contexts
+                .set_url("ctx-active", "https://u:p@app.test/timeout?secret=1");
+            assert!(!ff.contexts.record(&json!({
+                "context": "ctx-popup",
+                "parent": null,
+                "originalOpener": "ctx-active",
+            })));
+            assert_eq!(ff.contexts.active(), "ctx-active");
+            ff.contexts.remove("ctx-active");
+        }
+        state.update_stream_client().await;
+        assert_eq!(server.firefox_live_context().await.as_deref(), Some(""));
+
+        let before_calls = calls.lock().unwrap().len();
+        let resp = execute_command(
+            &json!({"id": "2", "action": "evaluate", "script": "document.cookie"}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert_eq!(resp["code"], "tab_gone", "{resp}");
+        assert_eq!(resp["data"]["targetId"], "ctx-active", "{resp}");
+        assert_eq!(
+            resp["data"]["lastUrl"], "https://app.test/timeout",
+            "{resp}"
+        );
+        assert!(resp["error"]
+            .as_str()
+            .unwrap()
+            .starts_with(super::super::browser::TAB_GONE_PREFIX));
+        assert_eq!(calls.lock().unwrap().len(), before_calls);
+
+        let resp = execute_command(
+            &json!({"id": "3", "action": "url", "settings": {"pin-tab": false}}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(!state.pin_tab);
+        assert!(!state.firefox.as_ref().unwrap().contexts.pinned());
+        assert_eq!(
+            state.firefox.as_ref().unwrap().contexts.active(),
+            "ctx-popup"
+        );
+        assert_eq!(
+            server.firefox_live_context().await.as_deref(),
+            Some("ctx-popup")
+        );
+    }
+
+    /// A Firefox session answers `poppy join` with the documented code instead of
+    /// a generic BiDi error.
+    #[tokio::test]
+    async fn poppy_join_on_a_firefox_session_returns_browser_not_owned() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.engine = "firefox".to_string();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "poppy_join",
+                "url": "https://example.com/",
+                "authorizer": "true",
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], json!(false), "{resp}");
+        assert_eq!(resp["code"], json!("browser_not_owned"), "{resp}");
+        assert_eq!(resp["data"]["experimental"], json!(true), "{resp}");
+        assert_eq!(resp["data"]["joined"], json!(false), "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Chrome browser launched by this session"),
+            "{resp}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: semantic locators through open shadow DOM
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn campaign_semantic_locator_walks_open_shadow_roots_in_preorder() {
+        let body = semantic_locator_body("text", "Save", false);
+        assert!(body.starts_with("(root) => {"));
+        assert!(body.contains("const stack = [root];"));
+        assert!(body.contains("while (stack.length)"));
+        assert!(body.contains("if (node.nodeType === 1) all.push(node);"));
+        assert!(body
+            .contains("for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);"));
+        assert!(body
+            .contains("if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);"));
+        // A shadow root is pushed after the light children, so the stack pops
+        // it first: the shadow subtree is visited before the host's light
+        // children and before later siblings.
+        let children = body.find("stack.push(children[i])").unwrap();
+        let shadow = body.find("stack.push(node.shadowRoot)").unwrap();
+        assert!(children < shadow, "shadow root must be popped first");
+        assert!(body.contains("el.children.length !== 0"));
+        assert!(body.contains("s.includes"));
+    }
+
+    #[test]
+    fn campaign_semantic_locator_never_marks_the_page() {
+        for strategy in ["text", "label", "placeholder", "alttext", "title", "testid"] {
+            let body = semantic_locator_body(strategy, "x", false);
+            assert!(
+                !body.contains("data-agent-browser-located"),
+                "{strategy} must not mark the DOM"
+            );
+            assert!(
+                !body.contains("setAttribute"),
+                "{strategy} must not mark the DOM"
+            );
+        }
+    }
+
+    #[test]
+    fn campaign_semantic_locator_label_uses_control_and_root_local_ids() {
+        let body = semantic_locator_body("label", "Name", false);
+        assert!(body.contains("if (el.localName !== 'label') continue;"));
+        assert!(body.contains("const target = el.control || (el.htmlFor"));
+        assert!(body.contains("own.getElementById(el.htmlFor)"));
+        assert!(body.contains("if (target) return target;"));
+        assert!(body.contains("el.getRootNode ? el.getRootNode() : el.ownerDocument"));
+        assert!(body.contains("own.getElementById"));
+        assert!(
+            !body.contains("root.getElementById"),
+            "label and ARIA ID references must stay root-local"
+        );
+    }
+
+    #[test]
+    fn campaign_semantic_locator_encodes_attribute_values() {
+        let body = semantic_locator_body("testid", "a\"b</script>", false);
+        assert!(body.contains(r#""a\"b</script>""#), "{body}");
+        assert!(!body.contains("=== a\"b"));
+    }
+
+    #[test]
+    fn campaign_text_selector_reaches_wait_states() {
+        let visible = selector_state_expression("text=Sign in", "visible");
+        assert!(visible.contains(".includes(needle)"));
+        assert!(!visible.contains("querySelector(\"text=Sign in\")"));
+        let detached = selector_state_expression("text=Sign in", "detached");
+        assert!(detached.starts_with("!("));
+        let css = selector_state_expression("#go", "visible");
+        assert!(css.contains("document.querySelector(\"#go\")"));
+    }
+
+    #[test]
+    fn campaign_blank_text_selector_never_falls_through_to_css() {
+        for state in ["attached", "detached", "hidden", "visible"] {
+            let expression = selector_state_expression("text=   ", state);
+            assert!(
+                !expression.contains("querySelector(\"text="),
+                "blank text= must not become a CSS query in {state}: {expression}"
+            );
+        }
+        assert_eq!(selector_state_expression("text=", "attached"), "!!(null)");
     }
 }

@@ -11,6 +11,7 @@ mod mcp;
 mod native;
 mod output;
 mod plugins;
+mod poppy;
 mod read;
 mod session_files;
 mod session_settings;
@@ -45,6 +46,7 @@ use install::run_install;
 use output::{
     print_command_help, print_help, print_response_with_opts, print_version, OutputOptions,
 };
+#[cfg(test)]
 use session_settings::parse_proxy;
 use upgrade::run_upgrade;
 
@@ -81,6 +83,13 @@ fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
 
 fn attach_plugins_to_command(cmd: &mut serde_json::Value, plugins: &[plugins::PluginConfig]) {
     cmd["plugins"] = json!(plugins);
+}
+
+fn attach_tls_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close") {
+        return;
+    }
+    cmd["tls"] = json!(tls::session_options(flags, &flags.session));
 }
 
 /// Identifies CDP metadata requests, including batches containing only those requests.
@@ -160,6 +169,25 @@ fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings:
         patch.remove(session_settings::Key::ClearCaCert);
     }
     patch
+}
+
+/// Whether a `close` needs a daemon to answer it: an action policy or
+/// confirmation rules are configured for the command, and only the daemon
+/// evaluates them. A close answered without a daemon would clear the saved
+/// attach and pin state with none of those rules having run.
+fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    let patch = command_settings(flags, cmd);
+    [
+        session_settings::Key::ActionPolicy,
+        session_settings::Key::ConfirmActions,
+    ]
+    .into_iter()
+    .any(|key| {
+        patch
+            .value(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
@@ -280,8 +308,23 @@ fn restore_key_from_flags(flags: &Flags) -> Option<&str> {
     flags.restore.as_deref().or(flags.session_name.as_deref())
 }
 
-fn is_valid_restore_save_policy(policy: &str) -> bool {
-    matches!(policy, "auto" | "always" | "never")
+/// The save policy is checked with or without a restore key, so a bad value
+/// from a flag, env or config never passes silently.
+fn validate_restore_settings(flags: &Flags) -> Result<(), (&'static str, String)> {
+    if let Some(policy) = flags.restore_save.as_deref() {
+        if !matches!(policy, "auto" | "always" | "never") {
+            return Err((
+                "invalid_value",
+                format!(
+                    "Invalid --restore-save value '{}'. Use auto, always, or never.",
+                    policy
+                ),
+            ));
+        }
+    }
+    session_settings::Patch::from_flags(flags)
+        .validate()
+        .map_err(|invalid| (invalid.error_type, invalid.message))
 }
 
 fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
@@ -323,19 +366,6 @@ fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
         );
     }
 
-    if cdp && !flags.extensions.is_empty() {
-        return Some("Cannot use --extension with --cdp (extensions require local browser)");
-    }
-
-    // The WebGPU preset is Chrome launch flags; it cannot be applied to a
-    // browser agent-browser did not launch. Rejecting (rather than silently
-    // ignoring) matches the --extension handling above. `--webgpu false`
-    // overrides an env/config-enabled preset for these modes.
-    if flags.webgpu && cdp {
-        return Some(
-            "Cannot use --webgpu with --cdp (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
-        );
-    }
     if flags.webgpu && provider {
         return Some(
             "Cannot use --webgpu with -p/--provider (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
@@ -353,61 +383,35 @@ fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
     if flags.ca_cert.is_some() && flags.clear_ca_cert {
         return Some("Cannot use --ca-cert with --no-ca-cert");
     }
-    if flags.ca_cert.is_some() && cdp {
-        return Some(
-            "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && auto_connect {
-        return Some(
-            "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && provider {
-        return Some(
-            "Cannot use --ca-cert with -p/--provider (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && flags.profile.is_some() {
-        return Some(
-            "Cannot use --ca-cert with --profile because isolated CA trust would change the profile's NSS environment",
-        );
-    }
-    if flags.ca_cert.is_some()
-        && flags
+    if flags.ca_cert.is_some() && !provider {
+        if cdp {
+            return Some(
+                "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)",
+            );
+        }
+        if auto_connect {
+            return Some(
+                "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
+            );
+        }
+        if flags.profile.is_some() {
+            return Some(
+                "Cannot use --ca-cert with --profile because isolated CA trust would change the profile's NSS environment",
+            );
+        }
+        if flags
             .engine
             .as_deref()
             .is_some_and(|engine| !engine.eq_ignore_ascii_case("chrome"))
-    {
-        return Some("--ca-cert is supported only with the Chrome engine on Linux");
-    }
-    if flags.ca_cert.is_some() && !cfg!(target_os = "linux") {
-        return Some("--ca-cert browser trust is currently supported only on Linux (read, install, upgrade, and doctor accept it on every platform)");
+        {
+            return Some("--ca-cert is supported only with the Chrome engine on Linux");
+        }
+        if !cfg!(target_os = "linux") {
+            return Some("--ca-cert browser trust is currently supported only on Linux (read, install, upgrade, and doctor accept it on every platform)");
+        }
     }
 
     None
-}
-
-fn attach_restore_config_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
-    if let Some(restore_key) = restore_key_from_flags(flags) {
-        cmd["restoreKey"] = json!(restore_key);
-        cmd["restoreSave"] = json!(flags.restore_save.as_deref().unwrap_or("auto"));
-        cmd["restoreCheckUrl"] = flags
-            .restore_check_url
-            .as_ref()
-            .map(|check| json!(check))
-            .unwrap_or(serde_json::Value::Null);
-        cmd["restoreCheckText"] = flags
-            .restore_check_text
-            .as_ref()
-            .map(|check| json!(check))
-            .unwrap_or(serde_json::Value::Null);
-        cmd["restoreCheckFn"] = flags
-            .restore_check_fn
-            .as_ref()
-            .map(|check| json!(check))
-            .unwrap_or(serde_json::Value::Null);
-    }
 }
 
 fn mark_restarted_background(resp: &mut Response) {
@@ -1381,7 +1385,25 @@ fn run_close_all(flags: &Flags) {
     });
     sessions.extend(orphans.into_iter().map(|name| (name, None)));
 
-    if sessions.is_empty() {
+    // A session whose daemon is gone but whose attach record survives holds no
+    // browser to close and no stored settings a daemon would enforce, so it is
+    // closed in place: the record and the tab binding go (#2780). Both happen
+    // under the spawn lock that decided the session was idle.
+    let mut closed: Vec<String> = Vec::new();
+    for session in native::attach_record::recorded_sessions() {
+        if sessions.iter().any(|(name, _)| *name == session) {
+            continue;
+        }
+        let idle = connection::close_without_daemon(&session, || {
+            native::tab_binding::clear(&session);
+            native::attach_record::clear(&session);
+        });
+        if idle == Ok(true) {
+            closed.push(session);
+        }
+    }
+
+    if sessions.is_empty() && closed.is_empty() {
         if flags.json {
             print_json_value(json!({
                 "success": true,
@@ -1393,7 +1415,6 @@ fn run_close_all(flags: &Flags) {
         return;
     }
 
-    let mut closed: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for (session, pid) in &sessions {
@@ -1415,6 +1436,9 @@ fn run_close_all(flags: &Flags) {
         });
         match result {
             Ok(resp) if close_completed(&resp) => {
+                // The session is over, so the record that says it drives a
+                // browser it did not launch must not survive it.
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1470,6 +1494,11 @@ fn run_close_all(flags: &Flags) {
                     }
                 }
                 cleanup_stale_files(session);
+                // A force-killed daemon never runs its own close cleanup, so
+                // the session's attach record is removed here instead. Without
+                // this the record outlives the session and the next command for
+                // it refuses to launch a local browser (#2780).
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1573,6 +1602,7 @@ fn main() {
             eprintln!("{} {}", color::error_indicator(), msg);
             exit(1);
         }
+        tls::configure_process_from_env();
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(native::daemon::run_daemon(&session));
         return;
@@ -1743,9 +1773,9 @@ fn main() {
             env::set_var("AGENT_BROWSER_CONFIG", path);
         }
         if clean.get(1).map(|s| s.as_str()) == Some("call") {
-            exit(mcp::run_mcp_call(&clean[2..]));
+            exit(mcp::run_mcp_call(&clean[2..], &flags));
         }
-        if let Err(err) = mcp::run_mcp(&clean[1..]) {
+        if let Err(err) = mcp::run_mcp(&clean[1..], &flags) {
             eprintln!("{} {}", color::error_indicator(), err);
             exit(1);
         }
@@ -1824,16 +1854,21 @@ fn main() {
         return;
     }
     attach_input_mode(&mut cmd, &flags);
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("poppy_join") {
+        cmd["cwd"] = json!(std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default());
+    }
     // Stdin batches are read before launch decisions so a batch of `read`
     // commands is recognized as browserless, like one given as arguments.
     if cmd.get("action").and_then(|v| v.as_str()) == Some("batch") && cmd.get("commands").is_none()
     {
         cmd["argv"] = json!(read_batch_stdin(&flags));
     }
-    match cmd.get("action").and_then(|v| v.as_str()) {
-        Some("read") => cmd["tls"] = json!(tls::session_options(&flags, &flags.session)),
-        Some("close") => forget_before_close(&flags.session),
-        _ => {}
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close") {
+        forget_before_close(&flags.session);
+    } else {
+        attach_tls_to_command(&mut cmd, &flags);
     }
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
@@ -1871,34 +1906,15 @@ fn main() {
     // broadcasts before observers see the command payload.
     attach_plugins_to_command(&mut cmd, &flags.plugins);
 
-    attach_restore_config_to_command(&mut cmd, &flags);
-
-    // Validate restore/session persistence name before starting daemon
-    if let Some(name) = restore_key_from_flags(&flags) {
-        if !validation::is_valid_session_name(name) {
-            let msg = validation::session_name_error(name);
-            if flags.json {
-                print_json_error_with_type(msg, "invalid_session_name");
-            } else {
-                eprintln!("{} {}", color::error_indicator(), msg);
-            }
-            exit(1);
+    // Validate the settings before a daemon starts: a bad restore key or save
+    // policy must not leave one behind.
+    if let Err((error_type, message)) = validate_restore_settings(&flags) {
+        if flags.json {
+            print_json_error_with_type(message, error_type);
+        } else {
+            eprintln!("{} {}", color::error_indicator(), message);
         }
-    }
-
-    if let Some(ref policy) = flags.restore_save {
-        if !is_valid_restore_save_policy(policy) {
-            let msg = format!(
-                "Invalid --restore-save value '{}'. Use auto, always, or never.",
-                policy
-            );
-            if flags.json {
-                print_json_error_with_type(msg, "invalid_value");
-            } else {
-                eprintln!("{} {}", color::error_indicator(), msg);
-            }
-            exit(1);
-        }
+        exit(1);
     }
 
     // Handle state management commands locally — these are pure file operations
@@ -1968,13 +1984,6 @@ fn main() {
 
     let restore_key = restore_key_from_flags(&flags);
 
-    // Parse proxy URL to separate server from credentials for the daemon.
-    let (proxy_server, proxy_username, proxy_password) = if let Some(ref proxy_str) = flags.proxy {
-        let parsed = parse_proxy(proxy_str);
-        (Some(parsed.server), parsed.username, parsed.password)
-    } else {
-        (None, None, None)
-    };
     let plugin_registry_json =
         serde_json::to_string(&flags.plugins).unwrap_or_else(|_| "[]".to_string());
     let daemon_opts = DaemonOptions {
@@ -1986,14 +1995,15 @@ fn main() {
         enable: &flags.enable,
         args: flags.args.as_deref(),
         user_agent: flags.user_agent.as_deref(),
-        proxy: proxy_server.as_deref(),
+        proxy: flags.proxy.as_ref().map(|p| p.server.as_str()),
         proxy_bypass: flags.proxy_bypass.as_deref(),
-        proxy_username: proxy_username.as_deref(),
-        proxy_password: proxy_password.as_deref(),
+        proxy_username: flags.proxy.as_ref().and_then(|p| p.username.as_deref()),
+        proxy_password: flags.proxy.as_ref().and_then(|p| p.password.as_deref()),
         ignore_https_errors: flags.ignore_https_errors,
         allow_file_access: flags.allow_file_access,
         hide_scrollbars: flags.hide_scrollbars,
         webgpu: flags.webgpu,
+        smooth_scrolling: flags.smooth_scrolling,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),
         provider: flags.provider.as_deref(),
@@ -2022,6 +2032,44 @@ fn main() {
     };
 
     let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
+    // A `close` with no daemon to answer it and no stored settings to enforce
+    // is a no-op: answer it here instead of starting a daemon only to shut it
+    // down again (issue #2709). An action policy or confirmation rule
+    // configured for this command keeps it on the daemon path: only the daemon
+    // evaluates those before the session's state is cleared.
+    if is_close && !close_needs_daemon(&flags, &cmd) {
+        // The session is over: its persisted tab binding and attach record go
+        // with it, as an answered close would drop them. That cleanup runs
+        // under the same spawn lock as the decision, so a daemon starting at
+        // the same moment cannot find the session already picked clean.
+        let idle = connection::close_without_daemon(&flags.session, || {
+            native::tab_binding::clear(&flags.session);
+            native::attach_record::clear(&flags.session);
+        });
+        match idle {
+            Ok(true) => {
+                let resp = connection::Response {
+                    success: true,
+                    data: Some(json!({ "closed": false })),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                };
+                print_response_with_opts(&resp, Some("close"), &OutputOptions::from_flags(&flags));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if flags.json {
+                    print_json_error(e);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), e);
+                }
+                exit(1);
+            }
+        }
+    }
     let daemon_result = match ensure_daemon_for(&flags.session, &daemon_opts, is_close) {
         Ok(result) => result,
         Err(e) => {
@@ -2213,10 +2261,7 @@ fn run_batch(
             Err(e) => {
                 had_error = true;
                 if flags.json {
-                    let mut result = batch_result_identity(i, cmd_args, omit_command);
-                    result["success"] = json!(false);
-                    result["error"] = json!(e.format());
-                    results.push(result);
+                    results.push(batch_parse_error_result(i, cmd_args, &e, omit_command));
                     if bail {
                         break;
                     }
@@ -2225,7 +2270,7 @@ fn run_batch(
                         "{} Command {}: {}",
                         color::error_indicator(),
                         i + 1,
-                        e.format()
+                        batch_error_text(&e.format())
                     );
                     if bail {
                         exit(1);
@@ -2235,10 +2280,10 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
-        match parsed.get("action").and_then(|v| v.as_str()) {
-            Some("read") => parsed["tls"] = json!(tls::session_options(flags, &flags.session)),
-            Some("close") => tls::clear_session(&flags.session),
-            _ => {}
+        if parsed.get("action").and_then(|v| v.as_str()) == Some("close") {
+            tls::clear_session(&flags.session);
+        } else {
+            attach_tls_to_command(&mut parsed, flags);
         }
 
         let action = parsed
@@ -2246,7 +2291,6 @@ fn run_batch(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         attach_plugins_to_command(&mut parsed, &flags.plugins);
-        attach_restore_config_to_command(&mut parsed, flags);
         let settings = batch_item_settings(flags, &parsed, relaunch_applied);
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;
@@ -2297,13 +2341,18 @@ fn run_batch(
                 if flags.json {
                     let mut result = batch_result_identity(i, cmd_args, omit_command);
                     result["success"] = json!(false);
-                    result["error"] = json!(e.to_string());
+                    result["error"] = json!(batch_error_text(&e));
                     results.push(result);
                     if bail {
                         break;
                     }
                 } else {
-                    eprintln!("{} Command {}: {}", color::error_indicator(), i + 1, e);
+                    eprintln!(
+                        "{} Command {}: {}",
+                        color::error_indicator(),
+                        i + 1,
+                        batch_error_text(&e)
+                    );
                     if bail {
                         exit(1);
                     }
@@ -2324,6 +2373,51 @@ fn run_batch(
     }
 }
 
+const REDACTED_COMMAND_ARG: &str = "[redacted]";
+
+/// Replaces every operand from `start` onward, keeping `--` separators so the
+/// echoed argv still shows where the header value began.
+fn redact_command_operands(command: &mut [String], start: usize) {
+    for argument in command.iter_mut().skip(start) {
+        if argument != "--" {
+            *argument = REDACTED_COMMAND_ARG.to_string();
+        }
+    }
+}
+
+/// The `--flag=` prefix of a `--flag=<value>` argument that carries a payload.
+fn header_equals_form_flag(argument: &str) -> Option<&'static str> {
+    ["--headers=", "--cdp-headers="].into_iter().find(|flag| {
+        argument
+            .strip_prefix(flag)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// Header payloads can carry tokens, and batch errors echo the command array.
+/// Replace every operand after `set headers`, `--headers`, or `--cdp-headers`
+/// before that echo.
+fn redact_batch_command(command: &[String]) -> Vec<String> {
+    let mut redacted = command.to_vec();
+    let mut index = 0;
+    while index < redacted.len() {
+        if redacted[index] == "--headers" || redacted[index] == "--cdp-headers" {
+            redact_command_operands(&mut redacted, index + 1);
+            break;
+        }
+        if let Some(flag) = header_equals_form_flag(&redacted[index]) {
+            redacted[index] = format!("{flag}{REDACTED_COMMAND_ARG}");
+        } else if redacted[index] == "set"
+            && redacted.get(index + 1).map(String::as_str) == Some("headers")
+        {
+            redact_command_operands(&mut redacted, index + 2);
+            break;
+        }
+        index += 1;
+    }
+    redacted
+}
+
 fn batch_result_identity(
     index: usize,
     command: &[String],
@@ -2332,8 +2426,82 @@ fn batch_result_identity(
     if omit_command {
         json!({ "index": index })
     } else {
-        json!({ "command": command })
+        json!({ "command": redact_batch_command(command) })
     }
+}
+
+/// Header payloads can carry tokens, so a diagnostic copied into a batch
+/// result must not echo a `--headers=` or `--cdp-headers=` value either.
+fn redact_header_payloads(message: &str) -> String {
+    const FLAGS: [&str; 2] = ["--headers=", "--cdp-headers="];
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let next = FLAGS
+            .iter()
+            .filter_map(|flag| rest.find(flag).map(|at| (at, flag.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, flag_len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at + flag_len]);
+        let payload = &rest[at + flag_len..];
+        // A JSON object payload can hold quotes and braces, so skip a balanced
+        // object whole; any other payload ends at its delimiter.
+        let end = if payload.starts_with('{') {
+            balanced_object_len(payload)
+        } else {
+            payload
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '\'' | '"' | ')' | ']' | '}' | '\n')
+                })
+                .unwrap_or(payload.len())
+        };
+        out.push_str(REDACTED_COMMAND_ARG);
+        rest = &payload[end..];
+    }
+}
+
+/// Length of the balanced `{...}` at the start of `payload`, or all of it when
+/// the object never closes.
+fn balanced_object_len(payload: &str) -> usize {
+    let mut depth = 0_i64;
+    let mut quote = None;
+    for (index, ch) in payload.char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '{' => depth += 1,
+            None if ch == '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            None => {}
+        }
+    }
+    payload.len()
+}
+
+/// The diagnostic recorded for a batch item, with header payloads redacted.
+fn batch_error_text(message: &str) -> String {
+    redact_header_payloads(message)
+}
+
+/// The JSON failure record for a batch item that failed to parse.
+fn batch_parse_error_result(
+    index: usize,
+    command: &[String],
+    error: &ParseError,
+    omit_command: bool,
+) -> serde_json::Value {
+    let mut result = batch_result_identity(index, command, omit_command);
+    result["success"] = json!(false);
+    result["error"] = json!(batch_error_text(&error.format()));
+    result
 }
 
 #[cfg(test)]
@@ -2364,6 +2532,158 @@ mod tests {
                     native::network::EMPTY_ALLOWED_DOMAINS_ERROR
                 )
             );
+        }
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_header_values() {
+        let secret = "Bearer sk-live-secret";
+        let cases: &[(&[&str], usize)] = &[
+            (
+                &[
+                    "set",
+                    "headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                2,
+            ),
+            (
+                &[
+                    "open",
+                    "example.com",
+                    "--headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                3,
+            ),
+            (
+                &[r#"--headers={"Authorization":"Bearer sk-live-secret"}"#],
+                0,
+            ),
+        ];
+        for (command, redacted_index) in cases {
+            let command: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+            let result = super::batch_result_identity(0, &command, false);
+            let echoed = result["command"][*redacted_index].as_str().unwrap();
+            assert!(!echoed.contains(secret), "{result}");
+            assert!(echoed.contains("[redacted]"), "{result}");
+        }
+
+        let plain = vec!["open".to_string(), "example.com".to_string()];
+        assert_eq!(
+            super::batch_result_identity(0, &plain, false),
+            serde_json::json!({ "command": plain })
+        );
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_set_headers_after_end_of_flags() {
+        let command: Vec<String> = ["set", "headers", "--", r#"["dummy-secret"]"#]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][2], "--", "{result}");
+        assert_eq!(result["command"][3], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+
+        let command: Vec<String> = ["open", "example.com", "--headers", "--", "dummy-secret"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][3], "--", "{result}");
+        assert_eq!(result["command"][4], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+    }
+
+    #[test]
+    fn batch_headers_equals_form_never_echoes_the_payload() {
+        let flags = super::parse_flags(&[]);
+        for (argument, sentinel) in [
+            (
+                r#"--headers={"Authorization":"Bearer super-secret-sentinel"}"#,
+                "super-secret-sentinel",
+            ),
+            ("--headers=secret-sentinel", "secret-sentinel"),
+        ] {
+            let command: Vec<String> = ["open", argument, "https://example.com"]
+                .iter()
+                .map(|part| part.to_string())
+                .collect();
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+
+            assert!(!output.contains(sentinel), "{output}");
+            assert!(!error.format().contains(sentinel), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+            assert!(
+                result["command"][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("[redacted]"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_cdp_headers_forms_never_echo_the_payload() {
+        let secret = "cdp-secret-token";
+        let space_form: Vec<String> = ["open", "example.com", "--cdp-headers", secret]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let equals_form: Vec<String> = ["open", &format!("--cdp-headers={secret}"), "example.com"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+
+        let space_redacted = super::redact_batch_command(&space_form);
+        assert_eq!(space_redacted[3], "[redacted]", "{space_redacted:?}");
+        let equals_redacted = super::redact_batch_command(&equals_form);
+        assert_eq!(
+            equals_redacted[1], "--cdp-headers=[redacted]",
+            "{equals_redacted:?}"
+        );
+        for redacted in [&space_redacted, &equals_redacted] {
+            assert!(!redacted.iter().any(|part| part.contains(secret)));
+        }
+
+        let flags = super::parse_flags(&[]);
+        for command in [space_form, equals_form] {
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+            assert!(!output.contains(secret), "{output}");
+            assert!(!error.format().contains(secret), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+        }
+    }
+
+    #[test]
+    fn batch_error_text_redacts_header_payloads() {
+        for (message, sentinel) in [
+            (
+                r#"unknown flag '--headers={"Authorization":"Bearer super-secret-sentinel"}' for open"#,
+                "super-secret-sentinel",
+            ),
+            (
+                "unknown flag '--headers=secret-sentinel' for open",
+                "secret-sentinel",
+            ),
+            (
+                "unknown flag '--cdp-headers=cdp-sentinel' for connect",
+                "cdp-sentinel",
+            ),
+        ] {
+            let redacted = super::redact_header_payloads(message);
+            assert!(!redacted.contains(sentinel), "{redacted}");
+            assert!(redacted.contains("[redacted]"), "{redacted}");
+            assert!(redacted.contains("unknown flag"), "{redacted}");
         }
     }
 
@@ -2589,6 +2909,27 @@ mod tests {
         assert_eq!(wire["profile"], "/tmp/profile");
         assert_eq!(wire["args"], serde_json::json!(["--lang=en-US"]));
         assert_eq!(wire["headed"], true);
+    }
+
+    #[test]
+    fn firefox_cdp_flags_travel_with_the_command_settings() {
+        let (command, wire) = settings_of(&[
+            "--engine",
+            "firefox",
+            "--cdp",
+            "9222",
+            "--download-path",
+            "/tmp/downloads",
+            "--allowed-domains",
+            "example.com",
+            "get",
+            "url",
+        ]);
+        assert_eq!(command["action"], "url");
+        assert_eq!(wire["engine"], "firefox");
+        assert_eq!(wire["cdp"], "9222");
+        assert_eq!(wire["download-path"], "/tmp/downloads");
+        assert_eq!(wire["allowed-domains"], json!(["example.com"]));
     }
 
     #[test]
@@ -3064,6 +3405,8 @@ mod tests {
         flags.cli_hide_scrollbars = false;
         flags.webgpu = false;
         flags.cli_webgpu = false;
+        flags.smooth_scrolling = false;
+        flags.cli_smooth_scrolling = false;
         flags.no_webmcp = false;
         flags.cli_no_webmcp = false;
         flags.color_scheme = None;
@@ -3169,6 +3512,30 @@ mod tests {
     }
 
     #[test]
+    fn test_published_schemas_define_matching_smooth_scrolling_boolean() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cli should have a repository parent");
+        let root_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("agent-browser.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let docs_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("docs/public/schema.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"],
+            docs_schema["properties"]["smoothScrolling"]
+        );
+    }
+
+    #[test]
     fn test_attach_plugins_to_command_adds_registry_payload() {
         let plugins = vec![crate::plugins::PluginConfig {
             name: "stealth".to_string(),
@@ -3193,60 +3560,162 @@ mod tests {
         assert_eq!(cmd["plugins"], json!([]));
     }
 
-    #[test]
-    fn test_attach_restore_config_to_command_uses_session_for_bare_restore() {
-        let args = vec![
-            "--session".to_string(),
-            "next-loop".to_string(),
-            "--restore".to_string(),
-            "--restore-save".to_string(),
-            "always".to_string(),
-            "--restore-check-url".to_string(),
-            "**/dashboard".to_string(),
-            "--restore-check-text".to_string(),
-            "Dashboard".to_string(),
-            "--restore-check-fn".to_string(),
-            "!!localStorage.getItem('session')".to_string(),
-            "open".to_string(),
-            "http://localhost:3000".to_string(),
-        ];
+    fn restore_flags(extra: &[&str]) -> Flags {
+        let mut args: Vec<String> = ["--session", "next-loop", "--restore"]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(["open".to_string(), "http://localhost:3000".to_string()]);
         let mut flags = parse_flags(&args);
         if flags.restore_uses_session {
             flags.restore = Some(flags.session.clone());
         }
-        let mut cmd = json!({ "action": "launch" });
-
-        attach_restore_config_to_command(&mut cmd, &flags);
-
-        assert_eq!(cmd["restoreKey"], "next-loop");
-        assert_eq!(cmd["restoreSave"], "always");
-        assert_eq!(cmd["restoreCheckUrl"], "**/dashboard");
-        assert_eq!(cmd["restoreCheckText"], "Dashboard");
-        assert_eq!(cmd["restoreCheckFn"], "!!localStorage.getItem('session')");
+        flags
     }
 
     #[test]
-    fn test_attach_restore_config_to_command_sends_defaults_and_clears_checks() {
-        let args = vec![
-            "--session".to_string(),
-            "next-loop".to_string(),
-            "--restore".to_string(),
-            "open".to_string(),
-            "http://localhost:3000".to_string(),
-        ];
-        let mut flags = parse_flags(&args);
-        if flags.restore_uses_session {
-            flags.restore = Some(flags.session.clone());
+    fn test_restore_rides_the_settings_patch_and_uses_session_for_bare_restore() {
+        let flags = restore_flags(&[
+            "--restore-save",
+            "always",
+            "--restore-check-url",
+            "**/dashboard",
+            "--restore-check-text",
+            "Dashboard",
+            "--restore-check-fn",
+            "!!localStorage.getItem('session')",
+        ]);
+        let cmd = json!({ "action": "navigate" });
+        let wire = command_settings(&flags, &cmd).to_wire().unwrap();
+
+        assert_eq!(wire["restore-key"], "next-loop");
+        assert_eq!(wire["restore-save"], "always");
+        assert_eq!(wire["restore-check-url"], "**/dashboard");
+        assert_eq!(wire["restore-check-text"], "Dashboard");
+        assert_eq!(
+            wire["restore-check-fn"],
+            "!!localStorage.getItem('session')"
+        );
+        assert_eq!(
+            batch_item_settings(&flags, &cmd, false).to_wire().unwrap(),
+            wire
+        );
+    }
+
+    #[test]
+    fn test_cdp_url_metadata_drops_the_whole_restore_unit() {
+        let flags = restore_flags(&[
+            "--restore-save",
+            "never",
+            "--restore-check-url",
+            "**/dashboard",
+        ]);
+        let cmd = json!({ "action": "cdp_url" });
+        assert!(command_is_cdp_url_metadata(&cmd));
+        let patch = command_settings(&flags, &cmd);
+        for key in session_settings::RESTORE_UNIT {
+            assert!(patch.get(key).is_none(), "{key:?} must not ride along");
         }
-        let mut cmd = json!({ "action": "navigate" });
+    }
 
-        attach_restore_config_to_command(&mut cmd, &flags);
+    #[test]
+    fn test_restore_settings_send_defaults_and_clear_checks() {
+        let wire = command_settings(&restore_flags(&[]), &json!({ "action": "navigate" }))
+            .to_wire()
+            .unwrap();
 
-        assert_eq!(cmd["restoreKey"], "next-loop");
-        assert_eq!(cmd["restoreSave"], "auto");
-        assert!(cmd["restoreCheckUrl"].is_null());
-        assert!(cmd["restoreCheckText"].is_null());
-        assert!(cmd["restoreCheckFn"].is_null());
+        assert_eq!(wire["restore-key"], "next-loop");
+        assert_eq!(wire["restore-save"], "auto");
+        for check in [
+            "restore-check-url",
+            "restore-check-text",
+            "restore-check-fn",
+        ] {
+            assert!(wire[check].is_null(), "{check} must clear a sticky check");
+        }
+    }
+
+    #[test]
+    fn test_restore_save_rides_the_settings_patch_without_a_restore_key() {
+        let without_key = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let mut flags = parse_flags(&args);
+            flags.restore = None;
+            flags.session_name = None;
+            let cmd = crate::commands::parse_command(&clean_args(&args), &flags).unwrap();
+            command_settings(&flags, &cmd)
+        };
+        let patch = without_key(&["--restore-save", "never", "close"]);
+        assert_eq!(
+            patch.value(session_settings::Key::RestoreKey),
+            None,
+            "{patch:?}"
+        );
+        assert_eq!(
+            patch.value(session_settings::Key::RestoreSave),
+            Some(&json!("never")),
+            "{patch:?}"
+        );
+        for check in [
+            session_settings::Key::RestoreCheckUrl,
+            session_settings::Key::RestoreCheckText,
+            session_settings::Key::RestoreCheckFn,
+        ] {
+            assert!(patch.get(check).is_none(), "{check:?}: {patch:?}");
+        }
+        let patch = without_key(&["close"]);
+        assert!(
+            patch.get(session_settings::Key::RestoreSave).is_none(),
+            "{patch:?}"
+        );
+    }
+
+    #[test]
+    fn test_invalid_restore_save_is_rejected_without_a_restore_key() {
+        let args: Vec<String> = ["--restore-save", "sometimes", "state", "list"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut flags = parse_flags(&args);
+        flags.restore = None;
+        flags.session_name = None;
+        let (error_type, message) = validate_restore_settings(&flags).unwrap_err();
+        assert_eq!(error_type, "invalid_value");
+        assert!(message.contains("Invalid --restore-save value 'sometimes'"));
+
+        // Env and config land in the same field as the flag.
+        let mut from_env = parse_flags(&["state".to_string(), "list".to_string()]);
+        from_env.restore = None;
+        from_env.session_name = None;
+        from_env.restore_save = Some("bogus".to_string());
+        assert_eq!(
+            validate_restore_settings(&from_env).unwrap_err().0,
+            "invalid_value"
+        );
+        from_env.restore_save = Some("never".to_string());
+        assert!(validate_restore_settings(&from_env).is_ok());
+    }
+
+    #[test]
+    fn test_invalid_restore_settings_fail_validation_with_the_json_error_types() {
+        let key = session_settings::Patch::from_flags(&restore_flags(&[]));
+        assert!(key.validate().is_ok());
+
+        let mut flags = restore_flags(&[]);
+        flags.restore = Some("../bad".to_string());
+        let invalid = session_settings::Patch::from_flags(&flags)
+            .validate()
+            .unwrap_err();
+        assert_eq!(invalid.error_type, "invalid_session_name");
+        assert!(invalid.message.contains("Invalid session name"));
+
+        let invalid =
+            session_settings::Patch::from_flags(&restore_flags(&["--restore-save", "sometimes"]))
+                .validate()
+                .unwrap_err();
+        assert_eq!(invalid.error_type, "invalid_value");
+        assert!(invalid.message.contains("sometimes"));
     }
 
     fn launch_mode_flags(auto_connect: bool, cdp: bool, provider: bool, extensions: bool) -> Flags {
@@ -3286,10 +3755,6 @@ mod tests {
                 launch_mode_flags(false, false, true, true),
                 "Cannot use --extension with -p/--provider (extensions require local browser)",
             ),
-            (
-                launch_mode_flags(false, true, false, true),
-                "Cannot use --extension with --cdp (extensions require local browser)",
-            ),
         ];
 
         for (flags, expected) in cases {
@@ -3313,16 +3778,12 @@ mod tests {
     }
 
     #[test]
-    fn test_incompatible_launch_mode_error_rejects_webgpu_attach_modes() {
+    fn test_incompatible_launch_mode_error_rejects_webgpu_for_provider_and_auto_connect() {
         let with_webgpu = |mut flags: Flags| {
             flags.webgpu = true;
             flags
         };
         let cases = [
-            (
-                with_webgpu(launch_mode_flags(false, true, false, false)),
-                "Cannot use --webgpu with --cdp (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
-            ),
             (
                 with_webgpu(launch_mode_flags(false, false, true, false)),
                 "Cannot use --webgpu with -p/--provider (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
@@ -3351,6 +3812,31 @@ mod tests {
     }
 
     #[test]
+    fn test_incompatible_launch_mode_error_allows_launch_only_flags_with_explicit_cdp() {
+        let attach = |engine: Option<&str>| {
+            let mut flags = launch_mode_flags(false, true, false, true);
+            flags.webgpu = true;
+            flags.engine = engine.map(str::to_string);
+            flags.ca_cert = None;
+            flags
+        };
+        assert_eq!(incompatible_launch_mode_error(&attach(None)), None);
+        assert_eq!(
+            incompatible_launch_mode_error(&attach(Some("firefox"))),
+            None
+        );
+
+        let mut ca_cert = launch_mode_flags(false, true, false, true);
+        ca_cert.ca_cert = Some("/tmp/ca.pem".to_string());
+        assert_eq!(
+            incompatible_launch_mode_error(&ca_cert),
+            Some(
+                "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)"
+            )
+        );
+    }
+
+    #[test]
     fn test_incompatible_launch_mode_error_rejects_ca_cert_modes() {
         let with_ca = |mut flags: Flags| {
             flags.ca_cert = Some("/tmp/ca.pem".to_string());
@@ -3375,10 +3861,6 @@ mod tests {
                 "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
             ),
             (
-                with_ca(launch_mode_flags(false, false, true, false)),
-                "Cannot use --ca-cert with -p/--provider (--ca-cert requires a locally launched Chromium browser on Linux)",
-            ),
-            (
                 ignore_errors,
                 "Cannot use --ca-cert with --ignore-https-errors",
             ),
@@ -3396,6 +3878,27 @@ mod tests {
         for (flags, expected) in cases {
             assert_eq!(incompatible_launch_mode_error(&flags), Some(expected));
         }
+    }
+
+    #[test]
+    fn test_ca_cert_is_allowed_with_provider() {
+        let mut flags = launch_mode_flags(false, false, true, false);
+        flags.ca_cert = Some("/tmp/proxy-ca.pem".to_string());
+        assert_eq!(incompatible_launch_mode_error(&flags), None);
+    }
+
+    #[test]
+    fn test_attach_tls_to_command_carries_use_system_ca_for_provider_auto_launch() {
+        let mut flags = launch_mode_flags(false, false, true, false);
+        flags.session = format!("tri2-envelope-{}", std::process::id());
+        flags.use_system_ca = true;
+        flags.cli_use_system_ca = true;
+
+        let mut cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_tls_to_command(&mut cmd, &flags);
+        tls::clear_session(&flags.session);
+
+        assert_eq!(cmd["tls"]["useSystemCa"], json!(true));
     }
 
     #[test]

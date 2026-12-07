@@ -2,6 +2,7 @@
 pub mod a11y;
 #[allow(dead_code)]
 pub mod actions;
+pub mod attach_record;
 #[allow(dead_code)]
 pub mod auth;
 #[allow(dead_code)]
@@ -20,8 +21,11 @@ pub mod diff;
 pub mod downloads;
 #[allow(dead_code)]
 pub mod element;
+
+pub mod bidi;
 #[allow(dead_code)]
 pub mod flow;
+pub mod forms;
 #[allow(dead_code)]
 pub mod inspect_server;
 #[allow(dead_code)]
@@ -32,6 +36,8 @@ pub mod network;
 pub mod pointer;
 #[allow(dead_code)]
 pub mod policy;
+pub mod poppy;
+pub(crate) mod poppy_proxy;
 #[allow(dead_code)]
 pub mod providers;
 #[allow(dead_code)]
@@ -40,6 +46,7 @@ pub mod react;
 pub mod recording;
 #[allow(dead_code)]
 pub mod screenshot;
+pub(crate) mod scroll_settle;
 #[allow(dead_code)]
 pub mod snapshot;
 #[allow(dead_code)]

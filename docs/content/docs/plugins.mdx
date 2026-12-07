@@ -80,7 +80,7 @@ agent-browser plugin run captcha captcha.solve --payload '{"siteKey":"abc","url"
 
 `launch.mutate` plugins run automatically for local launches such as `agent-browser open`.
 
-Credential resolution, browser launch and cleanup, and launch mutation errors omit plugin response error text and unsupported protocol values from diagnostics. Manifest discovery and `plugin run` retain detailed errors. Plugins remain trusted local executables; this redaction does not sandbox them.
+Credential resolution, browser launch and cleanup, and launch mutation errors omit plugin response error text and unsupported protocol values from diagnostics. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Manifest discovery and `plugin run` retain detailed errors. Plugins remain trusted local executables; this redaction does not sandbox them.
 
 ## Configure a plugin
 
@@ -140,7 +140,15 @@ Every successful response must include the same protocol and `success: true`:
 
 Only stdout is parsed. Write no logs to stdout. agent-browser suppresses plugin stderr for core integrations, so use files or your own debug mode when developing.
 
-Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic `plugin run` keeps plugin error text because it is a developer-facing command.
+Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Generic `plugin run` keeps plugin error text because it is a developer-facing command.
+
+```json
+{
+  "protocol": "agent-browser.plugin.v1",
+  "success": false,
+  "userMessage": "Unlock the vault, then retry."
+}
+```
 
 ## Plugin manifest
 

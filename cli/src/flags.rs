@@ -285,6 +285,7 @@ pub struct Config {
     pub device: Option<String>,
     pub hide_scrollbars: Option<bool>,
     pub webgpu: Option<bool>,
+    pub smooth_scrolling: Option<bool>,
     pub no_webmcp: Option<bool>,
     pub ignore_https_errors: Option<bool>,
     pub ca_cert: Option<String>,
@@ -371,6 +372,7 @@ impl Config {
             device: other.device.or(self.device),
             hide_scrollbars: other.hide_scrollbars.or(self.hide_scrollbars),
             webgpu: other.webgpu.or(self.webgpu),
+            smooth_scrolling: other.smooth_scrolling.or(self.smooth_scrolling),
             no_webmcp: other.no_webmcp.or(self.no_webmcp),
             ignore_https_errors: other.ignore_https_errors.or(self.ignore_https_errors),
             ca_cert,
@@ -501,6 +503,18 @@ fn resolve_ca_cert(
     } else {
         (None, config_clear_ca_cert.unwrap_or(false))
     }
+}
+
+/// Resolve TLS trust environment variables using the same parsing rules as CLI flags.
+pub fn tls_env_flags() -> (Option<String>, bool, bool) {
+    let (ca_cert, clear_ca_cert) = resolve_ca_cert(
+        None,
+        None,
+        env::var("AGENT_BROWSER_CA_CERT").ok(),
+        env_var_bool("AGENT_BROWSER_CLEAR_CA_CERT"),
+    );
+    let use_system_ca = env_var_bool("AGENT_BROWSER_USE_SYSTEM_CA").unwrap_or(false);
+    (ca_cert, clear_ca_cert, use_system_ca)
 }
 
 /// Parse an optional boolean value after a flag. Returns (value, consumed_next_arg).
@@ -644,7 +658,7 @@ pub struct Flags {
     pub enable: Vec<String>,
     pub profile: Option<String>,
     pub state: Option<String>,
-    pub proxy: Option<String>,
+    pub proxy: Option<crate::session_settings::ParsedProxy>,
     pub proxy_bypass: Option<String>,
     pub args: Option<String>,
     pub user_agent: Option<String>,
@@ -656,6 +670,7 @@ pub struct Flags {
     pub allow_file_access: bool,
     pub hide_scrollbars: bool,
     pub webgpu: bool,
+    pub smooth_scrolling: bool,
     pub no_webmcp: bool,
     /// Env-only (AGENT_BROWSER_NO_XVFB): disable automatic Xvfb for headed
     /// launches on displayless Linux hosts.
@@ -712,6 +727,7 @@ pub struct Flags {
     pub cli_download_path: bool,
     pub cli_headed: bool,
     pub cli_webgpu: bool,
+    pub cli_smooth_scrolling: bool,
     pub cli_no_webmcp: bool,
     /// True when `--auto-connect` was passed on the command line.
     pub cli_auto_connect: bool,
@@ -756,6 +772,40 @@ impl Flags {
         self.default_endpoint()
             .is_none_or(|default| default == endpoint.trim())
     }
+}
+
+fn resolve_proxy(
+    explicit: Option<&str>,
+    configured: Option<&str>,
+) -> Option<crate::session_settings::ParsedProxy> {
+    use crate::session_settings::parse_proxy;
+
+    let configured = configured.map(parse_proxy);
+    let explicit = explicit.map(parse_proxy);
+    let accepts_separate_credentials = configured.as_ref().is_some_and(|default| {
+        explicit
+            .as_ref()
+            .is_none_or(|proxy| proxy.server == default.server)
+    });
+    let mut proxy = explicit.or(configured).or_else(|| {
+        [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .as_deref()
+        .map(parse_proxy)
+    })?;
+    if accepts_separate_credentials && proxy.username.is_none() && proxy.password.is_none() {
+        proxy.username = env::var("AGENT_BROWSER_PROXY_USERNAME").ok();
+        proxy.password = env::var("AGENT_BROWSER_PROXY_PASSWORD").ok();
+    }
+    Some(proxy)
 }
 
 pub fn parse_flags(args: &[String]) -> Flags {
@@ -849,6 +899,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
     } else {
         "default"
     };
+    let configured_proxy = env::var("AGENT_BROWSER_PROXY").ok().or(config.proxy);
+    let mut explicit_proxy = None;
     let mut flags = Flags {
         json: env_var_is_truthy("AGENT_BROWSER_JSON") || config.json.unwrap_or(false),
         headed: env_var_is_truthy("AGENT_BROWSER_HEADED") || config.headed.unwrap_or(false),
@@ -887,15 +939,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         enable,
         profile: env::var("AGENT_BROWSER_PROFILE").ok().or(config.profile),
         state: env::var("AGENT_BROWSER_STATE").ok().or(config.state),
-        proxy: env::var("AGENT_BROWSER_PROXY")
-            .ok()
-            .or(config.proxy)
-            .or_else(|| env::var("HTTP_PROXY").ok())
-            .or_else(|| env::var("http_proxy").ok())
-            .or_else(|| env::var("HTTPS_PROXY").ok())
-            .or_else(|| env::var("https_proxy").ok())
-            .or_else(|| env::var("ALL_PROXY").ok())
-            .or_else(|| env::var("all_proxy").ok()),
+        proxy: None,
         proxy_bypass: env::var("AGENT_BROWSER_PROXY_BYPASS")
             .ok()
             .or(config.proxy_bypass)
@@ -919,6 +963,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .or(config.hide_scrollbars)
             .unwrap_or(true),
         webgpu: env_var_is_truthy("AGENT_BROWSER_WEBGPU") || config.webgpu.unwrap_or(false),
+        smooth_scrolling: env_var_bool("AGENT_BROWSER_SMOOTH_SCROLLING")
+            .or(config.smooth_scrolling)
+            .unwrap_or(false),
         no_webmcp: env_var_is_truthy("AGENT_BROWSER_NO_WEBMCP")
             || config.no_webmcp.unwrap_or(false),
         no_xvfb: env_var_is_truthy("AGENT_BROWSER_NO_XVFB"),
@@ -1010,6 +1057,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_download_path: false,
         cli_headed: false,
         cli_webgpu: false,
+        cli_smooth_scrolling: false,
         cli_no_webmcp: false,
         cli_auto_connect: false,
         cli_cdp: false,
@@ -1066,6 +1114,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.webgpu = val;
                 flags.cli_webgpu = true;
+                if consumed {
+                    i += 1;
+                }
+            }
+            "--smooth-scrolling" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.smooth_scrolling = val;
+                flags.cli_smooth_scrolling = true;
                 if consumed {
                     i += 1;
                 }
@@ -1228,7 +1284,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--proxy" => {
                 if let Some(p) = args.get(i + 1) {
-                    flags.proxy = Some(p.clone());
+                    explicit_proxy = Some(p.clone());
                     flags.cli_proxy = true;
                     i += 1;
                 }
@@ -1521,6 +1577,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         i += 1;
     }
+    flags.proxy = resolve_proxy(explicit_proxy.as_deref(), configured_proxy.as_deref());
+
     // The policy is stored with the session and read again by later daemons,
     // which start in whatever directory their command ran from.
     if let (Some(path), Ok(cwd)) = (flags.action_policy.as_mut(), env::current_dir()) {
@@ -1562,6 +1620,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--json",
     "--headed",
     "--webgpu",
+    "--smooth-scrolling",
     "--no-webmcp",
     "--debug",
     "--ignore-https-errors",
@@ -1697,7 +1756,17 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
 
 /// Reports whether a token is a global or top-level control flag.
 pub fn is_global_flag(arg: &str) -> bool {
-    matches!(arg, "--help" | "-h" | "--version" | "-V") || clean_args(&[arg.to_string()]).is_empty()
+    if matches!(arg, "--help" | "-h" | "--version" | "-V") {
+        return true;
+    }
+    // `--flag=value` names the same global flag as the space-separated form, so
+    // a batch item carrying one is rejected without echoing the payload.
+    if let Some((name, _)) = arg.split_once('=') {
+        if GLOBAL_FLAGS_WITH_VALUE.contains(&name) || GLOBAL_BOOL_FLAGS.contains(&name) {
+            return true;
+        }
+    }
+    clean_args(&[arg.to_string()]).is_empty()
 }
 
 #[cfg(test)]
@@ -2697,6 +2766,69 @@ mod tests {
     }
 
     #[test]
+    fn test_smooth_scrolling_default_false() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_bare_defaults_true() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("--smooth-scrolling open example.com"));
+        assert!(flags.smooth_scrolling);
+        assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_false_explicit() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("--smooth-scrolling false open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_env_var() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.set("AGENT_BROWSER_SMOOTH_SCROLLING", "1");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+
+        guard.set("AGENT_BROWSER_SMOOTH_SCROLLING", "0");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_config_key_reaches_flags() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING", "AGENT_BROWSER_CONFIG"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        guard.remove("AGENT_BROWSER_CONFIG");
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"smoothScrolling": true}"#).unwrap();
+        let flags = parse_flags(&[
+            "--config".to_string(),
+            config.to_string_lossy().into_owned(),
+            "open".to_string(),
+            "example.com".to_string(),
+        ]);
+        assert!(flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+
+        let parsed: Config = serde_json::from_str(r#"{"smoothScrolling": true}"#).unwrap();
+        assert_eq!(parsed.smooth_scrolling, Some(true));
+        assert_eq!(Config::default().merge(parsed).smooth_scrolling, Some(true));
+    }
+
+    #[test]
     fn test_debug_false() {
         let flags = parse_flags(&args("--debug false open example.com"));
         assert!(!flags.debug);
@@ -2757,7 +2889,7 @@ mod tests {
     #[test]
     fn test_clean_args_removes_bool_flag_with_value() {
         let cleaned = clean_args(&args(
-            "--headed false --debug true --hide-scrollbars false open example.com",
+            "--headed false --debug true --hide-scrollbars false --smooth-scrolling true open example.com",
         ));
         assert_eq!(cleaned, vec!["open", "example.com"]);
     }
