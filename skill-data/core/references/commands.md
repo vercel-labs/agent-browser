@@ -469,6 +469,8 @@ agent-browser plugin run <name> <type> --payload <json>
                                           # Run an arbitrary plugin request
 ```
 
+`auth save`, `auth list`, `auth show` and `auth delete` only read and write profile files. When no daemon is running for the session they run without starting one, so they leave no session behind; an action policy or confirmation rule for them still sends them through a daemon.
+
 `auth login` filters matching controls by their layout size, computed visibility and opacity, and disabled/readonly state, including custom CSS selectors. If a selected credential field is replaced or redirects focus before entry, the command fails without submitting.
 
 `auth login` normally navigates to the effective credential URL and checks that the loaded page origin matches it by scheme, host, and effective port before either credential is filled. `--no-navigate` requires an existing active top-level HTTP(S) page, applies the same origin check to it, then uses the normal selector waits, fills, and submit click without replacing the document. Both modes recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ, and submit-triggered navigation remains enabled. Command-level `--url` takes precedence over stored or provider metadata and becomes the expected-origin constraint.

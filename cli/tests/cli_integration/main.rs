@@ -1,4 +1,5 @@
 mod allowed_domains_cli;
+mod auth_profiles_cli;
 mod batch_cli;
 mod daemon_acquire_cli;
 mod dashboard_cli;

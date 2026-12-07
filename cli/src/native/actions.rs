@@ -5327,11 +5327,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         "request_detail" => handle_request_detail(cmd, state).await,
         "credentials" => handle_http_credentials(cmd, state).await,
         "emulatemedia" => handle_set_media(cmd, state).await,
-        "auth_save" => handle_auth_save(cmd).await,
         "auth_login" => handle_auth_login(cmd, state).await,
-        "auth_list" => handle_credentials_list().await,
-        "auth_delete" => handle_credentials_delete(cmd).await,
-        "auth_show" => handle_auth_show(cmd).await,
+        "auth_save" | "auth_list" | "auth_delete" | "auth_show" => auth::dispatch_profile_command(
+            cmd,
+        )
+        .expect("dispatch_profile_command must handle all auth profile actions matched here"),
         "confirm" => handle_confirm(cmd, state).await,
         "deny" => handle_deny(cmd, state).await,
         "swipe" => handle_swipe(cmd, state).await,
@@ -12791,14 +12791,6 @@ async fn handle_credentials_list() -> Result<Value, String> {
     auth::credentials_list()
 }
 
-async fn handle_auth_show(cmd: &Value) -> Result<Value, String> {
-    let name = cmd
-        .get("name")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'name'")?;
-    auth::auth_show(name)
-}
-
 async fn handle_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -19813,37 +19805,6 @@ async fn auth_login_locate(
                 field_error.to_string()
             }
         })
-}
-
-async fn handle_auth_save(cmd: &Value) -> Result<Value, String> {
-    let name = cmd
-        .get("name")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'name'")?;
-    let url = cmd
-        .get("url")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'url'")?;
-    let username = cmd
-        .get("username")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'username'")?;
-    let password = cmd
-        .get("password")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'password'")?;
-    let username_selector = cmd.get("usernameSelector").and_then(|v| v.as_str());
-    let password_selector = cmd.get("passwordSelector").and_then(|v| v.as_str());
-    let submit_selector = cmd.get("submitSelector").and_then(|v| v.as_str());
-    auth::auth_save(
-        name,
-        url,
-        username,
-        password,
-        username_selector,
-        password_selector,
-        submit_selector,
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
