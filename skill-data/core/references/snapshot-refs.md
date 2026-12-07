@@ -38,6 +38,8 @@ agent-browser snapshot -i
 
 Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
+Add `--observe` to a command that changes the page to get the change report without a second call: the reply carries `data.observation` (`result.observation` in a `batch` row), which is the same full, unchanged, or delta snapshot `snapshot --delta` returns. A later explicit `snapshot` in a `batch` suppresses it.
+
 ### Snapshot Output Format
 
 ```

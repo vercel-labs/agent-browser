@@ -366,6 +366,11 @@ pub fn parse_cdp_headers(raw: &str) -> Result<Value, String> {
 /// directory, expanding a leading `~`. The daemon runs elsewhere, so a relative
 /// path sent as-is would resolve there.
 fn absolute_path_arg(path: &str) -> String {
+    // A dry parse classifies the command without looking up the home directory
+    // or the working directory; the run resolves the path when it reaches it.
+    if !parse_reads_input() {
+        return path.to_string();
+    }
     let expanded = match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => {
             match std::env::home_dir() {
@@ -436,27 +441,31 @@ pub fn strip_operand_marker(args: &mut Vec<String>) {
 }
 
 thread_local! {
-    /// Whether a parse may print its operational notices. The batch lookahead
-    /// parses items it may never run, so it turns them off.
-    static PARSE_NOTICES: Cell<bool> = const { Cell::new(true) };
+    /// Whether a parse may read stdin and import files and print its notices.
+    /// The batch observation planner parses items it may never run, so it turns
+    /// them off; the run then parses each item for real when it reaches it.
+    static PARSE_EFFECTS: Cell<bool> = const { Cell::new(true) };
 }
 
-fn parse_notices_enabled() -> bool {
-    PARSE_NOTICES.with(Cell::get)
+/// Whether the current parse may read stdin and files and print notices.
+fn parse_reads_input() -> bool {
+    PARSE_EFFECTS.with(Cell::get)
 }
 
 fn parse_notice(message: std::fmt::Arguments<'_>) {
-    if parse_notices_enabled() {
+    if parse_reads_input() {
         eprintln!("{message}");
     }
 }
 
-/// Runs `f` without the operational notices a parse prints, so a caller that
-/// parses speculatively never reports on a command it does not run.
-pub(crate) fn without_parse_notices<T>(f: impl FnOnce() -> T) -> T {
-    let previous = PARSE_NOTICES.with(|enabled| enabled.replace(false));
+/// Runs `f` with stdin, file reads, and parse notices turned off, so a caller
+/// can parse a command for its shape without waiting on a pipe, opening an
+/// import file, or reporting on a command the run has not reached yet. Syntax,
+/// arguments, and command resolution still run exactly as they do live.
+pub(crate) fn dry_parse<T>(f: impl FnOnce() -> T) -> T {
+    let previous = PARSE_EFFECTS.with(|enabled| enabled.replace(false));
     let result = f();
-    PARSE_NOTICES.with(|enabled| enabled.set(previous));
+    PARSE_EFFECTS.with(|enabled| enabled.set(previous));
     result
 }
 
@@ -1652,14 +1661,19 @@ fn parse_command_inner(
                 };
 
             let script = if is_stdin {
-                // Read script from stdin
-                let stdin = io::stdin();
-                let lines: Vec<String> = stdin
-                    .lock()
-                    .lines()
-                    .map(|l| l.unwrap_or_default())
-                    .collect();
-                lines.join("\n")
+                if parse_reads_input() {
+                    // Read script from stdin
+                    let stdin = io::stdin();
+                    let lines: Vec<String> = stdin
+                        .lock()
+                        .lines()
+                        .map(|l| l.unwrap_or_default())
+                        .collect();
+                    lines.join("\n")
+                } else {
+                    // A dry parse classifies the command without waiting on stdin.
+                    String::new()
+                }
             } else {
                 let raw_script = script_parts.join(" ");
                 if is_base64 {
@@ -2150,6 +2164,15 @@ fn parse_command_inner(
                             usage: "cookies set --curl <file> [--domain <domain>] [--url <url>]",
                         }
                                 })?;
+                        // A dry parse classifies the command without opening the
+                        // file; the import is validated when the item runs.
+                        if !parse_reads_input() {
+                            return Ok(json!({
+                                "id": id,
+                                "action": "cookies_set",
+                                "cookies": [],
+                            }));
+                        }
                         let raw = std::fs::read_to_string(path).map_err(|e| {
                             ParseError::InvalidValue {
                                 message: format!("cookies --curl: cannot read '{}': {}", path, e),
@@ -3206,6 +3229,11 @@ fn set_invoke_params(
             message: "WebMCP params given twice; pass them once, as JSON after the tool name or with --params".to_string(),
             usage: INVOKE_USAGE,
         });
+    }
+    if raw.starts_with('@') && !parse_reads_input() {
+        // A dry parse classifies the tool call without opening the params file.
+        *has_params = true;
+        return Ok(());
     }
     let payload = if let Some(path) = raw.strip_prefix('@') {
         let metadata = std::fs::metadata(path).map_err(|error| ParseError::InvalidValue {
@@ -9642,15 +9670,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_notices_stay_quiet_only_inside_the_guard() {
-        assert!(parse_notices_enabled());
-        let value = without_parse_notices(|| {
-            assert!(!parse_notices_enabled());
-            without_parse_notices(|| assert!(!parse_notices_enabled()));
-            7
-        });
-        assert_eq!(value, 7);
-        assert!(parse_notices_enabled());
+    fn dry_parse_leaves_a_path_argument_unresolved() {
+        assert_eq!(dry_parse(|| absolute_path_arg("~/foo")), "~/foo");
+        assert_eq!(dry_parse(|| absolute_path_arg("rel/foo")), "rel/foo");
+
+        let home = absolute_path_arg("~/foo");
+        assert_ne!(home, "~/foo");
+        assert!(std::path::Path::new(&home).is_absolute(), "{home}");
+        let relative = absolute_path_arg("rel/foo");
+        assert!(std::path::Path::new(&relative).is_absolute(), "{relative}");
     }
 
     #[test]
