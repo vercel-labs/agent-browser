@@ -258,6 +258,10 @@ impl FormProbe {
         describe_target(&self.tag, &self.input_type)
     }
 
+    fn is_range(&self) -> bool {
+        self.tag == "input" && self.input_type == "range"
+    }
+
     fn comparable(&self, text: &str) -> String {
         let text = text.replace("\r\n", "\n");
         let text = text.as_str();
@@ -574,6 +578,46 @@ struct ValueSet {
     stored: Option<String>,
 }
 
+/// Plan to finish filling an `<input type="range">` with one real arrow key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RangeFillPlan {
+    pub(crate) staged_value: String,
+    pub(crate) expected_value: String,
+    pub(crate) key: &'static str,
+    pub(crate) snapped: bool,
+}
+
+/// Outcome of starting a `fill` action.
+pub(crate) enum FillStart {
+    /// The control is already filled or an early dialog opened.
+    Completed(FormOutcome),
+    /// A range input is focused and silently staged one step away; send
+    /// `plan.key` as a native key press, then call [`finish_range_fill`].
+    RangeStep(RangeFillPlan),
+}
+
+const RANGE_BOUNDS_JS: &str = r#"
+        const rawMin = el.min !== '' ? Number(el.min) : 0;
+        const minimum = Number.isFinite(rawMin) ? rawMin : 0;
+        const rawMax = el.max !== '' ? Number(el.max) : 100;
+        const maximumRaw = Number.isFinite(rawMax) ? rawMax : 100;
+        const maximum = maximumRaw < minimum ? minimum : maximumRaw;
+"#;
+
+const RANGE_VALUE_PATTERN_JS: &str = r#"
+        const text = value.trim();
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        const old = el.value;
+        set.call(el, text);
+        const got = el.value;
+        set.call(el, old);
+        const number = Number(text);
+        const rangeAccepted = /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(text)
+            && Number.isFinite(number)
+            && number >= minimum
+            && number <= maximum;
+"#;
+
 /// Sets date, time, color and range inputs directly: browsers drop inserted
 /// text there. Refuses a value the input would sanitize away. A color input
 /// takes any CSS color it stores as that color's `#rrggbb`; one it stores as
@@ -586,17 +630,8 @@ async fn set_value_input(
     let js = r#"function(value) {
         /*RETARGET*/
         const type = el.type;
-        const minimum = el.min !== '' ? Number(el.min) : 0;
-        const maximum = el.max !== '' ? Number(el.max) : 100;
-        const text = value.trim();
-        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        const old = el.value;
-        set.call(el, text);
-        const got = el.value;
-        set.call(el, old);
-        // A range value inside its bounds is set as the browser does, snapped
-        // to the step; unparsable or out-of-range values are refused.
-        const number = Number(text);
+        /*BOUNDS*/
+        /*RANGE_CHECK*/
         const colorAccepted = () => {
             const context = el.ownerDocument.createElement('canvas').getContext('2d');
             if (!context) {
@@ -618,7 +653,7 @@ async fn set_value_input(
             return hex !== null ? got === hex : got !== '#000000';
         };
         const accepted = type === 'color' ? colorAccepted()
-            : type === 'range' ? /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(text) && number >= minimum && number <= maximum
+            : type === 'range' ? rangeAccepted
             : got !== '' || text === '';
         if (!accepted) {
             return { malformed: true, type, minimum, maximum };
@@ -631,7 +666,9 @@ async fn set_value_input(
         }
         return { ok: true, stored: got };
     }"#
-    .replace("/*RETARGET*/", RETARGET_JS);
+    .replace("/*RETARGET*/", RETARGET_JS)
+    .replace("/*BOUNDS*/", RANGE_BOUNDS_JS)
+    .replace("/*RANGE_CHECK*/", RANGE_VALUE_PATTERN_JS);
     let value = control.call(&js, vec![json!(value)]).await?;
     if value.get("malformed").and_then(Value::as_bool) == Some(true) {
         return Err(CallError::Failed(form_error(
@@ -649,6 +686,188 @@ async fn set_value_input(
             .and_then(Value::as_str)
             .map(str::to_string),
     })
+}
+
+struct RangeValidation {
+    normalized: String,
+    snapped: bool,
+}
+
+async fn validate_range_value(
+    control: &mut impl FormControl,
+    value: &str,
+) -> Result<RangeValidation, CallError> {
+    let js = r#"function(value) {
+        /*RETARGET*/
+        /*BOUNDS*/
+        /*RANGE_CHECK*/
+        if (!rangeAccepted) {
+            return { malformed: true, type: 'range', minimum, maximum };
+        }
+        return {
+            ok: true,
+            normalized: got,
+            snapped: Number(got) !== number,
+        };
+    }"#
+    .replace("/*RETARGET*/", RETARGET_JS)
+    .replace("/*BOUNDS*/", RANGE_BOUNDS_JS)
+    .replace("/*RANGE_CHECK*/", RANGE_VALUE_PATTERN_JS);
+    let res = control.call(&js, vec![json!(value)]).await?;
+    if res.get("malformed").and_then(Value::as_bool) == Some(true) {
+        return Err(CallError::Failed(form_error(
+            "malformed_value",
+            malformed_message(&res),
+        )));
+    }
+    let normalized = res
+        .get("normalized")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CallError::Failed("Could not normalize the range input value".to_string()))?
+        .to_string();
+    let snapped = res.get("snapped").and_then(Value::as_bool).unwrap_or(false);
+    Ok(RangeValidation {
+        normalized,
+        snapped,
+    })
+}
+
+async fn stage_range_step(
+    control: &mut impl FormControl,
+    normalized: &str,
+    snapped: bool,
+) -> Result<RangeFillPlan, CallError> {
+    let js = r#"function(targetText) {
+        /*RETARGET*/
+        /*BOUNDS*/
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(el, targetText);
+        const expected = el.value;
+        const expectedNum = Number(expected);
+
+        const stepAttr = el.getAttribute('step');
+        const isAny = typeof stepAttr === 'string' && stepAttr.trim().toLowerCase() === 'any';
+
+        // In Chromium, vertical writing modes reverse ArrowUp/ArrowDown when the
+        // inline axis runs top-to-bottom (LTR for vertical-lr/vertical-rl/sideways-rl,
+        // RTL for sideways-lr). Horizontal ranges always increase on ArrowUp.
+        const style = el.ownerDocument.defaultView && el.ownerDocument.defaultView.getComputedStyle
+            ? el.ownerDocument.defaultView.getComputedStyle(el)
+            : null;
+        const wm = style ? style.writingMode : 'horizontal-tb';
+        const rtl = style ? style.direction === 'rtl' : false;
+        const upDecreases =
+            ((wm === 'vertical-lr' || wm === 'vertical-rl' || wm === 'sideways-rl') && !rtl)
+            || (wm === 'sideways-lr' && rtl);
+        const stepUpKey = upDecreases ? 'ArrowDown' : 'ArrowUp';
+        const stepDownKey = upDecreases ? 'ArrowUp' : 'ArrowDown';
+
+        if (isAny) {
+            // Blink's RangeInputType::HandleKeydownEvent steps by (max - min) / 100
+            // when step="any", where stepUp()/stepDown() throw InvalidStateError.
+            const span = maximum - minimum;
+            if (!(span > 0)) {
+                return { staged: expected, expected, key: stepUpKey };
+            }
+            const delta = span / 100;
+            const clean = (n) => String(Number(n.toPrecision(15)));
+            if (expectedNum - delta >= minimum) {
+                set.call(el, clean(expectedNum - delta));
+                if (el.value !== expected && Number(el.value) < expectedNum) {
+                    return { staged: el.value, expected, key: stepUpKey };
+                }
+            }
+            if (expectedNum + delta <= maximum) {
+                set.call(el, clean(expectedNum + delta));
+                if (el.value !== expected && Number(el.value) > expectedNum) {
+                    return { staged: el.value, expected, key: stepDownKey };
+                }
+            }
+            set.call(el, expected);
+            return { error: 'no_step_neighbor' };
+        }
+
+        let staged = null;
+        let key = null;
+        try {
+            if (expectedNum > minimum) {
+                set.call(el, expected);
+                el.stepDown();
+                if (el.value !== expected && Number(el.value) < expectedNum) {
+                    staged = el.value;
+                    key = stepUpKey;
+                }
+            }
+            if (staged === null && expectedNum < maximum) {
+                set.call(el, expected);
+                el.stepUp();
+                if (el.value !== expected && Number(el.value) > expectedNum) {
+                    staged = el.value;
+                    key = stepDownKey;
+                }
+            }
+        } catch (e) {
+            set.call(el, expected);
+            return { error: 'step_threw' };
+        }
+
+        if (staged !== null) {
+            if (el.value !== staged) {
+                set.call(el, staged);
+            }
+            return { staged, expected, key };
+        }
+
+        // Degenerate range (min == max or only one valid step fits in [min, max]):
+        // hold the target value and let the caller send a no-op arrow key press.
+        set.call(el, expected);
+        return { staged: expected, expected, key: stepUpKey };
+    }"#
+    .replace("/*RETARGET*/", RETARGET_JS)
+    .replace("/*BOUNDS*/", RANGE_BOUNDS_JS);
+
+    let res = control.call(&js, vec![json!(normalized)]).await?;
+    if res.get("error").is_some() {
+        return Err(CallError::Failed(
+            "Could not stage an adjacent step for the range input".to_string(),
+        ));
+    }
+    let staged_value = res
+        .get("staged")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CallError::Failed("Could not stage the range input value".to_string()))?
+        .to_string();
+    let expected_value = res
+        .get("expected")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CallError::Failed("Could not read the normalized range input value".to_string())
+        })?
+        .to_string();
+    let key = match res.get("key").and_then(Value::as_str) {
+        Some("ArrowUp") => "ArrowUp",
+        Some("ArrowDown") => "ArrowDown",
+        _ => {
+            return Err(CallError::Failed(
+                "Could not determine the finishing arrow key for the range input".to_string(),
+            ))
+        }
+    };
+    Ok(RangeFillPlan {
+        staged_value,
+        expected_value,
+        key,
+        snapped,
+    })
+}
+
+async fn prepare_range_fill(
+    control: &mut impl FormControl,
+    value: &str,
+) -> Result<RangeFillPlan, CallError> {
+    let validated = validate_range_value(control, value).await?;
+    focus_target(control, "filled", true).await?;
+    stage_range_step(control, &validated.normalized, validated.snapped).await
 }
 
 /// The refusal for a value an input would sanitize away. The page supplies
@@ -759,10 +978,78 @@ pub(crate) async fn fill(
     finish(fill_steps(control, value).await)
 }
 
+/// Starts filling `control` with `value`: non-range controls complete here,
+/// while `<input type="range">` returns a [`RangeFillPlan`] after focusing and
+/// silently staging one step away so the caller can dispatch the arrow key and
+/// call [`finish_range_fill`].
+pub(crate) async fn start_fill(
+    control: &mut impl FormControl,
+    value: &str,
+) -> Result<FillStart, String> {
+    match start_fill_steps(control, value).await {
+        Err(CallError::Dialog) => Ok(FillStart::Completed(FormOutcome {
+            warning: None,
+            dialog_opened: true,
+        })),
+        result => result.map_err(String::from),
+    }
+}
+
+/// Verifies the `<input type="range">` value after the caller dispatched the
+/// planned arrow key press.
+pub(crate) async fn finish_range_fill(
+    control: &mut impl FormControl,
+    plan: &RangeFillPlan,
+) -> Result<FormOutcome, String> {
+    finish(finish_range_fill_steps(control, plan).await)
+}
+
+async fn finish_range_fill_steps(
+    control: &mut impl FormControl,
+    plan: &RangeFillPlan,
+) -> Result<FormOutcome, CallError> {
+    let read = read_after(probe_target(control)).await?;
+    let warning = match &read {
+        AfterRead::Value(after) => fill_warning(after, &plan.expected_value).or_else(|| {
+            plan.snapped.then(|| {
+                "value snapped to the step: the field holds a different value than requested"
+                    .to_string()
+            })
+        }),
+        other => unverified_warning(other),
+    };
+    Ok(FormOutcome::warn(warning))
+}
+
 async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormOutcome, CallError> {
     bind_control(control).await?;
     precheck(control, "fill").await?;
     let before = probe_before(control).await?;
+    fill_after_probe(control, &before, value).await
+}
+
+async fn start_fill_steps(
+    control: &mut impl FormControl,
+    value: &str,
+) -> Result<FillStart, CallError> {
+    bind_control(control).await?;
+    precheck(control, "fill").await?;
+    let before = probe_before(control).await?;
+    if before.is_range() {
+        return prepare_range_fill(control, value)
+            .await
+            .map(FillStart::RangeStep);
+    }
+    fill_after_probe(control, &before, value)
+        .await
+        .map(FillStart::Completed)
+}
+
+async fn fill_after_probe(
+    control: &mut impl FormControl,
+    before: &FormProbe,
+    value: &str,
+) -> Result<FormOutcome, CallError> {
     if before.value_input {
         let set = match set_value_input(control, value).await {
             Ok(set) => set,
@@ -790,7 +1077,7 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
     let read = read_after(probe(control)).await?;
     let warning = match &read {
         AfterRead::Value(after) => {
-            truncation_warning(&before, value).or_else(|| fill_warning(after, value))
+            truncation_warning(before, value).or_else(|| fill_warning(after, value))
         }
         other => unverified_warning(other),
     };
@@ -1744,6 +2031,8 @@ mod tests {
     struct FakeControl {
         target: String,
         probes: std::collections::VecDeque<Value>,
+        script_results: std::collections::VecDeque<Result<Value, CallError>>,
+        rebind_gone: bool,
         label_press: Option<(f64, f64)>,
         clickable: bool,
         through_label: bool,
@@ -1756,6 +2045,8 @@ mod tests {
             Self {
                 target: "#cb".to_string(),
                 probes: std::collections::VecDeque::new(),
+                script_results: std::collections::VecDeque::new(),
+                rebind_gone: false,
                 label_press,
                 clickable: false,
                 through_label: false,
@@ -1777,6 +2068,9 @@ mod tests {
                     .pop_front()
                     .unwrap_or_else(|| probe_json(false, self.clickable)));
             }
+            if let Some(next) = self.script_results.pop_front() {
+                return next;
+            }
             if js == DOM_CLICK_JS {
                 self.dom_clicks += 1;
             }
@@ -1788,7 +2082,11 @@ mod tests {
         }
 
         async fn rebind(&mut self) -> Result<(), CallError> {
-            Ok(())
+            if self.rebind_gone {
+                Err(CallError::Gone)
+            } else {
+                Ok(())
+            }
         }
 
         async fn insert_text(&mut self, _text: &str) -> Result<(), CallError> {
@@ -1858,5 +2156,83 @@ mod tests {
         let outcome = set_checked(&mut control, true).await.unwrap();
         assert_eq!(control.dom_clicks, 1);
         assert!(outcome.warning.is_none());
+    }
+
+    fn range_probe(value: &str) -> Value {
+        json!({
+            "tag": "input",
+            "type": "range",
+            "valueInput": true,
+            "value": value,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_start_and_finish_range_fill_plan() {
+        let mut control = FakeControl::new(None);
+        control.target = "#r".to_string();
+        control.probes.push_back(range_probe("15000"));
+        control.probes.push_back(range_probe("5000"));
+        // precheck, validate, focus, stage
+        control.script_results.push_back(Ok(json!({ "ok": true })));
+        control.script_results.push_back(Ok(
+            json!({ "ok": true, "normalized": "5000", "snapped": false }),
+        ));
+        control.script_results.push_back(Ok(
+            json!({ "landed": true, "tag": "input", "type": "range" }),
+        ));
+        control.script_results.push_back(Ok(
+            json!({ "staged": "4900", "expected": "5000", "key": "ArrowUp" }),
+        ));
+
+        let plan = match start_fill(&mut control, "5000").await.unwrap() {
+            FillStart::RangeStep(plan) => plan,
+            FillStart::Completed(_) => panic!("expected a range fill plan"),
+        };
+        assert_eq!(
+            plan,
+            RangeFillPlan {
+                staged_value: "4900".to_string(),
+                expected_value: "5000".to_string(),
+                key: "ArrowUp",
+                snapped: false,
+            }
+        );
+        let outcome = finish_range_fill(&mut control, &plan).await.unwrap();
+        assert!(outcome.warning.is_none());
+        assert!(!outcome.dialog_opened);
+    }
+
+    #[tokio::test]
+    async fn test_finish_range_fill_reports_mismatch_before_snapped_and_handles_gone() {
+        let mut control = FakeControl::new(None);
+        control.target = "#r".to_string();
+        let plan = RangeFillPlan {
+            staged_value: "40".to_string(),
+            expected_value: "50".to_string(),
+            key: "ArrowUp",
+            snapped: true,
+        };
+
+        // Prevented keydown left the range at 40: mismatch takes precedence over snapped.
+        control.probes.push_back(range_probe("40"));
+        let mismatch = finish_range_fill(&mut control, &plan).await.unwrap();
+        assert!(mismatch
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("different value")));
+
+        // Reached 50 after snapping: reports the snapped warning.
+        control.probes.push_back(range_probe("50"));
+        let snapped = finish_range_fill(&mut control, &plan).await.unwrap();
+        assert!(snapped
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("value snapped to the step")));
+
+        // Element replaced/detached during key press: reports unverified state.
+        control.rebind_gone = true;
+        let gone = finish_range_fill(&mut control, &plan).await.unwrap();
+        assert_eq!(gone.warning.as_deref(), Some(STATE_NOT_VERIFIED));
     }
 }

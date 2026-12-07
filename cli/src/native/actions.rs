@@ -2373,10 +2373,13 @@ impl DaemonState {
         if removed_tracked_page {
             self.pending_key_releases.retain(|pending| {
                 pending.session_id.is_empty()
-                    || self
-                        .browser
-                        .as_ref()
-                        .is_some_and(|browser| browser.has_page_session(&pending.session_id))
+                    || self.browser.as_ref().is_some_and(|browser| {
+                        browser.has_page_session(&pending.session_id)
+                            || pending
+                                .dialog_session
+                                .as_deref()
+                                .is_some_and(|s| browser.has_page_session(s))
+                    })
             });
         }
 
@@ -10592,18 +10595,72 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         }
     }
 
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+    fill_cdp_control(state, selector, value).await
+}
+
+async fn fill_cdp_control(
+    state: &mut DaemonState,
+    selector: &str,
+    value: &str,
+) -> Result<Value, String> {
+    let (client, session_id, target_id) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        (
+            Arc::clone(&mgr.client),
+            mgr.active_session_id()?.to_string(),
+            mgr.active_target_id().ok().map(str::to_string),
+        )
+    };
+    let held_modifiers = state.mouse_state.modifiers;
+    let auto_dialog = state.auto_dialog;
 
     let mut control = interaction::CdpControl::resolve(
-        &mgr.client,
+        &client,
         &session_id,
         &state.ref_map,
         selector,
         &state.iframe_sessions,
     )
     .await?;
-    let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+
+    let plan = match Box::pin(forms::start_fill(&mut control, value)).await? {
+        forms::FillStart::Completed(outcome) => {
+            return Ok(form_response(state, json!({ "filled": selector }), outcome));
+        }
+        forms::FillStart::RangeStep(plan) => plan,
+    };
+
+    let key_session = control.session_id().to_string();
+    let mut events = client.subscribe();
+    let press = interaction::press_key_with_dialog_sessions(
+        &client,
+        &key_session,
+        &[Some(key_session.as_str()), Some(session_id.as_str())],
+        plan.key,
+        0,
+        held_modifiers,
+        target_id,
+        interaction::PressOptions {
+            target_macos: false,
+            auto_dialog,
+        },
+    )
+    .await?;
+    if press.dialog_opened {
+        state.owe_key_releases(press.pending_releases);
+        return Ok(form_response(
+            state,
+            json!({ "filled": selector }),
+            forms::FormOutcome {
+                warning: None,
+                dialog_opened: true,
+            },
+        ));
+    }
+    if !state.has_pending_dialog_for_session(&session_id) {
+        settle_after_input(&client, &key_session, auto_dialog, &mut events).await;
+    }
+    let outcome = Box::pin(forms::finish_range_fill(&mut control, &plan)).await?;
     Ok(form_response(state, json!({ "filled": selector }), outcome))
 }
 
@@ -15955,16 +16012,7 @@ async fn execute_subaction(
                 .get("value")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'value' for fill subaction")?;
-            let mut control = interaction::CdpControl::resolve(
-                &mgr.client,
-                &session_id,
-                &state.ref_map,
-                selector,
-                &state.iframe_sessions,
-            )
-            .await?;
-            let outcome = Box::pin(forms::fill(&mut control, value)).await?;
-            Ok(form_response(state, json!({ "filled": selector }), outcome))
+            fill_cdp_control(state, selector, value).await
         }
         "check" => {
             let mut control = interaction::CdpControl::resolve(
