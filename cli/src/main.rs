@@ -171,11 +171,13 @@ fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings:
     patch
 }
 
-/// Whether a `close` needs a daemon to answer it: an action policy or
-/// confirmation rules are configured for the command, and only the daemon
-/// evaluates them. A close answered without a daemon would clear the saved
-/// attach and pin state with none of those rules having run.
-fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+/// Whether a command that could run without a daemon (`close`, or an `auth`
+/// profile command) still needs one: an action policy or confirmation rules
+/// are configured for the command, and only the daemon evaluates them. A close
+/// answered without a daemon would clear the saved attach and pin state, and a
+/// profile command would read or write a profile, with none of those rules
+/// having run.
+fn policy_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
     let patch = command_settings(flags, cmd);
     [
         session_settings::Key::ActionPolicy,
@@ -188,6 +190,28 @@ fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
             .and_then(serde_json::Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     })
+}
+
+/// Runs an `auth` profile command (`save`, `show`, `delete`, `list`) without a
+/// daemon when none is running and nothing only a daemon enforces applies to
+/// it. Starting one would leave a daemon, and an active session, behind just
+/// to read or write a profile file. `None` leaves the command to the daemon.
+fn auth_profile_without_daemon(
+    flags: &Flags,
+    cmd: &serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    let action = cmd.get("action").and_then(|v| v.as_str())?;
+    if !native::auth::is_profile_action(action) || policy_needs_daemon(flags, cmd) {
+        return None;
+    }
+    let mut result = None;
+    match connection::run_without_daemon(&flags.session, || {
+        result = native::auth::dispatch_profile_command(cmd);
+    }) {
+        Ok(true) => result,
+        Ok(false) => None,
+        Err(e) => Some(Err(e)),
+    }
 }
 
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
@@ -1394,7 +1418,7 @@ fn run_close_all(flags: &Flags) {
         if sessions.iter().any(|(name, _)| *name == session) {
             continue;
         }
-        let idle = connection::close_without_daemon(&session, || {
+        let idle = connection::run_without_daemon(&session, || {
             native::tab_binding::clear(&session);
             native::attach_record::clear(&session);
         });
@@ -1919,8 +1943,11 @@ fn main() {
 
     // Handle state management commands locally — these are pure file operations
     // that don't need a daemon, avoiding an unnecessary daemon startup that
-    // would lack runtime config like session_name.
-    if let Some(result) = native::state::dispatch_state_command(&cmd) {
+    // would lack runtime config like session_name. Saved auth profiles are
+    // files too, answered here while no daemon is running.
+    let local_result = native::state::dispatch_state_command(&cmd)
+        .or_else(|| auth_profile_without_daemon(&flags, &cmd));
+    if let Some(result) = local_result {
         let action = cmd.get("action").and_then(|v| v.as_str());
         let resp = match result {
             Ok(data) => connection::Response {
@@ -2037,12 +2064,12 @@ fn main() {
     // down again (issue #2709). An action policy or confirmation rule
     // configured for this command keeps it on the daemon path: only the daemon
     // evaluates those before the session's state is cleared.
-    if is_close && !close_needs_daemon(&flags, &cmd) {
+    if is_close && !policy_needs_daemon(&flags, &cmd) {
         // The session is over: its persisted tab binding and attach record go
         // with it, as an answered close would drop them. That cleanup runs
         // under the same spawn lock as the decision, so a daemon starting at
         // the same moment cannot find the session already picked clean.
-        let idle = connection::close_without_daemon(&flags.session, || {
+        let idle = connection::run_without_daemon(&flags.session, || {
             native::tab_binding::clear(&flags.session);
             native::attach_record::clear(&flags.session);
         });

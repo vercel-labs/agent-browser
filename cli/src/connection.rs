@@ -1050,15 +1050,16 @@ fn open_lock_file(path: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
-/// Whether a `close` has nothing to do: the session has no daemon to answer it
-/// and keeps no stored settings, which only a daemon can enforce. Holding the
-/// spawn lock makes the answer final, so a daemon another command starts at the
-/// same moment is not missed (issue #2709).
+/// Whether a command can be answered without a daemon: the session has no
+/// daemon to answer it and keeps no stored settings, which only a daemon can
+/// enforce. Holding the spawn lock makes the answer final, so a daemon another
+/// command starts at the same moment is not missed (issue #2709).
 ///
-/// `cleanup` runs while that lock is still held, for callers that end the
-/// session in place. A daemon cannot start between the decision and the cleanup,
-/// so it never finds the tab binding and attach record already gone.
-pub fn close_without_daemon<F>(session: &str, cleanup: F) -> Result<bool, String>
+/// `cleanup` runs while that lock is still held: a `close` ends the session in
+/// place, and an `auth` profile command reads or writes its file. A daemon
+/// cannot start between the decision and the cleanup, so it never finds the tab
+/// binding and attach record already gone.
+pub fn run_without_daemon<F>(session: &str, cleanup: F) -> Result<bool, String>
 where
     F: FnOnce(),
 {
@@ -2471,11 +2472,11 @@ mod tests {
         let cleaned = std::cell::Cell::new(0);
         let cleanup = || cleaned.set(cleaned.get() + 1);
 
-        assert_eq!(close_without_daemon("idle", cleanup), Ok(true));
+        assert_eq!(run_without_daemon("idle", cleanup), Ok(true));
         assert_eq!(cleaned.get(), 1, "an idle close cleans up");
 
         fs::write(SessionFile::Settings.path("idle"), "{}").unwrap();
-        assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
+        assert_eq!(run_without_daemon("idle", cleanup), Ok(false));
         fs::remove_file(SessionFile::Settings.path("idle")).unwrap();
 
         // A live daemon answers the close itself.
@@ -2483,7 +2484,7 @@ mod tests {
         {
             let _listener =
                 std::os::unix::net::UnixListener::bind(get_socket_path("idle")).unwrap();
-            assert_eq!(close_without_daemon("idle", cleanup), Ok(false));
+            assert_eq!(run_without_daemon("idle", cleanup), Ok(false));
         }
         assert_eq!(
             cleaned.get(),

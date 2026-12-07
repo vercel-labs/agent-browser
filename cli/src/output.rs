@@ -3940,6 +3940,11 @@ Login behavior:
   Selector wait timeout follows the default action timeout.
   Plugin credentials are resolved just-in-time and are not saved locally.
 
+Profile commands:
+  save, list, show and delete only read and write profile files. With no
+  daemon running for the session they run without starting one, unless an
+  action policy or confirmation rule applies to them.
+
 Global Options:
   --json                   Output as JSON
   --session <name>         Session name: Unicode letters/numbers, hyphens, and underscores only
