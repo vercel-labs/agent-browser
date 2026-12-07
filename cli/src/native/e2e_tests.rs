@@ -13891,6 +13891,75 @@ async fn e2e_snapshot_selector_matches_skip_nested() {
     assert_success(&resp);
 }
 
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_interactive_scopes_to_aria_modal() {
+    let html = r#"<!doctype html>
+        <main><input type="range" aria-label="Maximum price"><button>Open filters</button></main>
+        <div id="filters" role="dialog" aria-modal="true" aria-label="Filters"
+             style="position:fixed;inset:40px;background:white">
+          <input type="range" aria-label="Maximum price"><button>Apply filters</button>
+        </div>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    let launched = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&launched);
+    let navigated = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&navigated);
+
+    let modal = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    let full = execute_command(&json!({ "id": "4", "action": "snapshot" }), &mut state).await;
+    let scoped = execute_command(
+        &json!({ "id": "5", "action": "snapshot", "interactive": true, "selector": "main" }),
+        &mut state,
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "hide",
+        "document.querySelector('#filters').hidden = true",
+        json!(true),
+    )
+    .await;
+    let closed = execute_command(
+        &json!({ "id": "6", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&execute_command(&json!({ "id": "7", "action": "close" }), &mut state).await);
+
+    for response in [&modal, &full, &scoped, &closed] {
+        assert_success(response);
+    }
+    let snap = get_data(&modal)["snapshot"].as_str().unwrap();
+    assert_eq!(
+        snap.matches("slider \"Maximum price\"").count(),
+        1,
+        "{snap}"
+    );
+    assert!(snapshot_line_has_ref(snap, "Apply filters"), "{snap}");
+    assert!(!snap.contains("Open filters"), "{snap}");
+    let refs = get_data(&modal)["refs"].as_object().unwrap();
+    assert!(refs.values().all(|entry| entry["name"] != "Open filters"));
+
+    for response in [&full, &scoped, &closed] {
+        let snap = get_data(response)["snapshot"].as_str().unwrap();
+        assert!(snapshot_line_has_ref(snap, "Open filters"), "{snap}");
+    }
+}
+
 /// `snapshot -s` scopes to every element the selector matches.
 #[tokio::test]
 #[ignore]

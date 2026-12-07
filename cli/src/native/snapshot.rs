@@ -881,6 +881,11 @@ async fn take_snapshot_inner(
         &ax_tree.nodes,
         scope.as_ref().map(|(_, matched_roots)| matched_roots),
     );
+    let modal_root = if options.interactive && options.selector.is_none() {
+        single_modal_dialog(&ax_tree.nodes)
+    } else {
+        None
+    };
 
     // When a selector is given, render from the matched scope roots in page order.
     let effective_roots = if let Some((_, matched_roots)) = scope.as_ref() {
@@ -902,6 +907,9 @@ async fn take_snapshot_inner(
             ));
         }
         roots
+    } else if let Some(root) = modal_root {
+        // Use the dialog as the render root so ref assignment still sees every node.
+        vec![root]
     } else {
         root_indices
     };
@@ -929,7 +937,8 @@ async fn take_snapshot_inner(
         document_is_known,
     );
 
-    let rendered = selector_backend_ids.map(|_| reachable_indices(&tree_nodes, &effective_roots));
+    let rendered = (selector_backend_ids.is_some() || modal_root.is_some())
+        .then(|| reachable_indices(&tree_nodes, &effective_roots));
     let hint_nodes = hint_targets(&tree_nodes, rendered.as_deref());
     for (idx, hint) in call_on_nodes(client, effective_session_id, &hint_nodes, HINT_FUNCTION).await
     {
@@ -2001,6 +2010,24 @@ fn ax_node_index_by_id(nodes: &[AXNode]) -> HashMap<&str, usize> {
         .enumerate()
         .map(|(idx, node)| (node.node_id.as_str(), idx))
         .collect()
+}
+
+fn single_modal_dialog(nodes: &[AXNode]) -> Option<usize> {
+    let mut dialogs = nodes.iter().enumerate().filter(|(_, node)| {
+        let role = node
+            .role
+            .as_ref()
+            .and_then(|role| role.value.as_ref())
+            .and_then(Value::as_str);
+        !node.ignored.unwrap_or(false)
+            && matches!(role, Some("dialog" | "alertdialog"))
+            && node.properties.iter().flatten().any(|property| {
+                property.name == "modal" && property.value.value == Some(Value::Bool(true))
+            })
+    });
+    let (index, _) = dialogs.next()?;
+    // The accessibility tree does not identify which of several modal dialogs is active.
+    dialogs.next().is_none().then_some(index)
 }
 
 /// Builds the tree from a capture whose `node_id` index the caller already holds, so a scoped
