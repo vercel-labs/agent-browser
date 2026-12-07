@@ -5,7 +5,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{broadcast, oneshot, RwLock};
@@ -868,6 +868,11 @@ pub struct DaemonState {
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
+    /// `set offline on`. The fetch handler reads this so a browser-process
+    /// download, which `Network.emulateNetworkConditions` does not cover, is
+    /// failed instead of sent. Set before Fetch is enabled and cleared only
+    /// after interception no longer needs to fail those downloads.
+    offline: Arc<AtomicBool>,
     /// Background task that processes Fetch.requestPaused events in real-time,
     /// handling domain filtering, route interception, and origin-scoped headers
     /// without deadlocking navigation/evaluate.
@@ -1234,6 +1239,7 @@ impl DaemonState {
             poppy_proxies: Vec::new(),
             poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
+            offline: Arc::new(AtomicBool::new(false)),
             fetch_handler_task: None,
             dialog_handler_task: None,
             mouse_state: MouseState::default(),
@@ -1458,7 +1464,8 @@ impl DaemonState {
 
     /// Start the background task that processes Fetch.requestPaused and
     /// Fetch.authRequired events in real-time (domain filtering, route
-    /// interception, origin-scoped headers, proxy authentication).
+    /// interception, origin-scoped headers, proxy authentication, and
+    /// downloads that bypass offline emulation).
     /// Must be called after the browser is set and events are subscribed.
     fn start_fetch_handler(&mut self) {
         // Abort any existing handler.
@@ -1484,6 +1491,7 @@ impl DaemonState {
         let proxy_credentials = self.proxy_credentials.clone();
         let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
+        let offline_flag = self.offline.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
             loop {
@@ -1679,6 +1687,11 @@ impl DaemonState {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let network_id = event
+                            .params
+                            .get("networkId")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
                         let request_headers = event
                             .params
                             .get("request")
@@ -1738,6 +1751,31 @@ impl DaemonState {
                                     .await;
                                 continue;
                             }
+                        }
+
+                        // A browser-process download never enters the page
+                        // network stack, so emulateNetworkConditions does not
+                        // see it. Fail it here. Requests that carry a
+                        // networkId are already blocked by that emulation
+                        // once continued, and routes still apply to them.
+                        if offline_flag.load(Ordering::SeqCst)
+                            && network::offline_download_bypasses_emulation(
+                                &paused.resource_type,
+                                network_id.as_deref(),
+                                &paused.url,
+                            )
+                        {
+                            let _ = client
+                                .send_command(
+                                    "Fetch.failRequest",
+                                    Some(json!({
+                                        "requestId": paused.request_id,
+                                        "errorReason": "InternetDisconnected"
+                                    })),
+                                    Some(&paused.session_id),
+                                )
+                                .await;
+                            continue;
                         }
 
                         let df = domain_filter.read().await;
@@ -6677,6 +6715,8 @@ async fn apply_session_setup_reporting(
     }
 
     if let Some(offline) = setup.offline {
+        // The fetch handler must observe offline before this tab's Fetch.enable.
+        state.offline.store(offline, Ordering::SeqCst);
         network::set_offline(&client, session_id, offline).await?;
     }
 
@@ -6702,13 +6742,14 @@ async fn apply_session_setup_reporting(
             .insert(session_id.to_string(), identifier.to_string());
     }
 
-    // `route` and origin-scoped `--headers` are resolved by the background
-    // fetch handler for any session, but only sessions with Fetch enabled
+    // `route`, origin-scoped `--headers`, and offline downloads are resolved
+    // by the background fetch handler, but only sessions with Fetch enabled
     // emit requestPaused. Domain filtering and proxy auth install their own
     // Fetch.enable; this covers the case where neither is active.
     let has_routes = !state.routes.read().await.is_empty();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
-    if has_routes || has_origin_headers {
+    let offline = state.session_setup.offline.unwrap_or(false);
+    if has_routes || has_origin_headers || offline {
         let patterns = build_fetch_patterns(state).await;
         let params = build_fetch_enable_params(state, patterns).await;
         client
@@ -12238,12 +12279,37 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 }
 
 async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let offline = cmd.get("offline").and_then(|v| v.as_bool()).unwrap_or(true);
-    network::set_offline(&mgr.client, &session_id, offline).await?;
+    let (client, session_id, page_sessions) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?.to_string();
+        let mut page_sessions: Vec<String> = mgr
+            .controlled_pages()
+            .into_iter()
+            .map(|page| page.session_id)
+            .collect();
+        if !page_sessions.iter().any(|id| id == &session_id) {
+            page_sessions.push(session_id.clone());
+        }
+        (mgr.client.clone(), session_id, page_sessions)
+    };
+    // The fetch handler must observe offline before Fetch.enable, so a
+    // download that pauses as soon as interception starts is failed.
+    if offline {
+        state.offline.store(true, Ordering::SeqCst);
+    }
+    network::set_offline(&client, &session_id, offline).await?;
     // Online is the default for a fresh target and needs no replay.
     state.session_setup.offline = offline.then_some(true);
+    // Page emulation stays on the active tab. Download interception has to
+    // cover every controlled tab: the browser-process loader ignores the
+    // page-level network condition.
+    for page_session in &page_sessions {
+        sync_fetch_interception(state, page_session).await?;
+    }
+    if !offline {
+        state.offline.store(false, Ordering::SeqCst);
+    }
     Ok(json!({ "offline": offline }))
 }
 
@@ -18896,8 +18962,9 @@ async fn resolve_fetch_paused(
 // ---------------------------------------------------------------------------
 
 /// Build the Fetch.enable patterns list from current routes, domain filter,
-/// and origin headers state.  When domain filtering or origin-scoped headers
-/// are active a wildcard pattern is included so all requests are intercepted.
+/// origin headers, and offline mode. When any of those need every request, a
+/// wildcard pattern is included. Offline needs it because a browser-process
+/// download matches no page route.
 async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let routes = state.routes.read().await;
     let mut patterns: Vec<Value> = routes
@@ -18908,7 +18975,8 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     let has_poppy_guard = state.poppy_guard.read().await.is_some();
-    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard)
+    let offline = state.session_setup.offline.unwrap_or(false);
+    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard || offline)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
         patterns.push(json!({ "urlPattern": "*" }));
@@ -18932,8 +19000,8 @@ async fn build_fetch_enable_params(state: &DaemonState, patterns: Vec<Value>) ->
 }
 
 /// Enables or disables Fetch interception on `session_id` to match the
-/// current routes, domain filter, origin headers, proxy credentials and
-/// `poppy join` guard.
+/// current routes, domain filter, origin headers, proxy credentials,
+/// `poppy join` guard, and offline mode.
 pub(super) async fn sync_fetch_interception(
     state: &DaemonState,
     session_id: &str,
@@ -27943,6 +28011,215 @@ mod tests {
             mobile: false,
         });
         assert!(!setup.is_empty());
+    }
+
+    fn paused_request(
+        request_id: &str,
+        url: &str,
+        resource_type: &str,
+        network_id: Option<&str>,
+    ) -> Value {
+        let mut params = json!({
+            "requestId": request_id,
+            "resourceType": resource_type,
+            "frameId": "frame",
+            "request": { "url": url, "headers": {} }
+        });
+        if let Some(network_id) = network_id {
+            params["networkId"] = json!(network_id);
+        }
+        params
+    }
+
+    async fn emit_fetch_pause(client: &CdpClient, params: Value) {
+        client
+            .send_command(
+                "Test.emit",
+                Some(json!({
+                    "event": {
+                        "method": "Fetch.requestPaused",
+                        "sessionId": "S-A",
+                        "params": params,
+                    }
+                })),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_request(seen: &Recorded, method: &str, request_id: &str) -> Value {
+        for _ in 0..100 {
+            if let Some((_, params)) = sent(seen, method).into_iter().find(|(_, params)| {
+                params.get("requestId").and_then(Value::as_str) == Some(request_id)
+            }) {
+                return params;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!(
+            "timed out waiting for {method} {request_id}; log: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// Offline mode fails the browser-process download Fetch sees as an HTTP
+    /// document with no network id, and leaves page requests to emulation.
+    #[tokio::test]
+    async fn offline_fails_downloads_the_page_network_stack_never_sees() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.origin_headers.write().await.insert(
+            "http://example.test".to_string(),
+            HashMap::from([("X-Test".to_string(), "1".to_string())]),
+        );
+        state.start_fetch_handler();
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let enabled = sent(&seen, "Fetch.enable");
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].1["patterns"], json!([{ "urlPattern": "*" }]));
+        assert!(state.offline.load(Ordering::SeqCst));
+
+        let client = state.browser.as_ref().unwrap().client.clone();
+        emit_fetch_pause(
+            &client,
+            paused_request(
+                "req-download",
+                "http://127.0.0.1/file.txt",
+                "Document",
+                None,
+            ),
+        )
+        .await;
+        emit_fetch_pause(
+            &client,
+            paused_request(
+                "req-image",
+                "https://example.test/pic.png",
+                "Document",
+                None,
+            ),
+        )
+        .await;
+        emit_fetch_pause(
+            &client,
+            paused_request(
+                "req-nav",
+                "http://127.0.0.1/other.html",
+                "Document",
+                Some("151789.10"),
+            ),
+        )
+        .await;
+        emit_fetch_pause(
+            &client,
+            paused_request("req-xhr", "http://127.0.0.1/ping", "XHR", Some("151789.11")),
+        )
+        .await;
+        emit_fetch_pause(
+            &client,
+            paused_request("req-data", "data:text/plain,hello", "Document", None),
+        )
+        .await;
+
+        let download = wait_for_request(&seen, "Fetch.failRequest", "req-download").await;
+        assert_eq!(download["errorReason"], "InternetDisconnected");
+        let image = wait_for_request(&seen, "Fetch.failRequest", "req-image").await;
+        assert_eq!(image["errorReason"], "InternetDisconnected");
+        wait_for_request(&seen, "Fetch.continueRequest", "req-nav").await;
+        wait_for_request(&seen, "Fetch.continueRequest", "req-xhr").await;
+        wait_for_request(&seen, "Fetch.continueRequest", "req-data").await;
+        assert!(sent(&seen, "Fetch.failRequest").iter().all(|(_, params)| {
+            matches!(
+                params["requestId"].as_str(),
+                Some("req-download" | "req-image")
+            )
+        }));
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+        assert!(!state.offline.load(Ordering::SeqCst));
+        assert!(state.session_setup.offline.is_none());
+        emit_fetch_pause(
+            &client,
+            paused_request("req-after", "http://127.0.0.1/file.txt", "Document", None),
+        )
+        .await;
+        wait_for_request(&seen, "Fetch.continueRequest", "req-after").await;
+    }
+
+    /// Download interception is installed on every tab this session controls.
+    /// Page emulation stays on the active tab, as it did before.
+    #[tokio::test]
+    async fn offline_enables_download_interception_on_every_controlled_page() {
+        let (mut state, seen) = recording_state(&[], &["S-A", "S-B"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let mut sessions: Vec<String> = sent(&seen, "Fetch.enable")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["patterns"], json!([{ "urlPattern": "*" }]));
+                session
+            })
+            .collect();
+        sessions.sort();
+        assert_eq!(sessions, vec!["S-A".to_string(), "S-B".to_string()]);
+
+        let emulated: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["offline"], true);
+                session
+            })
+            .collect();
+        assert_eq!(emulated, vec!["S-B".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn leaving_offline_disables_fetch_when_nothing_else_needs_it() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+        assert_eq!(sent(&seen, "Fetch.enable").len(), 1);
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(sent(&seen, "Fetch.disable").len(), 1);
+        assert_eq!(sent(&seen, "Fetch.disable")[0].0, "S-A");
+        assert!(!state.offline.load(Ordering::SeqCst));
+        assert!(state.session_setup.offline.is_none());
+    }
+
+    /// A tab created while offline gets the same download interception before
+    /// its first navigation.
+    #[tokio::test]
+    async fn a_new_tab_inherits_offline_download_interception() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        apply_session_setup(&mut state, "S-NEW").await.unwrap();
+
+        let offline = sent(&seen, "Network.emulateNetworkConditions");
+        assert!(offline
+            .iter()
+            .any(|(session, params)| session == "S-A" && params["offline"] == true));
+        assert!(offline
+            .iter()
+            .any(|(session, params)| session == "S-NEW" && params["offline"] == true));
+        assert!(sent(&seen, "Fetch.enable").iter().any(|(session, params)| {
+            session == "S-NEW" && params["patterns"] == json!([{ "urlPattern": "*" }])
+        }));
+        assert!(state.offline.load(Ordering::SeqCst));
     }
 
     /// A popup page or worker that detaches while the drain prepares it is

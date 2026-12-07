@@ -24630,6 +24630,188 @@ async fn e2e_wait_download_claims_a_finished_download_and_moves_it() {
     execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
 }
 
+fn request_path(buf: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(buf).ok()?;
+    let line = text.lines().next()?;
+    line.split_whitespace().nth(1).map(str::to_string)
+}
+
+fn download_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// `set offline on` fails an `<a download>` the same way it fails `fetch`:
+/// the file is not saved and the server never sees the GET. Turning it off
+/// lets the same click download again.
+#[tokio::test]
+#[ignore]
+async fn e2e_offline_blocks_anchor_downloads() {
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let html = concat!(
+        "<!doctype html>",
+        "<a id=\"d\" href=\"/file.txt\" download=\"file.txt\">get</a>",
+        "<span id=\"s\">idle</span>",
+        "<script>",
+        "document.getElementById('d').addEventListener('click', function () {",
+        "  fetch('/ping').then(function () {",
+        "    document.getElementById('s').textContent = 'online';",
+        "  }).catch(function () {",
+        "    document.getElementById('s').textContent = 'fetch failed';",
+        "  });",
+        "});",
+        "</script>"
+    )
+    .to_string();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let path = request_path(&buf[..n]).unwrap_or_else(|| "/".to_string());
+            recorded.lock().unwrap().push(path.clone());
+            let (status, content_type, body): (&str, &str, &str) = if path == "/file.txt" {
+                ("200 OK", "text/plain", "secret-bytes\n")
+            } else if path == "/ping" {
+                ("200 OK", "text/plain", "pong")
+            } else if path == "/" {
+                ("200 OK", "text/html", html.as_str())
+            } else {
+                ("404 Not Found", "text/plain", "missing")
+            };
+            let _ = stream
+                .write_all(
+                    http_response(status, &format!("Content-Type: {content_type}\r\n"), body)
+                        .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let download_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1", "action": "launch", "headless": true,
+                "downloadPath": download_dir.to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{origin}/") }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "offline", "offline": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let marked = hits.lock().unwrap().len();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "4", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let mut status = Value::Null;
+    for _ in 0..50 {
+        status = evaluate_value(&mut state, "document.getElementById('s').textContent").await;
+        if status == json!("fetch failed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, json!("fetch failed"));
+
+    for _ in 0..10 {
+        let names = download_names(&download_dir);
+        assert!(names.is_empty(), "offline saved {names:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let during = hits.lock().unwrap()[marked..].to_vec();
+    assert!(
+        during
+            .iter()
+            .all(|path| path != "/file.txt" && path != "/ping"),
+        "offline requests: {during:?}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "offline", "offline": false }),
+            &mut state,
+        )
+        .await,
+    );
+    let marked = hits.lock().unwrap().len();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "7", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let saved = download_dir.join("file.txt");
+    let mut landed = saved.exists();
+    for _ in 0..50 {
+        if saved.exists() {
+            landed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        landed,
+        "download should land once offline is off; dir={:?}",
+        download_names(&download_dir)
+    );
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "secret-bytes\n");
+    let after = hits.lock().unwrap()[marked..].to_vec();
+    assert!(
+        after.iter().any(|path| path == "/file.txt"),
+        "online requests: {after:?}"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 async fn start_raw_http_server(response: String) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());

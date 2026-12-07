@@ -45,6 +45,26 @@ pub async fn set_offline(
     Ok(())
 }
 
+/// A browser-process download pauses in Fetch as an HTTP Document with no
+/// `networkId`: it never enters the page network stack that
+/// `Network.emulateNetworkConditions` covers. Page fetches and navigations
+/// carry a `networkId` and stay on that path, so they must be continued.
+pub(crate) fn offline_download_bypasses_emulation(
+    resource_type: &str,
+    network_id: Option<&str>,
+    url: &str,
+) -> bool {
+    resource_type.eq_ignore_ascii_case("Document")
+        && network_id.unwrap_or("").is_empty()
+        && is_http_url(url)
+}
+
+fn is_http_url(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+}
+
 pub async fn set_content(client: &CdpClient, session_id: &str, html: &str) -> Result<(), String> {
     // Get current frame ID
     let tree_result = client
@@ -1225,6 +1245,40 @@ impl EventTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_download_is_an_http_document_without_a_network_id() {
+        assert!(offline_download_bypasses_emulation(
+            "Document",
+            None,
+            "http://127.0.0.1/file.txt"
+        ));
+        assert!(offline_download_bypasses_emulation(
+            "document",
+            Some(""),
+            "https://example.test/pic.png"
+        ));
+        assert!(!offline_download_bypasses_emulation(
+            "Document",
+            Some("151789.10"),
+            "http://127.0.0.1/other.html"
+        ));
+        assert!(!offline_download_bypasses_emulation(
+            "XHR",
+            None,
+            "http://127.0.0.1/ping"
+        ));
+        assert!(!offline_download_bypasses_emulation(
+            "Document",
+            None,
+            "data:text/plain,hello"
+        ));
+        assert!(!offline_download_bypasses_emulation(
+            "Document",
+            None,
+            "about:blank"
+        ));
+    }
 
     async fn install_script_with_runtime_error(
         message: &'static str,
