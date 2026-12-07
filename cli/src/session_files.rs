@@ -33,11 +33,18 @@ pub enum SessionFile {
     Extensions,
     /// Tab binding. Survives daemon restarts on purpose (see `tab_binding`).
     Target,
+    /// How the session attached to a browser it does not launch. Survives
+    /// daemon restarts until `close` (see `attach_record`).
+    Attach,
     /// Security settings (allowed domains, action policy, confirm actions).
     /// Survives daemon restarts until `close` (see `session_settings::store`).
     Settings,
     /// Debug log written when `AGENT_BROWSER_DEBUG` is set.
     Log,
+    /// Held while a command starts, restarts or replaces the session's daemon.
+    /// Never removed: unlinking a lock file lets a second holder in.
+    /// Owner-only (0600) on Unix.
+    Lock,
 }
 
 impl SessionFile {
@@ -53,8 +60,10 @@ impl SessionFile {
         SessionFile::Provider,
         SessionFile::Extensions,
         SessionFile::Target,
+        SessionFile::Attach,
         SessionFile::Settings,
         SessionFile::Log,
+        SessionFile::Lock,
     ];
 
     pub fn extension(self) -> &'static str {
@@ -69,8 +78,10 @@ impl SessionFile {
             SessionFile::Provider => "provider",
             SessionFile::Extensions => "extensions",
             SessionFile::Target => "target",
+            SessionFile::Attach => "attach",
             SessionFile::Settings => "settings",
             SessionFile::Log => "log",
+            SessionFile::Lock => "lock",
         }
     }
 
@@ -86,7 +97,11 @@ impl SessionFile {
             | SessionFile::Engine
             | SessionFile::Provider
             | SessionFile::Extensions => true,
-            SessionFile::Target | SessionFile::Settings | SessionFile::Log => false,
+            SessionFile::Target
+            | SessionFile::Attach
+            | SessionFile::Settings
+            | SessionFile::Log
+            | SessionFile::Lock => false,
         }
     }
 
@@ -144,7 +159,10 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["s.log", "s.settings", "s.target"]);
+        assert_eq!(
+            left,
+            ["s.attach", "s.lock", "s.log", "s.settings", "s.target"]
+        );
         assert_eq!(
             fs::read_to_string(SessionFile::Target.path_in(dir.path(), "s")).unwrap(),
             "x"

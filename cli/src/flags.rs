@@ -22,6 +22,139 @@ pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
     "idleTimeout",
 ];
 
+const MISSING_ALLOWED_DOMAINS_VALUE: &str = "--allowed-domains needs a value";
+
+/// Config keys that carry containment. A file that sets one must load whole or
+/// fail; dropping the file would run the session without it.
+const SECURITY_CONFIG_KEYS: &[&str] = &["allowedDomains", "actionPolicy", "confirmActions"];
+
+/// Fails when a config file tries to set a security key and cannot: the value
+/// is unusable, or another field makes the whole file unreadable.
+fn check_security_config(path: &Path) -> Result<(), String> {
+    let result = check_security_config_inner(path);
+    match result {
+        Err(error) if LENIENT_SECURITY_CONFIG.load(std::sync::atomic::Ordering::Relaxed) => {
+            eprintln!("{} {}", color::warning_indicator(), error);
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Whether the command can run a browser or apply settings. Help, version and
+/// commands that only manage files, sessions or the install never do, so a
+/// bad security setting is reported for them but does not stop them.
+///
+/// It reads the arguments the way dispatch does: after `clean_args` has taken
+/// global flags and their values out, so a value such as the `--help` in
+/// `--user-agent --help` is not a help flag.
+pub fn command_runs_browser(args: &[String]) -> bool {
+    let clean = clean_args(args);
+    if before_end_of_options(&clean)
+        .iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"))
+    {
+        return false;
+    }
+    !matches!(
+        clean.first().map(|s| s.as_str()),
+        None | Some(
+            "close"
+                | "quit"
+                | "exit"
+                | "install"
+                | "upgrade"
+                | "doctor"
+                | "dashboard"
+                | "profiles"
+                | "skills"
+                | "plugin"
+                | "plugins"
+                | "mcp"
+                | "session"
+        )
+    )
+}
+
+/// Set for commands that cannot run a browser: an unusable security config is
+/// reported but does not stop them, so it can be fixed with them still usable.
+static LENIENT_SECURITY_CONFIG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn allow_unusable_security_config() {
+    LENIENT_SECURITY_CONFIG.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The text with JSON `\uXXXX` escapes decoded, so an escaped key name still
+/// matches.
+fn decode_unicode_escapes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'u') && i + 6 <= bytes.len() {
+            let decoded = std::str::from_utf8(&bytes[i + 2..i + 6])
+                .ok()
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .and_then(char::from_u32);
+            if let Some(c) = decoded {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                i += 6;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn check_security_config_inner(path: &Path) -> Result<(), String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read config {}: {}", path.display(), e)),
+    };
+    let decoded = decode_unicode_escapes(&bytes);
+    let mentions_security = SECURITY_CONFIG_KEYS
+        .iter()
+        .any(|k| decoded.windows(k.len()).any(|w| w == k.as_bytes()));
+    let object = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(object)) => object,
+        Ok(_) | Err(_) if mentions_security => {
+            return Err(format!(
+                "invalid config file {}: not a valid JSON object; it mentions security settings, so it is not skipped",
+                path.display()
+            ));
+        }
+        _ => return Ok(()),
+    };
+    if !SECURITY_CONFIG_KEYS.iter().any(|k| object.contains_key(*k)) {
+        return Ok(());
+    }
+    if let Some(value) = object.get("allowedDomains") {
+        let usable = value.as_array().is_some_and(|domains| {
+            let domains: Vec<&str> = domains.iter().filter_map(|d| d.as_str()).collect();
+            crate::native::network::ensure_allowed_domains_not_empty(&domains).is_ok()
+        });
+        if !usable {
+            return Err(format!(
+                "config file {}: allowedDomains must be an array with at least one domain; remove the key to run without containment",
+                path.display()
+            ));
+        }
+    }
+    serde_json::from_slice::<Config>(&bytes)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "invalid config file {}: {}; it sets security settings, so it is not skipped",
+                path.display(),
+                e
+            )
+        })
+}
+
 /// Split `--args` into launch args. Newlines always separate args; commas separate
 /// only before another `--` flag, so values like `--disable-features=A,B` and
 /// `--window-position=-32000,-32000` stay whole.
@@ -152,6 +285,7 @@ pub struct Config {
     pub device: Option<String>,
     pub hide_scrollbars: Option<bool>,
     pub webgpu: Option<bool>,
+    pub smooth_scrolling: Option<bool>,
     pub no_webmcp: Option<bool>,
     pub ignore_https_errors: Option<bool>,
     pub ca_cert: Option<String>,
@@ -238,6 +372,7 @@ impl Config {
             device: other.device.or(self.device),
             hide_scrollbars: other.hide_scrollbars.or(self.hide_scrollbars),
             webgpu: other.webgpu.or(self.webgpu),
+            smooth_scrolling: other.smooth_scrolling.or(self.smooth_scrolling),
             no_webmcp: other.no_webmcp.or(self.no_webmcp),
             ignore_https_errors: other.ignore_https_errors.or(self.ignore_https_errors),
             ca_cert,
@@ -370,6 +505,18 @@ fn resolve_ca_cert(
     }
 }
 
+/// Resolve TLS trust environment variables using the same parsing rules as CLI flags.
+pub fn tls_env_flags() -> (Option<String>, bool, bool) {
+    let (ca_cert, clear_ca_cert) = resolve_ca_cert(
+        None,
+        None,
+        env::var("AGENT_BROWSER_CA_CERT").ok(),
+        env_var_bool("AGENT_BROWSER_CLEAR_CA_CERT"),
+    );
+    let use_system_ca = env_var_bool("AGENT_BROWSER_USE_SYSTEM_CA").unwrap_or(false);
+    (ca_cert, clear_ca_cert, use_system_ca)
+}
+
 /// Parse an optional boolean value after a flag. Returns (value, consumed_next_arg).
 /// Recognizes "true" as true, "false" as false. Bare flag defaults to true.
 fn parse_bool_arg(args: &[String], i: usize) -> (bool, bool) {
@@ -465,12 +612,16 @@ pub fn load_config(args: &[String]) -> Result<Config, String> {
         if !path.exists() {
             return Err(format!("config file not found: {}", path_str));
         }
+        check_security_config(&path)?;
         return read_config_file(&path, false)
             .ok_or_else(|| format!("failed to load config from {}", path_str));
     }
 
-    let user_config = std::env::home_dir()
-        .map(|d| d.join(CONFIG_DIR).join(CONFIG_FILENAME))
+    let user_config_path = std::env::home_dir().map(|d| d.join(CONFIG_DIR).join(CONFIG_FILENAME));
+    if let Some(path) = user_config_path.as_deref() {
+        check_security_config(path)?;
+    }
+    let user_config = user_config_path
         .and_then(|p| read_config_file(&p, false))
         .unwrap_or_default();
 
@@ -482,6 +633,7 @@ pub fn load_config(args: &[String]) -> Result<Config, String> {
     })
 }
 
+#[cfg_attr(test, derive(Debug))]
 pub struct Flags {
     pub json: bool,
     pub headed: bool,
@@ -506,7 +658,7 @@ pub struct Flags {
     pub enable: Vec<String>,
     pub profile: Option<String>,
     pub state: Option<String>,
-    pub proxy: Option<String>,
+    pub proxy: Option<crate::session_settings::ParsedProxy>,
     pub proxy_bypass: Option<String>,
     pub args: Option<String>,
     pub user_agent: Option<String>,
@@ -518,6 +670,7 @@ pub struct Flags {
     pub allow_file_access: bool,
     pub hide_scrollbars: bool,
     pub webgpu: bool,
+    pub smooth_scrolling: bool,
     pub no_webmcp: bool,
     /// Env-only (AGENT_BROWSER_NO_XVFB): disable automatic Xvfb for headed
     /// launches on displayless Linux hosts.
@@ -574,11 +727,22 @@ pub struct Flags {
     pub cli_download_path: bool,
     pub cli_headed: bool,
     pub cli_webgpu: bool,
+    pub cli_smooth_scrolling: bool,
     pub cli_no_webmcp: bool,
     /// True when `--auto-connect` was passed on the command line.
     pub cli_auto_connect: bool,
+    /// True when `--cdp`, `--cdp-headers` or `--provider` was passed on the command line.
+    /// Without it the value came from the environment or config and is only a
+    /// session default.
+    pub cli_cdp: bool,
+    pub cli_cdp_headers: bool,
+    /// The endpoint the environment or config names, kept when `--cdp`
+    /// replaces `cdp`. Headers from the same sources belong to it.
+    pub default_cdp: Option<String>,
+    pub cli_provider: bool,
     /// True when `--no-auto-connect` (or `--auto-connect false`) was passed:
-    /// the session returns to a local launch, whatever env or config say.
+    /// the session returns to a local launch, unless an env or config target
+    /// then applies to it as the session default.
     pub no_auto_connect: bool,
     pub cli_restore: bool,
     /// True when --pin-tab / --no-pin-tab was passed on the command line, so
@@ -587,6 +751,61 @@ pub struct Flags {
     pub cli_pin_tab: bool,
     /// True when `--input-mode` was explicitly passed, including `instant`.
     pub cli_input_mode: bool,
+}
+
+impl Flags {
+    /// The endpoint the environment or config names, whether or not `--cdp`
+    /// replaced it.
+    pub fn default_endpoint(&self) -> Option<&str> {
+        let value = if self.cli_cdp {
+            self.default_cdp.as_deref()
+        } else {
+            self.cdp.as_deref()
+        };
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// Whether `--cdp-headers` values from the environment or config may go to
+    /// `endpoint`. They belong to the endpoint those sources name; with none
+    /// named they go with whichever endpoint the command names.
+    pub fn default_headers_fit(&self, endpoint: &str) -> bool {
+        self.default_endpoint()
+            .is_none_or(|default| default == endpoint.trim())
+    }
+}
+
+fn resolve_proxy(
+    explicit: Option<&str>,
+    configured: Option<&str>,
+) -> Option<crate::session_settings::ParsedProxy> {
+    use crate::session_settings::parse_proxy;
+
+    let configured = configured.map(parse_proxy);
+    let explicit = explicit.map(parse_proxy);
+    let accepts_separate_credentials = configured.as_ref().is_some_and(|default| {
+        explicit
+            .as_ref()
+            .is_none_or(|proxy| proxy.server == default.server)
+    });
+    let mut proxy = explicit.or(configured).or_else(|| {
+        [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .as_deref()
+        .map(parse_proxy)
+    })?;
+    if accepts_separate_credentials && proxy.username.is_none() && proxy.password.is_none() {
+        proxy.username = env::var("AGENT_BROWSER_PROXY_USERNAME").ok();
+        proxy.password = env::var("AGENT_BROWSER_PROXY_PASSWORD").ok();
+    }
+    Some(proxy)
 }
 
 pub fn parse_flags(args: &[String]) -> Flags {
@@ -680,6 +899,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
     } else {
         "default"
     };
+    let configured_proxy = env::var("AGENT_BROWSER_PROXY").ok().or(config.proxy);
+    let mut explicit_proxy = None;
     let mut flags = Flags {
         json: env_var_is_truthy("AGENT_BROWSER_JSON") || config.json.unwrap_or(false),
         headed: env_var_is_truthy("AGENT_BROWSER_HEADED") || config.headed.unwrap_or(false),
@@ -718,15 +939,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         enable,
         profile: env::var("AGENT_BROWSER_PROFILE").ok().or(config.profile),
         state: env::var("AGENT_BROWSER_STATE").ok().or(config.state),
-        proxy: env::var("AGENT_BROWSER_PROXY")
-            .ok()
-            .or(config.proxy)
-            .or_else(|| env::var("HTTP_PROXY").ok())
-            .or_else(|| env::var("http_proxy").ok())
-            .or_else(|| env::var("HTTPS_PROXY").ok())
-            .or_else(|| env::var("https_proxy").ok())
-            .or_else(|| env::var("ALL_PROXY").ok())
-            .or_else(|| env::var("all_proxy").ok()),
+        proxy: None,
         proxy_bypass: env::var("AGENT_BROWSER_PROXY_BYPASS")
             .ok()
             .or(config.proxy_bypass)
@@ -750,6 +963,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .or(config.hide_scrollbars)
             .unwrap_or(true),
         webgpu: env_var_is_truthy("AGENT_BROWSER_WEBGPU") || config.webgpu.unwrap_or(false),
+        smooth_scrolling: env_var_bool("AGENT_BROWSER_SMOOTH_SCROLLING")
+            .or(config.smooth_scrolling)
+            .unwrap_or(false),
         no_webmcp: env_var_is_truthy("AGENT_BROWSER_NO_WEBMCP")
             || config.no_webmcp.unwrap_or(false),
         no_xvfb: env_var_is_truthy("AGENT_BROWSER_NO_XVFB"),
@@ -841,8 +1057,13 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_download_path: false,
         cli_headed: false,
         cli_webgpu: false,
+        cli_smooth_scrolling: false,
         cli_no_webmcp: false,
         cli_auto_connect: false,
+        cli_cdp: false,
+        cli_cdp_headers: false,
+        default_cdp: None,
+        cli_provider: false,
         no_auto_connect: false,
         cli_restore: false,
         cli_pin_tab: false,
@@ -866,7 +1087,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         match arg {
             s if s.starts_with("--restore=") => {
                 flags.cli_restore = true;
-                let value = s.trim_start_matches("--restore=");
+                let value = s.strip_prefix("--restore=").unwrap_or(s);
                 if value.is_empty() {
                     flags.restore_uses_session = true;
                 } else {
@@ -893,6 +1114,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.webgpu = val;
                 flags.cli_webgpu = true;
+                if consumed {
+                    i += 1;
+                }
+            }
+            "--smooth-scrolling" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.smooth_scrolling = val;
+                flags.cli_smooth_scrolling = true;
                 if consumed {
                     i += 1;
                 }
@@ -1022,13 +1251,18 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--cdp" => {
                 if let Some(s) = args.get(i + 1) {
+                    if !flags.cli_cdp {
+                        flags.default_cdp = flags.cdp.clone();
+                    }
                     flags.cdp = Some(s.clone());
+                    flags.cli_cdp = true;
                     i += 1;
                 }
             }
             "--cdp-headers" => {
                 if let Some(h) = args.get(i + 1) {
                     flags.cdp_headers = Some(h.clone());
+                    flags.cli_cdp_headers = true;
                     i += 1;
                 }
             }
@@ -1050,7 +1284,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--proxy" => {
                 if let Some(p) = args.get(i + 1) {
-                    flags.proxy = Some(p.clone());
+                    explicit_proxy = Some(p.clone());
                     flags.cli_proxy = true;
                     i += 1;
                 }
@@ -1079,6 +1313,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "-p" | "--provider" => {
                 if let Some(p) = args.get(i + 1) {
                     flags.provider = Some(p.clone());
+                    flags.cli_provider = true;
                     i += 1;
                 }
             }
@@ -1219,15 +1454,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 }
             }
             "--allowed-domains" => {
-                if let Some(s) = args.get(i + 1) {
-                    flags.allowed_domains = Some(
-                        s.split(',')
-                            .map(|d| d.trim().to_lowercase())
-                            .filter(|d| !d.is_empty())
-                            .collect(),
-                    );
-                    i += 1;
-                }
+                let s = args.get(i + 1).ok_or(MISSING_ALLOWED_DOMAINS_VALUE)?;
+                flags.allowed_domains = Some(
+                    s.split(',')
+                        .map(|d| d.trim().to_lowercase())
+                        .filter(|d| !d.is_empty())
+                        .collect(),
+                );
+                i += 1;
             }
             "--capture" => {
                 if let Some(s) = args.get(i + 1) {
@@ -1236,16 +1470,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 }
             }
             "--action-policy" => {
-                if let Some(s) = args.get(i + 1) {
-                    flags.action_policy = Some(s.clone());
-                    i += 1;
-                }
+                let s = args.get(i + 1).ok_or("--action-policy needs a value")?;
+                flags.action_policy = Some(s.clone());
+                i += 1;
             }
             "--confirm-actions" => {
-                if let Some(s) = args.get(i + 1) {
-                    flags.confirm_actions = Some(s.clone());
-                    i += 1;
-                }
+                let s = args.get(i + 1).ok_or("--confirm-actions needs a value")?;
+                flags.confirm_actions = Some(s.clone());
+                i += 1;
             }
             "--confirm-interactive" => {
                 let (val, consumed) = parse_bool_arg(args, i);
@@ -1345,6 +1577,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         i += 1;
     }
+    flags.proxy = resolve_proxy(explicit_proxy.as_deref(), configured_proxy.as_deref());
+
     // The policy is stored with the session and read again by later daemons,
     // which start in whatever directory their command ran from.
     if let (Some(path), Ok(cwd)) = (flags.action_policy.as_mut(), env::current_dir()) {
@@ -1381,82 +1615,84 @@ pub fn before_end_of_options(args: &[String]) -> &[String] {
         .unwrap_or(args.len())]
 }
 
+// Boolean flags that optionally take true/false
+pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
+    "--json",
+    "--headed",
+    "--webgpu",
+    "--smooth-scrolling",
+    "--no-webmcp",
+    "--debug",
+    "--ignore-https-errors",
+    "--allow-file-access",
+    "--hide-scrollbars",
+    "--auto-connect",
+    "--no-auto-connect",
+    "--pin-tab",
+    "--no-pin-tab",
+    "--no-ca-cert",
+    "--use-system-ca",
+    "--annotate",
+    "--content-boundaries",
+    "--confirm-interactive",
+    "--no-auto-dialog",
+    "--relaunch",
+    "-v",
+    "--verbose",
+    "-q",
+    "--quiet",
+    // doctor-specific flags; harmless on other commands (ignored)
+    "--offline",
+    "--quick",
+    "--fix",
+];
+
+// Global flags that always take a value (need to skip the next arg too)
+pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
+    "--session",
+    "--restore-save",
+    "--restore-check-url",
+    "--restore-check-text",
+    "--restore-check-fn",
+    "--namespace",
+    "--headers",
+    "--executable-path",
+    "--cdp",
+    "--cdp-headers",
+    "--extension",
+    "--init-script",
+    "--enable",
+    "--profile",
+    "--state",
+    "--proxy",
+    "--proxy-bypass",
+    "--args",
+    "--user-agent",
+    "-p",
+    "--provider",
+    "--device",
+    "--session-name",
+    "--color-scheme",
+    "--download-path",
+    "--max-output",
+    "--allowed-domains",
+    "--capture",
+    "--action-policy",
+    "--confirm-actions",
+    "--config",
+    "--engine",
+    "--input-mode",
+    "--screenshot-dir",
+    "--screenshot-quality",
+    "--screenshot-format",
+    "--idle-timeout",
+    "--ca-cert",
+    "--model",
+];
+
 pub fn clean_args(args: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     let mut skip_next = false;
-
-    // Boolean flags that optionally take true/false
-    const GLOBAL_BOOL_FLAGS: &[&str] = &[
-        "--json",
-        "--headed",
-        "--webgpu",
-        "--no-webmcp",
-        "--debug",
-        "--ignore-https-errors",
-        "--allow-file-access",
-        "--hide-scrollbars",
-        "--auto-connect",
-        "--no-auto-connect",
-        "--pin-tab",
-        "--no-pin-tab",
-        "--no-ca-cert",
-        "--use-system-ca",
-        "--annotate",
-        "--content-boundaries",
-        "--confirm-interactive",
-        "--no-auto-dialog",
-        "--relaunch",
-        "-v",
-        "--verbose",
-        "-q",
-        "--quiet",
-        // doctor-specific flags; harmless on other commands (ignored)
-        "--offline",
-        "--quick",
-        "--fix",
-    ];
-    // Global flags that always take a value (need to skip the next arg too)
-    const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
-        "--session",
-        "--restore-save",
-        "--restore-check-url",
-        "--restore-check-text",
-        "--restore-check-fn",
-        "--namespace",
-        "--headers",
-        "--executable-path",
-        "--cdp",
-        "--cdp-headers",
-        "--extension",
-        "--init-script",
-        "--enable",
-        "--profile",
-        "--state",
-        "--proxy",
-        "--proxy-bypass",
-        "--args",
-        "--user-agent",
-        "-p",
-        "--provider",
-        "--device",
-        "--session-name",
-        "--color-scheme",
-        "--download-path",
-        "--max-output",
-        "--allowed-domains",
-        "--capture",
-        "--action-policy",
-        "--confirm-actions",
-        "--config",
-        "--engine",
-        "--input-mode",
-        "--screenshot-dir",
-        "--screenshot-quality",
-        "--screenshot-format",
-        "--idle-timeout",
-        "--ca-cert",
-        "--model",
-    ];
 
     let mut i = 0;
     let mut seen_command = false;
@@ -1520,7 +1756,17 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
 
 /// Reports whether a token is a global or top-level control flag.
 pub fn is_global_flag(arg: &str) -> bool {
-    matches!(arg, "--help" | "-h" | "--version" | "-V") || clean_args(&[arg.to_string()]).is_empty()
+    if matches!(arg, "--help" | "-h" | "--version" | "-V") {
+        return true;
+    }
+    // `--flag=value` names the same global flag as the space-separated form, so
+    // a batch item carrying one is rejected without echoing the payload.
+    if let Some((name, _)) = arg.split_once('=') {
+        if GLOBAL_FLAGS_WITH_VALUE.contains(&name) || GLOBAL_BOOL_FLAGS.contains(&name) {
+            return true;
+        }
+    }
+    clean_args(&[arg.to_string()]).is_empty()
 }
 
 #[cfg(test)]
@@ -2520,6 +2766,69 @@ mod tests {
     }
 
     #[test]
+    fn test_smooth_scrolling_default_false() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_bare_defaults_true() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("--smooth-scrolling open example.com"));
+        assert!(flags.smooth_scrolling);
+        assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_false_explicit() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("--smooth-scrolling false open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_env_var() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.set("AGENT_BROWSER_SMOOTH_SCROLLING", "1");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+
+        guard.set("AGENT_BROWSER_SMOOTH_SCROLLING", "0");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_config_key_reaches_flags() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING", "AGENT_BROWSER_CONFIG"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        guard.remove("AGENT_BROWSER_CONFIG");
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"smoothScrolling": true}"#).unwrap();
+        let flags = parse_flags(&[
+            "--config".to_string(),
+            config.to_string_lossy().into_owned(),
+            "open".to_string(),
+            "example.com".to_string(),
+        ]);
+        assert!(flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+
+        let parsed: Config = serde_json::from_str(r#"{"smoothScrolling": true}"#).unwrap();
+        assert_eq!(parsed.smooth_scrolling, Some(true));
+        assert_eq!(Config::default().merge(parsed).smooth_scrolling, Some(true));
+    }
+
+    #[test]
     fn test_debug_false() {
         let flags = parse_flags(&args("--debug false open example.com"));
         assert!(!flags.debug);
@@ -2580,7 +2889,7 @@ mod tests {
     #[test]
     fn test_clean_args_removes_bool_flag_with_value() {
         let cleaned = clean_args(&args(
-            "--headed false --debug true --hide-scrollbars false open example.com",
+            "--headed false --debug true --hide-scrollbars false --smooth-scrolling true open example.com",
         ));
         assert_eq!(cleaned, vec!["open", "example.com"]);
     }
