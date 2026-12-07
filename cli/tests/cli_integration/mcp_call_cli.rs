@@ -147,6 +147,54 @@ fn mcp_call_reads_arguments_from_stdin() {
 }
 
 #[test]
+fn mcp_doctor_uses_the_cli_state_expiration_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join(".agent-browser/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::File::create(sessions.join("saved.json"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .unwrap();
+
+    let mut cli = command(&home);
+    cli.env("AGENT_BROWSER_STATE_EXPIRE_DAYS", "0").args([
+        "doctor",
+        "--offline",
+        "--quick",
+        "--json",
+    ]);
+    let output = run(&mut cli, "");
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let mut mcp = command(&home);
+    mcp.env("AGENT_BROWSER_STATE_EXPIRE_DAYS", "0").args([
+        "mcp",
+        "call",
+        "agent_browser_doctor",
+        r#"{"offline":true,"quick":true}"#,
+    ]);
+    let output = run(&mut mcp, "");
+    let mcp: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    fn state_check(payload: &Value) -> &Value {
+        payload["checks"]
+            .as_array()
+            .expect("doctor response should contain checks")
+            .iter()
+            .find(|check| check["id"] == "security.state_count")
+            .expect("doctor should report saved state files")
+    }
+
+    let check = state_check(&cli);
+    assert_eq!(check["status"], "pass");
+    assert!(check["message"]
+        .as_str()
+        .unwrap()
+        .contains("expiration disabled"));
+    assert_eq!(check, state_check(&mcp["structuredContent"]["response"]));
+}
+
+#[test]
 fn mcp_call_reports_invalid_calls_with_exit_code_two() {
     let (code, result) = mcp_call(&["agent_browser_nope"], None);
     assert_eq!(code, 2);
