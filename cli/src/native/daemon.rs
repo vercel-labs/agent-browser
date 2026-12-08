@@ -12,7 +12,7 @@ use tokio::signal;
 use tokio::sync::{Notify, RwLock};
 
 use super::actions::{
-    auto_save_restore_state, close_all_browser_backends, close_current_browser, execute_command,
+    auto_save_restore_state, close_all_browser_backends, execute_command,
     maybe_autosave_restore_state, DaemonState,
 };
 use super::cdp::client::CdpClient;
@@ -347,7 +347,7 @@ fn autosave_interval_ms_from_env() -> u64 {
 #[cfg(unix)]
 async fn run_socket_server(
     listener: tokio::net::UnixListener,
-    _session: &str,
+    session: &str,
     stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>>,
     stream_server: Option<Arc<StreamServer>>,
     idle_activity: Arc<IdleActivity>,
@@ -484,7 +484,7 @@ async fn run_socket_server(
     }
 
     if closed_by_command {
-        close.finish(listener).await;
+        close.finish(listener, session).await;
     }
 
     Ok(())
@@ -631,7 +631,7 @@ async fn run_socket_server(
     }
 
     if closed_by_command {
-        close.finish(listener).await;
+        close.finish(listener, session).await;
     }
 
     Ok(())
@@ -656,11 +656,12 @@ fn spawn_background_tick_if_idle(
             .browser
             .as_mut()
             .map(|mgr| mgr.has_process_exited())
-            .or_else(|| state.firefox.as_mut().map(|ff| ff.has_exited()))
+            .or_else(|| state.bidi.as_mut().map(|ff| ff.has_exited()))
+            .or_else(|| state.webdriver.as_mut().map(|wb| wb.has_exited()))
             .unwrap_or(false);
         if process_exited {
-            let _ = close_current_browser(&mut state).await;
-        } else if state.browser.is_some() || state.firefox.is_some() {
+            let _ = close_all_browser_backends(&mut state).await;
+        } else if state.browser.is_some() || state.bidi.is_some() {
             if let Err(error) = state.drain_cdp_events_background().await {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -688,8 +689,15 @@ struct CloseHandshake {
 }
 
 impl CloseHandshake {
-    async fn finish<L>(&self, listener: L) {
+    /// Removes the session's files before the reply is sent, so a `close` that
+    /// returns leaves nothing of the session behind: no record a later command
+    /// could take for a live daemon, and no slot held against the next start.
+    async fn finish<L>(&self, listener: L, session: &str) {
         drop(listener);
+        let socket_dir = get_daemon_socket_dir();
+        if owns_session(&socket_dir, session, process::id()) {
+            remove_daemon_files(&socket_dir, session);
+        }
         self.listener_closed.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(1), self.replied.notified()).await;
     }
@@ -975,7 +983,7 @@ mod tests {
         let mut state = DaemonState::new();
         assert!(!state.blocks_default_idle_shutdown());
 
-        state.backend_type = crate::native::actions::BackendType::WebDriver;
+        state.webdriver = Some(crate::native::webdriver::backend::WebDriverSession::stub());
         assert!(state.blocks_default_idle_shutdown());
     }
 

@@ -338,6 +338,7 @@ pub struct Config {
     pub allow_file_access: Option<bool>,
     pub cdp: Option<String>,
     pub cdp_headers: Option<String>,
+    pub capabilities: Option<String>,
     pub auto_connect: Option<bool>,
     pub pin_tab: Option<bool>,
     pub headers: Option<String>,
@@ -429,6 +430,7 @@ impl Config {
             allow_file_access: other.allow_file_access.or(self.allow_file_access),
             cdp: other.cdp.or(self.cdp),
             cdp_headers: other.cdp_headers.or(self.cdp_headers),
+            capabilities: other.capabilities.or(self.capabilities),
             auto_connect: other.auto_connect.or(self.auto_connect),
             pin_tab: other.pin_tab.or(self.pin_tab),
             headers: other.headers.or(self.headers),
@@ -600,6 +602,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--executable-path",
         "--cdp",
         "--cdp-headers",
+        "--capabilities",
         "--extension",
         "--init-script",
         "--enable",
@@ -703,6 +706,8 @@ pub struct Flags {
     /// JSON object of WebSocket headers for `--cdp` connect (e.g. Authorization).
     /// Distinct from page/origin `--headers`.
     pub cdp_headers: Option<String>,
+    /// JSON object of protocol capabilities for an attached endpoint.
+    pub capabilities: Option<String>,
     pub extensions: Vec<String>,
     pub init_scripts: Vec<String>,
     pub enable: Vec<String>,
@@ -764,14 +769,9 @@ pub struct Flags {
     // (as opposed to being set only via environment variables)
     pub cli_executable_path: bool,
     pub cli_extensions: bool,
-    pub cli_init_scripts: bool,
-    pub cli_enable: bool,
     pub cli_profile: bool,
     pub cli_state: bool,
-    pub cli_args: bool,
-    pub cli_user_agent: bool,
     pub cli_proxy: bool,
-    pub cli_proxy_bypass: bool,
     pub cli_ca_cert: bool,
     pub cli_use_system_ca: bool,
     pub cli_allow_file_access: bool,
@@ -789,15 +789,19 @@ pub struct Flags {
     /// session default.
     pub cli_cdp: bool,
     pub cli_cdp_headers: bool,
+    /// True when `--capabilities` was passed on the command line.
+    pub cli_capabilities: bool,
     /// The endpoint the environment or config names, kept when `--cdp`
     /// replaces `cdp`. Headers from the same sources belong to it.
     pub default_cdp: Option<String>,
+    /// The provider the environment or config names, kept when `-p`/`--provider`
+    /// replaces `provider`. Ambient capabilities belong to it.
+    pub default_provider: Option<String>,
     pub cli_provider: bool,
     /// True when `--no-auto-connect` (or `--auto-connect false`) was passed:
     /// the session returns to a local launch, unless an env or config target
     /// then applies to it as the session default.
     pub no_auto_connect: bool,
-    pub cli_restore: bool,
     /// True when --pin-tab / --no-pin-tab was passed on the command line, so
     /// an explicit disable can be sent to the daemon (a bare `pin_tab: false`
     /// just means "absent" and must not override a sticky pin).
@@ -824,6 +828,58 @@ impl Flags {
     pub fn default_headers_fit(&self, endpoint: &str) -> bool {
         self.default_endpoint()
             .is_none_or(|default| default == endpoint.trim())
+    }
+
+    /// Whether explicit CLI `--cdp-headers` overrides the HTTP `Host` header,
+    /// which could route ambient credentials to a different virtual host.
+    pub fn cli_headers_override_host(&self) -> bool {
+        if !self.cli_cdp_headers {
+            return false;
+        }
+        let Some(raw) = self.cdp_headers.as_deref() else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.as_object()
+                    .map(|map| map.keys().any(|k| k.eq_ignore_ascii_case("host")))
+            })
+            .unwrap_or(false)
+    }
+
+    /// The provider the environment or config names, whether or not `-p`/`--provider`
+    /// replaced it.
+    pub fn default_provider(&self) -> Option<&str> {
+        let value = if self.cli_provider {
+            self.default_provider.as_deref()
+        } else {
+            self.provider.as_deref()
+        };
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// Whether ambient `--capabilities` from the environment or config may go
+    /// to `provider`. Ambient values bind only when that provider is the effective
+    /// default destination (no default `--cdp` endpoint takes precedence) and
+    /// caller-supplied `--cdp-headers` does not override `Host`.
+    pub fn default_provider_capabilities_fit(&self, provider: &str) -> bool {
+        self.default_endpoint().is_none()
+            && !self.cli_headers_override_host()
+            && self
+                .default_provider()
+                .is_some_and(|default| default == provider.trim())
+    }
+
+    /// Whether ambient `--capabilities` from the environment or config may go
+    /// to `endpoint`. Capabilities can carry vendor credentials, so ambient
+    /// values only bind to the configured default endpoint and are withheld
+    /// when caller-supplied `--cdp-headers` overrides `Host`.
+    pub fn default_capabilities_fit(&self, endpoint: &str) -> bool {
+        !self.cli_headers_override_host()
+            && self
+                .default_endpoint()
+                .is_some_and(|default| default == endpoint.trim())
     }
 }
 
@@ -987,6 +1043,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cdp_headers: env::var("AGENT_BROWSER_CDP_HEADERS")
             .ok()
             .or(config.cdp_headers),
+        capabilities: env::var("AGENT_BROWSER_CAPABILITIES")
+            .ok()
+            .or(config.capabilities),
         extensions,
         init_scripts,
         enable,
@@ -1098,14 +1157,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         input_mode: "instant".to_string(),
         cli_executable_path: false,
         cli_extensions: false,
-        cli_init_scripts: false,
-        cli_enable: false,
         cli_profile: false,
         cli_state: false,
-        cli_args: false,
-        cli_user_agent: false,
         cli_proxy: false,
-        cli_proxy_bypass: false,
         cli_ca_cert: false,
         cli_use_system_ca: false,
         cli_allow_file_access: false,
@@ -1119,10 +1173,11 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_auto_connect: false,
         cli_cdp: false,
         cli_cdp_headers: false,
+        cli_capabilities: false,
         default_cdp: None,
+        default_provider: None,
         cli_provider: false,
         no_auto_connect: false,
-        cli_restore: false,
         cli_pin_tab: false,
         cli_input_mode: false,
     };
@@ -1143,7 +1198,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         match arg {
             s if s.starts_with("--restore=") => {
-                flags.cli_restore = true;
                 let value = s.strip_prefix("--restore=").unwrap_or(s);
                 if value.is_empty() {
                     flags.restore_uses_session = true;
@@ -1206,7 +1260,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 }
             }
             "--restore" => {
-                flags.cli_restore = true;
                 let next = args.get(i + 1);
                 if seen_command {
                     flags.restore_uses_session = true;
@@ -1288,7 +1341,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--init-script" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.init_scripts.push(s.clone());
-                    flags.cli_init_scripts = true;
                     i += 1;
                 }
             }
@@ -1302,7 +1354,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                             flags.enable.push(trimmed.to_string());
                         }
                     }
-                    flags.cli_enable = true;
                     i += 1;
                 }
             }
@@ -1321,6 +1372,25 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     flags.cdp_headers = Some(h.clone());
                     flags.cli_cdp_headers = true;
                     i += 1;
+                }
+            }
+            s if s.starts_with("--cdp-headers=") => {
+                if let Some(h) = s.strip_prefix("--cdp-headers=") {
+                    flags.cdp_headers = Some(h.to_string());
+                    flags.cli_cdp_headers = true;
+                }
+            }
+            "--capabilities" => {
+                if let Some(c) = args.get(i + 1) {
+                    flags.capabilities = Some(c.clone());
+                    flags.cli_capabilities = true;
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--capabilities=") => {
+                if let Some(c) = s.strip_prefix("--capabilities=") {
+                    flags.capabilities = Some(c.to_string());
+                    flags.cli_capabilities = true;
                 }
             }
             "--profile" => {
@@ -1349,26 +1419,26 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--proxy-bypass" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.proxy_bypass = Some(s.clone());
-                    flags.cli_proxy_bypass = true;
                     i += 1;
                 }
             }
             "--args" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.args = Some(s.clone());
-                    flags.cli_args = true;
                     i += 1;
                 }
             }
             "--user-agent" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.user_agent = Some(s.clone());
-                    flags.cli_user_agent = true;
                     i += 1;
                 }
             }
             "-p" | "--provider" => {
                 if let Some(p) = args.get(i + 1) {
+                    if !flags.cli_provider {
+                        flags.default_provider = flags.provider.clone();
+                    }
                     flags.provider = Some(p.clone());
                     flags.cli_provider = true;
                     i += 1;
@@ -1724,6 +1794,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--executable-path",
     "--cdp",
     "--cdp-headers",
+    "--capabilities",
     "--extension",
     "--init-script",
     "--enable",
@@ -1774,7 +1845,10 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             result.extend_from_slice(&args[i..]);
             break;
         }
-        if arg.starts_with("--restore=") {
+        if arg.starts_with("--restore=")
+            || arg.starts_with("--capabilities=")
+            || arg.starts_with("--cdp-headers=")
+        {
             i += 1;
             continue;
         }
@@ -2010,6 +2084,48 @@ mod tests {
         assert_eq!(
             flags.cdp_headers.as_deref(),
             Some(r#"{"Authorization":"Bearer t"}"#)
+        );
+    }
+
+    #[test]
+    fn test_parse_capabilities_flag() {
+        let flags = parse_flags(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            "--capabilities".to_string(),
+            r#"{"browserName":"firefox"}"#.to_string(),
+        ]);
+        assert_eq!(
+            flags.capabilities.as_deref(),
+            Some(r#"{"browserName":"firefox"}"#)
+        );
+        assert!(flags.cli_capabilities);
+
+        let eq_args = vec![
+            r#"--capabilities={"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
+            r#"--cdp-headers={"Authorization":"Bearer tok"}"#.to_string(),
+            "connect".to_string(),
+            "4444".to_string(),
+        ];
+        let eq_flags = parse_flags(&eq_args);
+        assert_eq!(
+            eq_flags.capabilities.as_deref(),
+            Some(r#"{"vendor:options":{"accessKey":"secret-token"}}"#)
+        );
+        assert!(eq_flags.cli_capabilities);
+        assert_eq!(
+            eq_flags.cdp_headers.as_deref(),
+            Some(r#"{"Authorization":"Bearer tok"}"#)
+        );
+        assert!(eq_flags.cli_cdp_headers);
+        assert_eq!(clean_args(&eq_args), vec!["connect", "4444"]);
+        assert_eq!(
+            extract_config_path(&[
+                "--capabilities".to_string(),
+                "--config".to_string(),
+                "connect".to_string(),
+            ]),
+            None
         );
     }
 

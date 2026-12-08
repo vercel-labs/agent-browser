@@ -2359,8 +2359,7 @@ fn a_replaced_target_receives_an_equal_in_place_setting_again() {
         attached.destination(&same_target).transition,
         Transition::Reuse
     );
-    let recovered =
-        attached.plan_with_transition(&same_target, Engine::Firefox, Transition::Replace);
+    let recovered = attached.plan_with_transition(&same_target, Engine::Bidi, Transition::Replace);
     assert_eq!(changed_keys(&recovered), vec![Key::UserAgent]);
     assert!(recovered.changes[0].in_place);
 
@@ -2390,7 +2389,7 @@ fn a_probed_firefox_takes_a_setting_a_target_it_has_not_attached_to_cannot() {
     assert_eq!(waiting.awaiting_engine.len(), 1);
     assert_eq!(waiting.next.engine(), None);
 
-    let probed = attached.plan_with_engine(&patch, Engine::Firefox);
+    let probed = attached.plan_with_engine(&patch, Engine::Bidi);
     assert!(probed.awaiting_engine.is_empty());
     assert_eq!(probed.next.engine().as_deref(), Some("firefox"));
     assert!(probed.ignored.is_empty());

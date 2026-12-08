@@ -78,7 +78,7 @@ fn pdf_params(cmd: &Value, context: &str) -> Value {
 }
 
 async fn evaluate(
-    ff: &super::session::FirefoxSession,
+    ff: &super::session::BidiSession,
     context: &str,
     expression: &str,
 ) -> Result<Value, String> {
@@ -106,7 +106,7 @@ async fn evaluate(
 }
 
 async fn target_rect(state: &DaemonState, target: &Target) -> Option<Rect> {
-    let ff = state.firefox.as_ref()?;
+    let ff = state.bidi.as_ref()?;
     let value = query::element_rect(&ff.bidi, target).await.ok().flatten()?;
     parse_rect(&value)
 }
@@ -118,7 +118,7 @@ async fn collect_annotations(
     state: &DaemonState,
     capture: &str,
 ) -> Result<(Vec<RawAnnotation>, Vec<RawAnnotation>), String> {
-    let Some(ff) = state.firefox.as_ref() else {
+    let Some(ff) = state.bidi.as_ref() else {
         return Ok((Vec::new(), Vec::new()));
     };
     let tree = frame_transform::tree(ff).await?;
@@ -191,7 +191,7 @@ pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
     if annotate {
         state.ref_map.begin_snapshot();
-        let ff = state.firefox.as_mut().ok_or("Browser not launched")?;
+        let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
         let snapshot_options = SnapshotOptions {
             interactive: true,
             ..SnapshotOptions::default()
