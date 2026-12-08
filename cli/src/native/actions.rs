@@ -4734,9 +4734,57 @@ fn load_run_flow(
         .map(|flow| Some(Box::new(flow)))
 }
 
+/// Whether a command loads a page before it does its own work, so the
+/// `navigate` policy and confirmation gate cover it too.
+fn navigates_before_running(action: &str, cmd: &Value) -> bool {
+    let url = cmd.get("url").and_then(Value::as_str);
+    match action {
+        // `diff url` loads both pages it compares.
+        "diff_url" => true,
+        // `a11y <url>` navigates for any URL string, even an empty one, since
+        // the handler passes every string it receives to the navigator.
+        "a11y" => url.is_some(),
+        // `vitals` loads the URL it carries, and without one it reloads the
+        // current page, so either branch navigates.
+        "vitals" => true,
+        // A recording take loads the URL it carries before capturing; an empty
+        // URL does not navigate.
+        "recording_start" | "recording_restart" => url.is_some_and(|url| !url.is_empty()),
+        // `auth login` loads the credential's sign-in page, unless it is asked
+        // to bind to the page that is already open.
+        "auth_login" => !cmd
+            .get("noNavigate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether a plain `wait` waits on page script. `wait` probes text, a selector,
+/// a URL pattern, then a function, so only a `function` those earlier probes
+/// do not shadow reaches the page, and an empty string still runs as the probe.
+/// `fn` and `expression` belong to other commands and are not read here.
+fn waits_for_script(cmd: &Value) -> bool {
+    let field = |key: &str| cmd.get(key).and_then(Value::as_str);
+    if field("text").is_some() || field("selector").is_some() || field("url").is_some() {
+        return false;
+    }
+    field("function").is_some()
+}
+
+/// Whether a `keyboard` command types text instead of dispatching a raw key
+/// event.
+fn keyboard_types_text(cmd: &Value) -> bool {
+    matches!(
+        cmd.get("subaction").and_then(Value::as_str),
+        Some("type" | "insertText")
+    )
+}
+
 /// Every action a command performs, so policy and confirmation gates check each one. A command
-/// that loads a URL first is also checked as `navigate`, one that runs a script as `evaluate`,
-/// and a `find` command as the standalone action it runs on the match.
+/// that navigates first is also checked as `navigate`, a `wait` that runs page script as
+/// `evaluate`, a `keyboard` command as `keyboard_type` or `keyboard_key`, and a `find` command as
+/// the standalone action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -4750,14 +4798,35 @@ fn policy_actions_for_command(
     // `a11y <url>` performs a real browser navigation before the audit. Keep
     // navigation deny and confirmation policies effective for the compound
     // command instead of treating it as a read-only audit.
-    if action == "diff_url"
-        || (matches!(action, "a11y" | "vitals")
-            && cmd.get("url").and_then(|v| v.as_str()).is_some())
-    {
+    if navigates_before_running(action, cmd) || action == "poppy_join" {
         actions.push("navigate".to_string());
     }
-    if action == "poppy_join" || action == "state_load" {
+    // `state_load` restores a session state file, which navigates the page it
+    // was saved from.
+    if action == "state_load" {
         actions.push("navigate".to_string());
+    }
+    // `wait --fn` and `waitforfunction` run page script until the expression is
+    // true, so the eval deny and confirmation gates cover them beside the wait
+    // gate. A wait on a selector, a duration, text, a URL or a load state stays
+    // a plain wait.
+    if matches!(action, "waitforfunction" | "addscript" | "setcontent")
+        || (action == "wait" && waits_for_script(cmd))
+    {
+        actions.push("evaluate".to_string());
+    }
+    // `keyboard type` and `keyboard inserttext` type text, which the fill
+    // category covers; every other keyboard command dispatches a raw key event,
+    // which interacts with the page rather than typing into it. The two
+    // variants sit in different categories, so the gates see the variant, and a
+    // `keyboard` entry covers both through `ACTION_FAMILIES`.
+    if action == "keyboard" {
+        actions[0] = if keyboard_types_text(cmd) {
+            "keyboard_type"
+        } else {
+            "keyboard_key"
+        }
+        .to_string();
     }
     if action == "tab_new"
         && cmd
@@ -4766,16 +4835,6 @@ fn policy_actions_for_command(
             .is_some_and(|url| !url.is_empty())
     {
         actions.push("navigate".to_string());
-    }
-    if matches!(action, "waitforfunction" | "addscript" | "setcontent")
-        || (action == "wait"
-            && ["fn", "function"].iter().any(|key| {
-                cmd.get(*key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            }))
-    {
-        actions.push("evaluate".to_string());
     }
     if FIND_SUBACTION_COMMANDS.contains(&action) {
         let subaction = cmd
@@ -16081,10 +16140,7 @@ fn should_follow_opened_tabs(action: &str, cmd: &Value) -> bool {
                 .unwrap_or("touchStart"),
             "touchStart" | "touchEnd"
         ),
-        "keyboard" => !matches!(
-            cmd.get("subaction").and_then(Value::as_str),
-            Some("type" | "insertText")
-        ),
+        "keyboard" => !keyboard_types_text(cmd),
         _ if FIND_SUBACTION_COMMANDS.contains(&action) => {
             cmd.get("subaction")
                 .and_then(Value::as_str)
@@ -18035,11 +18091,7 @@ async fn flow_field_traits(
         action == "clipboard" && cmd.get("operation").and_then(|v| v.as_str()) == Some("paste");
     let is_text_entry = pastes
         || matches!(action, "inserttext" | "press" | "keydown" | "keyup")
-        || (action == "keyboard"
-            && matches!(
-                cmd.get("subaction").and_then(|v| v.as_str()),
-                Some("type" | "insertText")
-            ));
+        || (action == "keyboard" && keyboard_types_text(cmd));
     if is_text_entry {
         return flow_active_field_traits(state).await;
     }
@@ -30927,23 +30979,32 @@ pub(crate) mod tests {
             "id": "a11y-policy-url",
             "url": "https://example.com"
         });
+        // The handler navigates for any URL string, so an empty one is gated too.
+        let with_empty_url = json!({
+            "action": "a11y",
+            "id": "a11y-policy-empty-url",
+            "url": ""
+        });
         let current_page = json!({
             "action": "a11y",
             "id": "a11y-policy-current"
         });
 
-        assert_eq!(
-            policy_actions_for_command(
-                &with_url,
-                "a11y",
-                false,
-                None,
-                None,
-                &Running::from_env(),
-                None
-            ),
-            vec!["a11y".to_string(), "navigate".to_string()]
-        );
+        for cmd in [with_url, with_empty_url] {
+            assert_eq!(
+                policy_actions_for_command(
+                    &cmd,
+                    "a11y",
+                    false,
+                    None,
+                    None,
+                    &Running::from_env(),
+                    None
+                ),
+                vec!["a11y".to_string(), "navigate".to_string()],
+                "{cmd} navigates"
+            );
+        }
         assert_eq!(
             policy_actions_for_command(
                 &current_page,
@@ -30980,11 +31041,124 @@ pub(crate) mod tests {
             actions(json!({ "action": "vitals", "url": "https://example.com" })),
             ["vitals", "navigate"]
         );
-        assert_eq!(actions(json!({ "action": "vitals" })), ["vitals"]);
+        // Without a URL, `vitals` reloads the current page, which is a navigation.
+        assert_eq!(
+            actions(json!({ "action": "vitals" })),
+            ["vitals", "navigate"]
+        );
         assert_eq!(
             actions(json!({ "action": "diff_url" })),
             ["diff_url", "navigate"]
         );
+    }
+
+    #[test]
+    fn test_policy_actions_check_script_waits_as_eval() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        assert_eq!(
+            actions(json!({ "action": "waitforfunction", "expression": "window.ready" })),
+            ["waitforfunction", "evaluate"]
+        );
+        // Plain `wait` reads its `function` field after text, a selector, and a
+        // URL, and passes even an empty string to the page probe.
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "window.ready" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "window.ready", "loadState": "load" })),
+            ["wait", "evaluate"]
+        );
+        // `expression` belongs to `waitforfunction`, and `fn` to the
+        // waitforfunction route, so a plain `wait` never runs either.
+        assert_eq!(
+            actions(json!({ "action": "wait", "expression": "window.ready" })),
+            ["wait"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "fn": "window.ready" })),
+            ["wait"]
+        );
+        for cmd in [
+            json!({ "action": "wait", "selector": "h1" }),
+            json!({ "action": "wait", "timeout": 50 }),
+            json!({ "action": "wait", "text": "Welcome" }),
+            json!({ "action": "wait", "url": "**/dashboard" }),
+            json!({ "action": "wait", "loadState": "networkidle" }),
+            json!({ "action": "wait", "text": "Welcome", "function": "window.ready" }),
+            json!({ "action": "wait", "selector": "h1", "function": "window.ready" }),
+            json!({ "action": "wait", "url": "**/dashboard", "function": "window.ready" }),
+            json!({ "action": "waitforurl", "url": "**/dashboard" }),
+        ] {
+            assert_eq!(
+                actions(cmd.clone()),
+                [cmd["action"].as_str().unwrap().to_string()],
+                "{cmd} is not a script wait"
+            );
+        }
+    }
+
+    #[test]
+    fn test_policy_actions_check_navigation_before_the_command() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        for action in ["recording_start", "recording_restart"] {
+            assert_eq!(
+                actions(
+                    json!({ "action": action, "path": "take.webm", "url": "https://example.com" })
+                ),
+                [action, "navigate"],
+                "{action} with a URL navigates"
+            );
+            for cmd in [
+                json!({ "action": action, "path": "take.webm" }),
+                json!({ "action": action, "path": "take.webm", "url": "" }),
+            ] {
+                assert_eq!(actions(cmd.clone()), [action], "{cmd} does not navigate");
+            }
+        }
+        assert_eq!(
+            actions(json!({ "action": "auth_login", "name": "site" })),
+            ["auth_login", "navigate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "auth_login", "name": "site", "noNavigate": true })),
+            ["auth_login"]
+        );
+    }
+
+    #[test]
+    fn test_policy_actions_split_keyboard_by_subcommand() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        for subaction in ["type", "insertText"] {
+            assert_eq!(
+                actions(json!({ "action": "keyboard", "subaction": subaction, "text": "hi" })),
+                ["keyboard_type"],
+                "keyboard {subaction} types text"
+            );
+        }
+        for cmd in [
+            json!({ "action": "keyboard", "eventType": "keyDown", "key": "Enter" }),
+            json!({ "action": "keyboard", "eventType": "keyUp", "key": "Enter" }),
+        ] {
+            assert_eq!(
+                actions(cmd.clone()),
+                ["keyboard_key"],
+                "{cmd} dispatches a raw key event"
+            );
+        }
     }
 
     #[test]
@@ -31187,7 +31361,10 @@ pub(crate) mod tests {
             None,
         );
 
-        assert_eq!(actions, vec!["auth_login".to_string()]);
+        assert_eq!(
+            actions,
+            vec!["auth_login".to_string(), "navigate".to_string()]
+        );
     }
 
     #[tokio::test]
