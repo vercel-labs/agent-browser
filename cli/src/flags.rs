@@ -257,6 +257,50 @@ fn parse_max_output_value(value: &str, source: &str) -> Option<usize> {
     }
 }
 
+/// Parse a max-sessions value with usize's syntax and warn when it is invalid.
+/// `0` is kept: it is an explicit "unlimited" that overrides a config ceiling.
+fn parse_max_sessions_value(value: &str, source: &str) -> Option<usize> {
+    match value.trim().parse::<usize>() {
+        Ok(limit) => Some(limit),
+        Err(_) => {
+            eprintln!(
+                "{} Invalid {} value: {}",
+                color::warning_indicator(),
+                source,
+                value
+            );
+            None
+        }
+    }
+}
+
+/// Reads `maxSessions` leniently: an unusable value warns and is dropped, so
+/// the rest of the config still loads, like every other config value.
+fn deserialize_max_sessions<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let invalid = |value: &serde_json::Value| {
+        eprintln!(
+            "{} Invalid config maxSessions value: {}",
+            color::warning_indicator(),
+            value
+        );
+        None
+    };
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(number) => {
+            match number.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(limit) => Some(limit),
+                None => invalid(&serde_json::Value::Number(number)),
+            }
+        }
+        serde_json::Value::String(raw) => parse_max_sessions_value(&raw, "config maxSessions"),
+        other => invalid(&other),
+    })
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -302,6 +346,10 @@ pub struct Config {
     pub download_path: Option<String>,
     pub content_boundaries: Option<bool>,
     pub max_output: Option<usize>,
+    /// Machine-wide ceiling on live session daemons; `0` or absent is
+    /// unlimited. Ignored in the automatic project config.
+    #[serde(default, deserialize_with = "deserialize_max_sessions")]
+    pub max_sessions: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
     pub action_policy: Option<String>,
@@ -389,6 +437,7 @@ impl Config {
             download_path: other.download_path.or(self.download_path),
             content_boundaries: other.content_boundaries.or(self.content_boundaries),
             max_output: other.max_output.or(self.max_output),
+            max_sessions: other.max_sessions.or(self.max_sessions),
             allowed_domains: other.allowed_domains.or(self.allowed_domains),
             capture: other.capture.or(self.capture),
             action_policy: other.action_policy.or(self.action_policy),
@@ -567,6 +616,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--color-scheme",
         "--download-path",
         "--max-output",
+        "--max-sessions",
         "--allowed-domains",
         "--capture",
         "--action-policy",
@@ -686,6 +736,9 @@ pub struct Flags {
     pub download_path: Option<String>,
     pub content_boundaries: bool,
     pub max_output: Option<usize>,
+    /// Resolved ceiling for this invocation: flag over env over config.
+    /// `Some(0)` means explicitly unlimited, `None` means unset.
+    pub max_sessions: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
     pub action_policy: Option<String>,
@@ -990,6 +1043,10 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .ok()
             .and_then(|value| parse_max_output_value(&value, "AGENT_BROWSER_MAX_OUTPUT"))
             .or(config.max_output),
+        max_sessions: env::var(crate::admission::MAX_SESSIONS_ENV)
+            .ok()
+            .and_then(|value| parse_max_sessions_value(&value, crate::admission::MAX_SESSIONS_ENV))
+            .or(config.max_sessions),
         allowed_domains: env::var("AGENT_BROWSER_ALLOWED_DOMAINS")
             .ok()
             .map(|s| {
@@ -1453,6 +1510,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--max-sessions" => {
+                if let Some(s) = args.get(i + 1) {
+                    if let Some(n) = parse_max_sessions_value(s, "--max-sessions") {
+                        flags.max_sessions = Some(n);
+                    }
+                    i += 1;
+                }
+            }
             "--allowed-domains" => {
                 let s = args.get(i + 1).ok_or(MISSING_ALLOWED_DOMAINS_VALUE)?;
                 flags.allowed_domains = Some(
@@ -1675,6 +1740,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--color-scheme",
     "--download-path",
     "--max-output",
+    "--max-sessions",
     "--allowed-domains",
     "--capture",
     "--action-policy",
@@ -2168,6 +2234,98 @@ mod tests {
     fn test_clean_args_removes_idle_timeout_before_command() {
         let cleaned = clean_args(&args("--idle-timeout 10s open example.com"));
         assert_eq!(cleaned, vec!["open", "example.com"]);
+    }
+
+    #[test]
+    fn test_parse_max_sessions_value_keeps_zero_and_rejects_invalid() {
+        assert_eq!(parse_max_sessions_value("0", "source"), Some(0));
+        assert_eq!(parse_max_sessions_value(" 4 ", "source"), Some(4));
+        for invalid in ["", "-1", "abc", "1.5", "9999999999999999999999"] {
+            assert_eq!(
+                parse_max_sessions_value(invalid, "source"),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_max_sessions_precedence_is_flag_then_env_then_config() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_MAX_SESSIONS"]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"maxSessions": 1}"#).unwrap();
+        guard.set("AGENT_BROWSER_CONFIG", config.to_str().unwrap());
+        guard.remove("AGENT_BROWSER_MAX_SESSIONS");
+
+        assert_eq!(parse_flags(&args("open example.com")).max_sessions, Some(1));
+
+        guard.set("AGENT_BROWSER_MAX_SESSIONS", "2");
+        assert_eq!(parse_flags(&args("open example.com")).max_sessions, Some(2));
+
+        assert_eq!(
+            parse_flags(&args("--max-sessions 3 open example.com")).max_sessions,
+            Some(3)
+        );
+
+        // 0 is an explicit unlimited that overrides the config ceiling.
+        guard.set("AGENT_BROWSER_MAX_SESSIONS", "0");
+        assert_eq!(parse_flags(&args("open example.com")).max_sessions, Some(0));
+        assert_eq!(
+            parse_flags(&args("--max-sessions 0 open example.com")).max_sessions,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_clean_args_removes_max_sessions_before_command() {
+        assert_eq!(
+            clean_args(&args("--max-sessions 3 open example.com")),
+            vec!["open", "example.com"]
+        );
+    }
+
+    #[test]
+    fn test_extract_config_path_skips_max_sessions_value() {
+        assert_eq!(
+            extract_config_path(&args("--max-sessions 3 --config ./x.json open example.com")),
+            Some(Some("./x.json".to_string()))
+        );
+        assert_eq!(extract_config_path(&args("--max-sessions --config")), None);
+    }
+
+    #[test]
+    fn test_config_reads_max_sessions_and_ignores_an_invalid_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        fs::write(&path, r#"{"maxSessions": 3, "maxOutput": 10}"#).unwrap();
+        let config = read_config_file(&path, false).unwrap();
+        assert_eq!(config.max_sessions, Some(3));
+
+        fs::write(&path, r#"{"maxSessions": "abc", "maxOutput": 10}"#).unwrap();
+        let config = read_config_file(&path, false).unwrap();
+        assert_eq!(config.max_sessions, None);
+        assert_eq!(
+            config.max_output,
+            Some(10),
+            "an invalid ceiling leaves the rest of the config usable"
+        );
+
+        fs::write(&path, r#"{"maxSessions": -1}"#).unwrap();
+        assert_eq!(read_config_file(&path, false).unwrap().max_sessions, None);
+    }
+
+    #[test]
+    fn test_project_config_ignores_max_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROJECT_CONFIG_FILENAME);
+        fs::write(&path, r#"{"maxSessions": 2, "maxOutput": 100}"#).unwrap();
+
+        let project = read_config_file(&path, true).unwrap();
+
+        assert_eq!(project.max_sessions, None);
+        assert_eq!(project.max_output, Some(100));
     }
 
     #[test]

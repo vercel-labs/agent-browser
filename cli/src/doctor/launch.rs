@@ -90,6 +90,8 @@ pub(super) fn check(checks: &mut Vec<Check>, opts: &DoctorOptions) {
         cdp_headers: None,
         no_auto_dialog: false,
         plugins: None,
+        max_sessions: None,
+        close_exempt: false,
     };
 
     let started = Instant::now();
