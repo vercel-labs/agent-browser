@@ -9,8 +9,12 @@
 //! That point is then the only point that gets checked and pressed: the browser
 //! names the node and frame that would receive it, and the click proceeds only
 //! when that receiver is the ref itself, an element that activates it, or the
-//! frame the ref embeds. A receiver elsewhere, including an unrelated frame
-//! nested inside the ref's frame, refuses the press.
+//! frame the ref embeds. An overlay link to the destination the ref itself links
+//! to opens the same page, so a plain left click is placed on the overlay. A
+//! native checkbox or radio covered by its own non-interactive drawn face cannot
+//! be reached by any pointer press, so the caller focuses it and activates it
+//! with a Space key press instead. A receiver elsewhere, including an unrelated
+//! frame nested inside the ref's frame, refuses the press.
 
 use serde_json::Value;
 
@@ -33,96 +37,80 @@ struct Receiver {
 /// How a receiver is judged to deliver the press to the element.
 #[derive(Clone, Copy)]
 pub(crate) enum Relation {
-    /// The element, anything inside it, or a label that activates it.
+    /// The element, anything inside it, a link to the same destination, or a
+    /// label that activates it.
     Element,
-    /// Form controls: the control, a non-interactive descendant of it, or an
-    /// associated label with no interactive element in between.
+    /// Form controls: the control, a non-interactive descendant of it, an
+    /// associated label with no interactive element in between, or the
+    /// control's own non-interactive drawn face.
     FormControl,
 }
 
 impl Relation {
-    /// The relation as a `function(receiver) { .. }` source for
+    /// The relation as a `function(receiver, allowOverlay) { .. }` source for
     /// `Runtime.callFunctionOn`. Both relations first normalize a genuine
     /// pseudo-element to the element that generates it, and both report what
-    /// accepted the press: `'self'` for the element's own subtree, `'label'`
-    /// for a label that activates it, and `''` for anything else.
+    /// accepted the press: `'self'` for the element's own subtree, `'overlay'`
+    /// for another link to the same destination (only when the caller allows
+    /// it), `'label'` for a label that activates it, `'keyboard'` for a control
+    /// whose own drawn face covers the point, and `''` for anything else.
     fn source(self) -> String {
         let body = match self {
             Self::Element => ELEMENT_RELATION_BODY_JS,
             Self::FormControl => FORM_CONTROL_RELATION_BODY_JS,
         };
-        format!("function(other) {{{PSEUDO_ELEMENT_RECEIVER_JS}{body}}}")
+        format!(
+            "function(other, allowOverlay) {{{PSEUDO_ELEMENT_RECEIVER_JS}{RELATION_HELPERS_JS}{SAME_DESTINATION_JS}{OVERLAY_REACHES_JS}{DRAWN_FACE_JS}{body}}}"
+        )
     }
 }
 
-/// What accepted a press as reaching the element.
+/// How a placed press reaches the element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AcceptedBy {
-    /// The element itself or something inside it.
-    Element,
-    /// A label that activates the element.
+pub(crate) enum Delivery {
+    /// A pointer press at the placed point lands on the element or inside it.
+    Pointer,
+    /// A pointer press lands on a label that activates the element by itself.
     Label,
+    /// The point is covered by the control's own non-interactive drawn face, so
+    /// no pointer press can reach the element. The caller focuses the control
+    /// and presses Space, the way a person's keyboard does.
+    Keyboard,
+}
+
+/// A placed press: how it reaches the element, and which element covers the
+/// point when only the keyboard can.
+#[derive(Clone, Debug)]
+pub(crate) struct PlacedPress {
+    pub delivery: Delivery,
+    pub cover: Option<String>,
+}
+
+impl PlacedPress {
+    fn plain(delivery: Delivery) -> Self {
+        Self {
+            delivery,
+            cover: None,
+        }
+    }
 }
 
 /// Reads the relation script's verdict.
-fn accepted_by(value: Option<&Value>) -> Option<AcceptedBy> {
+fn delivery_of(value: Option<&Value>) -> Option<Delivery> {
     match value.and_then(Value::as_str) {
-        Some("self") => Some(AcceptedBy::Element),
-        Some("label") => Some(AcceptedBy::Label),
+        Some("self") => Some(Delivery::Pointer),
+        Some("label") => Some(Delivery::Label),
+        Some("keyboard") => Some(Delivery::Keyboard),
         _ => None,
     }
 }
 
 /// Place a ref's press point in the viewport of `dispatch_session` and confirm
-/// the browser would deliver it to the ref. `measured` is the page-script point
-/// inside the ref's own frame, used only when the browser reports no box for an
-/// element in the session's root frame.
-pub async fn place_in_dispatch_viewport(
-    client: &CdpClient,
-    dispatch_session: &str,
-    frame_id: Option<&str>,
-    backend_node_id: i64,
-    measured: &mut ClickPoint,
-    target: &str,
-) -> Result<bool, String> {
-    place_in_dispatch_viewport_with_relation(
-        client,
-        dispatch_session,
-        frame_id,
-        backend_node_id,
-        measured,
-        target,
-        Relation::Element,
-    )
-    .await
-}
-
-/// Same viewport placement as [`place_in_dispatch_viewport`], but with strict
-/// receiver validation for form controls: accepts only the control itself, a
-/// non-interactive descendant of the control, or an associated `<label>` with
-/// no intervening interactive element (link, button, other input, etc.).
-pub async fn place_form_control_in_dispatch_viewport(
-    client: &CdpClient,
-    dispatch_session: &str,
-    frame_id: Option<&str>,
-    backend_node_id: i64,
-    measured: &mut ClickPoint,
-    target: &str,
-) -> Result<bool, String> {
-    place_in_dispatch_viewport_with_relation(
-        client,
-        dispatch_session,
-        frame_id,
-        backend_node_id,
-        measured,
-        target,
-        Relation::FormControl,
-    )
-    .await
-}
-
-/// Same placement as [`place_form_control_in_dispatch_viewport`], for a press
-/// that must land on `relation`'s element.
+/// how the browser would deliver it: `measured` is the page-script point inside
+/// the ref's own frame, used only when the browser reports no box for an element
+/// in the session's root frame. `allow_overlay` accepts an overlay link to the
+/// ref's own destination, which only a plain left click may do.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn place_with_relation(
     client: &CdpClient,
     dispatch_session: &str,
@@ -131,31 +119,19 @@ pub(crate) async fn place_with_relation(
     measured: &mut ClickPoint,
     target: &str,
     relation: Relation,
-) -> Result<bool, String> {
-    match relation {
-        Relation::Element => {
-            place_in_dispatch_viewport(
-                client,
-                dispatch_session,
-                frame_id,
-                backend_node_id,
-                measured,
-                target,
-            )
-            .await
-        }
-        Relation::FormControl => {
-            place_form_control_in_dispatch_viewport(
-                client,
-                dispatch_session,
-                frame_id,
-                backend_node_id,
-                measured,
-                target,
-            )
-            .await
-        }
-    }
+    allow_overlay: bool,
+) -> Result<PlacedPress, String> {
+    place_in_dispatch_viewport_with_relation(
+        client,
+        dispatch_session,
+        frame_id,
+        backend_node_id,
+        measured,
+        target,
+        relation,
+        allow_overlay,
+    )
+    .await
 }
 
 /// Place a press on the geometry of a hidden control's associated label. The
@@ -197,10 +173,21 @@ pub async fn place_label_in_dispatch_viewport(
             backend_node_id,
             target,
             Relation::FormControl,
+            false,
         )
         .await
         {
-            Ok(_) => return Ok(point),
+            // A label press must reach the control through the label; a face
+            // that hides the control is no label.
+            Ok(placed) if matches!(placed.delivery, Delivery::Pointer | Delivery::Label) => {
+                return Ok(point)
+            }
+            Ok(_) => {
+                refusal = Some(format!(
+                    "Element '{}' cannot be clicked safely: no point on its associated label would reach it.",
+                    target
+                ))
+            }
             Err(error) => refusal = Some(error),
         }
     }
@@ -212,6 +199,7 @@ pub async fn place_label_in_dispatch_viewport(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn place_in_dispatch_viewport_with_relation(
     client: &CdpClient,
     dispatch_session: &str,
@@ -220,7 +208,8 @@ async fn place_in_dispatch_viewport_with_relation(
     measured: &mut ClickPoint,
     target: &str,
     relation: Relation,
-) -> Result<bool, String> {
+    allow_overlay: bool,
+) -> Result<PlacedPress, String> {
     let tree = frame_tree(client, dispatch_session).await?;
     let root_frame = root_frame_id(&tree)
         .ok_or_else(|| "Cannot read the page frame tree: it names no root frame".to_string())?
@@ -237,7 +226,9 @@ async fn place_in_dispatch_viewport_with_relation(
     .await?;
     let (origin_x, origin_y) = viewport_origin(client, dispatch_session).await?;
     let receiver = hit_test(client, dispatch_session, point, origin_x, origin_y, target).await?;
-    let through_label = confirm_receiver(
+    // Placement never changes the page: a keyboard activation focuses the
+    // control in the caller, right before the key press it belongs to.
+    let placed = confirm_receiver(
         client,
         dispatch_session,
         &tree,
@@ -247,16 +238,18 @@ async fn place_in_dispatch_viewport_with_relation(
         backend_node_id,
         target,
         relation,
+        allow_overlay,
     )
     .await?;
     *measured = point;
-    Ok(through_label)
+    Ok(placed)
 }
 
 /// Whether the browser would deliver a press at `point` to `backend_node_id`,
 /// either directly or through an element `relation` accepts (a label that
-/// activates it, a frame it embeds). The bool says the press landed on an
-/// associated label, which activates the element by itself.
+/// activates it, a frame it embeds). The delivery says whether a pointer press
+/// reaches the element, activates it through a label, or cannot reach it at all
+/// because its own drawn face covers the point.
 #[allow(clippy::too_many_arguments)]
 async fn confirm_receiver(
     client: &CdpClient,
@@ -268,22 +261,32 @@ async fn confirm_receiver(
     backend_node_id: i64,
     target: &str,
     relation: Relation,
-) -> Result<bool, String> {
+    allow_overlay: bool,
+) -> Result<PlacedPress, String> {
     if receiver.backend_node_id == backend_node_id {
-        return Ok(false);
+        return Ok(PlacedPress::plain(Delivery::Pointer));
     }
     if receiver.frame_id == ref_frame {
-        if let Some(accepted) = node_activates_ref(
+        if let Some(delivery) = node_activates_ref(
             client,
             session,
             ref_frame,
             receiver,
             backend_node_id,
             relation,
+            allow_overlay,
         )
         .await?
         {
-            return Ok(matches!(accepted, AcceptedBy::Label));
+            let cover = match delivery {
+                // Name the face that hides the control, so a caller that cannot
+                // press a key can say what covers the point.
+                Delivery::Keyboard => {
+                    Some(describe_node(client, session, receiver.backend_node_id).await)
+                }
+                Delivery::Pointer | Delivery::Label => None,
+            };
+            return Ok(PlacedPress { delivery, cover });
         }
         let covering = describe_node(client, session, receiver.backend_node_id).await;
         return Err(intercepted_error(target, &covering));
@@ -296,12 +299,109 @@ async fn confirm_receiver(
         ));
     }
     if frame_owner_is(client, session, &receiver.frame_id, backend_node_id).await {
-        return Ok(false);
+        return Ok(PlacedPress::plain(Delivery::Pointer));
     }
     Err(format!(
         "Element '{}' cannot be clicked safely: a click at ({}, {}) would land in a frame inside it that the element does not embed, so the input could reach a different element. Open that frame's own URL to interact with it.",
         target, point.x, point.y
     ))
+}
+
+/// Focuses the element a keyboard activation goes to. `DOM.focus` reaches the
+/// element by node id, so a page that moved it during measurement cannot swap in
+/// another node. Only a caller that is about to press a key focuses anything;
+/// placement itself never changes the page.
+pub(crate) async fn focus_node(
+    client: &CdpClient,
+    session: &str,
+    backend_node_id: i64,
+    target: &str,
+) -> Result<(), String> {
+    client
+        .send_command(
+            "DOM.focus",
+            Some(serde_json::json!({ "backendNodeId": backend_node_id })),
+            Some(session),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "Element '{}' cannot be activated safely: its own drawn face covers the click point and the element could not be focused for a key press: {}",
+                target, error
+            )
+        })
+}
+
+/// Whether the element a key press would reach is still the one the press is
+/// meant for: it is the active element of its own root, and every shadow host up
+/// to the document is active in its own root. Focus can be moved by an inline
+/// handler, an autofocus, or a trap, and a Space press would then toggle or
+/// activate whatever took it. The check runs in the isolated world, so page
+/// script cannot answer for the tree accessors.
+const ACTIVE_CLAIM_JS: &str = r#"function() {
+    let node = this;
+    let root = node.getRootNode ? node.getRootNode() : null;
+    if (!root || root.activeElement !== node) return false;
+    while (root && root.host) {
+        node = root.host;
+        root = node.getRootNode ? node.getRootNode() : null;
+        if (!root || root.activeElement !== node) return false;
+    }
+    return Boolean(node.ownerDocument) && root === node.ownerDocument;
+}"#;
+
+/// Confirms, immediately before a key press, that `backend_node_id` is the
+/// element the press will reach. `frame_id` is the element's own frame, or the
+/// session's root frame when it has none.
+pub(crate) async fn confirm_focus(
+    client: &CdpClient,
+    session: &str,
+    frame_id: Option<&str>,
+    backend_node_id: i64,
+    target: &str,
+) -> Result<(), String> {
+    let frame = match frame_id {
+        Some(frame) => frame.to_string(),
+        None => {
+            let tree = frame_tree(client, session).await?;
+            root_frame_id(&tree)
+                .ok_or_else(|| {
+                    "Cannot read the page frame tree: it names no root frame".to_string()
+                })?
+                .to_string()
+        }
+    };
+    let refusal = format!(
+        "Element '{}' cannot be activated safely: its own drawn face covers the click point, but the keyboard focus is not on it any more, so a key press could reach a different control.",
+        target
+    );
+    let context_id = isolated_context(client, session, &frame).await?;
+    let Some(object) = resolve_in_context(client, session, backend_node_id, context_id).await
+    else {
+        return Err(refusal);
+    };
+    let response = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": object,
+                "functionDeclaration": ACTIVE_CLAIM_JS,
+                "returnByValue": true,
+            })),
+            Some(session),
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "Element '{}' cannot be activated safely: the keyboard focus could not be confirmed: {}",
+                target, error
+            )
+        })?;
+    if response.pointer("/result/value").and_then(Value::as_bool) != Some(true) {
+        return Err(refusal);
+    }
+    Ok(())
 }
 
 /// The point to press in the dispatch viewport: the center of the element's
@@ -488,9 +588,11 @@ async fn hit_test(
     })
 }
 
-/// Whether a press on the receiver drives the ref: the receiver is the ref, an
-/// element inside it, or a label that activates it. The comparison runs in an
-/// isolated world, so page script cannot redefine the tree accessors it reads.
+/// Whether a press on the receiver drives the ref, and how: the receiver is the
+/// ref, an element inside it, another link to the same destination, a label that
+/// activates it, or the ref's own non-interactive drawn face. The comparison
+/// runs in an isolated world, so page script cannot redefine the tree accessors
+/// it reads.
 async fn node_activates_ref(
     client: &CdpClient,
     session: &str,
@@ -498,7 +600,8 @@ async fn node_activates_ref(
     receiver: &Receiver,
     backend_node_id: i64,
     relation: Relation,
-) -> Result<Option<AcceptedBy>, String> {
+    allow_overlay: bool,
+) -> Result<Option<Delivery>, String> {
     let context_id = isolated_context(client, session, ref_frame).await?;
     let Some(ref_object) = resolve_in_context(client, session, backend_node_id, context_id).await
     else {
@@ -515,7 +618,10 @@ async fn node_activates_ref(
             Some(serde_json::json!({
                 "objectId": ref_object,
                 "functionDeclaration": relation.source(),
-                "arguments": [{ "objectId": receiver_object }],
+                "arguments": [
+                    { "objectId": receiver_object },
+                    { "value": allow_overlay },
+                ],
                 "returnByValue": true,
             })),
             Some(session),
@@ -527,11 +633,87 @@ async fn node_activates_ref(
                 error
             )
         })?;
-    Ok(accepted_by(
+    let verdict = response
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if verdict.as_deref() == Some("overlay") {
+        // A listener added with `addEventListener` makes the overlay run its own
+        // handler, which an inline attribute check cannot see.
+        if overlay_runs_press_handlers(client, session, &receiver_object).await {
+            return Ok(None);
+        }
+        return Ok(Some(Delivery::Pointer));
+    }
+    Ok(delivery_of(
         response
             .get("result")
             .and_then(|result| result.get("value")),
     ))
+}
+
+/// Whether the overlay link runs its own press handler. The comparator already
+/// refuses an `onclick` attribute; this asks the browser for listeners added
+/// with `addEventListener`. An engine that cannot answer keeps the comparator's
+/// other rules.
+async fn overlay_runs_press_handlers(
+    client: &CdpClient,
+    session: &str,
+    receiver_object: &str,
+) -> bool {
+    let Ok(overlay) = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": receiver_object,
+                "functionDeclaration": "function() { return this.closest ? this.closest('a[href]') : null; }",
+                "returnByValue": false,
+            })),
+            Some(session),
+        )
+        .await
+    else {
+        return true;
+    };
+    let Some(object_id) = overlay
+        .pointer("/result/objectId")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
+        return true;
+    };
+    let listeners = client
+        .send_command(
+            "DOMDebugger.getEventListeners",
+            Some(serde_json::json!({
+                "objectId": object_id,
+                "depth": 0,
+                "pierce": false,
+            })),
+            Some(session),
+        )
+        .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(session),
+        )
+        .await;
+    let Ok(listeners) = listeners else {
+        return false;
+    };
+    listeners
+        .get("listeners")
+        .and_then(Value::as_array)
+        .is_some_and(|listeners| {
+            listeners.iter().any(|listener| {
+                matches!(
+                    listener.get("type").and_then(Value::as_str),
+                    Some("click" | "mousedown" | "pointerdown")
+                )
+            })
+        })
 }
 
 async fn isolated_context(
@@ -596,25 +778,159 @@ const PSEUDO_ELEMENT_RECEIVER_JS: &str = r#"
     };
 "#;
 
+/// Helpers shared by both relation bodies: shadow-including parents, the
+/// element list that counts as an interactive control, the smallest element
+/// that holds two nodes, and whether two links lead to the same place. The
+/// selector-path blocker script in `element` embeds [`SAME_DESTINATION_JS`] and
+/// [`OVERLAY_REACHES_JS`] unchanged, so both paths accept exactly the same
+/// overlay links.
+pub(crate) const RELATION_HELPERS_JS: &str = r#"
+    const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
+    const INTERACTIVE = 'a[href], area[href], button, input, select, textarea, summary, video[controls], audio[controls], [role="button"], [role="link"], [contenteditable]:not([contenteditable="false"])';
+    const isInteractive = (n) => Boolean(n && n.nodeType === 1 && n.matches && n.matches(INTERACTIVE));
+"#;
+
+/// Whether `overlay` is `receiver`'s nearest link, with no control in between.
+/// A span, image or run of text inside the link is its own face; a button,
+/// input, nested link or other control inside it owns the press itself.
+pub(crate) const OVERLAY_REACHES_JS: &str = r#"
+    const overlayReaches = (receiver, overlay) => {
+        if (!receiver || !overlay) return false;
+        for (let n = receiver; n; n = up(n)) {
+            if (n === overlay) return true;
+            if (isInteractive(n)) return false;
+        }
+        return false;
+    };
+"#;
+
+/// One conservative comparator for two `<a>` elements: both must navigate to a
+/// real page other than the one they sit in, neither may carry an inline
+/// handler, and the destinations and their effects must match exactly. A page
+/// also embeds this unchanged in `BLOCKER_AT_JS`, so both paths agree.
+pub(crate) const SAME_DESTINATION_JS: &str = r#"
+    // Only the reserved keywords fold case: a named target is compared as the
+    // author spelled it, since `_self` and `_Self` are the same place but
+    // `Report` and `report` are two different windows.
+    const RESERVED_TARGETS = ['_self', '_blank', '_parent', '_top'];
+    const effectiveTarget = (a) => {
+        const declared = (a.getAttribute('target') || '').trim();
+        const doc = a.ownerDocument;
+        const base = declared || !doc || !doc.querySelector ? null : doc.querySelector('base[target]');
+        const resolved = declared || (base ? (base.getAttribute('target') || '').trim() : '');
+        if (!resolved) return '_self';
+        const folded = resolved.toLowerCase();
+        return RESERVED_TARGETS.includes(folded) ? folded : resolved;
+    };
+    const relPolicy = (a) => {
+        const tokens = ((a.getAttribute('rel') || '').toLowerCase()).split(/\s+/);
+        return { noopener: tokens.includes('noopener'), noreferrer: tokens.includes('noreferrer') };
+    };
+    // A fragment link to the page it sits in opens nothing new: the press only
+    // runs page script, which two different links would run differently.
+    const sameDocument = (a) => {
+        const doc = a.ownerDocument;
+        const href = a.href;
+        if (!doc || !doc.URL || !href) return false;
+        return String(href).split('#')[0] === String(doc.URL).split('#')[0];
+    };
+    const inlineHandler = (a) => a.hasAttribute('onclick') || typeof a.onclick === 'function';
+    const sameDestination = (overlay, link) => {
+        if (!overlay || !link) return false;
+        if (overlay.nodeType !== 1 || link.nodeType !== 1) return false;
+        if (overlay.localName !== 'a' || link.localName !== 'a') return false;
+        const overlayHref = overlay.href;
+        const linkHref = link.href;
+        if (!overlayHref || !linkHref) return false;
+        const scripted = ['javascript:', 'data:', 'blob:'];
+        if (scripted.includes(overlay.protocol) || scripted.includes(link.protocol)) return false;
+        if (sameDocument(overlay) || sameDocument(link)) return false;
+        if (inlineHandler(overlay) || inlineHandler(link)) return false;
+        if (overlayHref !== linkHref) return false;
+        if (effectiveTarget(overlay) !== effectiveTarget(link)) return false;
+        if (overlay.getAttribute('download') !== link.getAttribute('download')) return false;
+        const overlayRel = relPolicy(overlay);
+        const linkRel = relPolicy(link);
+        if (overlayRel.noopener !== linkRel.noopener) return false;
+        if (overlayRel.noreferrer !== linkRel.noreferrer) return false;
+        return true;
+    };
+"#;
+
+/// Whether `cover` is a drawn face of `control`: the smallest element holding
+/// both is a local container that holds no other control, shadow host or custom
+/// element, so the cover belongs to the control rather than to a banner, dialog
+/// or unrelated link. Only a native checkbox or radio takes an activation that
+/// the cover can stand in for, the cover must be drawn in the control's own
+/// tree, and the container must not be the page itself.
+const DRAWN_FACE_JS: &str = r#"
+    const OTHER_CONTROL = 'a[href], area[href], button, input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), video[controls], audio[controls], [contenteditable=""], [contenteditable="true"]';
+    const isOtherControl = (n) => Boolean(n && n.nodeType === 1 && n.matches && n.matches(OTHER_CONTROL)) || Boolean(n && typeof n.onclick === 'function');
+    const isCustomElement = (n) => Boolean(n && n.nodeType === 1 && n.localName && n.localName.includes('-'));
+    // A page-level backdrop is not a control's own face: only a container local
+    // to the control can draw one.
+    const isLocalContainer = (n) => {
+        const doc = n.ownerDocument;
+        return Boolean(doc) && n !== doc.body && n !== doc.documentElement;
+    };
+    const drawnFaceOf = (control, cover) => {
+        if (!control.matches || !control.matches('input[type="checkbox"], input[type="radio"]')) return false;
+        if (control.disabled) return false;
+        if (!cover.matches || !cover.querySelectorAll) return false;
+        // The face must be drawn in the control's own tree: a cover in another
+        // document or shadow root belongs to some other tree's control.
+        if (cover.getRootNode() !== control.getRootNode()) return false;
+        // A label already stands for its control, and its own rules decide
+        // whether the press reaches the control.
+        if (cover.closest('label')) return false;
+        if (isOtherControl(cover) || cover.closest(OTHER_CONTROL)) return false;
+        const holders = new Set();
+        for (let n = control; n; n = up(n)) holders.add(n);
+        let smallest = null;
+        for (let n = cover; n; n = up(n)) {
+            if (!holders.has(n)) continue;
+            smallest = n;
+            break;
+        }
+        // The cover must be a face drawn inside the container that holds the
+        // control. A press that falls through to the container itself is the
+        // wrapper a clipped control leaves uncovered, not a face of its own.
+        if (!smallest || smallest === cover || !smallest.querySelectorAll) return false;
+        if (!isLocalContainer(smallest)) return false;
+        for (const node of smallest.querySelectorAll('*')) {
+            if (node === control || control.contains(node) || node.contains(control)) continue;
+            if (isOtherControl(node) || typeof node.onclick === 'function') return false;
+            // A shadow host or custom element holds a control of its own, so the
+            // point is that control's, not this one's face.
+            if (node.shadowRoot || isCustomElement(node)) return false;
+        }
+        return true;
+    };
+"#;
+
 const ELEMENT_RELATION_BODY_JS: &str = r#"
     const receiver = receiverOf(other);
     if (!receiver) return '';
     if (receiver === this) return 'self';
-    const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     for (let n = receiver; n; n = up(n)) { if (n === this) return 'self'; }
     const receiverLabel = receiver.closest ? receiver.closest('label') : null;
     if (receiverLabel && (receiverLabel.control === this || receiverLabel.contains(this))) return 'label';
     const refLabel = this.closest ? this.closest('label') : null;
-    return refLabel && refLabel.contains(receiver) ? 'label' : '';
+    if (refLabel && refLabel.contains(receiver)) return 'label';
+    // A plain left click on a link covered by an overlay link to the same
+    // destination opens the same page as the link it covers, so the press
+    // reaches the same place. Other clicks, and the other paths that place a
+    // point, pass allowOverlay false and keep refusing.
+    const overlay = receiver.closest ? receiver.closest('a[href]') : null;
+    if (allowOverlay && overlay && overlayReaches(receiver, overlay)
+        && this.matches && this.matches('a[href]') && sameDestination(overlay, this)) return 'overlay';
+    return '';
 "#;
 
 const FORM_CONTROL_RELATION_BODY_JS: &str = r#"
     const receiver = receiverOf(other);
     if (!receiver) return '';
     if (receiver === this) return 'self';
-    const INTERACTIVE = 'a[href], button, input, select, textarea, summary, video[controls], audio[controls], [role="button"], [role="link"], [contenteditable]:not([contenteditable="false"])';
-    const isInteractive = (n) => Boolean(n && n.nodeType === 1 && n.matches && n.matches(INTERACTIVE));
-    const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     // Allow non-interactive descendants of the target control itself (e.g. custom role="checkbox").
     for (let n = receiver; n; n = up(n)) {
         if (n === this) return 'self';
@@ -623,11 +939,20 @@ const FORM_CONTROL_RELATION_BODY_JS: &str = r#"
     // Allow an associated <label> only when no other interactive element sits
     // between the hit-test receiver and that label.
     const receiverLabel = receiver.closest ? receiver.closest('label') : null;
-    if (!receiverLabel || receiverLabel.control !== this) return '';
-    for (let n = receiver; n && n !== receiverLabel; n = up(n)) {
-        if (n !== this && isInteractive(n)) return '';
+    if (receiverLabel && receiverLabel.control === this) {
+        let clear = true;
+        for (let n = receiver; n && n !== receiverLabel; n = up(n)) {
+            if (n !== this && isInteractive(n)) {
+                clear = false;
+                break;
+            }
+        }
+        if (clear) return 'label';
     }
-    return 'label';
+    // The control's own drawn face covers the point, so only the keyboard can
+    // reach the control.
+    if (drawnFaceOf(this, receiver)) return 'keyboard';
+    return '';
 "#;
 
 /// Centers of an element's content quads, largest first, rounded to whole
@@ -855,7 +1180,7 @@ mod tests {
     fn campaign_pseudo_element_receiver_normalized_on_both_relations() {
         for relation in [Relation::Element, Relation::FormControl] {
             let js = relation.source();
-            assert!(js.starts_with("function(other) {"));
+            assert!(js.starts_with("function(other, allowOverlay) {"));
             assert_eq!(
                 js.matches("instanceof CSSPseudoElement").count(),
                 1,
@@ -887,18 +1212,84 @@ mod tests {
     #[test]
     fn campaign_relation_verdicts_map_to_delivery() {
         let verdict = |text: &str| Value::String(text.to_string());
+        assert_eq!(delivery_of(Some(&verdict("self"))), Some(Delivery::Pointer));
+        assert_eq!(delivery_of(Some(&verdict("label"))), Some(Delivery::Label));
         assert_eq!(
-            accepted_by(Some(&verdict("self"))),
-            Some(AcceptedBy::Element)
+            delivery_of(Some(&verdict("keyboard"))),
+            Some(Delivery::Keyboard)
         );
-        assert_eq!(
-            accepted_by(Some(&verdict("label"))),
-            Some(AcceptedBy::Label)
+        assert_eq!(delivery_of(Some(&verdict(""))), None);
+        assert_eq!(delivery_of(Some(&verdict("true"))), None);
+        assert_eq!(delivery_of(Some(&Value::Bool(true))), None);
+        assert_eq!(delivery_of(None), None);
+        // The overlay verdict is a pointer press only after the browser shows
+        // the overlay runs no press handler of its own, so it is not read here.
+        assert_eq!(delivery_of(Some(&verdict("overlay"))), None);
+    }
+
+    #[test]
+    fn campaign_click_allows_only_an_equivalent_overlay_link() {
+        let js = Relation::Element.source();
+        // The overlay rule compares the resolved href, the effective target,
+        // the exact download attribute, and the rel policies.
+        assert!(js.contains("if (overlayHref !== linkHref) return false;"));
+        assert!(
+            js.contains("if (effectiveTarget(overlay) !== effectiveTarget(link)) return false;")
         );
-        assert_eq!(accepted_by(Some(&verdict(""))), None);
-        assert_eq!(accepted_by(Some(&verdict("true"))), None);
-        assert_eq!(accepted_by(Some(&Value::Bool(true))), None);
-        assert_eq!(accepted_by(None), None);
+        assert!(js.contains(
+            "if (overlay.getAttribute('download') !== link.getAttribute('download')) return false;"
+        ));
+        assert!(js.contains("if (overlayRel.noopener !== linkRel.noopener) return false;"));
+        assert!(js.contains("if (overlayRel.noreferrer !== linkRel.noreferrer) return false;"));
+        // Only the reserved keywords fold case; a named target keeps its case.
+        assert!(js.contains("const RESERVED_TARGETS = ['_self', '_blank', '_parent', '_top'];"));
+        assert!(js.contains("if (!resolved) return '_self';"));
+        assert!(js.contains("return RESERVED_TARGETS.includes(folded) ? folded : resolved;"));
+        // The target comes from `<base target>` when the link declares none.
+        assert!(js.contains("doc.querySelector('base[target]')"));
+        // A fragment-only link and an inline handler both make the press run
+        // page script, so neither link may be one.
+        assert!(js.contains("return String(href).split('#')[0] === String(doc.URL).split('#')[0];"));
+        assert!(js.contains("if (sameDocument(overlay) || sameDocument(link)) return false;"));
+        assert!(js.contains("if (inlineHandler(overlay) || inlineHandler(link)) return false;"));
+        assert!(js.contains("const scripted = ['javascript:', 'data:', 'blob:'];"));
+        // The receiver must reach the overlay with no other control between.
+        assert!(js.contains("if (isInteractive(n)) return false;"));
+        assert!(js.contains("if (allowOverlay && overlay && overlayReaches(receiver, overlay)"));
+        assert!(js.contains("return 'overlay';"));
+    }
+
+    #[test]
+    fn campaign_click_selector_path_shares_the_overlay_comparator() {
+        // Both paths accept exactly the same overlay links, so the selector
+        // blocker script embeds the one comparator unchanged.
+        let blocker = crate::native::element::blocker_at_js();
+        assert!(blocker.contains(SAME_DESTINATION_JS.trim()));
+        assert!(blocker.contains(OVERLAY_REACHES_JS.trim()));
+    }
+
+    #[test]
+    fn campaign_click_drawn_face_is_only_accepted_for_a_native_check_control() {
+        let js = Relation::FormControl.source();
+        assert!(js.contains("input[type=\"checkbox\"], input[type=\"radio\"]"));
+        assert!(js.contains("return 'keyboard';"));
+        // The cover must not be a control itself, sit inside one, or sit in a
+        // label, and the smallest holder of both must hold nothing else and must
+        // be a container the face is drawn in, not the cover itself.
+        assert!(js.contains("cover.closest(OTHER_CONTROL)"));
+        assert!(js.contains("cover.closest('label')"));
+        assert!(js.contains("smallest === cover"));
+        assert!(js.contains("for (const node of smallest.querySelectorAll('*'))"));
+        // The face must be drawn in the control's own tree, the container must
+        // be local to the control, and another tree's control inside the
+        // container keeps the point for itself.
+        assert!(js.contains("if (cover.getRootNode() !== control.getRootNode()) return false;"));
+        assert!(js.contains("if (!isLocalContainer(smallest)) return false;"));
+        assert!(js.contains("n !== doc.body && n !== doc.documentElement"));
+        assert!(js.contains("if (node.shadowRoot || isCustomElement(node)) return false;"));
+        assert!(js.contains("n.localName.includes('-')"));
+        // The element relation never turns a press into a key activation.
+        assert!(!Relation::Element.source().contains("'keyboard'"));
     }
 
     #[test]

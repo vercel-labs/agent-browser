@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::click_point::{
-    place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Relation,
+    place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Delivery, Relation,
 };
 
 const BFCACHE_LRU_CAPACITY: usize = 6;
@@ -601,7 +601,8 @@ async fn resolve_center_in_same_process_frame(
     frame_id: &str,
     selector: &str,
     require_actionable: bool,
-) -> Result<(f64, f64), String> {
+    allow_overlay: bool,
+) -> Result<PlacedClickPoint, String> {
     let object_id =
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
@@ -618,7 +619,7 @@ async fn resolve_center_in_same_process_frame(
             .and_then(|v| v.as_i64())
             .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
 
-        let placed = placed_node_click_point(
+        placed_node_click_point(
             client,
             host_session,
             Some(frame_id),
@@ -627,10 +628,10 @@ async fn resolve_center_in_same_process_frame(
             selector,
             require_actionable,
             Relation::Element,
+            allow_overlay,
         )
         .await?
-        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
-        Ok((placed.point.x, placed.point.y))
+        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))
     }
     .await;
 
@@ -817,6 +818,7 @@ pub(super) async fn current_document(
     Some(loader.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_ref_center(
     client: &CdpClient,
     session_id: &str,
@@ -825,12 +827,22 @@ async fn resolve_ref_center(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
-) -> Result<(f64, f64, String), String> {
+    allow_overlay: bool,
+) -> Result<ElementPress, String> {
     let effective_session_id = match entry.frame_id.as_deref() {
         Some(fid) => find_frame_host_session(client, session_id, fid, iframe_sessions).await?,
         None => session_id.to_string(),
     };
     let effective_session_id = effective_session_id.as_str();
+    let frame_id = entry.frame_id.clone();
+    let press = |placed: PlacedClickPoint| ElementPress {
+        point: placed.point,
+        session: effective_session_id.to_string(),
+        delivery: placed.delivery,
+        cover: placed.cover,
+        backend_node_id: placed.backend_node_id,
+        frame_id: frame_id.clone(),
+    };
 
     // Try cached backend_node_id first (fast path)
     if let Some(backend_node_id) = entry.backend_node_id {
@@ -846,14 +858,11 @@ async fn resolve_ref_center(
                 selector_or_ref,
                 require_actionable,
                 Relation::Element,
+                allow_overlay,
             )
             .await?
             {
-                return Ok((
-                    placed.point.x,
-                    placed.point.y,
-                    effective_session_id.to_string(),
-                ));
+                return Ok(press(placed));
             }
         }
         // backend_node_id is stale; re-query the accessibility tree below
@@ -885,16 +894,29 @@ async fn resolve_ref_center(
         selector_or_ref,
         require_actionable,
         Relation::Element,
+        allow_overlay,
     )
     .await?
     .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    Ok((
-        placed.point.x,
-        placed.point.y,
-        effective_session_id.to_string(),
-    ))
+    Ok(press(placed))
 }
 
+/// Where a press on an element goes, and how the browser delivers it there.
+pub struct ElementPress {
+    pub point: ClickPoint,
+    pub session: String,
+    pub delivery: Delivery,
+    /// The face covering the point, when only the keyboard can reach it.
+    pub cover: Option<String>,
+    /// The node the press is meant for, so a keyboard activation focuses it.
+    pub backend_node_id: i64,
+    /// The element's own frame; `None` means the session's root frame.
+    pub frame_id: Option<String>,
+}
+
+/// Resolves where a press on `selector_or_ref` goes. `allow_overlay` lets a
+/// plain left click pass an overlay link to the element's own destination;
+/// every other caller keeps refusing a covered element.
 pub async fn resolve_element_center(
     client: &CdpClient,
     session_id: &str,
@@ -902,7 +924,8 @@ pub async fn resolve_element_center(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
-) -> Result<(f64, f64, String), String> {
+    allow_overlay: bool,
+) -> Result<ElementPress, String> {
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map.resolve_entry(session_id, &ref_id)?;
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
@@ -914,6 +937,7 @@ pub async fn resolve_element_center(
             selector_or_ref,
             iframe_sessions,
             require_actionable,
+            allow_overlay,
         )
         .await;
         // A document replaced during resolution explains a failure here and
@@ -929,24 +953,57 @@ pub async fn resolve_element_center(
         // Cross-process iframe: its dedicated session's main frame IS the
         // iframe, so plain document-rooted resolution works there.
         if iframe_sessions.get(&frame_id).map(String::as_str) == Some(host_session.as_str()) {
-            let (x, y) =
-                resolve_by_selector(client, &host_session, selector_or_ref, require_actionable)
-                    .await?;
-            return Ok((x, y, host_session));
+            let placed = resolve_by_selector(
+                client,
+                &host_session,
+                selector_or_ref,
+                require_actionable,
+                allow_overlay,
+            )
+            .await?;
+            return Ok(ElementPress {
+                point: placed.point,
+                session: host_session,
+                delivery: placed.delivery,
+                cover: placed.cover,
+                backend_node_id: placed.backend_node_id,
+                frame_id: None,
+            });
         }
-        let (x, y) = resolve_center_in_same_process_frame(
+        let placed = resolve_center_in_same_process_frame(
             client,
             &host_session,
             &frame_id,
             selector_or_ref,
             require_actionable,
+            allow_overlay,
         )
         .await?;
-        return Ok((x, y, host_session));
+        return Ok(ElementPress {
+            point: placed.point,
+            session: host_session,
+            delivery: placed.delivery,
+            cover: placed.cover,
+            backend_node_id: placed.backend_node_id,
+            frame_id: Some(frame_id),
+        });
     }
-    let (x, y) =
-        resolve_by_selector(client, session_id, selector_or_ref, require_actionable).await?;
-    Ok((x, y, session_id.to_string()))
+    let placed = resolve_by_selector(
+        client,
+        session_id,
+        selector_or_ref,
+        require_actionable,
+        allow_overlay,
+    )
+    .await?;
+    Ok(ElementPress {
+        point: placed.point,
+        session: session_id.to_string(),
+        delivery: placed.delivery,
+        cover: placed.cover,
+        backend_node_id: placed.backend_node_id,
+        frame_id: None,
+    })
 }
 
 /// Origin of a CDP session's viewport in the recorded page's CSS coordinates.
@@ -1094,11 +1151,16 @@ async fn node_click_point(
     }
 }
 
-/// A press point and whether the browser would deliver it to an associated
-/// label rather than the element's own box.
+/// A press point and how the browser would deliver it there: to the element
+/// itself, through a label, or only through the keyboard when the control's own
+/// drawn face covers the point.
 pub(crate) struct PlacedClickPoint {
     pub point: ClickPoint,
-    pub through_label: bool,
+    pub delivery: Delivery,
+    /// The face covering the point, when only the keyboard can reach it.
+    pub cover: Option<String>,
+    /// The node the press is meant for, so a keyboard activation focuses it.
+    pub backend_node_id: i64,
 }
 
 /// The press point for a resolved node, placed in `session_id`'s viewport.
@@ -1116,6 +1178,7 @@ async fn placed_node_click_point(
     target: &str,
     require_actionable: bool,
     relation: Relation,
+    allow_overlay: bool,
 ) -> Result<Option<PlacedClickPoint>, String> {
     let relation = match relation {
         Relation::Element
@@ -1144,7 +1207,9 @@ async fn placed_node_click_point(
                 .map(|point| {
                     Some(PlacedClickPoint {
                         point,
-                        through_label: true,
+                        delivery: Delivery::Label,
+                        cover: None,
+                        backend_node_id,
                     })
                 });
             }
@@ -1158,12 +1223,15 @@ async fn placed_node_click_point(
         &mut point,
         target,
         relation,
+        allow_overlay,
     )
     .await
     {
-        Ok(through_label) => Ok(Some(PlacedClickPoint {
+        Ok(placed) => Ok(Some(PlacedClickPoint {
             point,
-            through_label,
+            delivery: placed.delivery,
+            cover: placed.cover,
+            backend_node_id,
         })),
         Err(error) if require_actionable => label_geometry_point(
             client,
@@ -1178,7 +1246,9 @@ async fn placed_node_click_point(
         .map(|point| {
             Some(PlacedClickPoint {
                 point,
-                through_label: true,
+                delivery: Delivery::Label,
+                cover: None,
+                backend_node_id,
             })
         }),
         Err(error) => Err(error),
@@ -1767,12 +1837,31 @@ pub(crate) fn build_count_elements_js(selector: &str) -> String {
 /// description of the element that would actually receive a click at (x, y)
 /// when that element is unrelated to `el`, or null when the click would land
 /// on `el` (or something that activates it). Relations that count as "lands
-/// on el": shadow-including ancestors/descendants in either direction, and
+/// on el": shadow-including ancestors/descendants in either direction,
 /// label/control association (custom checkboxes hide the input under a styled
-/// sibling inside the same label).
+/// sibling inside the same label), and a link covered by an overlay link to the
+/// same destination.
 /// Returns a CSS-like description of the element blocking `(x, y)` for `el`, or `null` if clear.
 /// When `rejectInteractiveDescendant` is true, an interactive control strictly inside `el` also blocks.
-pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant) => {
+pub(crate) fn blocker_at_js() -> String {
+    BLOCKER_AT_JS.replace("/*OVERLAY_RULES*/", &overlay_rules())
+}
+
+/// The one overlay-link comparator, shared unchanged with `click_point` so the
+/// selector path and the hit-test path accept exactly the same overlay links.
+fn overlay_rules() -> String {
+    format!(
+        "{}{}",
+        crate::native::click_point::SAME_DESTINATION_JS,
+        crate::native::click_point::OVERLAY_REACHES_JS
+    )
+}
+
+/// Names what covers the click point at `(x, y)`, or null when the press
+/// reaches `el`. With `allowOverlay`, a plain left click may pass an overlay
+/// link to the element's own destination; the `/*OVERLAY_RULES*/` marker is
+/// replaced with the comparator shared with `click_point`.
+const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant, allowOverlay) => {
     // Descend from the given document through same-origin iframes so a point
     // over a frame resolves to the element inside it, in that frame's space.
     let d = doc, lx = x, ly = y;
@@ -1846,6 +1935,14 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     if (!hitInteractiveInsideLabel && hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
     const elLabel = el.closest ? el.closest('label') : null;
     if (!hitInteractiveInsideLabel && elLabel && elLabel.contains(hit)) return null;
+    /*OVERLAY_RULES*/
+    // A plain left click on a link covered by an overlay link to the same
+    // destination opens the same page, so the press reaches the same place.
+    // Right, middle, modified and double clicks pass allowOverlay false.
+    if (allowOverlay && el.matches && el.matches('a[href]')) {
+        const overlay = hit.closest ? hit.closest('a[href]') : null;
+        if (overlay && overlayReaches(hit, overlay) && sameDestination(overlay, el)) return null;
+    }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
     else if (typeof hit.className === 'string' && hit.className.trim())
@@ -1958,17 +2055,20 @@ pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
 
 /// Measures a resolved node by handle: its click point, why it cannot be
 /// pressed, and what covers it. It never re-runs a selector, so the node
-/// measured is the node that was resolved.
-fn measure_click_point_js() -> String {
+/// measured is the node that was resolved. `allow_overlay` lets a plain left
+/// click pass an overlay link to the node's own destination.
+fn measure_click_point_js(allow_overlay: bool) -> String {
+    let blocker = blocker_at_js();
     format!(
         r#"async function() {{
             const el = this;
             const clickPoint = {CLICK_POINT_JS};
             const point = await clickPoint(el, document);
-            const blockerAt = {BLOCKER_AT_JS};
+            const blockerAt = {blocker};
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
+            const allowOverlay = {allow_overlay};
+            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly, false, allowOverlay) || blockerAt(topDoc, el, point.x, point.y, false, allowOverlay) }};
         }}"#
     )
 }
@@ -1978,7 +2078,8 @@ async fn resolve_by_selector(
     session_id: &str,
     selector: &str,
     require_actionable: bool,
-) -> Result<(f64, f64), String> {
+    allow_overlay: bool,
+) -> Result<PlacedClickPoint, String> {
     // Resolve the selector once. Measurement scrolls the page, so re-running it
     // afterwards could name a different node; this handle is measured and, for a
     // hidden control, is the only node its label press may reach.
@@ -2022,17 +2123,18 @@ async fn resolve_by_selector(
                 selector,
                 require_actionable,
                 Relation::FormControl,
+                allow_overlay,
             )
             .await?
             .ok_or_else(|| format!("Element not found: {}", selector))?;
-            return Ok((placed.point.x, placed.point.y));
+            return Ok(placed);
         }
         let measured = client
             .send_command(
                 "Runtime.callFunctionOn",
                 Some(serde_json::json!({
                     "objectId": object_id,
-                    "functionDeclaration": measure_click_point_js(),
+                    "functionDeclaration": measure_click_point_js(allow_overlay),
                     "returnByValue": true,
                     "awaitPromise": true,
                 })),
@@ -2055,7 +2157,14 @@ async fn resolve_by_selector(
         let y = val.get("y").and_then(|v| v.as_f64());
 
         match (x, y) {
-            (Some(x), Some(y)) => Ok((x, y)),
+            // The page-script check accepts only a press on the element itself,
+            // so the point is pressed with the pointer.
+            (Some(x), Some(y)) => Ok(PlacedClickPoint {
+                point: ClickPoint { x, y },
+                delivery: Delivery::Pointer,
+                cover: None,
+                backend_node_id,
+            }),
             _ => Err(format!("Element not found: {}", selector)),
         }
     }
@@ -2376,15 +2485,20 @@ pub(crate) fn target_frame_id(ref_map: &RefMap, selector_or_ref: &str) -> Option
 }
 
 /// Scrolls the element in, places its click point in `session_id`'s viewport
-/// using browser geometry, and confirms the browser hit-test delivers the
-/// press to the element (or its activating label/subtree).
+/// using browser geometry, and confirms how the browser hit-test delivers the
+/// press to the element (or its activating label, or its own drawn face, which
+/// only the keyboard can reach).
+/// Scrolls the element in, places its click point in `session_id`'s viewport
+/// using browser geometry, and confirms how the browser hit-test delivers the
+/// press to the element (or its activating label, or its own drawn face, which
+/// only the keyboard can reach).
 pub(crate) async fn place_object_click_point(
     client: &CdpClient,
     session_id: &str,
     frame_id: Option<&str>,
     object_id: &str,
     target: &str,
-) -> Result<(f64, f64, bool), String> {
+) -> Result<(ClickPoint, Delivery, Option<String>), String> {
     let backend_node_id = object_backend_node(client, session_id, object_id)
         .await
         .map_err(|_| format!("Element not found: {target}"))?;
@@ -2397,10 +2511,12 @@ pub(crate) async fn place_object_click_point(
         target,
         true,
         Relation::FormControl,
+        // The form control's press is a plain left click.
+        true,
     )
     .await?
     .ok_or_else(|| format!("Element not found: {target}"))?;
-    Ok((placed.point.x, placed.point.y, placed.through_label))
+    Ok((placed.point, placed.delivery, placed.cover))
 }
 
 pub(crate) const ELEMENT_INNER_TEXT_JS: &str = "function() { return this.innerText || ''; }";

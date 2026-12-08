@@ -2,6 +2,14 @@
   "pages": {
     "/commands": [
       {
+        "from": "Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, take a fresh snapshot, then retry the original action.",
+        "to": "Clicks fail before dispatch when another element covers the target's click point. A plain left click on a link covered by an overlay link to the same destination is not refused when both links resolve to the same URL and effective target, ask for the same download and rel policies, and neither is a same-page fragment link or carries its own click handler; the press lands on that overlay link. A checkbox or radio covered by its own non-interactive face is focused and toggled with a key press instead. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, take a fresh snapshot, then retry the original action."
+      },
+      {
+        "from": "Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example covered by <div#consent-banner>. Dismiss or interact with that element, take a fresh snapshot, then retry the original action.",
+        "to": "Clicks fail before dispatch when another element covers the target's click point. A plain left click on a link covered by an overlay link to the same destination is not refused when both links resolve to the same URL and effective target, ask for the same download and rel policies, and neither is a same-page fragment link or carries its own click handler; the press lands on that overlay link. A checkbox or radio covered by its own non-interactive face is focused and toggled with a key press instead. The error names the covering element, for example covered by <div#consent-banner>. Dismiss or interact with that element, take a fresh snapshot, then retry the original action."
+      },
+      {
         "from": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key)",
         "to": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key); dialogOpened: true if a dialog interrupts it"
       },
