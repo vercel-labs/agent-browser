@@ -11,7 +11,6 @@ use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 use crate::native::cookies::Cookie;
 use crate::native::state::{self, OriginStorage, StorageState};
-use crate::native::storage::storage_js_name;
 
 /// Reads one origin's storage through a sandbox and returns `null` unless the page is still on
 /// `expectedOrigin`, checked in the same call so a navigation cannot race the read.
@@ -290,67 +289,6 @@ pub async fn cookies_clear(_cmd: &Value, state: &mut DaemonState) -> Result<Valu
     let ff = session(state)?;
     let params = json!({ "filter": {}, "partition": ff.active_partition()? });
     ff.bidi.send("storage.deleteCookies", params).await?;
-    Ok(json!({ "cleared": true }))
-}
-
-/// Reads local or session storage through evaluate, like Chrome's `handle_storage_get`.
-pub async fn storage_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let storage_type = cmd.get("type").and_then(Value::as_str).unwrap_or("local");
-    let st = storage_js_name(storage_type);
-    if let Some(key) = cmd.get("key").and_then(Value::as_str) {
-        let js = format!(
-            "{}.getItem({})",
-            st,
-            serde_json::to_string(key).unwrap_or_default()
-        );
-        let value = ff.eval(&js).await?;
-        Ok(json!({ "key": key, "value": value }))
-    } else {
-        let js = format!(
-            r#"(() => {{
-                const s = {};
-                const data = {{}};
-                for (let i = 0; i < s.length; i++) {{
-                    const key = s.key(i);
-                    data[key] = s.getItem(key);
-                }}
-                return data;
-            }})()"#,
-            st
-        );
-        Ok(json!({ "data": ff.eval(&js).await? }))
-    }
-}
-
-/// Writes local or session storage like Chrome's `handle_storage_set`.
-pub async fn storage_set(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let storage_type = cmd.get("type").and_then(Value::as_str).unwrap_or("local");
-    let key = cmd
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'key' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'value' parameter")?;
-    let js = format!(
-        "{}.setItem({}, {})",
-        storage_js_name(storage_type),
-        serde_json::to_string(key).unwrap_or_default(),
-        serde_json::to_string(value).unwrap_or_default(),
-    );
-    ff.eval(&js).await?;
-    Ok(json!({ "set": true }))
-}
-
-/// Clears local or session storage like Chrome's `handle_storage_clear`.
-pub async fn storage_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let storage_type = cmd.get("type").and_then(Value::as_str).unwrap_or("local");
-    ff.eval(&format!("{}.clear()", storage_js_name(storage_type)))
-        .await?;
     Ok(json!({ "cleared": true }))
 }
 

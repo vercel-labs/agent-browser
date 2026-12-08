@@ -216,20 +216,6 @@ fn command_specs_cover_documented_actions_and_protocol_handlers() {
                 entry.action
             );
         }
-        if entry.on.contains(Protocol::WebDriver) {
-            assert!(
-                direct || super::webdriver::actions::handles(entry.action),
-                "{} has no WebDriver handler",
-                entry.action
-            );
-        }
-        if super::webdriver::actions::handles(entry.action) {
-            assert!(
-                entry.on.contains(Protocol::WebDriver),
-                "{} is missing WebDriver support",
-                entry.action
-            );
-        }
         if super::bidi::actions::handles(entry.action) {
             assert!(
                 entry.on.contains(Protocol::Bidi),
@@ -237,6 +223,30 @@ fn command_specs_cover_documented_actions_and_protocol_handlers() {
                 entry.action
             );
         }
+    }
+}
+
+/// Every action a Classic session dispatches reaches a real handler instead of the unsupported
+/// error, so a spec entry cannot claim a handler that is not there.
+#[tokio::test]
+async fn webdriver_dispatched_actions_all_have_a_handler() {
+    use super::command_spec;
+
+    for entry in command_spec::SPECS {
+        if !command_spec::webdriver_dispatched(entry.action) {
+            continue;
+        }
+        let mut state = DaemonState::new();
+        let error =
+            match super::webdriver::actions::execute(entry.action, &json!({}), &mut state).await {
+                Ok(_) => continue,
+                Err(error) => error,
+            };
+        assert!(
+            !error.contains("is not supported on the WebDriver backend"),
+            "{} has no WebDriver handler: {error}",
+            entry.action
+        );
     }
 }
 

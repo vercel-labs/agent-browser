@@ -26,11 +26,51 @@ impl Protocols {
     }
 }
 
+/// A page command with one implementation shared by CDP, WebDriver BiDi, and WebDriver Classic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageCommand {
+    GetText,
+    InnerText,
+    InnerHtml,
+    InputValue,
+    GetAttribute,
+    IsVisible,
+    IsEnabled,
+    IsChecked,
+    BoundingBox,
+    Styles,
+    Focus,
+    Clear,
+    SelectAll,
+    Highlight,
+    Dispatch,
+    ScrollIntoView,
+    SetValue,
+    Count,
+    Url,
+    Title,
+    StorageGet,
+    StorageSet,
+    StorageClear,
+    Wait,
+    WaitForUrl,
+    WaitForLoadState,
+    WaitForFunction,
+}
+
+/// How an action runs: by each protocol's own handler, or by the shared page command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exec {
+    Native,
+    Shared(PageCommand),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
     pub action: &'static str,
     pub launches: bool,
     pub on: Protocols,
+    pub exec: Exec,
 }
 
 macro_rules! command {
@@ -39,6 +79,15 @@ macro_rules! command {
             action: $action,
             launches: $launches,
             on: $protocols,
+            exec: Exec::Native,
+        }
+    };
+    ($action:literal, $launches:expr, $protocols:expr, $shared:ident) => {
+        CommandSpec {
+            action: $action,
+            launches: $launches,
+            on: $protocols,
+            exec: Exec::Shared(PageCommand::$shared),
         }
     };
 }
@@ -54,11 +103,11 @@ pub const SPECS: &[CommandSpec] = &[
     command!("auth_save", false, Protocols::ALL),
     command!("auth_show", false, Protocols::ALL),
     command!("back", true, Protocols::ALL),
-    command!("boundingbox", true, Protocols::ALL),
+    command!("boundingbox", true, Protocols::ALL, BoundingBox),
     command!("bringtofront", true, Protocols::CDP_WEBDRIVER),
     command!("cdp_url", false, Protocols::CDP),
     command!("check", true, Protocols::ALL),
-    command!("clear", true, Protocols::ALL),
+    command!("clear", true, Protocols::ALL, Clear),
     command!("click", true, Protocols::ALL),
     command!("clipboard", true, Protocols::CDP),
     command!("close", false, Protocols::ALL),
@@ -68,7 +117,7 @@ pub const SPECS: &[CommandSpec] = &[
     command!("cookies_clear", true, Protocols::ALL),
     command!("cookies_get", true, Protocols::ALL),
     command!("cookies_set", true, Protocols::ALL),
-    command!("count", true, Protocols::ALL),
+    command!("count", true, Protocols::ALL, Count),
     command!("credentials", true, Protocols::CDP_BIDI),
     command!("credentials_delete", false, Protocols::ALL),
     command!("credentials_get", false, Protocols::ALL),
@@ -82,7 +131,7 @@ pub const SPECS: &[CommandSpec] = &[
     command!("diff_screenshot", true, Protocols::CDP_WEBDRIVER),
     command!("diff_snapshot", true, Protocols::ALL),
     command!("diff_url", true, Protocols::CDP_WEBDRIVER),
-    command!("dispatch", true, Protocols::ALL),
+    command!("dispatch", true, Protocols::ALL, Dispatch),
     command!("download", true, Protocols::CDP_BIDI),
     command!("drag", true, Protocols::ALL),
     command!("emulatemedia", true, Protocols::CDP_BIDI),
@@ -96,11 +145,11 @@ pub const SPECS: &[CommandSpec] = &[
     command!("flow_run", false, Protocols::ALL),
     command!("flow_save", false, Protocols::ALL),
     command!("flow_steps", false, Protocols::ALL),
-    command!("focus", true, Protocols::ALL),
+    command!("focus", true, Protocols::ALL, Focus),
     command!("forward", true, Protocols::ALL),
     command!("frame", true, Protocols::ALL),
     command!("geolocation", true, Protocols::CDP_BIDI),
-    command!("getattribute", true, Protocols::ALL),
+    command!("getattribute", true, Protocols::ALL, GetAttribute),
     command!("getbyalttext", true, Protocols::CDP_BIDI),
     command!("getbylabel", true, Protocols::CDP_BIDI),
     command!("getbyplaceholder", true, Protocols::CDP_BIDI),
@@ -108,23 +157,23 @@ pub const SPECS: &[CommandSpec] = &[
     command!("getbytestid", true, Protocols::CDP_BIDI),
     command!("getbytext", true, Protocols::CDP_BIDI),
     command!("getbytitle", true, Protocols::CDP_BIDI),
-    command!("gettext", true, Protocols::ALL),
+    command!("gettext", true, Protocols::ALL, GetText),
     command!("har_start", true, Protocols::CDP_BIDI),
     command!("har_stop", false, Protocols::CDP_BIDI),
     command!("headers", true, Protocols::CDP_BIDI),
-    command!("highlight", true, Protocols::ALL),
+    command!("highlight", true, Protocols::ALL, Highlight),
     command!("hover", true, Protocols::ALL),
-    command!("innerhtml", true, Protocols::ALL),
-    command!("innertext", true, Protocols::ALL),
+    command!("innerhtml", true, Protocols::ALL, InnerHtml),
+    command!("innertext", true, Protocols::ALL, InnerText),
     command!("input_keyboard", true, Protocols::CDP_BIDI),
     command!("input_mouse", true, Protocols::CDP_BIDI),
     command!("input_touch", true, Protocols::CDP_BIDI),
-    command!("inputvalue", true, Protocols::ALL),
+    command!("inputvalue", true, Protocols::ALL, InputValue),
     command!("inserttext", true, Protocols::ALL),
     command!("inspect", true, Protocols::CDP),
-    command!("ischecked", true, Protocols::ALL),
-    command!("isenabled", true, Protocols::ALL),
-    command!("isvisible", true, Protocols::ALL),
+    command!("ischecked", true, Protocols::ALL, IsChecked),
+    command!("isenabled", true, Protocols::ALL, IsEnabled),
+    command!("isvisible", true, Protocols::ALL, IsVisible),
     command!("keyboard", true, Protocols::ALL),
     command!("keydown", true, Protocols::ALL),
     command!("keyup", true, Protocols::ALL),
@@ -166,13 +215,13 @@ pub const SPECS: &[CommandSpec] = &[
     command!("screencast_stop", true, Protocols::CDP),
     command!("screenshot", true, Protocols::ALL),
     command!("scroll", true, Protocols::ALL),
-    command!("scrollintoview", true, Protocols::ALL),
+    command!("scrollintoview", true, Protocols::ALL, ScrollIntoView),
     command!("select", true, Protocols::ALL),
-    command!("selectall", true, Protocols::ALL),
+    command!("selectall", true, Protocols::ALL, SelectAll),
     command!("session_info", false, Protocols::ALL),
     command!("set_media", true, Protocols::CDP_BIDI),
     command!("setcontent", true, Protocols::CDP_WEBDRIVER),
-    command!("setvalue", true, Protocols::ALL),
+    command!("setvalue", true, Protocols::ALL, SetValue),
     command!("snapshot", true, Protocols::ALL),
     command!("state_clean", false, Protocols::ALL),
     command!("state_clear", false, Protocols::ALL),
@@ -181,13 +230,13 @@ pub const SPECS: &[CommandSpec] = &[
     command!("state_rename", false, Protocols::ALL),
     command!("state_save", true, Protocols::ALL),
     command!("state_show", false, Protocols::ALL),
-    command!("storage_clear", true, Protocols::ALL),
-    command!("storage_get", true, Protocols::ALL),
-    command!("storage_set", true, Protocols::ALL),
+    command!("storage_clear", true, Protocols::ALL, StorageClear),
+    command!("storage_get", true, Protocols::ALL, StorageGet),
+    command!("storage_set", true, Protocols::ALL, StorageSet),
     command!("stream_disable", false, Protocols::ALL),
     command!("stream_enable", false, Protocols::ALL),
     command!("stream_status", false, Protocols::ALL),
-    command!("styles", true, Protocols::ALL),
+    command!("styles", true, Protocols::ALL, Styles),
     command!("swipe", true, Protocols::ALL),
     command!("tab_close", true, Protocols::ALL),
     command!("tab_keep", true, Protocols::CDP),
@@ -196,25 +245,25 @@ pub const SPECS: &[CommandSpec] = &[
     command!("tab_switch", true, Protocols::ALL),
     command!("tap", true, Protocols::ALL),
     command!("timezone", true, Protocols::CDP_BIDI),
-    command!("title", true, Protocols::ALL),
+    command!("title", true, Protocols::ALL, Title),
     command!("trace_start", true, Protocols::CDP),
     command!("trace_stop", true, Protocols::CDP),
     command!("type", true, Protocols::ALL),
     command!("uncheck", true, Protocols::ALL),
     command!("unroute", true, Protocols::CDP_BIDI),
     command!("upload", true, Protocols::ALL),
-    command!("url", true, Protocols::ALL),
+    command!("url", true, Protocols::ALL, Url),
     command!("user_agent", true, Protocols::CDP_BIDI),
     command!("useragent", true, Protocols::CDP_BIDI),
     command!("video_start", true, Protocols::CDP),
     command!("video_stop", true, Protocols::CDP),
     command!("viewport", true, Protocols::ALL),
     command!("vitals", true, Protocols::CDP),
-    command!("wait", true, Protocols::ALL),
+    command!("wait", true, Protocols::ALL, Wait),
     command!("waitfordownload", true, Protocols::CDP_BIDI),
-    command!("waitforfunction", true, Protocols::ALL),
-    command!("waitforloadstate", true, Protocols::ALL),
-    command!("waitforurl", true, Protocols::ALL),
+    command!("waitforfunction", true, Protocols::ALL, WaitForFunction),
+    command!("waitforloadstate", true, Protocols::ALL, WaitForLoadState),
+    command!("waitforurl", true, Protocols::ALL, WaitForUrl),
     command!("webmcp_cancel", false, Protocols::CDP),
     command!("webmcp_invoke", true, Protocols::CDP),
     command!("webmcp_list", true, Protocols::CDP),
@@ -233,6 +282,23 @@ pub fn launches_browser(action: &str) -> bool {
 
 pub fn supports(action: &str, protocol: Protocol) -> bool {
     spec(action).is_some_and(|entry| entry.on.contains(protocol))
+}
+
+/// The shared page command that runs `action` on every protocol, if any.
+pub fn shared(action: &str) -> Option<PageCommand> {
+    match spec(action)?.exec {
+        Exec::Shared(command) => Some(command),
+        Exec::Native => None,
+    }
+}
+
+/// Whether a WebDriver Classic session sends `action` to its backend instead of the protocol-neutral path.
+pub fn webdriver_dispatched(action: &str) -> bool {
+    spec(action).is_some_and(|entry| {
+        entry.on.contains(Protocol::WebDriver)
+            && entry.launches
+            && !matches!(action, "launch" | "poppy_join")
+    })
 }
 
 pub fn unsupported_error(action: &str, protocol: Protocol) -> Option<String> {
