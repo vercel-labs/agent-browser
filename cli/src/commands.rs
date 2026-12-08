@@ -5262,6 +5262,7 @@ mod tests {
             download_path: None,
             content_boundaries: false,
             max_output: None,
+            max_sessions: None,
             allowed_domains: None,
             capture: None,
             action_policy: None,

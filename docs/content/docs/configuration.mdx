@@ -105,6 +105,7 @@ Global options can be set in a trusted config file using their camelCase equival
     <tr><td><code>contentBoundaries</code></td><td><code>--content-boundaries</code></td><td>boolean</td></tr>
     <tr><td><code>observe</code></td><td><code>--observe</code></td><td>boolean; attaches a delta snapshot to the reply of a command that changes the page. Ignored in project config</td></tr>
     <tr><td><code>maxOutput</code></td><td><code>--max-output</code></td><td>number</td></tr>
+    <tr><td><code>maxSessions</code></td><td><code>--max-sessions</code></td><td>number; refuse to start a new session daemon when this many are running in the socket directory. <code>0</code> or unset means unlimited. Ignored in project config</td></tr>
     <tr><td><code>allowedDomains</code></td><td><code>--allowed-domains</code></td><td>string[]; must list at least one domain (an empty array is rejected); also disables WebRTC in supported Chromium sessions and requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins</td></tr>
     <tr><td><code>capture</code></td><td><code>--capture</code></td><td>string[]; only <code>flow</code> is supported. A launch setting: passing it to a running session without it relaunches the browser with capture on. Ignored in project config</td></tr>
     <tr><td><code>actionPolicy</code></td><td><code>--action-policy</code></td><td>string</td></tr>
@@ -327,6 +328,7 @@ These environment variables configure additional daemon and runtime behavior:
     <tr><td><code>AGENT_BROWSER_CONTENT_BOUNDARIES</code></td><td>Wrap page output in boundary markers for LLM safety.</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_OBSERVE</code></td><td>Attach a delta snapshot to the reply of a command that changes the page.</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_MAX_OUTPUT</code></td><td>Max characters for page output (truncates beyond limit).</td><td>(unlimited)</td></tr>
+    <tr><td><code>AGENT_BROWSER_MAX_SESSIONS</code></td><td>Max live session daemons per socket directory. <code>0</code> or unset means unlimited.</td><td>(unlimited)</td></tr>
     <tr><td><code>AGENT_BROWSER_ALLOWED_DOMAINS</code></td><td>Comma-separated allowed domain patterns (e.g., <code>example.com,*.example.com</code>). An empty value is rejected; unset the variable to run unrestricted. Requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins.</td><td>(unrestricted)</td></tr>
     <tr><td><code>AGENT_BROWSER_ACTION_POLICY</code></td><td>Path to action policy JSON file.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_CONFIRM_ACTIONS</code></td><td>Comma-separated action categories requiring confirmation.</td><td>(none)</td></tr>
@@ -347,7 +349,7 @@ These environment variables configure additional daemon and runtime behavior:
   </tbody>
 </table>
 
-Invalid `--max-output` and `AGENT_BROWSER_MAX_OUTPUT` values emit a warning and leave the existing output limit unchanged.
+Invalid `--max-output` and `AGENT_BROWSER_MAX_OUTPUT` values emit a warning and leave the existing output limit unchanged. Invalid `--max-sessions`, `AGENT_BROWSER_MAX_SESSIONS`, and `maxSessions` values emit a warning and are ignored, so the next source applies.
 
 ## Error Handling
 
