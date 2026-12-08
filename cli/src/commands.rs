@@ -3762,28 +3762,22 @@ fn parse_record_take(
     Ok(cmd)
 }
 
+/// Parses `react <tree|inspect|renders|suspense>`.
+///
+/// The daemon returns structured data for every react command and the CLI
+/// formats the text, so the global `--json` flag is all a caller needs. A
+/// `--json` that reaches this parser, as in a batch item, is accepted for
+/// compatibility and changes nothing.
 fn parse_react(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, ParseError> {
     const VALID: &[&str] = &["tree", "inspect", "renders", "suspense"];
-    const COMMON_FLAGS: &[FlagSpec] = &[
-        FlagSpec {
-            name: "--json",
-            aliases: &[],
-            takes_value: false,
-        },
-        FlagSpec {
-            name: "--raw-json",
-            aliases: &[],
-            takes_value: false,
-        },
-    ];
+    const COMMON_FLAGS: &[FlagSpec] = &[FlagSpec {
+        name: "--json",
+        aliases: &[],
+        takes_value: false,
+    }];
     const SUSPENSE_FLAGS: &[FlagSpec] = &[
         FlagSpec {
             name: "--json",
-            aliases: &[],
-            takes_value: false,
-        },
-        FlagSpec {
-            name: "--raw-json",
             aliases: &[],
             takes_value: false,
         },
@@ -3802,7 +3796,6 @@ fn parse_react(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, Parse
     } else {
         COMMON_FLAGS
     };
-    let mut json_out = false;
     let mut only_dynamic = false;
     let mut positionals = Vec::new();
     let mut scanner = ArgScanner::new(
@@ -3815,9 +3808,7 @@ fn parse_react(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, Parse
     );
     while let Some(arg) = scanner.next()? {
         match arg {
-            ScannedArg::BoolFlag("--json") | ScannedArg::BoolFlag("--raw-json") => {
-                json_out = true;
-            }
+            ScannedArg::BoolFlag("--json") => {}
             ScannedArg::BoolFlag("--only-dynamic") => only_dynamic = true,
             ScannedArg::Data(value) => positionals.push(value),
             ScannedArg::BoolFlag(name) | ScannedArg::ValueFlag { name, .. } => {
@@ -3825,15 +3816,9 @@ fn parse_react(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, Parse
             }
         }
     }
-    let flag = |key: &str| -> Value {
-        if json_out {
-            json!({ "id": id, "action": key, "json": true })
-        } else {
-            json!({ "id": id, "action": key })
-        }
-    };
+    let action = |key: &str| -> Value { json!({ "id": id, "action": key }) };
     match sub {
-        "tree" => Ok(flag("react_tree")),
+        "tree" => Ok(action("react_tree")),
         "inspect" => {
             let id_arg = positionals
                 .first()
@@ -3846,17 +3831,13 @@ fn parse_react(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, Parse
                 message: format!("react inspect id must be a number, got '{}'", id_arg),
                 usage: "react inspect <id>",
             })?;
-            let mut cmd = json!({ "id": id, "action": "react_inspect", "fiberId": numeric });
-            if json_out {
-                cmd["json"] = json!(true);
-            }
-            Ok(cmd)
+            Ok(json!({ "id": id, "action": "react_inspect", "fiberId": numeric }))
         }
         "renders" => {
             let op = positionals.first().copied().unwrap_or("start");
             match op {
-                "start" => Ok(flag("react_renders_start")),
-                "stop" => Ok(flag("react_renders_stop")),
+                "start" => Ok(action("react_renders_start")),
+                "stop" => Ok(action("react_renders_stop")),
                 other => Err(ParseError::UnknownSubcommand {
                     subcommand: other.to_string(),
                     valid_options: &["start", "stop"],
@@ -3865,9 +3846,6 @@ fn parse_react(rest: &[&str], id: &str, batch_item: bool) -> Result<Value, Parse
         }
         "suspense" => {
             let mut cmd = json!({ "id": id, "action": "react_suspense" });
-            if json_out {
-                cmd["json"] = json!(true);
-            }
             if only_dynamic {
                 cmd["onlyDynamic"] = json!(true);
             }
@@ -5460,18 +5438,30 @@ mod tests {
         assert_eq!(cmd["action"], "react_tree");
     }
 
+    /// The daemon always returns structured data, so a command-level
+    /// `--json` is accepted and sends nothing extra to the daemon.
     #[test]
-    fn test_react_tree_json() {
-        let cmd = parse_command(&args("react tree --json"), &default_flags()).unwrap();
-        assert_eq!(cmd["action"], "react_tree");
-        assert_eq!(cmd["json"], true);
+    fn test_react_json_flag_is_accepted_and_changes_nothing() {
+        for command in [
+            "react tree",
+            "react inspect 7",
+            "react renders start",
+            "react renders stop",
+            "react suspense",
+        ] {
+            let plain = parse_command(&args(command), &default_flags()).unwrap();
+            let with_json =
+                parse_command(&args(&format!("{command} --json")), &default_flags()).unwrap();
+            assert!(plain.get("json").is_none(), "{command}");
+            assert_eq!(plain["action"], with_json["action"], "{command}");
+            assert!(with_json.get("json").is_none(), "{command}");
+        }
     }
 
     #[test]
-    fn test_react_tree_raw_json_internal_flag() {
-        let cmd = parse_command(&args("react tree --raw-json"), &default_flags()).unwrap();
-        assert_eq!(cmd["action"], "react_tree");
-        assert_eq!(cmd["json"], true);
+    fn test_react_raw_json_flag_is_gone() {
+        let err = parse_command(&args("react tree --raw-json"), &default_flags());
+        assert!(err.is_err());
     }
 
     #[test]
@@ -5493,9 +5483,6 @@ mod tests {
         assert_eq!(start["action"], "react_renders_start");
         let stop = parse_command(&args("react renders stop"), &default_flags()).unwrap();
         assert_eq!(stop["action"], "react_renders_stop");
-        let stop_json =
-            parse_command(&args("react renders stop --json"), &default_flags()).unwrap();
-        assert_eq!(stop_json["json"], true);
     }
 
     #[test]
@@ -5522,7 +5509,7 @@ mod tests {
         .unwrap();
         assert_eq!(cmd["action"], "react_suspense");
         assert_eq!(cmd["onlyDynamic"], true);
-        assert_eq!(cmd["json"], true);
+        assert!(cmd.get("json").is_none());
     }
 
     #[test]
@@ -7414,23 +7401,18 @@ mod tests {
         let cmd = parse_command(&args("network request -- -1"), &default_flags()).unwrap();
         assert_eq!(cmd["requestId"], "-1");
 
-        let cmd = parse_command(&args("react tree --raw-json"), &default_flags()).unwrap();
-        assert_eq!(cmd["json"], true);
-        let cmd = parse_command(&args("react inspect 123 --raw-json"), &default_flags()).unwrap();
+        let cmd = parse_command(&args("react inspect 123 --json"), &default_flags()).unwrap();
         assert_eq!(cmd["fiberId"], 123);
-        assert_eq!(cmd["json"], true);
-        let cmd = parse_command(&args("react renders --raw-json stop"), &default_flags()).unwrap();
+        let cmd = parse_command(&args("react renders --json stop"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "react_renders_stop");
-        assert_eq!(cmd["json"], true);
         let cmd = parse_command(&args("react inspect -- -1"), &default_flags()).unwrap();
         assert_eq!(cmd["fiberId"], -1);
         let cmd = parse_command(
-            &args("react suspense --only-dynamic --raw-json"),
+            &args("react suspense --only-dynamic --json"),
             &default_flags(),
         )
         .unwrap();
         assert_eq!(cmd["onlyDynamic"], true);
-        assert_eq!(cmd["json"], true);
 
         let cmd = parse_command(
             &args("flow list --origin https://example.com"),
@@ -9950,7 +9932,7 @@ mod tests {
     #[test]
     fn test_batch_local_flags_resolve_before_global_rejection() {
         let cmd = parse_batch_command(&args("react tree --json"), &default_flags()).unwrap();
-        assert_eq!(cmd["json"], true);
+        assert_eq!(cmd["action"], "react_tree");
 
         let cmd = parse_batch_command(&args("flow steps --json"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "flow_steps");

@@ -14958,7 +14958,9 @@ fn parse_json_string(value: Value, what: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("{} returned invalid JSON: {}", what, e))
 }
 
-async fn handle_react_tree(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+/// Returns the component tree as `nodes`. The CLI formats the text form, so
+/// `--json` callers get the same data the text is built from.
+async fn handle_react_tree(_cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let script =
         react::scripts::TREE_SNAPSHOT.replace("{{PICK_RI}}", react::scripts::PICK_REACT_RENDERER);
@@ -14966,25 +14968,19 @@ async fn handle_react_tree(cmd: &Value, state: &DaemonState) -> Result<Value, St
     let nodes_json = parse_json_string(result, "react tree")?;
     let nodes: Vec<react::TreeNode> = serde_json::from_value(nodes_json)
         .map_err(|e| format!("Failed to parse tree nodes: {}", e))?;
-
-    let return_json = cmd.get("json").and_then(|v| v.as_bool()).unwrap_or(false);
-    if return_json {
-        let nodes_value: Vec<Value> = nodes
-            .iter()
-            .map(|n| {
-                json!({
-                    "id": n.id,
-                    "type": n.node_type,
-                    "name": n.name,
-                    "key": n.key,
-                    "parent": n.parent,
-                })
+    let nodes_value: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "type": n.node_type,
+                "name": n.name,
+                "key": n.key,
+                "parent": n.parent,
             })
-            .collect();
-        Ok(json!({ "nodes": nodes_value }))
-    } else {
-        Ok(json!({ "tree": react::format_tree(&nodes) }))
-    }
+        })
+        .collect();
+    Ok(json!({ "nodes": nodes_value }))
 }
 
 async fn handle_react_inspect(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
@@ -15018,21 +15014,21 @@ async fn handle_react_renders_start(cmd: &Value, state: &DaemonState) -> Result<
     }))
 }
 
-async fn handle_react_renders_stop(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+/// Returns the render profile. The CLI formats the text report from it.
+async fn handle_react_renders_stop(_cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let result = mgr.evaluate(react::scripts::RENDERS_STOP, None).await?;
     let data_json = parse_json_string(result, "react renders stop")?;
-    let data: react::RendersData = serde_json::from_value(data_json.clone())
+    // Validate the shape here so a malformed profile fails the command
+    // instead of reaching the formatter.
+    let _: react::RendersData = serde_json::from_value(data_json.clone())
         .map_err(|e| format!("Failed to parse renders data: {}", e))?;
-
-    let return_json = cmd.get("json").and_then(|v| v.as_bool()).unwrap_or(false);
-    if return_json {
-        Ok(data_json)
-    } else {
-        Ok(json!({ "report": react::format_renders_report(&data) }))
-    }
+    Ok(data_json)
 }
 
+/// Returns the Suspense boundaries as `boundaries`. With `onlyDynamic` it
+/// keeps the dynamic holes and echoes the flag so the CLI formats the
+/// matching report.
 async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let script =
@@ -15042,23 +15038,16 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
     let boundaries: Vec<react::Boundary> = serde_json::from_value(boundaries_json.clone())
         .map_err(|e| format!("Failed to parse suspense boundaries: {}", e))?;
 
-    let return_json = cmd.get("json").and_then(|v| v.as_bool()).unwrap_or(false);
     let only_dynamic = cmd
         .get("onlyDynamic")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if return_json {
-        // When only-dynamic is set, filter the JSON payload too so callers
-        // get consistent output regardless of format choice.
-        if only_dynamic {
-            let filtered: Vec<&react::Boundary> =
-                boundaries.iter().filter(|b| b.is_dynamic_hole()).collect();
-            Ok(json!({ "boundaries": filtered }))
-        } else {
-            Ok(json!({ "boundaries": boundaries_json }))
-        }
+    if only_dynamic {
+        let filtered: Vec<&react::Boundary> =
+            boundaries.iter().filter(|b| b.is_dynamic_hole()).collect();
+        Ok(json!({ "boundaries": filtered, "onlyDynamic": true }))
     } else {
-        Ok(json!({ "report": react::format_suspense_report(&boundaries, only_dynamic) }))
+        Ok(json!({ "boundaries": boundaries_json }))
     }
 }
 
