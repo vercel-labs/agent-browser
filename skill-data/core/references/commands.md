@@ -160,6 +160,8 @@ agent-browser get box @e1         # Get bounding box
 agent-browser get styles @e1      # Get computed styles (font, color, bg, etc.)
 ```
 
+`get attr` prints the attribute value, and an empty line when the attribute is missing, the way `get value` prints an empty line for an empty field. With `--json`, a missing attribute is `null`, so a script can tell it apart from an attribute that holds the text `null`.
+
 A batch containing only `get cdp-url` commands also skips browser launch. A mixed batch can launch a browser for its other commands.
 
 ## Check State
