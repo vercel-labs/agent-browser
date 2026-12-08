@@ -8043,6 +8043,11 @@ async fn detect_attach_connection(
         Ok(prepared) => return Ok(AttachConnection::Cdp(prepared)),
         Err(error) => error,
     };
+    // A proxy applies to this endpoint, so the CDP failure is about routing and
+    // a direct BiDi probe would leave the proxy the user configured.
+    if super::cdp::proxy::applies_to(target) {
+        return Err(cdp_error);
+    }
     let bidi = match parsed {
         Err(error) => Err(error),
         Ok(_) if bidi::attach::can_probe_attach_target(target) => {
@@ -33101,6 +33106,50 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         );
         assert!(error.contains("invalid devtools port"), "{error}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cdp_attach_never_falls_back_to_a_direct_bidi_probe() {
+        let _guard = crate::test_utils::EnvGuard::new(&[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ]);
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ] {
+            _guard.remove(name);
+        }
+        _guard.set("HTTPS_PROXY", "socks5://proxy.corp:1080");
+
+        // `cdp.proxy.invalid` never resolves, so any direct probe would fail
+        // with a name error instead of the proxy setting this must report.
+        let error = match detect_attach_connection(
+            "https://cdp.proxy.invalid:9222",
+            None,
+            &crate::tls::TrustOptions::default(),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an attach the proxy cannot carry must fail"),
+        };
+        assert!(error.contains("SOCKS proxy"), "{error}");
+        assert!(!error.contains("WebDriver BiDi"), "{error}");
     }
 
     #[test]
