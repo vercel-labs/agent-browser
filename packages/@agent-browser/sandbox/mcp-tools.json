@@ -195,7 +195,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.",
+      "description": "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.",
       "inputSchema": {
         "properties": {
           "session": {
@@ -329,7 +329,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys.",
+      "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. On WebDriver Classic, click is a plain left click without button, modifiers, or new-tab.",
       "inputSchema": {
         "properties": {
           "button": {
@@ -530,11 +530,18 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
+      "description": "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
       "inputSchema": {
         "properties": {
+          "headers": {
+            "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
           "pinTab": {
-            "description": "Strict session-to-tab binding (sticky for the session; CDP only, rejected for Firefox attach). Explicit false disables a sticky pin; omitted leaves it unchanged.",
+            "description": "Strict session-to-tab binding (sticky for the session; enforced on CDP and on owned launches, rejected on attached BiDi and WebDriver sessions). Explicit false disables a sticky pin; omitted leaves it unchanged.",
             "type": "boolean"
           },
           "session": {
@@ -542,7 +549,7 @@
             "type": "string"
           },
           "target": {
-            "description": "CDP port or URL, or a Firefox WebDriver BiDi endpoint such as ws://127.0.0.1:9333/session or http://127.0.0.1:9333?devtools=6080.",
+            "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444.",
             "type": "string"
           }
         },
@@ -555,7 +562,7 @@
       "profiles": [
         "debug"
       ],
-      "title": "Connect to browser via CDP or Firefox WebDriver BiDi"
+      "title": "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint"
     },
     {
       "annotations": {
@@ -848,7 +855,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "List available iOS simulators.",
+      "description": "List iOS simulators and connected devices.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -1521,7 +1528,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.",
+      "description": "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.",
       "inputSchema": {
         "properties": {
           "session": {
@@ -3287,7 +3294,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Scroll the page or an element.",
+      "description": "Scroll the page or an element. On WebDriver Classic, scroll reports the active frame position.",
       "inputSchema": {
         "properties": {
           "amount": {
@@ -3353,7 +3360,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted).",
+      "description": "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted). On WebDriver Classic, select drives only a native <select>.",
       "inputSchema": {
         "properties": {
           "by": {
@@ -3614,7 +3621,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Set media emulation. Firefox does not support reduced motion.",
+      "description": "Set media emulation. BiDi supports color scheme and reduced motion; Firefox supports color scheme and rejects reduced motion, and print media is not supported over BiDi.",
       "inputSchema": {
         "properties": {
           "colorScheme": {
@@ -3799,7 +3806,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid, while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+      "description": "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
       "inputSchema": {
         "properties": {
           "compact": {
@@ -3833,7 +3840,7 @@
             "type": "boolean"
           },
           "selector": {
-            "description": "Scope the snapshot to every element matching a CSS selector.",
+            "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors.",
             "type": "string"
           },
           "session": {
@@ -4759,7 +4766,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Wait for a page load state. Uses the full wait timeout and returns an error when it expires.",
+      "description": "Wait for a page load state. Uses the full wait timeout and returns an error when it expires. networkidle is not supported on WebDriver Classic.",
       "inputSchema": {
         "properties": {
           "session": {

@@ -71,7 +71,7 @@ pub struct OriginStorage {
     pub session_storage: Vec<StorageEntry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageEntry {
     pub name: String,

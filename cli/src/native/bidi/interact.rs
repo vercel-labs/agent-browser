@@ -10,7 +10,7 @@ use super::input::{
     pointer_down, pointer_hover, pointer_mousemove, pointer_move_buttons, pointer_press,
     pointer_release, pointer_up, pointer_wheel, touch_event, touch_swipe_path, touch_tap, Origin,
 };
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use super::target::{resolve_target, Target};
 use crate::native::actions::{
     next_mouse_buttons, raw_mouse, DaemonState, MouseState, PendingDialog, PointerMoveOptions,
@@ -19,10 +19,7 @@ use crate::native::element::{
     intercepted_error, not_actionable_error, ACTIONABILITY_JS, BLOCKER_AT_JS,
 };
 use crate::native::interaction::PendingRelease;
-use crate::native::interaction::{
-    dispatch_event_js, page_scroll_js, ScrollOutcome, CLICK_HREF_JS, FOCUS_JS, HIGHLIGHT_JS,
-    SCROLL_BY_JS, SCROLL_INTO_VIEW_JS,
-};
+use crate::native::interaction::{page_scroll_js, ScrollOutcome, CLICK_HREF_JS, SCROLL_BY_JS};
 use crate::native::pointer::{ClickPlan, Modifiers, MouseButton};
 
 /// Reports BiDi's in-view center plus the shared actionability and blocker verdicts, after any
@@ -149,7 +146,7 @@ struct TargetPoint {
 /// geometry is read in the isolated sandbox, so the page cannot choose the point the pointer
 /// state records.
 pub(super) async fn prepare(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: &Target,
     label: &str,
     action: PointerAction,
@@ -178,7 +175,7 @@ pub(super) async fn prepare(
 
 /// Reads the target's point in its own viewport, waiting for the page to settle after a scroll.
 async fn measure_target(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     target: &Target,
     action: PointerAction,
     label: &str,
@@ -219,7 +216,7 @@ async fn measure_target(
 /// the mapped point and waiting for the page to settle after a scroll. Reports whether any frame
 /// had to scroll, so the caller can revalidate the target afterwards.
 async fn map_through_frames(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     measured: &TargetPoint,
     label: &str,
@@ -273,7 +270,7 @@ fn reported_viewport(value: &Value) -> Option<(f64, f64)> {
 }
 
 pub(super) async fn perform_actions(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     actions: Value,
 ) -> Result<bool, String> {
@@ -294,7 +291,7 @@ pub(super) async fn perform_actions(
 /// every later browser call. The path comes from the browser's context tree and each hop from a
 /// verified frame handle, so nothing the page computes decides where the pointer is recorded.
 async fn to_root_position(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     position: (f64, f64),
 ) -> Result<(f64, f64), String> {
@@ -309,7 +306,7 @@ async fn to_root_position(
 
 /// The inverse of `to_root_position`: a point in the top-level viewport expressed in `context`.
 async fn to_context_position(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     position: (f64, f64),
 ) -> Result<(f64, f64), String> {
@@ -323,7 +320,7 @@ async fn to_context_position(
 }
 
 async fn local_mouse_position(state: &DaemonState) -> Result<(f64, f64), String> {
-    let ff = state.firefox.as_ref().ok_or("Browser not launched")?;
+    let ff = state.bidi.as_ref().ok_or("Browser not launched")?;
     to_context_position(
         ff,
         ff.contexts.active(),
@@ -349,7 +346,7 @@ fn apply_mouse_action(mouse_state: &mut MouseState, action: &Value) {
 }
 
 /// The tab that hosts `context`, cached while the context is still in the tree.
-fn host_tab(ff: &FirefoxSession, context: &str) -> String {
+fn host_tab(ff: &BidiSession, context: &str) -> String {
     match ff.contexts.tab_of(context) {
         Some(tab) => tab.to_string(),
         None => ff.contexts.active_tab().to_string(),
@@ -429,7 +426,7 @@ fn defer_modifier_release(
 /// Moves the mouse along the planned path and records where it landed. Points on the way are
 /// kept inside the viewport Firefox accepts points in; the destination is sent as asked.
 async fn move_mouse(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     mouse_state: &mut MouseState,
     context: &str,
     to: (f64, f64),
@@ -468,7 +465,7 @@ async fn move_mouse(
 /// count between `input.performActions` calls; WebDriver BiDi cannot cancel an in-flight chain,
 /// so with `--no-auto-dialog` any press queued after a dialog opens runs once the dialog closes.
 async fn perform_pointer(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     state: PointerState<'_>,
     plan: PointerPlan,
     motion: Option<&PointerMoveOptions>,
@@ -600,7 +597,7 @@ async fn act_pointer(
     value: Value,
 ) -> Result<ActionOutcome, String> {
     let options = PointerMoveOptions::from_cmd(cmd, state);
-    let ff = state.firefox.as_ref().ok_or("Browser not launched")?;
+    let ff = state.bidi.as_ref().ok_or("Browser not launched")?;
     let position = prepare(ff, target, label, action).await?;
     perform_pointer(
         ff,
@@ -622,7 +619,7 @@ async fn act_pointer(
 
 /// Performs one pointer step of a drag, reporting whether it opened a dialog.
 async fn drag_step(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     mouse: &mut MouseState,
     pending_release: &mut Option<PendingRelease>,
     context: &str,
@@ -666,7 +663,7 @@ async fn act_raw(
     value: Value,
 ) -> Result<ActionOutcome, String> {
     let (ff, mouse_state, pending_release) = (
-        &state.firefox,
+        &state.bidi,
         &mut state.mouse_state,
         &mut state.pending_pointer_release,
     );
@@ -774,7 +771,7 @@ async fn hold_modifiers(
     if keys.is_empty() {
         return Ok(false);
     }
-    let ff = state.firefox.as_ref().ok_or("Browser not launched")?;
+    let ff = state.bidi.as_ref().ok_or("Browser not launched")?;
     perform_actions(ff, context, modifier_actions(event_type, keys)).await
 }
 
@@ -844,32 +841,6 @@ pub async fn hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, String
     )
     .await?
     .value)
-}
-
-/// Focuses a ref or selector.
-pub async fn focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let target = resolve_target(state, selector).await?;
-    let ff = session(state)?;
-    let completed = ff
-        .race_prompt(
-            &target.context,
-            ff.bidi.call_function(
-                &target.context,
-                FOCUS_JS,
-                Some(target.node_ref()),
-                Vec::new(),
-            ),
-        )
-        .await?;
-    let mut value = json!({ "focused": selector });
-    if completed.is_none() {
-        value["dialogOpened"] = json!(true);
-    }
-    Ok(value)
 }
 
 /// Taps a ref or selector with a touch pointer.
@@ -950,12 +921,12 @@ pub async fn drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     let source_target = resolve_target(state, source).await?;
     let target = resolve_target(state, target_selector).await?;
     if source_target.context != target.context {
-        return Err("Dragging between different frames is not supported on Firefox".to_string());
+        return Err("Dragging between different frames is not supported on BiDi".to_string());
     }
 
     let options = PointerMoveOptions::from_cmd(cmd, state);
     let (firefox, mouse_state, pending_release) = (
-        &state.firefox,
+        &state.bidi,
         &mut state.mouse_state,
         &mut state.pending_pointer_release,
     );
@@ -1152,65 +1123,9 @@ pub async fn scroll(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     }))
 }
 
-/// Scrolls a ref or selector into view.
-pub async fn scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let target = resolve_target(state, selector).await?;
-    let smooth = state.settings.smooth_scrolling();
-    session(state)?
-        .bidi
-        .call_function(
-            &target.context,
-            SCROLL_INTO_VIEW_JS,
-            Some(target.node_ref()),
-            vec![json!(smooth)],
-        )
-        .await?;
-    Ok(json!({ "scrolled": selector }))
-}
-
-/// Dispatches a DOM event on a ref or selector.
-pub async fn dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let event_type = cmd
-        .get("event")
-        .or_else(|| cmd.get("eventType"))
-        .and_then(Value::as_str)
-        .ok_or("Missing 'event' parameter")?;
-    let js = dispatch_event_js(event_type, cmd.get("eventInit"));
-    let target = resolve_target(state, selector).await?;
-    super::forms::run(session(state)?, &target, &js, vec![]).await?;
-    Ok(json!({ "dispatched": event_type, "selector": selector }))
-}
-
-/// Highlights a ref or selector with a temporary red outline.
-pub async fn highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let selector = cmd
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'selector' parameter")?;
-    let target = resolve_target(state, selector).await?;
-    session(state)?
-        .bidi
-        .call_function(
-            &target.context,
-            HIGHLIGHT_JS,
-            Some(target.node_ref()),
-            Vec::new(),
-        )
-        .await?;
-    Ok(json!({ "highlighted": selector }))
-}
-
 fn validate_raw_mouse(cmd: &Value) -> Result<(), String> {
     if cmd.get("clickCount").is_some() {
-        return Err("Raw clickCount is not supported on Firefox".to_string());
+        return Err("Raw clickCount is not supported on BiDi".to_string());
     }
     Ok(())
 }
@@ -1245,7 +1160,7 @@ pub async fn mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let x = cmd.get("x").and_then(Value::as_f64).unwrap_or(0.0);
     let y = cmd.get("y").and_then(Value::as_f64).unwrap_or(0.0);
     let options = PointerMoveOptions::from_cmd(cmd, state);
-    let ff = state.firefox.as_ref().ok_or("Browser not launched")?;
+    let ff = state.bidi.as_ref().ok_or("Browser not launched")?;
     let context = ff.contexts.active().to_string();
     move_mouse(ff, &mut state.mouse_state, &context, (x, y), &options).await?;
     Ok(json!({ "moved": true, "x": x, "y": y }))
@@ -1428,7 +1343,7 @@ pub async fn dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .clone()
         .or_else(|| {
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active().to_string())
         })
@@ -1445,7 +1360,7 @@ pub async fn dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     if result.is_ok() || result.as_ref().err().is_some_and(prompt_gone) {
         state.pending_dialog = None;
         let (firefox, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
         );
@@ -1467,7 +1382,7 @@ pub async fn dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
 /// otherwise. A release the browser refuses because that context is gone is retried in the tab, a
 /// hold whose tab left the tree is dropped, and any other error leaves the hold for a later attempt.
 pub(crate) async fn release_pending(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     dialog: Option<&PendingDialog>,
     hold: &mut Option<PendingRelease>,
     buttons: &mut i32,
@@ -1514,7 +1429,7 @@ pub(crate) async fn release_pending(
 
 /// Sends the release for `release` at `position` in `context` and returns the browser's verdict.
 async fn send_release(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     position: (f64, f64),
     release: &PendingRelease,
@@ -1663,7 +1578,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         for (mode, options, count, duration) in [
             ("instant", json!({}), 1, 0),
             ("smooth", json!({}), 10, 0),
@@ -1726,7 +1641,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         for (button, code, mask) in [("back", 3, 8), ("forward", 4, 16)] {
             mousedown(&json!({"button": button}), &mut state)
                 .await
@@ -1754,7 +1669,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.mouse_state.x = 10.0;
         state.mouse_state.y = 20.0;
 
@@ -1795,7 +1710,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         assert_eq!(
             input_mouse(
@@ -1833,7 +1748,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.mouse_state.x = 17.0;
         state.mouse_state.y = 23.0;
         state.mouse_state.buttons = 1;
@@ -1887,7 +1802,7 @@ mod tests {
             .unwrap()
             .into();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.mouse_state.x = 17.0;
         state.mouse_state.y = 23.0;
         state.mouse_state.buttons = 1;
@@ -1937,7 +1852,7 @@ mod tests {
                 ("ctx-frame", "ctx-active"),
             ] {
                 let (mut state, _) = state_with_refs(connected).await;
-                let ff = state.firefox.as_mut().unwrap();
+                let ff = state.bidi.as_mut().unwrap();
                 ff.contexts.activate(selected_context);
                 ff.refs.retain(|(_, shared_id, _), _| shared_id != "sid-1");
                 ff.refs
@@ -1985,7 +1900,7 @@ mod tests {
     async fn a_page_cannot_choose_the_position_the_pointer_state_records() {
         for action in ["click", "hover"] {
             let (mut state, _) = state_with_refs(hostile_page).await;
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.refs.retain(|(_, shared_id, _), _| shared_id != "sid-1");
             ff.refs
                 .insert(("ctx-frame".into(), "sid-1".into(), "doc".into()), 7);
@@ -2248,7 +2163,7 @@ mod tests {
             .insert(("ctx-active".into(), "sid-1".into(), "doc".into()), 7);
         ff.refs
             .insert(("ctx-active".into(), "sid-2".into(), "doc".into()), 8);
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
             .ref_map
             .add_with_frame("e1".into(), Some(7), "button", "OK", None, None);
@@ -2260,7 +2175,7 @@ mod tests {
 
     /// Puts the target ref in `context`, so a command has to map out of the frame holding it.
     fn target_in(state: &mut DaemonState, context: &str) {
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         ff.refs.retain(|(_, shared_id, _), _| shared_id != "sid-1");
         ff.refs
             .insert((context.into(), "sid-1".into(), "doc".into()), 7);
@@ -2269,7 +2184,7 @@ mod tests {
     /// Makes `context` active while a tab still owns it, so the pointer state stays in the
     /// top-level viewport and a coordinate-less command has to be mapped back down.
     fn active_in_frame(state: &mut DaemonState, context: &str) {
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         ff.contexts.record(&json!({ "context": "ctx-active" }));
         ff.contexts.activate(context);
     }
@@ -2551,36 +2466,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn element_and_raw_pointer_commands_return_chrome_shapes() {
+    async fn raw_pointer_commands_return_chrome_shapes() {
         let (mut state, _calls) = state_with_refs(connected).await;
 
-        assert_eq!(
-            focus(&json!({ "selector": "@e1" }), &mut state)
-                .await
-                .unwrap(),
-            json!({ "focused": "@e1" })
-        );
-        assert_eq!(
-            scrollintoview(&json!({ "selector": "@e1" }), &mut state)
-                .await
-                .unwrap(),
-            json!({ "scrolled": "@e1" })
-        );
-        assert_eq!(
-            highlight(&json!({ "selector": "@e1" }), &mut state)
-                .await
-                .unwrap(),
-            json!({ "highlighted": "@e1" })
-        );
-        assert_eq!(
-            dispatch(
-                &json!({ "selector": "@e1", "event": "click", "eventInit": { "bubbles": true } }),
-                &mut state
-            )
-            .await
-            .unwrap(),
-            json!({ "dispatched": "click", "selector": "@e1" })
-        );
         assert_eq!(
             wheel(&json!({ "x": 5, "y": 6, "deltaY": 100 }), &mut state)
                 .await
@@ -2636,7 +2524,7 @@ mod tests {
             })
             .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         assert_eq!(
             scroll(&json!({ "selector": "div.scroller", "y": 120 }), &mut state)
@@ -2675,7 +2563,7 @@ mod tests {
             .await
         };
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         assert_eq!(
             scroll(&json!({ "selector": "div.scroller", "y": 120 }), &mut state)
@@ -2701,7 +2589,7 @@ mod tests {
             })
             .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         for command in [
             json!({ "selector": "div.scroller", "y": 120 }),
@@ -2770,14 +2658,14 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(error, "Raw clickCount is not supported on Firefox");
+        assert_eq!(error, "Raw clickCount is not supported on BiDi");
         let error = mouse(
             &json!({ "eventType": "mousePressed", "x": 80, "y": 90, "clickCount": 2 }),
             &mut state,
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "Raw clickCount is not supported on Firefox");
+        assert_eq!(error, "Raw clickCount is not supported on BiDi");
         assert_eq!(state.mouse_state.x, 17.0);
         assert_eq!(state.mouse_state.y, 23.0);
         assert_eq!(state.mouse_state.buttons, 1);
@@ -2813,7 +2701,7 @@ mod tests {
                 .count(),
             2
         );
-        assert!(state.firefox.as_ref().unwrap().touches.is_empty());
+        assert!(state.bidi.as_ref().unwrap().touches.is_empty());
     }
 
     /// A start that presses two fingers, the shape a pinch or a two-finger scroll uses.
@@ -2859,7 +2747,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (state, requests)
     }
 
@@ -2907,7 +2795,7 @@ mod tests {
                 "{batches:?}"
             );
         }
-        assert!(state.firefox.as_ref().unwrap().touches.is_empty());
+        assert!(state.bidi.as_ref().unwrap().touches.is_empty());
     }
 
     /// Fingers belong to the tab that pressed them: an end in another tab must not release them,
@@ -2916,7 +2804,7 @@ mod tests {
     async fn a_tab_switch_keeps_each_tabs_held_fingers_separate() {
         let (mut state, requests) = touch_session().await;
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .contexts
@@ -2928,12 +2816,7 @@ mod tests {
         )
         .await
         .unwrap();
-        state
-            .firefox
-            .as_mut()
-            .unwrap()
-            .contexts
-            .activate("ctx-other");
+        state.bidi.as_mut().unwrap().contexts.activate("ctx-other");
         input_touch(&json!({ "type": "touchEnd" }), &mut state)
             .await
             .unwrap();
@@ -2943,12 +2826,7 @@ mod tests {
             "the other tab holds no fingers, so it has nothing to release"
         );
 
-        state
-            .firefox
-            .as_mut()
-            .unwrap()
-            .contexts
-            .activate("ctx-active");
+        state.bidi.as_mut().unwrap().contexts.activate("ctx-active");
         input_touch(&json!({ "type": "touchEnd" }), &mut state)
             .await
             .unwrap();
@@ -2956,7 +2834,7 @@ mod tests {
         assert_eq!(batches.len(), 2, "{batches:?}");
         assert_eq!(batches[1]["context"], "ctx-active");
         assert_eq!(finger_steps(&batches[1], 0), ["pointerUp"]);
-        assert!(state.firefox.as_ref().unwrap().touches.is_empty());
+        assert!(state.bidi.as_ref().unwrap().touches.is_empty());
     }
 
     /// A destroyed tab takes its held fingers with it, so a context id Firefox hands to a new tab
@@ -2965,7 +2843,7 @@ mod tests {
     async fn destroying_a_tab_drops_the_fingers_it_was_holding() {
         let (mut state, requests) = touch_session().await;
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts.record(&json!({ "context": "ctx-other" }));
             ff.contexts.activate("ctx-other");
         }
@@ -2977,17 +2855,17 @@ mod tests {
 
         let mut dialog = None;
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .forget_context("ctx-other", &mut dialog);
         assert!(
-            state.firefox.as_ref().unwrap().touches.is_empty(),
+            state.bidi.as_ref().unwrap().touches.is_empty(),
             "the destroyed tab keeps no pointers"
         );
 
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts.record(&json!({ "context": "ctx-other" }));
             ff.contexts.activate("ctx-other");
         }
@@ -3008,7 +2886,7 @@ mod tests {
     async fn a_context_the_registry_never_recorded_still_releases_its_fingers() {
         let (mut state, requests) = touch_session().await;
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .contexts
@@ -3030,7 +2908,7 @@ mod tests {
         assert_eq!(finger_steps(&batches[0], 0), ["pointerMove", "pointerDown"]);
         assert_eq!(batches[1]["context"], "ctx-unknown");
         assert_eq!(finger_steps(&batches[1], 0), ["pointerUp"]);
-        assert!(state.firefox.as_ref().unwrap().touches.is_empty());
+        assert!(state.bidi.as_ref().unwrap().touches.is_empty());
     }
 
     /// The batch goes out and the prompt wins the race, so the reply never says whether the fingers
@@ -3057,14 +2935,14 @@ mod tests {
         .await;
         *events.lock().unwrap() = Some(tx);
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         assert_eq!(
             input_touch(&two_finger_start(), &mut state).await.unwrap(),
             json!({ "dispatched": "touchStart" })
         );
         assert!(
-            state.firefox.as_ref().unwrap().touches.is_empty(),
+            state.bidi.as_ref().unwrap().touches.is_empty(),
             "the batch a prompt took over was never confirmed"
         );
 
@@ -3085,7 +2963,7 @@ mod tests {
 
     /// A batch that fails moved nothing in the browser, so it must record nothing and report the
     /// failure instead of pretending the fingers are down.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_touch_batch_that_fails_records_nothing_and_reports_the_error() {
         let (ff, _tx, _calls) = fake_session_with_replies(|request| {
             if request["method"] == "input.performActions" {
@@ -3095,8 +2973,9 @@ mod tests {
             }
         })
         .await;
+        tokio::time::pause();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = input_touch(
             &json!({ "type": "touchStart", "touchPoints": [{ "x": 1, "y": 2 }] }),
@@ -3106,7 +2985,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("timed out"), "{error}");
-        assert!(state.firefox.as_ref().unwrap().touches.is_empty());
+        assert!(state.bidi.as_ref().unwrap().touches.is_empty());
     }
 
     #[tokio::test]
@@ -3156,7 +3035,7 @@ mod tests {
         .await;
         ff.contexts.activate("ctx-active");
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_dialog = Some(PendingDialog {
             dialog_type: "confirm".into(),
             message: "sure?".into(),
@@ -3249,7 +3128,7 @@ mod tests {
         .unwrap();
         ff.contexts.activate("ctx-iframe");
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let result = click(
             &json!({ "selector": "#close-iframe", "modifiers": 8 }),
@@ -3391,7 +3270,7 @@ mod tests {
         .unwrap();
         ff.contexts.activate("ctx-active");
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (state, requests)
     }
 
@@ -3526,7 +3405,7 @@ mod tests {
         }))
         .unwrap();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let mut hold = hold_release(
             "ctx-frame",
             "ctx-tab",
@@ -3539,7 +3418,7 @@ mod tests {
         state.pending_pointer_release = Some(hold);
 
         release_pending(
-            state.firefox.as_ref().unwrap(),
+            state.bidi.as_ref().unwrap(),
             None,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
@@ -3579,7 +3458,7 @@ mod tests {
         .unwrap();
         ff.contexts.activate("ctx-active");
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.mouse_state.x = 10.0;
         state.mouse_state.y = 20.0;
 
@@ -3646,10 +3525,7 @@ mod tests {
         prompt_error: Option<&'static str>,
         release_error: Option<&'static str>,
         release_error_context: Option<&'static str>,
-    ) -> (
-        FirefoxSession,
-        Arc<Mutex<Vec<(String, String, (f64, f64))>>>,
-    ) {
+    ) -> (BidiSession, Arc<Mutex<Vec<(String, String, (f64, f64))>>>) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -3712,7 +3588,7 @@ mod tests {
     async fn a_gone_prompt_still_releases_the_button_it_left_held() {
         let (ff, sent) = session_answering(Some("no such alert"), None, None).await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_dialog = Some(pending_prompt("ctx-active"));
         state.pending_pointer_release =
             Some(held_release("ctx-active", "ctx-active", MouseButton::Right));
@@ -3739,7 +3615,7 @@ mod tests {
         for code in ["internal error", "no such alert"] {
             let (ff, sent) = session_answering(None, Some(code), None).await;
             let mut state = DaemonState::new();
-            state.firefox = Some(ff);
+            state.bidi = Some(ff);
             state.pending_dialog = Some(pending_prompt("ctx-active"));
             state.pending_pointer_release =
                 Some(held_release("ctx-active", "ctx-active", MouseButton::Left));
@@ -3764,7 +3640,7 @@ mod tests {
     async fn an_unrelated_prompt_error_keeps_the_dialog_and_the_held_button() {
         let (ff, _sent) = session_answering(Some("internal error"), None, None).await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_dialog = Some(pending_prompt("ctx-active"));
         state.pending_pointer_release =
             Some(held_release("ctx-active", "ctx-active", MouseButton::Left));
@@ -3790,12 +3666,12 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_pointer_release = unblocked("ctx-active", "ctx-frame", MouseButton::Right);
         state.mouse_state.buttons = 2;
 
         let (firefox, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
         );
@@ -3837,12 +3713,12 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_pointer_release = unblocked("ctx-closed", "ctx-closed", MouseButton::Left);
         state.mouse_state.buttons = 3;
 
         let (firefox, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
         );
@@ -3863,13 +3739,13 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.pending_dialog = Some(pending_prompt("ctx-active"));
         state.pending_pointer_release = unblocked("ctx-active", "ctx-active", MouseButton::Left);
         state.mouse_state.buttons = 1;
 
         let (firefox, dialog, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             state.pending_dialog.as_ref(),
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
@@ -3914,9 +3790,9 @@ mod tests {
     async fn a_frame_that_dies_before_the_send_is_released_at_its_tab() {
         let (ff, sent) = session_answering(None, Some("no such frame"), Some("ctx-frame")).await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .contexts
@@ -3925,7 +3801,7 @@ mod tests {
         state.mouse_state.buttons = 2;
 
         let (firefox, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
         );
@@ -4012,7 +3888,7 @@ mod tests {
         ff.refs
             .insert(("ctx-active".into(), "sid-1".into(), "doc".into()), 7);
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
             .ref_map
             .add_with_frame("e1".into(), Some(7), "button", "OK", None, None);
@@ -4042,7 +3918,7 @@ mod tests {
 
         state.pending_pointer_release.as_mut().unwrap().blocked = false;
         let (firefox, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
         );
@@ -4057,10 +3933,10 @@ mod tests {
         click(&json!({ "selector": "@e1" }), &mut state)
             .await
             .unwrap();
-        state.firefox.as_mut().unwrap().contexts.remove("ctx-frame");
+        state.bidi.as_mut().unwrap().contexts.remove("ctx-frame");
         state.pending_pointer_release.as_mut().unwrap().blocked = false;
         let (firefox, hold, buttons) = (
-            &state.firefox,
+            &state.bidi,
             &mut state.pending_pointer_release,
             &mut state.mouse_state.buttons,
         );
@@ -4076,8 +3952,8 @@ mod tests {
     async fn mouseup_in_another_tab_keeps_the_pending_release() {
         let (ff, _tx, _) = fake_session_with(|_| json!({})).await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
-        let ff = state.firefox.as_mut().unwrap();
+        state.bidi = Some(ff);
+        let ff = state.bidi.as_mut().unwrap();
         ff.contexts.record(&json!({"context": "ctx-second"}));
         ff.contexts.activate("ctx-second");
         state.pending_pointer_release =
@@ -4097,9 +3973,9 @@ mod tests {
     async fn a_prompt_in_another_tab_keeps_this_tabs_held_button() {
         let (ff, _tx, _) = fake_session_with(|_| json!({})).await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .contexts
@@ -4128,9 +4004,9 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
-            .firefox
+            .bidi
             .as_mut()
             .unwrap()
             .contexts
@@ -4156,9 +4032,9 @@ mod tests {
     async fn a_prompt_in_a_sibling_frame_keeps_the_holds_button() {
         let (ff, _tx, _) = fake_session_with(|_| json!({})).await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts
                 .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
             ff.contexts
@@ -4230,58 +4106,5 @@ mod tests {
             .unwrap();
             assert!(!release.as_ref().unwrap().blocked, "{tracked:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn focus_returns_when_onfocus_opens_a_prompt() {
-        let prompt = json!({
-            "type": "event",
-            "method": "browsingContext.userPromptOpened",
-            "params": { "context": "ctx-active", "type": "alert", "message": "focus" },
-        });
-        let events: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>> =
-            Arc::new(Mutex::new(None));
-        let sender = events.clone();
-        let (mut ff, tx, _) = fake_session_with_replies(move |request| {
-            if request["method"] == "script.callFunction"
-                && request["params"]["functionDeclaration"] == FOCUS_JS
-            {
-                if let Some(tx) = sender.lock().unwrap().as_ref() {
-                    tx.send(prompt.clone()).unwrap();
-                }
-                return FakeReply::Silent;
-            }
-            if request["method"] == "script.callFunction"
-                && request["params"]["functionDeclaration"] == "() => document"
-            {
-                return FakeReply::Result(
-                    json!({ "type": "success", "result": { "type": "node", "sharedId": "doc" } }),
-                );
-            }
-            FakeReply::Result(
-                json!({ "type": "success", "result": { "type": "boolean", "value": true } }),
-            )
-        })
-        .await;
-        *events.lock().unwrap() = Some(tx);
-        ff.auto_dialog
-            .store(false, std::sync::atomic::Ordering::Release);
-        ff.refs
-            .insert(("ctx-active".into(), "sid-1".into(), "doc".into()), 7);
-        let mut state = DaemonState::new();
-        state.firefox = Some(ff);
-        state
-            .ref_map
-            .add_with_frame("e1".into(), Some(7), "textbox", "Name", None, None);
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            focus(&json!({ "selector": "@e1" }), &mut state),
-        )
-        .await
-        .expect("focus must not stall when onfocus opens a prompt")
-        .unwrap();
-        assert_eq!(result["focused"], "@e1");
-        assert_eq!(result["dialogOpened"], true);
     }
 }

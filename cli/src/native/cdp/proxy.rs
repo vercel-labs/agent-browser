@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::http::Request;
+use tokio_tungstenite::tungstenite::http::{Request, Uri};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::Connector;
 use url::Url;
@@ -38,6 +38,62 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// more than this is not speaking HTTP, so stop reading instead of buffering
 /// an unbounded reply.
 const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
+
+/// Marks a message as a routing failure, meaning the proxy setting itself
+/// cannot carry the connection. Protocol detection stops on one instead of
+/// probing another protocol, which would leave the configured proxy.
+const ROUTING_ERROR_PREFIX: &str = "CDP proxy routing failed: ";
+
+/// Whether `message` is a routing failure from this module.
+pub(crate) fn is_routing_error(message: &str) -> bool {
+    message.contains(ROUTING_ERROR_PREFIX)
+}
+
+/// Prefix a message as a routing failure. The message never carries a proxy
+/// value, so credentials cannot reach an error report.
+pub(crate) fn routing_error(message: impl std::fmt::Display) -> String {
+    format!("{ROUTING_ERROR_PREFIX}{message}")
+}
+
+/// One proxy variable as the environment holds it. A variable that is set but
+/// not valid UTF-8 stays distinct from an unset one: it cannot name a proxy,
+/// and the connection must not be sent direct instead.
+pub(crate) enum EnvValue {
+    Unset,
+    Value(String),
+    NotUtf8,
+}
+
+/// Reads the proxy variables, so the process environment and a test map share
+/// one resolver.
+pub(crate) trait ProxyEnv {
+    fn get(&self, name: &str) -> EnvValue;
+}
+
+impl<F: Fn(&str) -> Option<String>> ProxyEnv for F {
+    fn get(&self, name: &str) -> EnvValue {
+        match self(name) {
+            Some(value) => EnvValue::Value(value),
+            None => EnvValue::Unset,
+        }
+    }
+}
+
+/// The process environment. `var_os` keeps a set-but-non-UTF-8 variable
+/// visible, where `var` would report it unset and send the request direct.
+pub(crate) struct ProcessEnv;
+
+impl ProxyEnv for ProcessEnv {
+    fn get(&self, name: &str) -> EnvValue {
+        match std::env::var_os(name) {
+            None => EnvValue::Unset,
+            Some(value) => match value.into_string() {
+                Ok(value) => EnvValue::Value(value),
+                Err(_) => EnvValue::NotUtf8,
+            },
+        }
+    }
+}
 
 /// A proxy selected for one WebSocket endpoint.
 pub(crate) struct ProxyTunnel {
@@ -175,17 +231,28 @@ async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
 /// The proxy that applies to `target`, if one does. `Ok(None)` means connect
 /// directly: the endpoint is loopback, `NO_PROXY` covers it, or no proxy
 /// variable is set for its scheme.
-pub(crate) fn tunnel_for(
+pub(crate) fn tunnel_for<E: ProxyEnv + ?Sized>(
     target: &Url,
-    env: &impl Fn(&str) -> Option<String>,
+    env: &E,
+) -> Result<Option<ProxyTunnel>, String> {
+    tunnel_decision(target, env).map_err(routing_error)
+}
+
+/// [`tunnel_for`] before its errors are marked as routing failures.
+fn tunnel_decision<E: ProxyEnv + ?Sized>(
+    target: &Url,
+    env: &E,
 ) -> Result<Option<ProxyTunnel>, String> {
     let Some((host, port)) = target_endpoint(target) else {
         return Ok(None);
     };
-    if is_loopback(&host) || bypassed(&host, port, env) {
+    if is_loopback(&host) {
         return Ok(None);
     }
-    let Some((source, raw)) = proxy_setting(target.scheme(), env) else {
+    if bypassed(&host, port, env)? {
+        return Ok(None);
+    }
+    let Some((source, raw)) = proxy_setting(target.scheme(), env)? else {
         return Ok(None);
     };
     let proxy = parse_proxy_url(&raw, source)?;
@@ -201,11 +268,11 @@ pub(crate) fn tunnel_for(
 /// dialled directly either way. Callers use this to skip a direct TCP probe,
 /// which would both leave the proxy and stall the connect it is waiting for.
 pub(crate) fn applies_to(input: &str) -> bool {
-    applies_to_with(input, &|name| std::env::var(name).ok())
+    applies_to_with(input, &ProcessEnv)
 }
 
 /// `applies_to`, reading the proxy variables from `env` instead of the process.
-pub(crate) fn applies_to_with(input: &str, env: &impl Fn(&str) -> Option<String>) -> bool {
+pub(crate) fn applies_to_with<E: ProxyEnv + ?Sized>(input: &str, env: &E) -> bool {
     let Ok(url) = Url::parse(input) else {
         return false;
     };
@@ -218,14 +285,30 @@ pub(crate) fn applies_to_with(input: &str, env: &impl Fn(&str) -> Option<String>
 /// The proxy an HTTP request to `url` must use. Discovery and the WebSocket
 /// attach must route identically, so the request client asks here instead of
 /// reading the proxy variables itself. `Ok(None)` means connect directly.
-pub(crate) fn http_proxy(
-    url: &Url,
-    env: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<Url>, String> {
+pub(crate) fn http_proxy<E: ProxyEnv + ?Sized>(url: &Url, env: &E) -> Result<Option<Url>, String> {
     let Some(target) = as_websocket_url(url) else {
         return Ok(None);
     };
     Ok(tunnel_for(&target, env)?.map(|tunnel| tunnel.proxy))
+}
+
+/// Route a request client through the proxy this module selects for `url`.
+/// Callers keep their TLS and redirect settings; the routing decision stays in
+/// one place, so an HTTP request and the WebSocket attach that follows it never
+/// diverge.
+pub(crate) fn route_through_proxy<E: ProxyEnv + ?Sized>(
+    builder: reqwest::ClientBuilder,
+    url: &Url,
+    env: &E,
+) -> Result<reqwest::ClientBuilder, String> {
+    let builder = builder.no_proxy();
+    match http_proxy(url, env)? {
+        Some(proxy) => Ok(builder.proxy(
+            reqwest::Proxy::all(proxy.as_str())
+                .map_err(|error| routing_error(format!("invalid proxy URL: {error}")))?,
+        )),
+        None => Ok(builder),
+    }
 }
 
 /// The WebSocket URL a CDP URL stands for. Discovery probes an `http` endpoint
@@ -247,40 +330,55 @@ fn as_websocket_url(url: &Url) -> Option<Url> {
     }
 }
 
+/// Why a proxied WebSocket connect failed. Routing errors come from the proxy
+/// decision or the tunnel before the handshake; a handshake error stays typed
+/// so callers keep their HTTP status and TLS classification.
+#[derive(Debug)]
+pub(crate) enum ConnectError {
+    Routing(String),
+    Handshake(Box<tokio_tungstenite::tungstenite::Error>),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Routing(message) => f.write_str(message),
+            Self::Handshake(error) => write!(f, "{error}"),
+        }
+    }
+}
+
 /// Open `request` as a WebSocket, through the proxy the environment names.
 pub(crate) async fn connect(
     request: Request<()>,
     ws_config: Option<WebSocketConfig>,
     connector: Option<Connector>,
-) -> Result<WsStream, String> {
-    connect_with(request, ws_config, connector, |name| {
-        std::env::var(name).ok()
-    })
-    .await
+) -> Result<WsStream, ConnectError> {
+    connect_with(request, ws_config, connector, &ProcessEnv).await
 }
 
 /// `connect`, reading the proxy variables from `env` instead of the process.
-pub(crate) async fn connect_with(
+pub(crate) async fn connect_with<E: ProxyEnv + ?Sized>(
     request: Request<()>,
     ws_config: Option<WebSocketConfig>,
     connector: Option<Connector>,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<WsStream, String> {
+    env: &E,
+) -> Result<WsStream, ConnectError> {
     let target = Url::parse(&request.uri().to_string())
-        .map_err(|error| format!("Invalid WebSocket URL: {error}"))?;
-    let Some(tunnel) = tunnel_for(&target, &env)? else {
+        .map_err(|error| ConnectError::Routing(format!("Invalid WebSocket URL: {error}")))?;
+    let Some(tunnel) = tunnel_for(&target, env).map_err(ConnectError::Routing)? else {
         return tokio_tungstenite::connect_async_tls_with_config(
             request, ws_config, false, connector,
         )
         .await
         .map(|(stream, _)| stream)
-        .map_err(|error| error.to_string());
+        .map_err(|error| ConnectError::Handshake(Box::new(error)));
     };
-    let stream = tunnel.open().await?;
+    let stream = tunnel.open().await.map_err(ConnectError::Routing)?;
     tokio_tungstenite::client_async_tls_with_config(request, stream, ws_config, connector)
         .await
         .map(|(stream, _)| stream)
-        .map_err(|error| error.to_string())
+        .map_err(|error| ConnectError::Handshake(Box::new(error)))
 }
 
 /// The endpoint's host and port. `port_or_known_default` knows the `ws` and
@@ -336,14 +434,27 @@ fn is_loopback(host: &str) -> bool {
 
 /// Whether `NO_PROXY` sends this endpoint direct. `NO_PROXY` wins over
 /// `no_proxy`, as in curl and reqwest.
-fn bypassed(host: &str, port: u16, env: &impl Fn(&str) -> Option<String>) -> bool {
-    let Some(raw) = env("NO_PROXY").or_else(|| env("no_proxy")) else {
-        return false;
+fn bypassed<E: ProxyEnv + ?Sized>(host: &str, port: u16, env: &E) -> Result<bool, String> {
+    let raw = match env.get("NO_PROXY") {
+        EnvValue::Unset => env.get("no_proxy"),
+        value => value,
     };
-    raw.split(',')
+    let raw = match raw {
+        EnvValue::Unset => return Ok(false),
+        EnvValue::NotUtf8 => return Err(not_utf8_error("NO_PROXY")),
+        EnvValue::Value(raw) => raw,
+    };
+    Ok(raw
+        .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .any(|entry| pattern_matches(entry, host, port))
+        .any(|entry| pattern_matches(entry, host, port)))
+}
+
+/// A proxy variable this process cannot read must fail closed rather than look
+/// unset, which would connect around the proxy the user configured.
+fn not_utf8_error(name: &str) -> String {
+    format!("{name} is set but is not valid UTF-8; unset it or use an http:// proxy URL")
 }
 
 /// One `NO_PROXY` entry. `*` matches every host, an address or CIDR matches
@@ -432,29 +543,37 @@ fn in_network(target: IpAddr, network: IpAddr, bits: u8) -> bool {
 
 /// The proxy variable for a WebSocket scheme, and its value. `ALL_PROXY`
 /// covers a scheme with no variable of its own.
-fn proxy_setting(
+fn proxy_setting<E: ProxyEnv + ?Sized>(
     scheme: &str,
-    env: &impl Fn(&str) -> Option<String>,
-) -> Option<(&'static str, String)> {
+    env: &E,
+) -> Result<Option<(&'static str, String)>, String> {
     // httpoxy: a CGI request can set HTTP_PROXY, so no proxy variable is
     // trusted there.
-    if env("REQUEST_METHOD").is_some() {
-        return None;
+    if !matches!(env.get("REQUEST_METHOD"), EnvValue::Unset) {
+        return Ok(None);
     }
     let names: [&'static str; 4] = if scheme.eq_ignore_ascii_case("wss") {
         ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
     } else {
         ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
     };
-    names
-        .into_iter()
-        .find_map(|name| read_var(env, name).map(|value| (name, value)))
+    for name in names {
+        if let Some(value) = read_var(env, name)? {
+            return Ok(Some((name, value)));
+        }
+    }
+    Ok(None)
 }
 
-fn read_var(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
-    env(name)
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+fn read_var<E: ProxyEnv + ?Sized>(env: &E, name: &str) -> Result<Option<String>, String> {
+    match env.get(name) {
+        EnvValue::Unset => Ok(None),
+        EnvValue::NotUtf8 => Err(not_utf8_error(name)),
+        EnvValue::Value(value) => {
+            let value = value.trim().to_string();
+            Ok((!value.is_empty()).then_some(value))
+        }
+    }
 }
 
 /// Parse a proxy variable, naming the variable rather than its value in an
@@ -465,7 +584,23 @@ fn parse_proxy_url(raw: &str, source: &str) -> Result<Url, String> {
     } else {
         format!("http://{raw}")
     };
-    Url::parse(&candidate).map_err(|error| format!("invalid proxy URL in {source}: {error}"))
+    let proxy = Url::parse(&candidate)
+        .map_err(|error| format!("invalid proxy URL in {source}: {error}"))?;
+    ensure_http_proxy_uri(&proxy, source)?;
+    Ok(proxy)
+}
+
+/// reqwest hands the proxy URL to hyper, which re-parses it as an `http::Uri`
+/// and silently drops a proxy it cannot parse, sending the request direct.
+/// `url::Url` accepts a few values `http::Uri` does not, so reject them here
+/// and name the variable instead of its value.
+fn ensure_http_proxy_uri(proxy: &Url, source: &str) -> Result<(), String> {
+    match proxy.as_str().parse::<Uri>() {
+        Ok(uri) if uri.authority().is_some() => Ok(()),
+        _ => Err(format!(
+            "the proxy in {source} cannot be parsed as an HTTP proxy URI; use an http:// proxy"
+        )),
+    }
 }
 
 /// Reject a proxy this module cannot tunnel through. Connecting directly
@@ -583,7 +718,7 @@ mod tests {
     const TEST_SERVER_KEY_DER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg5COE4FsqfN+QDsmRLA2TYtMxW/vVKsqIX/4W1uyKPaKhRANCAASvH1NkG2PfvYXKqUOm/CqMEwpNSJcas3NMzrJmU1RocilfCo4TKsdOr+mMJPZBElH+prDlf7wPKjVjD8LNs+/4";
 
     fn tunnel(target: &str, pairs: &[(&str, &str)]) -> Option<String> {
-        tunnel_for(&Url::parse(target).unwrap(), &|name| {
+        tunnel_for(&Url::parse(target).unwrap(), &|name: &str| {
             pairs
                 .iter()
                 .find(|(key, _)| *key == name)
@@ -594,7 +729,7 @@ mod tests {
     }
 
     fn tunnel_error(target: &str, pairs: &[(&str, &str)]) -> String {
-        match tunnel_for(&Url::parse(target).unwrap(), &|name| {
+        match tunnel_for(&Url::parse(target).unwrap(), &|name: &str| {
             pairs
                 .iter()
                 .find(|(key, _)| *key == name)
@@ -658,7 +793,7 @@ mod tests {
         let request = format!("ws://cdp.proxy.test:{}/cdp", target.port())
             .into_client_request()
             .unwrap();
-        let stream = connect_with(request, None, None, move |name| {
+        let stream = connect_with(request, None, None, &move |name: &str| {
             (name == "HTTP_PROXY").then(|| proxy_url.clone())
         })
         .await
@@ -985,6 +1120,63 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_url_that_is_not_an_http_uri_is_rejected() {
+        // reqwest re-parses a proxy URL as an `http::Uri` and silently drops one
+        // it cannot parse, which would send the request direct. The guard names
+        // the variable, never the value.
+        let proxy = Url::parse("file:///tmp/private-proxy").unwrap();
+        let error = ensure_http_proxy_uri(&proxy, "HTTPS_PROXY").unwrap_err();
+        assert!(error.contains("HTTPS_PROXY"), "{error}");
+        assert!(!error.contains("private-proxy"), "{error}");
+    }
+
+    #[test]
+    fn every_accepted_proxy_url_is_an_http_uri() {
+        for raw in [
+            "proxy.example.com:3128",
+            "http://user:pass@proxy.example.com:3128",
+            "http://\u{fc}n\u{ef}code.example:3128",
+            "http://[::1]:3128",
+        ] {
+            let proxy = parse_proxy_url(raw, "HTTPS_PROXY").unwrap();
+            assert!(proxy.as_str().parse::<Uri>().is_ok(), "{raw}");
+        }
+    }
+
+    /// A variable this process holds but cannot decode as UTF-8.
+    struct NotUtf8Env;
+
+    impl ProxyEnv for NotUtf8Env {
+        fn get(&self, name: &str) -> EnvValue {
+            match name {
+                "HTTPS_PROXY" | "HTTP_PROXY" => EnvValue::NotUtf8,
+                _ => EnvValue::Unset,
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_proxy_variable_fails_closed_as_a_routing_error() {
+        for target in ["wss://cdp.example.com/ws", "ws://cdp.example.com/ws"] {
+            let Err(error) = tunnel_for(&Url::parse(target).unwrap(), &NotUtf8Env) else {
+                panic!("{target} must report the unreadable variable");
+            };
+            assert!(is_routing_error(&error), "{error}");
+            assert!(error.contains("not valid UTF-8"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_process_reader_keeps_a_non_utf8_value_visible() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = "AGENT_BROWSER_TEST_NON_UTF8_PROXY";
+        let _guard = crate::test_utils::EnvGuard::new(&[name]);
+        std::env::set_var(name, std::ffi::OsString::from_vec(vec![b'h', 0x80]));
+        assert!(matches!(ProcessEnv.get(name), EnvValue::NotUtf8));
+    }
+
+    #[test]
     fn a_cgi_request_does_not_trust_http_proxy() {
         let pairs = [
             ("REQUEST_METHOD", "GET"),
@@ -1001,7 +1193,7 @@ mod tests {
         )];
         let tunnel = tunnel_for(
             &Url::parse("wss://cdp.example.com/devtools/browser").unwrap(),
-            &|name| {
+            &|name: &str| {
                 pairs
                     .iter()
                     .find(|(key, _)| *key == name)
@@ -1249,7 +1441,7 @@ mod tests {
             .into_client_request()
             .unwrap();
         let proxy_url = format!("http://{}", proxy.addr);
-        let stream = connect_with(request, None, None, move |name| {
+        let stream = connect_with(request, None, None, &move |name: &str| {
             (name == "HTTP_PROXY").then(|| proxy_url.clone())
         })
         .await
@@ -1289,7 +1481,7 @@ mod tests {
         let request = format!("wss://cdp.proxy.test:{}/cdp", target.port())
             .into_client_request()
             .unwrap();
-        let stream = connect_with(request, None, connector, move |name| {
+        let stream = connect_with(request, None, connector, &move |name: &str| {
             (name == "HTTPS_PROXY").then(|| proxy_url.clone())
         })
         .await
@@ -1316,7 +1508,7 @@ mod tests {
         let request = format!("ws://cdp.proxy.test:{}/cdp", target.port())
             .into_client_request()
             .unwrap();
-        let stream = connect_with(request, None, None, move |name| {
+        let stream = connect_with(request, None, None, &move |name: &str| {
             (name == "HTTP_PROXY").then(|| proxy_url.clone())
         })
         .await
@@ -1333,11 +1525,12 @@ mod tests {
         let request = format!("ws://cdp.proxy.test:{}/cdp", target.port())
             .into_client_request()
             .unwrap();
-        let error = connect_with(request, None, None, move |name| {
+        let error = connect_with(request, None, None, &move |name: &str| {
             (name == "HTTP_PROXY").then(|| proxy_url.clone())
         })
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("requires authentication"), "{error}");
         assert!(!error.contains("s3cret"), "{error}");
     }
@@ -1350,11 +1543,12 @@ mod tests {
         let request = format!("ws://cdp.proxy.test:{}/cdp", target.port())
             .into_client_request()
             .unwrap();
-        let error = connect_with(request, None, None, move |name| {
+        let error = connect_with(request, None, None, &move |name: &str| {
             (name == "HTTP_PROXY").then(|| proxy_url.clone())
         })
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("refused the tunnel"), "{error}");
         assert!(error.contains("HTTP 403"), "{error}");
         assert!(!error.contains("Forbidden"), "{error}");
@@ -1376,11 +1570,12 @@ mod tests {
         });
         let proxy_url = format!("http://{addr}");
         let request = "ws://cdp.proxy.test:80/cdp".into_client_request().unwrap();
-        let error = connect_with(request, None, None, move |name| {
+        let error = connect_with(request, None, None, &move |name: &str| {
             (name == "HTTP_PROXY").then(|| proxy_url.clone())
         })
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("CONNECT response"), "{error}");
     }
 }
