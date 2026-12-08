@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Drop Overlay Probe</title>
+  <style>
+    body { margin: 16px; }
+    #card { width: 120px; height: 60px; background: lightblue; user-select: none; }
+    #wrap { position: relative; width: 300px; height: 200px; margin-top: 24px; }
+    #column { width: 100%; height: 100%; background: #eee; }
+    #drop-overlay { position: absolute; inset: 0; background: lightgreen; }
+    #drop-overlay:not(.on), #vanishing.gone { display: none; }
+    #vanishing { width: 300px; height: 80px; margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <div id="card">card</div>
+  <div id="wrap">
+    <div id="column">column</div>
+    <div id="drop-overlay">Drop here</div>
+  </div>
+  <div id="vanishing">vanishing</div>
+  <script>
+    const probe = window.__dropOverlayProbe = {
+      events: [],
+      captureOnPress: false,
+      captureEvents: [],
+      cardClicks: 0,
+    };
+    const card = document.getElementById("card");
+    const overlay = document.getElementById("drop-overlay");
+    const vanishing = document.getElementById("vanishing");
+
+    for (const type of ["mousedown", "mouseup"]) {
+      document.addEventListener(type, (event) => {
+        const target = event.target.id || event.target.tagName;
+        probe.events.push(`${type} on ${target}`);
+      }, true);
+    }
+
+    card.addEventListener("pointerdown", (event) => {
+      if (probe.captureOnPress) card.setPointerCapture(event.pointerId);
+    });
+    for (const type of ["gotpointercapture", "lostpointercapture"]) {
+      card.addEventListener(type, () => probe.captureEvents.push(type));
+    }
+
+    card.addEventListener("click", () => {
+      probe.cardClicks += 1;
+    });
+
+    card.addEventListener("mousedown", () => {
+      overlay.classList.add("on");
+      vanishing.classList.add("gone");
+    });
+    document.addEventListener("mouseup", () => {
+      overlay.classList.remove("on");
+      vanishing.classList.remove("gone");
+    });
+  </script>
+</body>
+</html>

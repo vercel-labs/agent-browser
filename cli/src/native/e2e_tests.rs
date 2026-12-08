@@ -146,6 +146,8 @@ async fn e2e_empty_table_cell_refs_resolve() {
 fn native_test_fixture_html(name: &str) -> &'static str {
     match name {
         "drag_probe" => include_str!("test_fixtures/drag_probe.html"),
+        "drag_far_probe" => include_str!("test_fixtures/drag_far_probe.html"),
+        "drop_overlay_probe" => include_str!("test_fixtures/drop_overlay_probe.html"),
         "click_probe" => include_str!("test_fixtures/click_probe.html"),
         "wheel_probe" => include_str!("test_fixtures/wheel_probe.html"),
         "html5_drag_probe" => include_str!("test_fixtures/html5_drag_probe.html"),
@@ -8452,6 +8454,73 @@ async fn e2e_mouse_drag_reaches_pointer_capture_target() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_drag_keeps_the_chosen_drop_node_when_its_selector_changes() {
+    let html = r#"<!doctype html>
+        <style>
+            #src, #dest { position:absolute; top:50px; width:100px; height:80px }
+            #src { left:30px } #dest { left:230px }
+        </style>
+        <div id="src" draggable="true">Card</div><div id="dest" class="available">Drop here</div>
+        <script>
+            window.events = [];
+            const [phase, mode] = location.hash.slice(1).split('-');
+            const src = document.querySelector('#src');
+            const dest = document.querySelector('#dest');
+            if (phase !== 'dragenter') dest.style.top = '200vh';
+            src.ondragstart = e => {
+                window.targetOffscreenAtDragStart = dest.getBoundingClientRect().top >= innerHeight;
+                e.dataTransfer.setData('text/plain', 'card');
+            };
+            document.ondragover = e => e.preventDefault();
+            document.ondrop = e => {
+                e.preventDefault();
+                const receiver = e.target === dest ? 'original' : 'other';
+                events.push('drop ' + receiver + ' ' + e.dataTransfer.getData('text/plain'));
+            };
+            const trigger = phase === 'dragenter' ? dest : src;
+            trigger.addEventListener(phase, () => {
+                events.push(phase);
+                if (mode === 'replace') dest.replaceWith(dest.cloneNode(true));
+                else dest.className = 'over';
+            }, {once:true});
+        </script>"#;
+    let mut state = launch_headless().await;
+    for phase in ["mousedown", "dragstart", "dragenter"] {
+        for mode in ["rename", "replace"] {
+            let url = format!(
+                "data:text/html;base64,{}#{phase}-{mode}",
+                STANDARD.encode(html)
+            );
+            navigate_to(&mut state, "about:blank").await;
+            navigate_to(&mut state, &url).await;
+            let result = drag(&mut state, "#src", ".available").await;
+            assert_eq!(
+                result["success"],
+                mode == "rename",
+                "{phase}-{mode}: {result}"
+            );
+            let expected = if mode == "rename" {
+                json!([phase, "drop original card"])
+            } else {
+                json!([phase])
+            };
+            assert_evaluate(&mut state, "events", "window.events", expected).await;
+            if mode == "rename" && phase != "dragenter" {
+                assert_evaluate(
+                    &mut state,
+                    "offscreen",
+                    "window.targetOffscreenAtDragStart",
+                    json!(true),
+                )
+                .await;
+            }
+        }
+    }
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_drag_action_sends_buttons_during_move() {
     let mut state = DaemonState::new();
 
@@ -8515,6 +8584,1102 @@ async fn e2e_drag_action_sends_buttons_during_move() {
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     assert_success(&resp);
+}
+
+async fn launch_headless() -> DaemonState {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "launch", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    state
+}
+
+async fn navigate_to(state: &mut DaemonState, url: &str) {
+    assert_success(
+        &execute_command(
+            &json!({ "id": "open", "action": "navigate", "url": url }),
+            state,
+        )
+        .await,
+    );
+}
+
+async fn close_browser(state: &mut DaemonState) {
+    assert_success(&execute_command(&json!({ "id": "close", "action": "close" }), state).await);
+}
+
+async fn drag(state: &mut DaemonState, source: &str, target: &str) -> Value {
+    execute_command(
+        &json!({ "id": "drag", "action": "drag", "source": source, "target": target }),
+        state,
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_presses_only_the_source_chosen_before_hover() {
+    let html = r#"<!doctype html>
+        <style>
+            .card, #dest { position: absolute; left: 80px; top: 60px; width: 120px; height: 80px; }
+            .narrow #source { left: 300px; width: 1px; overflow: hidden; }
+            #dest { top: 2200px; }
+            #handle { display: block; width: 100%; height: 100%; }
+        </style>
+        <body class="MODE">
+        <div class="card" id="other" draggable="true">Other card</div>
+        <div class="card" id="source" draggable="true" role="button" aria-label="Source card">
+            <span id="handle">Handle</span>
+        </div>
+        <div id="dest">Destination</div>
+        <script>
+            window.trace = [];
+            const card = document.querySelector('#source');
+            card.addEventListener('mouseenter', () => {
+                trace.push('enter');
+                if (!['move', 'reassign'].includes('MODE')) return;
+                card.style.left = '280px';
+                if ('MODE' === 'reassign') {
+                    card.removeAttribute('id');
+                    document.querySelector('#other').id = 'source';
+                }
+            }, {once: true});
+            document.addEventListener('mousedown', e => trace.push('press ' + e.target.id));
+            document.addEventListener('dragstart', e => {
+                e.dataTransfer.setData('text/plain', e.target === card ? 'original' : 'other');
+            });
+            document.addEventListener('dragover', e => e.preventDefault());
+            document.addEventListener('drop', e => {
+                e.preventDefault();
+                trace.push('drop ' + e.target.id + ' ' + e.dataTransfer.getData('text/plain'));
+            });
+        </script>"#;
+    let mut state = launch_headless().await;
+    for mode in ["stable", "narrow", "move", "reassign"] {
+        assert_success(
+            &execute_command(
+                &json!({"id":"reset","action":"mousemove","x":0,"y":0}),
+                &mut state,
+            )
+            .await,
+        );
+        let url = format!(
+            "data:text/html;base64,{}",
+            STANDARD.encode(html.replace("MODE", mode))
+        );
+        navigate_to(&mut state, &url).await;
+        let source = if mode == "move" {
+            let snapshot =
+                execute_command(&json!({"id":"snapshot","action":"snapshot"}), &mut state).await;
+            assert_success(&snapshot);
+            snapshot_ref(&snapshot, "\"Source card\"")
+        } else {
+            "#source".into()
+        };
+        let response = drag(&mut state, &source, "#dest").await;
+        let should_drop = matches!(mode, "stable" | "narrow");
+        let expected = if should_drop {
+            json!(["enter", "press handle", "drop dest original"])
+        } else {
+            json!(["enter"])
+        };
+        assert_evaluate(&mut state, "trace", "window.trace", expected).await;
+        assert_eq!(response["success"], should_drop, "{mode}: {response}");
+    }
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_delivers_html5_payload_to_far_target() {
+    let mut state = launch_headless().await;
+
+    let html = native_test_fixture_html("html5_drag_probe").replace(
+        "<div id=\"dest\">",
+        "<div style=\"height: 3500px\"></div><div id=\"dest\">",
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    navigate_to(&mut state, &url).await;
+
+    assert_evaluate(
+        &mut state,
+        "offscreen",
+        "dest.getBoundingClientRect().top > innerHeight",
+        json!(true),
+    )
+    .await;
+
+    assert_success(&drag(&mut state, "#source", "#dest").await);
+
+    assert_evaluate(
+        &mut state,
+        "4",
+        r#"(() => {
+            const events = window.__html5DragProbe.events;
+            const press = events.find(e => e.type === 'mousedown');
+            const firstMove = events.find(e => e.type === 'mousemove' && e.buttons === 1);
+            const movedDown = firstMove?.y > press?.y && firstMove?.x === press?.x;
+            const dragstart = events.find(e => e.type === 'dragstart');
+            const drop = events.find(e => e.type === 'drop' && e.target === 'dest');
+            return [movedDown, dragstart?.target, drop?.dropped];
+        })()"#,
+        json!([true, "source", "probe"]),
+    )
+    .await;
+
+    assert_evaluate(
+        &mut state,
+        "hide-on-dragstart",
+        "window.__html5DragProbe.events.length = 0; source.addEventListener('dragstart', () => { dest.style.display = 'none'; }, { once: true }); true",
+        json!(true),
+    )
+    .await;
+    let resp = drag(&mut state, "#source", "#dest").await;
+    assert_eq!(resp["success"], false, "target hidden on dragstart: {resp}");
+    assert_evaluate(
+        &mut state,
+        "cancelled-events",
+        "window.__html5DragProbe.events.map(e => e.type).filter(type => ['dragstart', 'drop', 'dragend'].includes(type))",
+        json!(["dragstart", "dragend"]),
+    )
+    .await;
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_delivers_html5_payload_when_direct_travel_is_too_short() {
+    let mut state = launch_headless().await;
+
+    for (name, layout, setup, gesture) in [
+        (
+            "adjacent",
+            r#"<style>
+                body { margin: 0; }
+                #source, #dest { position: absolute; top: 100px; width: 2px; height: 60px; }
+                #source { left: 100px; }
+                #dest { left: 102px; }
+            </style>
+            <div id="source" draggable="true"></div><div id="dest"></div>"#,
+            "dest.getBoundingClientRect().left - source.getBoundingClientRect().left === 2",
+            "dragProbe.firstMove?.x > dragProbe.press?.x",
+        ),
+        (
+            "viewport-edge",
+            r#"<style>
+                html { scroll-snap-type: y mandatory; }
+                body { margin: 0; }
+                section { height: 100vh; scroll-snap-align: start; position: relative; }
+                #source, #dest { position: absolute; left: 40px; width: 120px; }
+                #source { bottom: 0; height: 4px; }
+                #dest { top: 40px; height: 80px; }
+            </style>
+            <section><div id="source" draggable="true"></div></section>
+            <section></section><section></section><section></section><section></section>
+            <section><div id="dest"></div></section>"#,
+            "source.getBoundingClientRect().bottom === innerHeight && dest.getBoundingClientRect().top > innerHeight",
+            "dragProbe.press?.room >= 0 && dragProbe.press.room < 4",
+        ),
+    ] {
+        let html = [
+            "<!doctype html>",
+            layout,
+            r#"<script>
+                const source = document.getElementById('source');
+                const dest = document.getElementById('dest');
+                const dragProbe = window.dragProbe = {};
+                source.addEventListener('mousedown', e => {
+                    dragProbe.press = { x: e.clientX, y: e.clientY, room: innerHeight - 1 - e.clientY };
+                });
+                document.addEventListener('mousemove', e => {
+                    if (e.buttons !== 1 || !dragProbe.press || dragProbe.firstMove) return;
+                    if (e.clientX !== dragProbe.press.x || e.clientY !== dragProbe.press.y) {
+                        dragProbe.firstMove = { x: e.clientX, y: e.clientY };
+                    }
+                }, true);
+                source.addEventListener('dragstart', e => {
+                    dragProbe.started = e.target.id;
+                    e.dataTransfer.setData('text/plain', 'probe');
+                });
+                dest.addEventListener('dragover', e => e.preventDefault());
+                dest.addEventListener('drop', e => {
+                    e.preventDefault();
+                    dragProbe.drop = [e.target.id, e.isTrusted, e.dataTransfer.getData('text/plain')];
+                });
+            </script>"#,
+        ]
+        .concat();
+        let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+        for input_mode in ["instant", "human"] {
+            let id = format!("{name}-{input_mode}");
+            navigate_to(&mut state, &url).await;
+            assert_evaluate(&mut state, &id, setup, json!(true)).await;
+
+            let resp = execute_command(
+                &json!({
+                    "id": id, "action": "drag", "source": "#source", "target": "#dest",
+                    "inputMode": input_mode
+                }),
+                &mut state,
+            )
+            .await;
+            assert_success(&resp);
+            assert_evaluate(
+                &mut state,
+                &id,
+                &format!("[dragProbe.started, dragProbe.drop, {gesture}]"),
+                json!(["source", ["dest", true, "probe"], true]),
+            )
+            .await;
+        }
+    }
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_delivers_html5_payload_for_short_travel_in_cross_origin_frame() {
+    let child_html = native_test_fixture_html("html5_drag_probe").replace(
+        "</head>",
+        r#"<style>
+            body { margin: 0; }
+            #source, #dest {
+                position: absolute; top: 100px; width: 2px; height: 60px;
+                margin: 0; border: 0; font-size: 0;
+            }
+            #source { left: 100px; }
+            #dest { left: 102px; }
+        </style>
+        <script>
+            document.addEventListener('drop', event => {
+                window.trustedDrop = event.target.id === 'dest' && event.isTrusted;
+            });
+        </script></head>"#,
+    );
+    let (child_origin, child_server) = start_raw_http_server(html_response(&child_html)).await;
+    let parent_html = format!(
+        r#"<!doctype html>
+        <iframe id="frame" src="{child_origin}/"
+            style="position:absolute;left:300px;top:150px;width:270px;height:260px;border:0">
+        </iframe>"#,
+    );
+    let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
+
+    let mut state = launch_headless().await;
+
+    for input_mode in ["instant", "human"] {
+        navigate_to(&mut state, &format!("{parent_origin}/")).await;
+        let resp = execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert!(
+            state.iframe_sessions.is_empty(),
+            "expected an in-process frame"
+        );
+        assert_evaluate(
+            &mut state,
+            "cross-origin-adjacent-target",
+            "window.parent !== window && window.frameElement === null &&
+                dest.getBoundingClientRect().left - source.getBoundingClientRect().left === 2",
+            json!(true),
+        )
+        .await;
+
+        let resp = execute_command(
+            &json!({
+                "id": input_mode, "action": "drag", "source": "#source", "target": "#dest",
+                "inputMode": input_mode
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_evaluate(
+            &mut state,
+            input_mode,
+            "(() => {
+                const events = window.__html5DragProbe.events;
+                return [
+                    events.find(event => event.type === 'dragstart')?.target,
+                    events.find(event => event.type === 'drop' && event.target === 'dest')?.dropped,
+                    window.trustedDrop
+                ];
+            })()",
+            json!(["source", "probe", true]),
+        )
+        .await;
+    }
+
+    close_browser(&mut state).await;
+    parent_server.abort();
+    child_server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_drops_on_the_visible_center_of_a_partly_clipped_target() {
+    let mut state = launch_headless().await;
+
+    let html = native_test_fixture_html("html5_drag_probe").replace(
+        "</head>",
+        r#"<style>
+            body { min-height: 200vh; }
+            #source, #dest { position: absolute; left: 24px; }
+            #source { top: 0; }
+            #dest { top: calc(100vh - 120px); height: 180px; }
+        </style></head>"#,
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    navigate_to(&mut state, &url).await;
+
+    assert_evaluate(
+        &mut state,
+        "partial-target",
+        "(() => { const rect = dest.getBoundingClientRect(); return rect.top + rect.height / 2 < innerHeight && rect.bottom > innerHeight; })()",
+        json!(true),
+    )
+    .await;
+
+    assert_success(&drag(&mut state, "#source", "#dest").await);
+    assert_evaluate(
+        &mut state,
+        "payload",
+        "window.__html5DragProbe.events.find(e => e.type === 'drop' && e.target === 'dest')?.dropped",
+        json!("probe"),
+    )
+    .await;
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_presses_source_and_rejects_unreachable_ends() {
+    let mut state = launch_headless().await;
+
+    navigate_to(&mut state, &native_test_fixture_url("drag_far_probe")).await;
+
+    for (source, target) in [
+        ("#src", "#near"),
+        ("#src", "#far"),
+        ("#far", "#src"),
+        ("#mid-a", "#mid-b"),
+    ] {
+        assert_success(&drag(&mut state, source, target).await);
+    }
+
+    for (source, target, expected) in [
+        ("#src", "#missing", "Element not found"),
+        (
+            "#src",
+            "#offscreen",
+            "Element '#offscreen' is outside the viewport, so the drag would not reach it",
+        ),
+        (
+            "#offscreen",
+            "#src",
+            "Element '#offscreen' is outside the viewport, so the drag would not reach it",
+        ),
+        (
+            "#src",
+            "#hidden",
+            "Element '#hidden' is not visible, so the drag would not reach it",
+        ),
+    ] {
+        let resp = drag(&mut state, source, target).await;
+        assert_eq!(resp["success"], false, "drag {source} {target}");
+        let error = resp["error"].as_str().unwrap_or_default();
+        assert!(error.contains(expected), "drag {source} {target}: {error}");
+    }
+
+    assert_evaluate(
+        &mut state,
+        "7",
+        "window.__dragFarProbe.events",
+        json!([
+            "mousedown on src",
+            "mouseup on near",
+            "mousedown on src",
+            "mouseup on far",
+            "mousedown on far",
+            "mouseup on src",
+            "mousedown on mid-a",
+            "mouseup on mid-b",
+        ]),
+    )
+    .await;
+
+    assert_evaluate(
+        &mut state,
+        "8",
+        "window.__dragFarProbe.thresholdDrops",
+        json!(["src->near", "src->far", "far->src", "mid-a->mid-b"]),
+    )
+    .await;
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_finds_target_created_when_source_scrolls_into_view() {
+    let mut state = launch_headless().await;
+
+    let html = r#"<!doctype html>
+        <style>
+            body { margin: 0; min-height: 3800px; user-select: none; }
+            #row { display: flex; gap: 40px; margin-top: 3000px; }
+            #row > div { width: 120px; height: 80px; }
+        </style>
+        <div id="row"><div id="src">Source</div></div>
+        <script>
+            window.dragEvents = [];
+            for (const type of ['mousedown', 'mouseup']) {
+                document.addEventListener(type, event => {
+                    window.dragEvents.push(`${type} on ${event.target.id}`);
+                });
+            }
+            window.addEventListener('scroll', () => {
+                const target = document.createElement('div');
+                target.id = 'far';
+                target.textContent = 'Drop here';
+                document.getElementById('row').append(target);
+            }, { once: true });
+        </script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    navigate_to(&mut state, &url).await;
+
+    assert_evaluate(
+        &mut state,
+        "3",
+        "document.getElementById('far') === null",
+        json!(true),
+    )
+    .await;
+
+    assert_success(&drag(&mut state, "#src", "#far").await);
+
+    assert_evaluate(
+        &mut state,
+        "5",
+        "window.dragEvents",
+        json!(["mousedown on src", "mouseup on far"]),
+    )
+    .await;
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_drops_on_a_zone_the_press_reveals() {
+    let mut state = launch_headless().await;
+
+    navigate_to(&mut state, &native_test_fixture_url("drop_overlay_probe")).await;
+
+    assert_success(&drag(&mut state, "#card", "#column").await);
+
+    assert_evaluate(
+        &mut state,
+        "4",
+        "window.__dropOverlayProbe.events",
+        json!(["mousedown on card", "mouseup on drop-overlay"]),
+    )
+    .await;
+
+    assert_evaluate(
+        &mut state,
+        "disable-pointer-events-on-press",
+        r#"(() => {
+            window.__dropOverlayProbe.events.length = 0;
+            document.querySelector('#card').addEventListener('mousedown', () => {
+                document.querySelector('#column').setAttribute(
+                    'style', 'pointer-events: none !important'
+                );
+            }, { once: true });
+            return true;
+        })()"#,
+        json!(true),
+    )
+    .await;
+    assert_success(&drag(&mut state, "#card", "#column").await);
+    assert_evaluate(
+        &mut state,
+        "overlay-receives-release-and-style-is-restored",
+        "[window.__dropOverlayProbe.events, document.querySelector('#column').getAttribute('style')]",
+        json!([
+            ["mousedown on card", "mouseup on drop-overlay"],
+            "pointer-events: none !important"
+        ]),
+    )
+    .await;
+
+    assert_evaluate(
+        &mut state,
+        "capture",
+        "window.__dropOverlayProbe.captureOnPress = true",
+        json!(true),
+    )
+    .await;
+
+    let resp = drag(&mut state, "#card", "#vanishing").await;
+    assert_eq!(
+        resp["success"], false,
+        "drag onto a target hidden on press: {resp}"
+    );
+    let error = resp["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Element '#vanishing' is not visible, so the drag would not reach it"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(state.mouse_state.buttons, 0);
+
+    assert_evaluate(
+        &mut state,
+        "6",
+        "[window.__dropOverlayProbe.captureEvents, window.__dropOverlayProbe.cardClicks]",
+        json!([["gotpointercapture", "lostpointercapture"], 0]),
+    )
+    .await;
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_cancels_when_press_clips_the_target() {
+    let html = r#"<!doctype html>
+        <style>
+            body { margin: 0; min-height: 600px; user-select: none; }
+            #source { position: absolute; left: 35px; top: 60px; width: 80px; height: 40px; }
+            #clip {
+                position: absolute; left: 220px; top: 100px; width: 100px; height: 20px;
+                overflow: visible; z-index: 1;
+            }
+            #dest { position: absolute; left: 0; top: 60px; width: 100px; height: 40px; }
+            #behind { position: absolute; left: 220px; top: 160px; width: 100px; height: 40px; }
+            .rounded #clip { width: 160px; height: 160px; border-radius: 80px; }
+            .rounded #dest, .rounded #behind { width: 30px; height: 30px; overflow: hidden; }
+            .rounded #dest { top: 0; }
+            .rounded #behind { top: 100px; }
+        </style>
+        <div id="source">Source</div>
+        <div id="behind">Behind</div>
+        <div id="clip"><div id="dest">Destination</div></div>
+        <script>
+            const source = document.getElementById('source');
+            const clip = document.getElementById('clip');
+            const dest = document.getElementById('dest');
+            const trace = window.dragProbe = { mouseUps: [] };
+            source.addEventListener('mousedown', event => {
+                trace.press = event.target.id;
+                clip.style.overflow = 'clip';
+                if (document.body.classList.contains('passive')) {
+                    dest.style.setProperty('pointer-events', 'none', 'important');
+                }
+                const rect = dest.getBoundingClientRect();
+                trace.hitAfterPress = document.elementFromPoint(
+                    rect.x + rect.width / 2, rect.y + rect.height / 2
+                )?.id;
+            });
+            document.addEventListener('mouseup', event => {
+                trace.mouseUps.push(event.target.id);
+            }, true);
+        </script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = launch_headless().await;
+    for classes in ["", "rounded", "rounded passive"] {
+        navigate_to(&mut state, &url).await;
+        assert_evaluate(
+            &mut state,
+            "target-initially-reachable",
+            &format!(
+                r#"(() => {{
+                    document.body.className = {classes:?};
+                    const rect = document.querySelector('#dest').getBoundingClientRect();
+                    return document.elementFromPoint(
+                        rect.x + rect.width / 2, rect.y + rect.height / 2
+                    )?.id;
+                }})()"#
+            ),
+            json!("dest"),
+        )
+        .await;
+
+        let resp = drag(&mut state, "#source", "#dest").await;
+        assert_eq!(
+            resp["success"], false,
+            "target clipped on press with classes {classes:?}: {resp}"
+        );
+        assert_eq!(state.mouse_state.buttons, 0);
+        assert_evaluate(
+            &mut state,
+            "no-mouseup-on-behind-element",
+            "[dragProbe.press, dragProbe.hitAfterPress, dragProbe.mouseUps.includes('behind')]",
+            json!(["source", "behind", false]),
+        )
+        .await;
+    }
+
+    close_browser(&mut state).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_rechecks_the_drop_point_after_moving() {
+    let html = r#"<!doctype html>
+        <style>
+            body { margin: 0; user-select: none; }
+            #source { position: absolute; left: 35px; top: 130px; width: 80px; height: 40px; }
+            #clip {
+                position: absolute; left: 340px; top: 100px; width: 130px; height: 20px;
+                overflow: visible; z-index: 1;
+            }
+            #dest, #behind { position: absolute; width: 130px; height: 60px; }
+            #dest { left: 0; top: 60px; }
+            #behind { left: 340px; top: 160px; }
+        </style>
+        <div id="source" draggable="true">Source</div>
+        <div id="behind">Behind</div>
+        <div id="clip"><div id="dest">Destination</div></div>
+        <script>
+            const source = document.querySelector('#source');
+            const dest = document.querySelector('#dest');
+            const behind = document.querySelector('#behind');
+            const trace = window.dragProbe = { entered: false, drops: [] };
+            source.addEventListener('dragstart', event => {
+                event.dataTransfer.setData('text/plain', 'probe');
+            });
+            dest.addEventListener('dragenter', () => {
+                trace.entered = true;
+                if (new URLSearchParams(location.search).has('clip')) {
+                    document.querySelector('#clip').style.overflow = 'clip';
+                } else {
+                    dest.style.left = '5px';
+                }
+            });
+            for (const target of [dest, behind]) {
+                target.addEventListener('dragover', event => event.preventDefault());
+                target.addEventListener('drop', event => {
+                    event.preventDefault();
+                    trace.drops.push({
+                        target: event.target.id,
+                        payload: event.dataTransfer.getData('text/plain'),
+                        trusted: event.isTrusted,
+                        x: event.clientX,
+                        y: event.clientY,
+                    });
+                });
+            }
+        </script>"#;
+    let (child_origin, child_server) = start_raw_http_server(html_response(html)).await;
+    let parent_html = format!(
+        r#"<!doctype html>
+        <style>
+            body {{ margin: 0; min-height: 1200px; }}
+            iframe {{
+                position: absolute; left: 140px; top: 520px; width: 560px; height: 360px;
+                border: 6px solid; transform: rotate(3deg) scale(.85); transform-origin: top left;
+            }}
+        </style>
+        <iframe id="frame"></iframe>
+        <script>
+            document.querySelector('#frame').src = '{child_origin}/' + location.search;
+            window.scrollTo(0, 360);
+        </script>"#,
+    );
+    let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
+
+    let mut state = launch_headless().await;
+
+    for (origin, framed) in [(&child_origin, false), (&parent_origin, true)] {
+        for input_mode in ["instant", "human"] {
+            for clip in [false, true] {
+                let query = if clip { "&clip" } else { "" };
+                let url = format!("{origin}/?mode={input_mode}{query}");
+                navigate_to(&mut state, &url).await;
+                if framed {
+                    let resp = execute_command(
+                        &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
+                        &mut state,
+                    )
+                    .await;
+                    assert_success(&resp);
+                    assert!(
+                        state.iframe_sessions.is_empty(),
+                        "expected an in-process frame"
+                    );
+                    assert_evaluate(
+                        &mut state,
+                        "cross-origin-drop",
+                        "window.parent !== window && window.frameElement === null",
+                        json!(true),
+                    )
+                    .await;
+                }
+                let resp = execute_command(
+                    &json!({
+                        "id": "drag", "action": "drag", "source": "#source", "target": "#dest",
+                        "inputMode": input_mode,
+                    }),
+                    &mut state,
+                )
+                .await;
+                assert_eq!(
+                    resp["success"], !clip,
+                    "framed={framed} {input_mode} clip={clip}: {resp}"
+                );
+                assert_eq!(state.mouse_state.buttons, 0);
+                let drops = if clip {
+                    json!([])
+                } else {
+                    json!([["dest", "probe", true, true]])
+                };
+                let hit = if clip { "behind" } else { "dest" };
+                assert_evaluate(
+                    &mut state,
+                    "drop-after-dragenter",
+                    r#"[
+                        dragProbe.entered,
+                        document.elementFromPoint(405, 190)?.id,
+                        dragProbe.drops.map(drop => [
+                            drop.target, drop.payload, drop.trusted,
+                            Math.abs(drop.x - 405) <= 1 && Math.abs(drop.y - 190) <= 1
+                        ])
+                    ]"#,
+                    json!([true, hit, drops]),
+                )
+                .await;
+            }
+        }
+    }
+
+    close_browser(&mut state).await;
+    parent_server.abort();
+    child_server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_delivers_html5_payload_across_process_frames() {
+    let child_html = r#"<!doctype html>
+        <style>
+            body { margin: 0; user-select: none; }
+            button { position: absolute; top: 130px; width: 80px; height: 60px; }
+            #source { left: 40px; }
+            #dest { left: 400px; }
+        </style>
+        <button id="source" draggable="true">Child source</button>
+        <button id="dest">Child destination</button>
+        <script>
+            document.querySelector('#source').addEventListener('dragstart', event => {
+                event.dataTransfer.setData('text/plain', 'from-child');
+            });
+            document.querySelector('#dest').addEventListener('dragenter', () => {
+                parent.postMessage({ type: 'enter' }, '*');
+            });
+            document.addEventListener('dragover', event => event.preventDefault());
+            document.addEventListener('drop', event => {
+                event.preventDefault();
+                parent.postMessage({
+                    type: 'drop',
+                    drop: [event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')],
+                }, '*');
+            });
+            parent.postMessage({ type: 'ready' }, '*');
+        </script>"#;
+    let (child_origin, child_server) = start_raw_http_server(html_response(child_html)).await;
+    let child_origin = child_origin.replace("127.0.0.1", "localhost");
+    let parent_html = format!(
+        r#"<!doctype html>
+        <style>
+            body {{ margin: 0; user-select: none; }}
+            button {{ position: absolute; top: 55px; width: 100px; height: 60px; }}
+            #root-source {{ left: 40px; }}
+            #root-dest {{ left: 500px; }}
+            #frame {{ position: absolute; left: 120px; top: 160px; width: 640px; height: 390px; }}
+            #cover {{ position: absolute; inset: 150px 0 0; background: white; z-index: 1; }}
+        </style>
+        <button id="root-source" draggable="true">Page source</button>
+        <button id="root-dest">Page destination</button>
+        <iframe id="frame" src="{child_origin}/"></iframe>
+        <div id="cover" hidden></div>
+        <script>
+            const mode = new URLSearchParams(location.search).get('mode');
+            const frame = document.querySelector('#frame');
+            if (mode === 'scaled') frame.style.transform = 'scale(.72) rotate(5deg)';
+            const trace = window.dragProbe = {{ ready: false, drops: [] }};
+            addEventListener('message', event => {{
+                if (event.source !== frame.contentWindow) return;
+                if (event.data.type === 'ready') trace.ready = true;
+                if (event.data.type === 'drop') trace.drops.push(event.data.drop);
+                if (event.data.type === 'enter' && mode === 'covered')
+                    document.querySelector('#cover').hidden = false;
+            }});
+            document.querySelector('#root-source').addEventListener('dragstart', event => {{
+                event.dataTransfer.setData('text/plain', 'from-page');
+            }});
+            document.addEventListener('dragover', event => event.preventDefault());
+            document.addEventListener('drop', event => {{
+                event.preventDefault();
+                trace.drops.push([event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')]);
+            }});
+        </script>"#,
+    );
+    let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
+    let mut state = launch_headless().await;
+
+    for (mode, expected_drops) in [
+        ("inside", json!([["dest", true, "from-child"]])),
+        ("scaled", json!([["dest", true, "from-child"]])),
+        ("to-frame", json!([["dest", true, "from-page"]])),
+        ("from-frame", json!([["root-dest", true, "from-child"]])),
+        ("covered", json!([])),
+    ] {
+        navigate_to(&mut state, &format!("{parent_origin}/?mode={mode}")).await;
+        assert_evaluate(&mut state, "frame-ready", "dragProbe.ready", json!(true)).await;
+        assert!(
+            !state.iframe_sessions.is_empty(),
+            "the child must have a separate CDP session"
+        );
+        assert_success(
+            &execute_command(
+                &json!({ "id": "frame", "action": "frame", "selector": "#frame" }),
+                &mut state,
+            )
+            .await,
+        );
+
+        let (source, target) = match mode {
+            "to-frame" | "from-frame" | "covered" => {
+                let snapshot = execute_command(
+                    &json!({ "id": "snapshot", "action": "snapshot" }),
+                    &mut state,
+                )
+                .await;
+                assert_success(&snapshot);
+                assert_success(
+                    &execute_command(&json!({ "id": "main", "action": "mainframe" }), &mut state)
+                        .await,
+                );
+                if mode == "from-frame" {
+                    (
+                        snapshot_ref(&snapshot, "\"Child source\""),
+                        "#root-dest".into(),
+                    )
+                } else {
+                    (
+                        "#root-source".into(),
+                        snapshot_ref(&snapshot, "\"Child destination\""),
+                    )
+                }
+            }
+            _ => ("#source".to_string(), "#dest".to_string()),
+        };
+
+        let response = drag(&mut state, &source, &target).await;
+        assert_eq!(response["success"], mode != "covered", "{mode}: {response}");
+        assert_eq!(state.mouse_state.buttons, 0, "{mode}");
+        assert_success(
+            &execute_command(&json!({ "id": "main", "action": "mainframe" }), &mut state).await,
+        );
+        let observed = execute_command(
+            &json!({
+                "id": "drop-data",
+                "action": "evaluate",
+                "script": "new Promise(resolve => setTimeout(() => resolve({ covered: !document.querySelector('#cover').hidden, drops: dragProbe.drops }), 100))"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&observed);
+        assert_eq!(
+            get_data(&observed)["result"],
+            json!({ "covered": mode == "covered", "drops": expected_drops }),
+            "{mode}"
+        );
+    }
+
+    close_browser(&mut state).await;
+    parent_server.abort();
+    child_server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_drag_refuses_an_unrelated_receiving_frame() {
+    let child_html = r#"<!doctype html>
+        <body id="frame-drop" style="height:100vh;margin:0">
+        <script>
+            document.addEventListener('dragover', event => event.preventDefault());
+            document.addEventListener('drop', event => {
+                event.preventDefault();
+                parent.postMessage([
+                    event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')
+                ], '*');
+            });
+            parent.postMessage('ready', '*');
+        </script>"#;
+    let (child_origin, child_server) = start_raw_http_server(html_response(child_html)).await;
+    let cross_site_origin = child_origin.replace("127.0.0.1", "localhost");
+    let child_srcdoc = serde_json::to_string(child_html)
+        .unwrap()
+        .replace('<', "\\u003c");
+    let parent_html = format!(
+        r#"<!doctype html>
+        <style>
+            body {{ margin: 0; user-select: none; }}
+            #source {{ position: absolute; left: 35px; top: 130px; width: 80px; height: 40px; }}
+            #dest, #overlay, #frame {{
+                position: absolute; left: 340px; top: 160px; width: 130px; height: 60px;
+            }}
+            #overlay, #frame {{ border: 0; visibility: hidden; z-index: 1; }}
+        </style>
+        <div id="source" draggable="true">Source</div><div id="dest" role="button">Destination</div>
+        <div id="overlay">Overlay</div><iframe id="frame"></iframe>
+        <script>
+            const mode = new URLSearchParams(location.search).get('mode');
+            const source = document.querySelector('#source');
+            const frame = document.querySelector('#frame');
+            const destination = document.querySelector('#dest');
+            const overlay = document.querySelector('#overlay');
+            const useOverlay = mode.startsWith('overlay');
+            const closed = mode === 'cover-closed-fractional';
+            const narrow = mode.startsWith('narrow');
+            if (narrow) {{
+                const makeNarrow = () => {{
+                    destination.style.cssText = 'top:120px;width:2px;height:80px';
+                    const integer = mode.startsWith('narrow-integer');
+                    destination.style.left = integer ? '400px' : '400.25px';
+                    destination.style.clipPath = integer ? 'inset(0 0 0 .75px)' : 'inset(0 0 0 1px)';
+                }};
+                if (mode === 'narrow-ref') source.addEventListener('mousedown', makeNarrow);
+                else makeNarrow();
+            }}
+            if (closed) {{
+                frame.style.cssText = 'display:block;border:0;width:100%;height:100%';
+                overlay.attachShadow({{ mode: 'closed' }}).append(frame);
+            }}
+            if (mode.includes('fractional')) destination.style.left = '340.25px';
+            const trace = window.dragProbe = {{ ready: useOverlay || narrow, drops: [] }};
+            window.addEventListener('message', event => {{
+                if (event.source !== frame.contentWindow) return;
+                if (event.data === 'ready') trace.ready = true;
+                else trace.drops.push(event.data);
+            }});
+            if (mode.endsWith('-oopif')) frame.src = '{cross_site_origin}/';
+            else if (!useOverlay && !narrow) frame.srcdoc = {child_srcdoc};
+            if (mode.startsWith('target')) frame.style.visibility = 'visible';
+            source.addEventListener('dragstart', event => {{
+                event.dataTransfer.setData('text/plain', 'probe');
+            }});
+            destination.addEventListener('dragenter', () => {{
+                if (!narrow) (useOverlay || closed ? overlay : frame).style.visibility = 'visible';
+                const rect = destination.getBoundingClientRect();
+                trace.hit = document.elementFromPoint(
+                    rect.x + rect.width / 2, rect.y + rect.height / 2
+                )?.id;
+            }});
+            document.addEventListener('dragover', event => event.preventDefault());
+            document.addEventListener('drop', event => {{
+                event.preventDefault();
+                trace.drops.push([event.target.id, event.isTrusted, event.dataTransfer.getData('text/plain')]);
+                if (narrow) trace.dropX = event.clientX;
+            }});
+        </script>"#,
+    );
+    let (parent_origin, parent_server) = start_raw_http_server(html_response(&parent_html)).await;
+
+    let mut state = launch_headless().await;
+
+    for (mode, target, expected_hit, receiver) in [
+        ("overlay", "#dest", "overlay", Some("overlay")),
+        ("overlay-fractional", "#dest", "overlay", Some("overlay")),
+        ("cover-frame", "#dest", "frame", None),
+        ("cover-oopif", "#dest", "frame", None),
+        ("cover-fractional-oopif", "#dest", "frame", None),
+        ("cover-closed-fractional", "#dest", "overlay", None),
+        ("narrow", "#dest", "dest", Some("dest")),
+        ("narrow-ref", "#dest", "dest", Some("dest")),
+        ("narrow-static-ref", "#dest", "dest", Some("dest")),
+        ("narrow-integer", "#dest", "dest", Some("dest")),
+        ("narrow-integer-human", "#dest", "dest", Some("dest")),
+        ("target-frame", "#frame", "frame", Some("frame-drop")),
+        ("target-oopif", "#frame", "frame", Some("frame-drop")),
+    ] {
+        navigate_to(&mut state, &format!("{parent_origin}/?mode={mode}")).await;
+        assert_evaluate(
+            &mut state,
+            "drop-frame-ready",
+            "dragProbe.ready",
+            json!(true),
+        )
+        .await;
+        assert_eq!(
+            !state.iframe_sessions.is_empty(),
+            mode.ends_with("-oopif"),
+            "{mode} should exercise the intended frame process type"
+        );
+
+        let target = if mode.ends_with("-ref") {
+            let snapshot = execute_command(
+                &json!({ "id": "snapshot", "action": "snapshot" }),
+                &mut state,
+            )
+            .await;
+            assert_success(&snapshot);
+            snapshot_ref(&snapshot, "button \"Destination\"")
+        } else {
+            target.into()
+        };
+        let resp = execute_command(
+            &json!({
+                "id": "drag",
+                "action": "drag",
+                "source": "#source",
+                "target": target,
+                "inputMode": if mode.ends_with("-human") { "human" } else { "instant" },
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], receiver.is_some(), "{mode}: {resp}");
+        assert_eq!(state.mouse_state.buttons, 0);
+        let drops = receiver.map_or_else(|| json!([]), |id| json!([[id, true, "probe"]]));
+        assert_evaluate(
+            &mut state,
+            "receiving-document",
+            "[dragProbe.hit ?? document.elementFromPoint(405, 190)?.id, dragProbe.drops]",
+            json!([expected_hit, drops]),
+        )
+        .await;
+        if mode.starts_with("narrow") {
+            assert_evaluate(
+                &mut state,
+                "drop-in-narrow-target",
+                "dragProbe.dropX",
+                json!(if mode.starts_with("narrow-integer") {
+                    401
+                } else {
+                    402
+                }),
+            )
+            .await;
+        }
+    }
+
+    close_browser(&mut state).await;
+    parent_server.abort();
+    child_server.abort();
 }
 
 // ---------------------------------------------------------------------------
