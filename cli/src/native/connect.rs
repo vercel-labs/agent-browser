@@ -367,6 +367,12 @@ pub async fn probe(endpoint: &Endpoint) -> Result<Probe, String> {
 /// Polls the endpoint's port until it stops refusing connections or `window`
 /// elapses, so a driver that starts a moment late is still reachable.
 pub(super) async fn wait_while_port_refuses(url: &Url, window: Duration) {
+    // An endpoint the environment routes through a proxy is left alone: a
+    // direct TCP dial would leave the proxy and stall on a port the proxy never
+    // exposes.
+    if super::cdp::proxy::applies_to(url.as_str()) {
+        return;
+    }
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return;
     };
@@ -429,7 +435,6 @@ async fn probe_http_root(endpoint: &Endpoint) -> Result<Probe, Failure> {
     if cdp_failure.terminal {
         return Err(cdp_failure);
     }
-
     let webdriver_error = match probe_webdriver(endpoint).await {
         Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
         Ok(WebDriverProbe::Unrecognized) => None,
@@ -471,7 +476,6 @@ async fn probe_http_endpoint(endpoint: &Endpoint) -> Result<Probe, Failure> {
     if cdp_failure.terminal {
         return Err(cdp_failure);
     }
-
     let webdriver_error = match probe_webdriver(endpoint).await {
         Ok(WebDriverProbe::Ready) => return Ok(Probe::WebDriver),
         Ok(WebDriverProbe::Unrecognized) => None,
@@ -499,7 +503,9 @@ async fn probe_http_endpoint(endpoint: &Endpoint) -> Result<Probe, Failure> {
 /// Sorts a failed CDP attempt into a terminal or retryable failure and reports
 /// whether the endpoint rejected the credentials, which alone is not terminal.
 fn classify_cdp_failure(error: String) -> (Failure, bool) {
-    if is_tls_failure(&error) {
+    // A proxy setting that cannot carry this endpoint is terminal: probing
+    // another protocol would leave the proxy the user configured.
+    if is_tls_failure(&error) || super::cdp::proxy::is_routing_error(&error) {
         return (Failure::terminal(error), false);
     }
     let credentials_rejected = is_authentication_error(&error);
@@ -567,9 +573,9 @@ async fn probe_websocket(
     }
 }
 
-/// Dials the WebSocket directly and, when `retry_refused` is set, retries only
-/// `ConnectionRefused` for up to `PORT_WAIT` without opening a throwaway TCP
-/// connection ahead of a ready server.
+/// Dials the WebSocket through the environment's proxy and, when `retry_refused`
+/// is set, retries only `ConnectionRefused` for up to `PORT_WAIT` without
+/// opening a throwaway TCP connection ahead of a ready server.
 async fn dial_websocket_with_wait(
     endpoint: &Endpoint,
     target: &Url,
@@ -609,12 +615,25 @@ async fn dial_websocket(
     let label = endpoint.label();
     match tokio::time::timeout(
         CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, connector),
+        super::cdp::proxy::connect(request, Some(config), connector),
     )
     .await
     {
-        Ok(Ok((stream, _))) => Ok(stream),
-        Ok(Err(error)) => Err(websocket_failure(error, &label)),
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(super::cdp::proxy::ConnectError::Routing(message))) => {
+            let detail = format!("WebSocket connection to {label} failed: {message}");
+            // A proxy setting that cannot carry this endpoint is terminal:
+            // probing another protocol would leave the proxy the user
+            // configured. A tunnel that refused this one connection is not.
+            if super::cdp::proxy::is_routing_error(&message) {
+                Err(Failure::terminal(detail))
+            } else {
+                Err(Failure::retry(detail))
+            }
+        }
+        Ok(Err(super::cdp::proxy::ConnectError::Handshake(error))) => {
+            Err(websocket_failure(*error, &label))
+        }
         Err(_) => Err(Failure::retry(format!("Timed out connecting to {label}"))),
     }
 }
@@ -754,10 +773,12 @@ async fn probe_webdriver(endpoint: &Endpoint) -> Result<WebDriverProbe, Failure>
     let url = endpoint.appended_path("status");
     let label = endpoint.label();
     let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), endpoint.trust())
-        .map_err(|error| Failure::terminal(format!("Endpoint TLS error: {error}")))?;
-    if is_loopback_url(endpoint.url()) {
-        builder = builder.no_proxy();
-    }
+        .map_err(|error| Failure::terminal(format!("Endpoint TLS error: {error}")))?
+        .no_proxy();
+    // The protocol fallback routes through the same proxy decision as the CDP
+    // attach, so it never leaves the proxy the environment selects.
+    builder = super::cdp::proxy::route_through_proxy(builder, &url, &super::cdp::proxy::ProcessEnv)
+        .map_err(Failure::terminal)?;
     let client = builder
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -1075,6 +1096,85 @@ mod tests {
 
     fn endpoint(target: &str) -> Endpoint {
         Endpoint::parse(target, Vec::new(), TrustOptions::default()).unwrap()
+    }
+
+    const PROXY_VARS: [&str; 8] = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+
+    #[tokio::test]
+    async fn a_proxy_routing_failure_stops_protocol_detection() {
+        let guard = crate::test_utils::EnvGuard::new(&PROXY_VARS);
+        for name in PROXY_VARS {
+            guard.remove(name);
+        }
+        guard.set("HTTPS_PROXY", "socks5://proxy.corp:1080");
+
+        // `cdp.proxy.invalid` never resolves, so a direct probe would fail with
+        // a name error instead of the proxy setting this must report.
+        let Err(error) = probe(&endpoint("https://cdp.proxy.invalid:9222")).await else {
+            panic!("a proxied attach must not connect");
+        };
+        assert!(
+            crate::native::cdp::proxy::is_routing_error(&error),
+            "{error}"
+        );
+        assert!(error.contains("SOCKS proxy"), "{error}");
+        assert!(!error.contains("WebDriver"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_healthy_proxy_keeps_protocol_detection_on_the_proxy() {
+        let guard = crate::test_utils::EnvGuard::new(&PROXY_VARS);
+        for name in PROXY_VARS {
+            guard.remove(name);
+        }
+
+        // A forward proxy that answers the CDP discovery paths with 404 and the
+        // WebDriver status path with a ready browser. The endpoint itself never
+        // resolves, so reaching it proves the proxy carried every request.
+        let proxy = spawn_http(|request: RecordedRequest| {
+            if request.method == "CONNECT" {
+                return HttpReply::status("405 Method Not Allowed", "");
+            }
+            if request.path.ends_with("/status") {
+                HttpReply::json(json!({"value": {"ready": true}}).to_string())
+            } else {
+                HttpReply::status("404 Not Found", "")
+            }
+        })
+        .await;
+        // An empty uppercase variable falls through to the lowercase one.
+        guard.set("HTTP_PROXY", "");
+        guard.set("http_proxy", &format!("http://127.0.0.1:{}", proxy.port));
+
+        let Probe::WebDriver = probe(&endpoint("http://cdp.proxy.test:9222"))
+            .await
+            .unwrap()
+        else {
+            panic!("a healthy proxy must let protocol detection continue");
+        };
+
+        let paths: Vec<String> = proxy
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert!(
+            paths.iter().any(|path| path.ends_with("/json/version")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with("/status")),
+            "{paths:?}"
+        );
     }
 
     #[tokio::test]
