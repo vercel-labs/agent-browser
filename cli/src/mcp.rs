@@ -5309,11 +5309,15 @@ fn tool_text(
                     .collect()
             };
 
-            let nonce = response_nonce(&primary);
-            let mut text = match primary.as_array() {
+            // Taken before the primary rendering so a reply without a dedicated
+            // formatter cannot fall back to raw JSON for its observation; the
+            // observation's own text is guarded and appended below.
+            let observation = take_observation(&mut primary);
+            let nonce = response_nonce(&primary).to_string();
+            let mut text = match primary.as_array_mut() {
                 // `batch` keeps each command's data under `result`; guard the
                 // page content of every item while its identity stays plain.
-                Some(items) => batch_text(items, opts, nonce),
+                Some(items) => batch_text(items, opts, &nonce),
                 None => response_body_text(
                     &primary,
                     || {
@@ -5321,7 +5325,7 @@ fn tool_text(
                             .unwrap_or_else(|_| stdout.trim().to_string())
                     },
                     opts,
-                    nonce,
+                    &nonce,
                 ),
             };
             // Most hosts put text content in the model context; preserving
@@ -5329,7 +5333,14 @@ fn tool_text(
             // can quote page text, so it is guarded like a CLI diagnostic.
             if let Some(warning) = primary.get("warning").and_then(Value::as_str) {
                 text.push_str("\n\nwarning: ");
-                text.push_str(&guard_page_text(warning, &primary, opts, nonce));
+                text.push_str(&guard_page_text(warning, &primary, opts, &nonce));
+            }
+            if let Some(observation) = observation {
+                let rendered = observation_text(&observation, opts, &nonce);
+                if !rendered.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&rendered);
+                }
             }
             for context in contexts.into_iter().chain(flow_hint) {
                 text.push_str("\n\n");
@@ -5481,12 +5492,12 @@ fn dialog_status_text(
 
 /// Text for a `batch` response: each item's identity and status stay plain and
 /// its own page content is guarded, instead of wrapping the whole JSON body.
-fn batch_text(items: &[Value], opts: &crate::output::OutputOptions, nonce: &str) -> String {
+fn batch_text(items: &mut [Value], opts: &crate::output::OutputOptions, nonce: &str) -> String {
     if items.is_empty() {
         return "[]".to_string();
     }
     items
-        .iter()
+        .iter_mut()
         .enumerate()
         .map(|(position, item)| batch_item_text(position, item, opts, nonce))
         .collect::<Vec<_>>()
@@ -5495,10 +5506,11 @@ fn batch_text(items: &[Value], opts: &crate::output::OutputOptions, nonce: &str)
 
 fn batch_item_text(
     position: usize,
-    item: &Value,
+    item: &mut Value,
     opts: &crate::output::OutputOptions,
     nonce: &str,
 ) -> String {
+    let observation = take_batch_observation(item);
     let index = item
         .get("index")
         .and_then(Value::as_u64)
@@ -5525,6 +5537,13 @@ fn batch_item_text(
         text.push('\n');
         text.push_str(&body);
     }
+    if let Some(observation) = observation {
+        let rendered = observation_text(&observation, opts, nonce);
+        if !rendered.is_empty() {
+            text.push('\n');
+            text.push_str(&rendered);
+        }
+    }
     // A batch item's error and warning can quote page text too.
     for key in ["error", "warning"] {
         if let Some(message) = item.get(key).and_then(Value::as_str) {
@@ -5535,6 +5554,37 @@ fn batch_item_text(
         }
     }
     text
+}
+
+/// Removes `data.observation` from a reply, returning it for separate rendering.
+fn take_observation(response: &mut Value) -> Option<Value> {
+    response
+        .get_mut("data")?
+        .as_object_mut()?
+        .remove("observation")
+}
+
+/// Removes the observation a `batch` item keeps under its `result`.
+fn take_batch_observation(item: &mut Value) -> Option<Value> {
+    item.get_mut("result")?
+        .as_object_mut()?
+        .remove("observation")
+}
+
+/// The observation's text, truncated and bounded with the response's own nonce so
+/// it matches the `_boundary` metadata in `structuredContent`.
+fn observation_text(
+    observation: &Value,
+    opts: &crate::output::OutputOptions,
+    nonce: &str,
+) -> String {
+    let text = crate::output::format_observation_with_nonce(observation, opts, nonce);
+    match (text.stdout, text.stderr) {
+        (Some(stdout), Some(stderr)) => format!("{stdout}\n\n{stderr}"),
+        (Some(stdout), None) => stdout,
+        (None, Some(stderr)) => stderr,
+        (None, None) => String::new(),
+    }
 }
 
 fn take_webmcp_context(data: &mut Value) -> Option<String> {
@@ -5764,6 +5814,166 @@ mod tests {
                 .ends_with("--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---"),
             "{text}"
         );
+    }
+
+    fn observation_response(data: Value) -> Value {
+        json!({
+            "id": "1",
+            "success": true,
+            "data": data,
+            "_boundary": { "nonce": "abc123", "origin": "https://hostile.example/" },
+        })
+    }
+
+    #[test]
+    fn tool_text_guards_a_click_observation() {
+        let value = observation_response(json!({
+            "clicked": "#go",
+            "observation": {
+                "origin": "https://hostile.example/",
+                "snapshot": {
+                    "kind": "full",
+                    "revision": 1,
+                    "tree": "- button \"\u{1b}[31mowned\u{1b}[0m\"",
+                },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("observation r1 full"), "{text}");
+        assert!(
+            text.contains(
+                "--- AGENT_BROWSER_PAGE_CONTENT nonce=abc123 origin=https://hostile.example ---"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.trim_end()
+                .ends_with("--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1b}'), "controls survive: {text}");
+        assert!(!text.contains("\"observation\""), "raw JSON leaked: {text}");
+        assert!(!text.contains("\"kind\""), "raw JSON leaked: {text}");
+    }
+
+    #[test]
+    fn tool_text_guards_a_delta_observation() {
+        let value = observation_response(json!({
+            "clicked": "#go",
+            "observation": {
+                "origin": "https://hostile.example/",
+                "snapshot": {
+                    "kind": "delta",
+                    "baseRevision": 1,
+                    "revision": 2,
+                    "changes": [{
+                        "op": "add",
+                        "ref": "@e2",
+                        "node": { "role": "button", "name": "Save" },
+                    }],
+                    "treeChange": { "startLine": 1, "deleteCount": 0, "lines": ["- button \"Save\""] },
+                },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("observation r2 delta (base r1)"), "{text}");
+        assert!(text.contains("nonce=abc123"), "{text}");
+        assert!(
+            text.trim_end()
+                .ends_with("--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tool_text_truncates_an_observation_tree() {
+        let value = observation_response(json!({
+            "clicked": "#go",
+            "observation": {
+                "origin": "https://hostile.example/",
+                "snapshot": { "kind": "full", "revision": 3, "tree": "x".repeat(300) },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(Some(32)));
+
+        assert!(text.contains("observation r3 full"), "{text}");
+        assert!(text.contains("[truncated: showing 32 of"), "{text}");
+        assert!(!text.contains(&"x".repeat(33)), "{text}");
+    }
+
+    #[test]
+    fn tool_text_renders_a_navigate_observation_after_the_page_text() {
+        let value = observation_response(json!({
+            "url": "https://example.com/",
+            "title": "Example Domain",
+            "observation": {
+                "origin": "https://example.com/",
+                "snapshot": { "kind": "full", "revision": 1, "tree": "- heading \"Example Domain\"" },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("Example Domain"), "{text}");
+        assert!(text.contains("observation r1 full"), "{text}");
+        assert!(
+            text.contains("nonce=abc123 origin=https://example.com"),
+            "{text}"
+        );
+        assert!(
+            text.find("Example Domain") < text.find("observation r1 full"),
+            "the primary reply comes first: {text}"
+        );
+    }
+
+    #[test]
+    fn tool_text_guards_a_batch_item_observation() {
+        let value = json!([{
+            "index": 0,
+            "success": true,
+            "result": {
+                "clicked": "#go",
+                "observation": {
+                    "origin": "https://hostile.example/",
+                    "snapshot": { "kind": "full", "revision": 1, "tree": "x\u{1b}[31my" },
+                },
+            },
+        }]);
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("observation r1 full"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(!text.contains("\"observation\""), "{text}");
+    }
+
+    #[test]
+    fn structured_content_keeps_the_observation_untouched() {
+        let stdout = json!({
+            "success": true,
+            "data": {
+                "clicked": "#go",
+                "observation": {
+                    "origin": "https://hostile.example/",
+                    "snapshot": { "kind": "full", "revision": 1, "tree": "- button \"Save\"" },
+                },
+            },
+            "_boundary": { "nonce": "abc123", "origin": "https://hostile.example/" },
+        })
+        .to_string();
+        let expected: Value = serde_json::from_str(&stdout).unwrap();
+        let result = tool_result_from_run_with_options(
+            CliRun {
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+            },
+            &page_content_options(None),
+        );
+
+        assert_eq!(result["structuredContent"]["response"], expected);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("observation r1 full"), "{text}");
     }
 
     #[test]

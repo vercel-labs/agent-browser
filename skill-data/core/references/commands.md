@@ -78,6 +78,8 @@ agent-browser snapshot --delta --full # Force full state and refresh baseline
 
 Delta history is per tab and option set. Responses are `full`, `unchanged`, or `delta`; URL changes or large deltas return full state. For a delta, apply `changes` (`add`, `remove`, `replace`) to ref metadata. Split the previous tree on newlines, splice `treeChange.lines` at zero-based `startLine`, replacing `deleteCount` lines, then join with newlines. Apply both parts to `baseRevision` before advancing to `revision`; use `--full` if the baseline is unavailable.
 
+Add `--observe` (or `AGENT_BROWSER_OBSERVE=1`) to a command that changes the page and the reply carries that same `full`, `unchanged`, or `delta` body as `data.observation`, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`. The observation is skipped with a `skipped` reason (`dialog`, `policy`, `confirmation_required`, `unsupported_engine`), and a failed capture sets `error`; neither changes the command's own `success`, `warning`, or `code`, and the capture is bounded by a timeout. After `frame <ref>`, the observation is one plain full snapshot of that frame and leaves the revision series unchanged. In `batch`, only the last item that changes the page is observed, and an explicit `snapshot` after it suppresses the observation. Enable it once with `"observe": true` in `~/.agent-browser/config.json`; `--observe=false` turns it off for one invocation, and the auto-discovered project config cannot enable it.
+
 A ref is tied to the document it was issued in. After a page load or an iframe navigation or removal (a click, script or redirect), using that ref fails with `Ref @eN is from a document that is no longer loaded`; snapshot again. A snapshot taken while the document is being replaced fails with `The document changed while the snapshot was being captured`; run it again. Refs survive same-document changes such as `pushState` and DOM updates.
 
 `back` and `forward` keep the refs of a document Chrome restores from its back/forward cache, or of a document the step stays in, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. A restored ref is checked when an action uses it, so a node the page removed or replaced after the restore fails as stale instead of matching by role and name. Any other navigation, including a page sent with `Cache-Control: no-store`, fails with `Ref @eN is from a document that is no longer loaded`.
@@ -618,6 +620,7 @@ The auto-discovered `./agent-browser.json` accepts only `headed`, `json`, `debug
 ```bash
 agent-browser --session <name> ...    # Isolated browser session
 agent-browser --json ...              # JSON output for parsing
+agent-browser --observe ...           # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)
 agent-browser --headed ...            # Show browser window (not headless; on displayless Linux an Xvfb display starts automatically)
 agent-browser --webgpu ...            # Enable WebGPU (SwiftShader software Vulkan on Linux, no GPU needed)
 agent-browser --no-webmcp ...         # Disable default experimental WebMCP Chrome features (or AGENT_BROWSER_NO_WEBMCP env)
@@ -749,6 +752,7 @@ AGENT_BROWSER_INIT_SCRIPTS="/a.js,/b.js"     # Comma-separated init script paths
 AGENT_BROWSER_ENABLE="react-devtools"        # Comma-separated built-in init script features
 AGENT_BROWSER_HIDE_SCROLLBARS="false"        # Keep native scrollbars visible in headless Chromium screenshots
 AGENT_BROWSER_SMOOTH_SCROLLING="1"           # Keep smooth scrolling so scroll and scrollintoview animate (default: off; applies in place on an attached browser)
+AGENT_BROWSER_OBSERVE="1"                    # Attach a delta snapshot to the reply of a command that changes the page
 AGENT_BROWSER_WEBGPU="1"                     # Enable the WebGPU launch preset (see references/webgpu.md)
 AGENT_BROWSER_NO_XVFB="1"                    # Disable automatic Xvfb for headed mode on displayless Linux
 AGENT_BROWSER_NO_VERSION_CHECK="1"           # Skip the outdated-Chrome CVE check and its request to Google

@@ -433,14 +433,14 @@ pub(crate) async fn role_nodes(
     Ok(backend_ids_and_metadata(capture))
 }
 /// Ref tracking captured before a snapshot so it can be rolled back.
-struct SnapshotCheckpoint {
+pub(crate) struct SnapshotCheckpoint {
     refs: HashMap<(String, String, String), i64>,
     next_node_id: i64,
     shadow_ids: HashSet<i64>,
 }
 
 impl SnapshotCheckpoint {
-    fn capture(ff: &BidiSession) -> Self {
+    pub(crate) fn capture(ff: &BidiSession) -> Self {
         Self {
             refs: ff.refs.clone(),
             next_node_id: ff.next_node_id,
@@ -448,7 +448,7 @@ impl SnapshotCheckpoint {
         }
     }
 
-    fn restore(self, ff: &mut BidiSession) {
+    pub(crate) fn restore(self, ff: &mut BidiSession) {
         ff.refs = self.refs;
         ff.next_node_id = self.next_node_id;
         ff.shadow_ids = self.shadow_ids;

@@ -24,6 +24,8 @@ pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
 
 const MISSING_ALLOWED_DOMAINS_VALUE: &str = "--allowed-domains needs a value";
 
+const INVALID_OBSERVE_VALUE: &str = "Invalid --observe value: use --observe or --observe=false";
+
 /// Config keys that carry containment. A file that sets one must load whole or
 /// fail; dropping the file would run the session without it.
 const SECURITY_CONFIG_KEYS: &[&str] = &["allowedDomains", "actionPolicy", "confirmActions"];
@@ -302,6 +304,7 @@ pub struct Config {
     pub color_scheme: Option<String>,
     pub download_path: Option<String>,
     pub content_boundaries: Option<bool>,
+    pub observe: Option<bool>,
     pub max_output: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
@@ -390,6 +393,7 @@ impl Config {
             color_scheme: other.color_scheme.or(self.color_scheme),
             download_path: other.download_path.or(self.download_path),
             content_boundaries: other.content_boundaries.or(self.content_boundaries),
+            observe: other.observe.or(self.observe),
             max_output: other.max_output.or(self.max_output),
             allowed_domains: other.allowed_domains.or(self.allowed_domains),
             capture: other.capture.or(self.capture),
@@ -690,6 +694,7 @@ pub struct Flags {
     pub color_scheme: Option<String>,
     pub download_path: Option<String>,
     pub content_boundaries: bool,
+    pub observe: bool,
     pub max_output: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
@@ -1045,6 +1050,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .or(config.download_path),
         content_boundaries: env_var_is_truthy("AGENT_BROWSER_CONTENT_BOUNDARIES")
             || config.content_boundaries.unwrap_or(false),
+        observe: env_var_is_truthy("AGENT_BROWSER_OBSERVE") || config.observe.unwrap_or(false),
         max_output: env::var("AGENT_BROWSER_MAX_OUTPUT")
             .ok()
             .and_then(|value| parse_max_output_value(&value, "AGENT_BROWSER_MAX_OUTPUT"))
@@ -1515,6 +1521,20 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--observe" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.observe = val;
+                if consumed {
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--observe=") => {
+                flags.observe = match s.strip_prefix("--observe=").unwrap_or_default() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(INVALID_OBSERVE_VALUE.to_string()),
+                };
+            }
             "--max-output" => {
                 if let Some(s) = args.get(i + 1) {
                     if let Some(n) = parse_max_output_value(s, "--max-output") {
@@ -1704,6 +1724,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--use-system-ca",
     "--annotate",
     "--content-boundaries",
+    "--observe",
     "--confirm-interactive",
     "--no-auto-dialog",
     "--relaunch",
@@ -1783,6 +1804,11 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             || arg.starts_with("--capabilities=")
             || arg.starts_with("--cdp-headers=")
         {
+            i += 1;
+            continue;
+        }
+        // The `=` form of a global boolean names the same flag, not an operand.
+        if arg.starts_with("--observe=") {
             i += 1;
             continue;
         }
@@ -2510,6 +2536,7 @@ mod tests {
                 "screenshotQuality": 80,
                 "screenshotFormat": "jpeg",
                 "idleTimeout": "10s",
+                "observe": true,
                 "session": "test-session",
                 "executablePath": "/test/chrome",
                 "args": "test-argument",
@@ -2536,6 +2563,8 @@ mod tests {
         assert_eq!(project.screenshot_quality, Some(80));
         assert_eq!(project.screenshot_format.as_deref(), Some("jpeg"));
         assert_eq!(project.idle_timeout.as_deref(), Some("10000"));
+        // Untrusted project config cannot turn on an observation.
+        assert!(project.observe.is_none());
         assert!(project.session.is_none());
         assert!(project.executable_path.is_none());
         assert!(project.args.is_none());
@@ -2551,6 +2580,7 @@ mod tests {
         assert_eq!(user.extensions, Some(vec!["/test/extension".to_string()]));
         assert_eq!(user.profile.as_deref(), Some("/test/profile"));
         assert_eq!(user.idle_timeout.as_deref(), Some("10000"));
+        assert_eq!(user.observe, Some(true));
         user.headed = Some(true);
         let merged = user.merge(project);
         assert_eq!(merged.headed, Some(false));
@@ -2563,6 +2593,8 @@ mod tests {
             Some(vec!["example.com".to_string()])
         );
         assert_eq!(merged.clear_ca_cert, Some(true));
+        // The trusted file keeps its value; the project file cannot override it.
+        assert_eq!(merged.observe, Some(true));
     }
 
     #[test]
@@ -3262,6 +3294,61 @@ mod tests {
     fn test_no_auto_dialog_default_false() {
         let flags = parse_flags(&args("open example.com"));
         assert!(!flags.no_auto_dialog);
+    }
+
+    #[test]
+    fn test_observe_flag_takes_bare_and_explicit_values() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.remove("AGENT_BROWSER_OBSERVE");
+        assert!(parse_flags(&args("click @e1 --observe")).observe);
+        assert!(!parse_flags(&args("click @e1 --observe false")).observe);
+        assert!(parse_flags(&args("--observe true click @e1")).observe);
+        assert!(parse_flags(&args("click @e1 --observe=true")).observe);
+        assert!(!parse_flags(&args("click @e1 --observe=false")).observe);
+    }
+
+    #[test]
+    fn test_observe_defaults_to_off() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.remove("AGENT_BROWSER_OBSERVE");
+        assert!(!parse_flags(&args("click @e1")).observe);
+    }
+
+    #[test]
+    fn test_observe_rejects_a_non_boolean_value() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.remove("AGENT_BROWSER_OBSERVE");
+        let error = try_parse_flags(&args("click @e1 --observe=maybe")).unwrap_err();
+        assert!(error.contains("--observe"), "{error}");
+    }
+
+    #[test]
+    fn test_observe_is_read_from_the_environment() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        for (value, expected) in [
+            ("1", true),
+            ("true", true),
+            ("0", false),
+            ("false", false),
+            ("", false),
+        ] {
+            guard.set("AGENT_BROWSER_OBSERVE", value);
+            assert_eq!(
+                parse_flags(&args("click @e1")).observe,
+                expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_observe_is_a_global_flag_not_an_operand() {
+        let expected = vec!["click".to_string(), "@e1".to_string()];
+        assert_eq!(clean_args(&args("click @e1 --observe")), expected);
+        assert_eq!(clean_args(&args("click @e1 --observe false")), expected);
+        assert_eq!(clean_args(&args("click @e1 --observe=false")), expected);
+        assert!(is_global_flag("--observe"));
+        assert!(is_global_flag("--observe=false"));
     }
 
     #[test]
