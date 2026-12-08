@@ -1,14 +1,10 @@
-//! Firefox read/query commands, semantic locators, frame switching and eval handles.
+//! Firefox query commands, semantic locators, frame switching and eval handles.
 
 use super::client::{BidiClient, SANDBOX};
 use super::daemon::session;
 use super::target::{resolve_target, target_document_id, Target};
 use crate::native::actions::{self as chrome, DaemonState};
-use crate::native::element::{
-    build_count_elements_js, parse_ref, ELEMENT_BOUNDING_BOX_JS, ELEMENT_CHECKED_JS,
-    ELEMENT_ENABLED_JS, ELEMENT_INNER_HTML_JS, ELEMENT_INNER_TEXT_JS, ELEMENT_INPUT_VALUE_JS,
-    ELEMENT_STYLES_ALL_JS, ELEMENT_TEXT_JS, ELEMENT_VISIBLE_JS,
-};
+use crate::native::element::{parse_ref, ELEMENT_BOUNDING_BOX_JS, ELEMENT_TEXT_JS};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -79,147 +75,6 @@ pub(crate) async fn element_rect(
 ) -> Result<Option<Value>, String> {
     let value = call_on_target(bidi, target, ELEMENT_BOUNDING_BOX_JS).await?;
     Ok((!value.is_null()).then_some(value))
-}
-
-async fn resolve(state: &mut DaemonState, cmd: &Value) -> Result<Target, String> {
-    let sel = selector(cmd)?;
-    resolve_target(state, sel).await
-}
-
-async fn read_text(
-    cmd: &Value,
-    state: &mut DaemonState,
-    js: &str,
-) -> Result<(String, String), String> {
-    let target = resolve(state, cmd).await?;
-    let ff = session(state)?;
-    let value = call_on_target(&ff.bidi, &target, js).await?;
-    let origin = ff.url().await.unwrap_or_default();
-    Ok((value.as_str().unwrap_or("").to_string(), origin))
-}
-
-/// `get text`: `{text, origin}`.
-pub async fn gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (text, origin) = read_text(cmd, state, ELEMENT_TEXT_JS).await?;
-    Ok(json!({ "text": text, "origin": origin }))
-}
-
-/// `get attr`: `{value, origin}`, a missing attribute reading as `null`.
-pub async fn getattribute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let attribute = cmd
-        .get("attribute")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing 'attribute' parameter".to_string())?;
-    let target = resolve(state, cmd).await?;
-    let ff = session(state)?;
-    let js = format!(
-        "function() {{ return this.getAttribute({}); }}",
-        serde_json::to_string(attribute).unwrap_or_default()
-    );
-    let value = call_on_target(&ff.bidi, &target, &js).await?;
-    let origin = ff.url().await.unwrap_or_default();
-    Ok(json!({ "value": value, "origin": origin }))
-}
-
-/// `get html` (innerHTML): `{html}`.
-pub async fn innerhtml(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (html, _) = read_text(cmd, state, ELEMENT_INNER_HTML_JS).await?;
-    Ok(json!({ "html": html }))
-}
-
-/// `innertext`: `{text}`.
-pub async fn innertext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (text, _) = read_text(cmd, state, ELEMENT_INNER_TEXT_JS).await?;
-    Ok(json!({ "text": text }))
-}
-
-/// `get value`: `{value}`.
-pub async fn inputvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (value, _) = read_text(cmd, state, ELEMENT_INPUT_VALUE_JS).await?;
-    Ok(json!({ "value": value }))
-}
-
-/// `get count`: `{count, selector}`.
-pub async fn count(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let sel = selector(cmd)?;
-    let ff = session(state)?;
-    let value = ff.eval(&build_count_elements_js(sel)).await?;
-    Ok(json!({ "count": value.as_i64().unwrap_or(0), "selector": sel }))
-}
-
-/// `get box`: the `getBoundingClientRect` fields as Chrome returns them.
-pub async fn boundingbox(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let target = resolve(state, cmd).await?;
-    let ff = session(state)?;
-    let value = call_on_target(&ff.bidi, &target, ELEMENT_BOUNDING_BOX_JS).await?;
-    if value.is_null() {
-        return Err(format!(
-            "Could not get bounding box for: {}",
-            selector(cmd)?
-        ));
-    }
-    Ok(value)
-}
-
-fn styles_js(properties: &[String]) -> String {
-    let props = serde_json::to_string(properties).unwrap_or_else(|_| "[]".to_string());
-    format!(
-        r#"function() {{
-            const s = window.getComputedStyle(this);
-            const props = {props};
-            const result = {{}};
-            for (const p of props) result[p] = s.getPropertyValue(p);
-            return result;
-        }}"#
-    )
-}
-
-/// `get styles`: `{styles}` for all properties or the requested ones.
-pub async fn styles(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let properties = cmd.get("properties").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect::<Vec<_>>()
-    });
-    let target = resolve(state, cmd).await?;
-    let ff = session(state)?;
-    let js = match &properties {
-        Some(props) => styles_js(props),
-        None => ELEMENT_STYLES_ALL_JS.to_string(),
-    };
-    let styles = call_on_target(&ff.bidi, &target, &js).await?;
-    Ok(json!({ "styles": styles }))
-}
-
-async fn read_bool(
-    cmd: &Value,
-    state: &mut DaemonState,
-    js: &str,
-    default: bool,
-) -> Result<(bool, String), String> {
-    let target = resolve(state, cmd).await?;
-    let ff = session(state)?;
-    let value = call_on_target(&ff.bidi, &target, js).await?;
-    let origin = ff.url().await.unwrap_or_default();
-    Ok((value.as_bool().unwrap_or(default), origin))
-}
-
-/// `is visible`: `{visible, origin}`.
-pub async fn isvisible(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (visible, origin) = read_bool(cmd, state, ELEMENT_VISIBLE_JS, false).await?;
-    Ok(json!({ "visible": visible, "origin": origin }))
-}
-
-/// `is enabled`: `{enabled, origin}`.
-pub async fn isenabled(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (enabled, origin) = read_bool(cmd, state, ELEMENT_ENABLED_JS, true).await?;
-    Ok(json!({ "enabled": enabled, "origin": origin }))
-}
-
-/// `is checked`: `{checked, origin}`.
-pub async fn ischecked(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let (checked, origin) = read_bool(cmd, state, ELEMENT_CHECKED_JS, false).await?;
-    Ok(json!({ "checked": checked, "origin": origin }))
 }
 
 /// `find <selector>`: the same element summary Chrome returns.
@@ -419,20 +274,10 @@ pub async fn getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             shared_id: shared_id.to_string(),
         })
     } else {
-        let root = super::snapshot::capture_tree(ff, &context).await?;
-        let mut targets = Vec::new();
-        let nodes = super::snapshot::ax_nodes_from_snapshot(&root, &mut |node| {
-            let shared_id = node["abSid"].as_str()?.to_string();
-            let node_context = node["abCtx"].as_str()?.to_string();
-            let backend_node_id = targets.len() as i64;
-            targets.push(Target {
-                context: node_context,
-                shared_id,
-            });
-            Some(backend_node_id)
-        });
+        let (nodes, mut targets) = super::snapshot::role_nodes(ff, &context).await?;
         let (backend_node_id, _) = chrome::find_ax_node_by_role(&nodes, role, name, exact)?;
-        Some(targets.swap_remove(backend_node_id as usize))
+        let (context, shared_id) = targets.swap_remove(backend_node_id as usize);
+        Some(Target { context, shared_id })
     };
     let Some(target) = target else {
         return Err(format!(
@@ -545,7 +390,7 @@ const FRAME_NAMES_JS: &str = r#"() => Array.from(document.querySelectorAll('ifra
 
 /// Frame names of every descendant context, keyed by context id, read from the frame elements that own them.
 async fn frame_names(
-    ff: &super::session::FirefoxSession,
+    ff: &super::session::BidiSession,
     tree: &Value,
 ) -> Result<HashMap<String, String>, String> {
     let mut names = HashMap::new();
@@ -785,17 +630,14 @@ mod tests {
         ff.contexts
             .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
         ff.contexts.activate("ctx-frame");
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.active_frame_id = Some("ctx-frame".into());
 
         assert_eq!(
             mainframe(&mut state).await.unwrap(),
             json!({"frame": "main"})
         );
-        assert_eq!(
-            state.firefox.as_ref().unwrap().contexts.active(),
-            "ctx-active"
-        );
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), "ctx-active");
         assert!(state.active_frame_id.is_none());
     }
 
@@ -824,7 +666,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = frame(&json!({"selector": "#f"}), &mut state)
             .await
@@ -832,7 +674,7 @@ mod tests {
 
         assert_eq!(error, "Could not find frame for selector");
         assert!(state.active_frame_id.is_none());
-        let ff = state.firefox.as_ref().unwrap();
+        let ff = state.bidi.as_ref().unwrap();
         assert_eq!(ff.contexts.active(), "ctx-active");
         assert_eq!(ff.contexts.tab_of("ctx-active"), Some("ctx-active"));
         let requests = requests.lock().unwrap();
@@ -862,59 +704,5 @@ mod tests {
             shared_id: "gone".into(),
         };
         assert!(element_rect(&bidi, &target).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn campaign_bidi_is_enabled_runs_the_shared_predicate() {
-        use super::super::session::tests::FakeReply;
-        for (enabled, expected) in [(true, true), (false, false)] {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let log = requests.clone();
-            let (ff, _tx, _) =
-                super::super::session::tests::fake_session_with_replies(move |request: &Value| {
-                    log.lock().unwrap().push(request.clone());
-                    match request["method"].as_str() {
-                        Some("script.callFunction") if request["params"]["this"].is_object() => {
-                            FakeReply::Result(json!({
-                                "type": "success",
-                                "result": { "type": "boolean", "value": enabled },
-                            }))
-                        }
-                        Some("script.callFunction") => FakeReply::Result(json!({
-                            "type": "success",
-                            "result": { "type": "node", "sharedId": "node-1" },
-                        })),
-                        Some("browsingContext.getTree") => FakeReply::Result(json!({
-                            "contexts": [{ "context": "ctx-active", "url": "https://page.test/" }],
-                        })),
-                        _ => FakeReply::Result(json!({})),
-                    }
-                })
-                .await;
-            let mut state = DaemonState::new();
-            state.firefox = Some(ff);
-
-            let response = isenabled(&json!({ "selector": "#m1" }), &mut state)
-                .await
-                .unwrap();
-
-            assert_eq!(response["enabled"], expected, "{response}");
-            assert_eq!(response["origin"], "https://page.test/", "{response}");
-            let requests = requests.lock().unwrap();
-            assert!(
-                requests.iter().any(|request| {
-                    request["method"] == "script.callFunction"
-                        && request["params"]["functionDeclaration"] == ELEMENT_ENABLED_JS
-                }),
-                "the shared predicate must run against the resolved node: {requests:?}"
-            );
-            assert!(
-                requests
-                    .iter()
-                    .any(|request| request["method"] == "script.callFunction"
-                        && request["params"]["this"] == json!({ "sharedId": "node-1" })),
-                "the predicate must run with the element as `this`: {requests:?}"
-            );
-        }
     }
 }
