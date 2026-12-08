@@ -66,7 +66,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         })
         .collect();
 
-    versions.sort_by_key(|b| std::cmp::Reverse(b.file_name()));
+    versions.sort_by_key(|b| chrome_dir_sort_key(&b.file_name()));
 
     for entry in versions {
         let dir = entry.path();
@@ -96,6 +96,11 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
         let _ = writeln!(io::stderr(), "[chrome-search] no installed Chrome found");
     }
     None
+}
+
+/// Sort key that puts the installed Chrome build to prefer first.
+fn chrome_dir_sort_key(name: &std::ffi::OsStr) -> impl Ord {
+    std::cmp::Reverse(name.to_os_string())
 }
 
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -989,6 +994,34 @@ mod tests {
         let request = String::from_utf8_lossy(&buf[..n]).to_string();
         s.write_all(response).await.unwrap();
         request
+    }
+
+    #[test]
+    fn installed_chrome_dirs_sort_newest_version_first() {
+        let mut names: Vec<std::ffi::OsString> = [
+            "chrome-158.0.8127.91",
+            "chrome-158.0.8127.107",
+            "chrome-99.0.4844.51",
+            "chrome-158.0.8128.5",
+            "chrome-unknown",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+
+        names.sort_by_key(|n| chrome_dir_sort_key(n));
+
+        let sorted: Vec<&str> = names.iter().map(|n| n.to_str().unwrap()).collect();
+        assert_eq!(
+            sorted,
+            [
+                "chrome-158.0.8128.5",
+                "chrome-158.0.8127.107",
+                "chrome-158.0.8127.91",
+                "chrome-99.0.4844.51",
+                "chrome-unknown",
+            ]
+        );
     }
 
     #[test]
