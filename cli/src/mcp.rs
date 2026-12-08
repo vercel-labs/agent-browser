@@ -5567,6 +5567,14 @@ fn response_text(value: &Value) -> Option<String> {
                     origins.join(", ")
                 ));
             }
+            // `get attr` is the reply that pairs a value with the page origin. A
+            // missing attribute arrives as null, which the string field list
+            // below skips, so the tool text would fall back to the whole JSON
+            // body; an empty result matches the CLI, which prints an empty line
+            // for a missing attribute.
+            if data.get("value").is_some_and(Value::is_null) && data.get("origin").is_some() {
+                return Some(String::new());
+            }
             for key in [
                 "snapshot", "text", "html", "report", "value", "content", "title", "url", "path",
             ] {
@@ -5711,6 +5719,22 @@ mod tests {
             result["content"][0]["text"],
             "https://example.com/a/very/long/path"
         );
+    }
+
+    #[test]
+    fn get_attr_tool_text_reads_a_missing_attribute_as_an_empty_result() {
+        for (value, expected) in [
+            (json!(null), "(no output)"),
+            (json!(""), "(no output)"),
+            (json!("null"), "null"),
+            (json!("save"), "save"),
+        ] {
+            let result = tool_result_from_run_with_options(
+                page_content_run(json!({ "value": value, "origin": "https://example.com/" })),
+                &Default::default(),
+            );
+            assert_eq!(result["content"][0]["text"], expected);
+        }
     }
 
     #[test]
