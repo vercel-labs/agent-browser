@@ -198,7 +198,7 @@ impl Running {
             None => self.engine().as_deref() == Some(FIREFOX),
         };
         let engine = if named_firefox || (records_firefox && !moved) {
-            Engine::Firefox
+            Engine::Bidi
         } else if moved && matches!(to, Connection::Cdp(_)) {
             Engine::Undetected
         } else {
@@ -208,7 +208,7 @@ impl Running {
             transition,
             to,
             engine,
-            selects_firefox: named_firefox || self.engine().as_deref() == Some(FIREFOX),
+            selects_bidi: named_firefox || self.engine().as_deref() == Some(FIREFOX),
             ambient_targets,
         }
     }
@@ -415,7 +415,7 @@ impl Running {
             };
             let names_firefox = patch.value(Key::Engine).and_then(Value::as_str) == Some(FIREFOX);
             let switched = destination.to != self.connection();
-            let drop_engine = destination.engine != Engine::Firefox
+            let drop_engine = destination.engine != Engine::Bidi
                 && (matches!(destination.to, Connection::Cdp(_) | Connection::AutoConnect)
                     && records != Some(FIREFOX)
                     || records == Some(FIREFOX) && switched && !names_firefox);

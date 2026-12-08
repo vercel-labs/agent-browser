@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod appium;
 pub mod backend;
 pub mod client;

@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
+use super::appium::AppiumManager;
 use super::client::{WebDriverClient, ELEMENT_KEY};
+use super::driver::DriverProcess;
 use crate::native::element::{
     intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
 };
@@ -14,9 +16,15 @@ pub struct ElementHandle {
     pub id: String,
 }
 
+pub(crate) enum OwnedDriver {
+    Local(DriverProcess),
+    Appium(AppiumManager),
+}
+
 /// Browser commands backed by a WebDriver session.
-pub struct WebDriverBackend {
+pub struct WebDriverSession {
     pub(super) client: WebDriverClient,
+    owned_driver: Option<OwnedDriver>,
     /// Durable ids of the elements snapshots have seen, which refs record as their node id.
     pub(super) elements: HashMap<ElementHandle, i64>,
     /// The element behind each durable id, so a ref resolves without a scan.
@@ -39,16 +47,41 @@ pub(super) struct RetainedElement {
 /// letting the retained handles grow without bound.
 pub(super) const MAX_RETAINED_ELEMENTS: usize = 100_000;
 
-impl WebDriverBackend {
+impl WebDriverSession {
     pub fn new(client: WebDriverClient) -> Self {
         Self {
             client,
+            owned_driver: None,
             elements: HashMap::new(),
             handles: HashMap::new(),
             next_id: 1,
             generation: 0,
             document: None,
         }
+    }
+
+    pub(crate) fn with_driver(client: WebDriverClient, owned_driver: OwnedDriver) -> Self {
+        Self {
+            client,
+            owned_driver: Some(owned_driver),
+            elements: HashMap::new(),
+            handles: HashMap::new(),
+            next_id: 1,
+            generation: 0,
+            document: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn stub() -> Self {
+        Self::new(WebDriverClient::new(1))
+    }
+
+    pub fn is_headless(&self) -> bool {
+        matches!(
+            self.owned_driver.as_ref(),
+            Some(OwnedDriver::Local(driver)) if driver.headless
+        )
     }
 
     /// The WebDriver session id, which scopes refs the way a CDP session does.
@@ -229,6 +262,10 @@ impl WebDriverBackend {
         )
     }
 
+    pub(super) fn client(&self) -> &WebDriverClient {
+        &self.client
+    }
+
     pub async fn navigate(&self, url: &str) -> Result<(), String> {
         self.client.navigate(url).await
     }
@@ -299,7 +336,9 @@ impl WebDriverBackend {
     }
 
     pub async fn close(&mut self) -> Result<(), String> {
-        self.client.delete_session().await
+        let result = self.client.delete_session().await;
+        let _ = self.owned_driver.take();
+        result
     }
 
     pub async fn back(&self) -> Result<(), String> {
@@ -445,37 +484,9 @@ fn stale_ref(ref_id: &str) -> String {
     format!("Stale ref @{ref_id}: the page changed since the snapshot. Run snapshot again and use a fresh ref.")
 }
 
-/// CDP-backed backend constants for unsupported actions on WebDriver
-pub const WEBDRIVER_UNSUPPORTED_ACTIONS: &[&str] = &[
-    // axe-core frame injection currently relies on CDP execution contexts.
-    "a11y",
-    "screencast_start",
-    "screencast_stop",
-    "trace_start",
-    "trace_stop",
-    "profiler_start",
-    "profiler_stop",
-    "route",
-    "unroute",
-    "expose",
-    "addscript",
-    "addinitscript",
-    "har_start",
-    "har_stop",
-    "tab_keep",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_unsupported_actions() {
-        assert!(WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&"a11y"));
-        assert!(WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&"screencast_start"));
-        assert!(WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&"trace_start"));
-        assert!(!WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&"navigate"));
-    }
 
     /// An element or frame that left the page must report a stale ref, while an ordinary
     /// interaction failure keeps its own message.
@@ -496,7 +507,7 @@ mod tests {
     /// pointing at whichever element took their place.
     #[test]
     fn test_element_ids_resolve_until_they_are_reset() {
-        let mut backend = WebDriverBackend::new(WebDriverClient::new(4444));
+        let mut backend = WebDriverSession::new(WebDriverClient::new(4444));
         let first = ElementHandle {
             frames: Vec::new(),
             id: "a".to_string(),
@@ -526,7 +537,7 @@ mod tests {
     /// elements still on the page keep their ids so their refs survive.
     #[test]
     fn test_pruning_keeps_live_ids_and_forgets_pruned_refs() {
-        let mut backend = WebDriverBackend::new(WebDriverClient::new(4444));
+        let mut backend = WebDriverSession::new(WebDriverClient::new(4444));
         let mut ref_map = RefMap::new();
         ref_map.observe_document("s", None, Some("loader"));
         let old = ElementHandle {
@@ -561,7 +572,7 @@ mod tests {
     /// Two refs that resolved to the same id would target the wrong element on every action.
     #[test]
     fn test_durable_ids_are_stable_and_distinct() {
-        let mut backend = WebDriverBackend::new(WebDriverClient::new(4444));
+        let mut backend = WebDriverSession::new(WebDriverClient::new(4444));
         let first = ElementHandle {
             frames: Vec::new(),
             id: "a".to_string(),
@@ -653,7 +664,7 @@ mod tests {
         ])
         .await;
 
-        let backend = WebDriverBackend::new(WebDriverClient::new_with_session(port, "s1".into()));
+        let backend = WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
 
         assert_eq!(backend.evaluate("1 + 1").await.unwrap(), json!(2));
         assert_eq!(
@@ -703,7 +714,7 @@ mod tests {
         .await;
 
         let mut backend =
-            WebDriverBackend::new(WebDriverClient::new_with_session(port, "s1".into()));
+            WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
         let options = crate::native::snapshot::SnapshotOptions {
             selector: None,
             interactive: false,
@@ -750,7 +761,7 @@ mod tests {
         ])
         .await;
 
-        let backend = WebDriverBackend::new(WebDriverClient::new_with_session(port, "s1".into()));
+        let backend = WebDriverSession::new(WebDriverClient::new_with_session(port, "s1".into()));
         let err = backend
             .click(&RefMap::new(), "#btn")
             .await
