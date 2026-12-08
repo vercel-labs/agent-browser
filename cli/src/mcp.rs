@@ -783,7 +783,7 @@ fn initialize_result(params: Option<&Value>, config: &McpConfig) -> Value {
             "version": env!("CARGO_PKG_VERSION")
         },
         "instructions": format!(
-            "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {}",
+            "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {} If a tool fails with type session_limit, close a session you no longer need with agent_browser_close (session argument) or reuse a running one, then retry.",
             config.profile_names().join(", "),
             SHARED_ARGUMENTS_INSTRUCTIONS
         )
@@ -2242,7 +2242,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches are disabled on Windows because DevTools cannot isolate local accounts; use Chrome or launch Firefox on macOS or Linux.";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches are disabled on Windows because DevTools cannot isolate local accounts; use Chrome or launch Firefox on macOS or Linux.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2853,12 +2853,14 @@ fn call_cli_tool_at(
 }
 
 /// What the MCP server resolved once from its own environment and config: the
-/// session it is pinned to, and the page-output safeguards for tool text.
+/// session it is pinned to, the page-output safeguards for tool text, and the
+/// ceiling it enforces on the CLI subprocesses it starts.
 #[derive(Debug, Clone)]
 struct ServerSettings {
     content_boundaries: bool,
     max_output: Option<usize>,
     pinned_session: Option<String>,
+    max_sessions: Option<usize>,
 }
 
 static SERVER_SETTINGS: std::sync::OnceLock<ServerSettings> = std::sync::OnceLock::new();
@@ -2876,6 +2878,9 @@ impl ServerSettings {
             content_boundaries: flags.content_boundaries,
             max_output: flags.max_output,
             pinned_session: (flags.session_source != "default").then(|| flags.session.clone()),
+            // The server's own ceiling applies to every tool call it runs, the
+            // same way a flag on the CLI command line would.
+            max_sessions: flags.max_sessions.filter(|limit| *limit > 0),
         }
     }
 
@@ -2887,6 +2892,10 @@ impl ServerSettings {
             content_boundaries: false,
             max_output: None,
             pinned_session: env::var("AGENT_BROWSER_SESSION").ok(),
+            max_sessions: env::var(crate::admission::MAX_SESSIONS_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|limit| *limit > 0),
         }
     }
 
@@ -3023,6 +3032,18 @@ fn cli_tool_args_at(
     session: Option<&str>,
 ) -> Result<Vec<String>, ProtocolError> {
     let extra_args = optional_string_array(arguments, "extraArgs")?.unwrap_or_default();
+    // A namespace has its own socket directory and its own sessions, so a
+    // caller that picked one would put its daemon outside this server's
+    // ceiling. Refuse the typed argument here and `--namespace` in extraArgs
+    // below, so a capped server's cap cannot be escaped.
+    let capped = server_settings().max_sessions.is_some();
+    if capped && optional_string(arguments, "namespace")?.is_some() {
+        return Err(ProtocolError::invalid_params(
+            "Tool arguments may not set namespace when this MCP server enforces --max-sessions: \
+             a namespace keeps its own sessions, so it would escape the ceiling; configure it in \
+             the MCP server's environment or config",
+        ));
+    }
     let mut args = vec!["--json".to_string()];
     append_common_global_args(&mut args, arguments, session)?;
     let mut caller_values = Vec::new();
@@ -3067,6 +3088,13 @@ fn cli_tool_args_at(
         let name = global_flag_name(token);
         if wait_selector_state.is_some() && command_index == wait_selector_state {
             continue;
+        }
+        if capped && name == "--namespace" {
+            return Err(ProtocolError::invalid_params(
+                "Tool arguments may not set --namespace when this MCP server enforces --max-sessions: \
+                 a namespace keeps its own sessions, so it would escape the ceiling; configure it \
+                 in the MCP server's environment or config",
+            ));
         }
         if command_index.is_some()
             && (crate::flags::is_global_flag(token) || crate::flags::is_global_flag(name))
@@ -5175,6 +5203,13 @@ fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Resu
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
     command.args(args);
+    // The server's ceiling is resolved once from its own flags, environment, or
+    // config, so every tool call it starts carries the same one. Without this,
+    // `agent-browser --max-sessions 1 mcp ...` would accept the flag and only
+    // the server's own daemonless work would obey it.
+    if let Some(limit) = server_settings().max_sessions {
+        command.env(crate::admission::MAX_SESSIONS_ENV, limit.to_string());
+    }
     run_command(command, stdin_body, timeout_ms)
 }
 
@@ -7827,6 +7862,8 @@ mod tests {
             vec!["--args", "--foo"],
             vec!["--config", "/c.json"],
             vec!["--allowed-domains=x"],
+            vec!["--max-sessions", "9"],
+            vec!["--max-sessions=9"],
         ] {
             let arguments = json!({ "extraArgs": bad });
             let error = cli_tool_args(&arguments, vec!["open".to_string()], None).unwrap_err();
@@ -9409,7 +9446,68 @@ mod flag_shaped_values {
             content_boundaries: false,
             max_output: None,
             pinned_session: pinned_session.map(str::to_string),
+            max_sessions: None,
         }
+    }
+
+    fn pinned_capped(pinned_session: Option<&str>, max_sessions: usize) -> ServerSettings {
+        ServerSettings {
+            max_sessions: Some(max_sessions),
+            ..pinned(pinned_session)
+        }
+    }
+
+    /// A capped server refuses a caller-supplied namespace: its sessions live
+    /// in another socket directory, so the cap would not cover them.
+    #[test]
+    fn capped_server_refuses_a_caller_namespace() {
+        let command = || vec!["open".to_string(), "https://example.com".to_string()];
+        let (typed, via_extra) = with_server_settings(pinned_capped(Some("server"), 1), || {
+            (
+                cli_tool_args(
+                    &json!({ "url": "https://example.com", "namespace": "elsewhere" }),
+                    command(),
+                    None,
+                ),
+                cli_tool_args(
+                    &json!({
+                        "url": "https://example.com",
+                        "extraArgs": ["--namespace", "elsewhere"],
+                    }),
+                    command(),
+                    None,
+                ),
+            )
+        });
+
+        for error in [typed.unwrap_err(), via_extra.unwrap_err()] {
+            assert_eq!(error.code, -32602);
+            assert!(
+                error.message.contains("--max-sessions"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("namespace"), "{}", error.message);
+        }
+    }
+
+    /// Without a cap the namespace argument still isolates a tool's session.
+    #[test]
+    fn uncapped_server_passes_a_caller_namespace_through() {
+        let runs = with_server_settings(pinned(None), || {
+            record_call(
+                TOOL_OPEN,
+                json!({ "url": "https://example.com", "namespace": "elsewhere" }),
+            )
+            .1
+        });
+        assert!(
+            runs[0]
+                .windows(2)
+                .any(|pair| pair[0] == "--namespace" && pair[1] == "elsewhere"),
+            "{:?}",
+            runs[0]
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod admission;
 mod browser_security;
 mod ca_bundle;
 mod chat;
@@ -73,6 +74,29 @@ fn print_json_error_with_type(message: impl AsRef<str>, error_type: &str) {
         "error": message.as_ref(),
         "type": error_type,
     }));
+}
+
+/// Prints a daemon start failure. Admission refusals keep a machine-readable
+/// type in JSON mode so an agent can react without parsing prose.
+fn print_daemon_start_error(flags: &Flags, message: &str) {
+    if flags.json {
+        if admission::is_session_limit(message) {
+            print_json_error_with_type(message, "session_limit");
+        } else if admission::is_admission_timeout(message) {
+            print_json_error_with_type(message, "session_admission_timeout");
+        } else {
+            print_json_error(message);
+        }
+    } else {
+        eprintln!("{} {}", color::error_indicator(), message);
+    }
+}
+
+/// Whether a `close` that started its own daemon should stop it again: the
+/// close did not complete, and it is not parked waiting for a later `confirm`,
+/// which only that daemon can answer.
+fn close_daemon_should_stop(started: bool, resp: &Response) -> bool {
+    started && !close_completed(resp) && confirmation_prompt_from_response(resp).is_none()
 }
 
 fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
@@ -1986,6 +2010,7 @@ fn main() {
 
     let plugin_registry_json =
         serde_json::to_string(&flags.plugins).unwrap_or_else(|_| "[]".to_string());
+    let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
     let daemon_opts = DaemonOptions {
         headed: flags.headed,
         debug: flags.debug,
@@ -2029,9 +2054,15 @@ fn main() {
         cdp_headers: flags.cdp_headers.as_deref(),
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
+        // A close must always reach its daemon: refusing it at the ceiling
+        // would block the cleanup that frees a slot. `close --all` already
+        // starts daemons with `DaemonOptions::bare()`.
+        max_sessions: if is_close { None } else { flags.max_sessions },
+        // The daemon records the exemption it started with, so a later
+        // command cannot keep using an uncapped daemon for this session.
+        close_exempt: is_close,
     };
 
-    let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
     // A `close` with no daemon to answer it and no stored settings to enforce
     // is a no-op: answer it here instead of starting a daemon only to shut it
     // down again (issue #2709). An action policy or confirmation rule
@@ -2073,11 +2104,7 @@ fn main() {
     let daemon_result = match ensure_daemon_for(&flags.session, &daemon_opts, is_close) {
         Ok(result) => result,
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
-            }
+            print_daemon_start_error(&flags, &e);
             exit(1);
         }
     };
@@ -2129,6 +2156,11 @@ fn main() {
     }
 
     let output_opts = OutputOptions::from_flags(&flags);
+    // The daemon this close started exists only to answer it. When the close
+    // does not complete, stop it, so the exemption does not leave a daemon and
+    // a browser running. A close parked for a later `confirm` is the
+    // exception: only that daemon can answer the confirmation.
+    let close_started_daemon = is_close && !daemon_result.already_running;
 
     match send_command_with_respawn(cmd.clone(), &flags.session, &daemon_opts) {
         Ok(mut resp) => {
@@ -2141,7 +2173,13 @@ fn main() {
                     mark_restarted_background(&mut resp);
                 }
                 if !resp.success {
+                    if close_daemon_should_stop(close_started_daemon, &resp) {
+                        connection::stop_daemon(&flags.session);
+                    }
                     exit(1);
+                }
+                if close_daemon_should_stop(close_started_daemon, &resp) {
+                    connection::stop_daemon(&flags.session);
                 }
                 return;
             }
@@ -2151,17 +2189,19 @@ fn main() {
             if action == Some("close") && close_completed(&resp) {
                 clear_closed_session(&flags.session);
             }
+            if close_daemon_should_stop(close_started_daemon, &resp) {
+                connection::stop_daemon(&flags.session);
+            }
             print_response_with_opts(&resp, action, &output_opts);
             if !success {
                 exit(1);
             }
         }
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
+            if close_started_daemon {
+                connection::stop_daemon(&flags.session);
             }
+            print_daemon_start_error(&flags, &e);
             exit(1);
         }
     }
@@ -2180,6 +2220,11 @@ fn send_command_with_respawn(
     match first_attempt {
         Err(ref e) if daemon_unreachable(e) => match ensure_daemon(session, daemon_opts) {
             Ok(_) => send_command(cmd, session),
+            // The replacement was refused by admission. That refusal is the
+            // useful error, not the socket that just went away.
+            Err(e) if admission::is_session_limit(&e) || admission::is_admission_timeout(&e) => {
+                Err(e)
+            }
             Err(_) => first_attempt,
         },
         other => other,
@@ -3982,5 +4027,36 @@ mod tests {
         assert_eq!(prompt.action, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.description, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.confirmation_id, "original-command");
+    }
+
+    #[test]
+    fn test_close_daemon_should_stop_only_for_a_finished_close() {
+        let response = |success: bool, data: serde_json::Value, error: Option<&str>| Response {
+            success,
+            data: Some(data),
+            error: error.map(str::to_string),
+            code: None,
+            warning: None,
+            recorded: None,
+        };
+        let parked = response(
+            true,
+            json!({"confirmation_required": true, "confirmation_id": "c1", "action": "close"}),
+            None,
+        );
+        let denied = response(
+            false,
+            json!({"closed": false}),
+            Some("Action 'close' denied by policy"),
+        );
+        let closed = response(true, json!({"closed": true}), None);
+
+        assert!(
+            !close_daemon_should_stop(true, &parked),
+            "a parked close needs its daemon to answer `confirm`"
+        );
+        assert!(close_daemon_should_stop(true, &denied));
+        assert!(!close_daemon_should_stop(true, &closed));
+        assert!(!close_daemon_should_stop(false, &denied));
     }
 }
