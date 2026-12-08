@@ -711,14 +711,9 @@ pub struct Flags {
     // (as opposed to being set only via environment variables)
     pub cli_executable_path: bool,
     pub cli_extensions: bool,
-    pub cli_init_scripts: bool,
-    pub cli_enable: bool,
     pub cli_profile: bool,
     pub cli_state: bool,
-    pub cli_args: bool,
-    pub cli_user_agent: bool,
     pub cli_proxy: bool,
-    pub cli_proxy_bypass: bool,
     pub cli_ca_cert: bool,
     pub cli_use_system_ca: bool,
     pub cli_allow_file_access: bool,
@@ -744,7 +739,6 @@ pub struct Flags {
     /// the session returns to a local launch, unless an env or config target
     /// then applies to it as the session default.
     pub no_auto_connect: bool,
-    pub cli_restore: bool,
     /// True when --pin-tab / --no-pin-tab was passed on the command line, so
     /// an explicit disable can be sent to the daemon (a bare `pin_tab: false`
     /// just means "absent" and must not override a sticky pin).
@@ -1041,14 +1035,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         input_mode: "instant".to_string(),
         cli_executable_path: false,
         cli_extensions: false,
-        cli_init_scripts: false,
-        cli_enable: false,
         cli_profile: false,
         cli_state: false,
-        cli_args: false,
-        cli_user_agent: false,
         cli_proxy: false,
-        cli_proxy_bypass: false,
         cli_ca_cert: false,
         cli_use_system_ca: false,
         cli_allow_file_access: false,
@@ -1065,7 +1054,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         default_cdp: None,
         cli_provider: false,
         no_auto_connect: false,
-        cli_restore: false,
         cli_pin_tab: false,
         cli_input_mode: false,
     };
@@ -1086,7 +1074,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         match arg {
             s if s.starts_with("--restore=") => {
-                flags.cli_restore = true;
                 let value = s.strip_prefix("--restore=").unwrap_or(s);
                 if value.is_empty() {
                     flags.restore_uses_session = true;
@@ -1149,7 +1136,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 }
             }
             "--restore" => {
-                flags.cli_restore = true;
                 let next = args.get(i + 1);
                 if seen_command {
                     flags.restore_uses_session = true;
@@ -1231,7 +1217,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--init-script" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.init_scripts.push(s.clone());
-                    flags.cli_init_scripts = true;
                     i += 1;
                 }
             }
@@ -1245,7 +1230,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                             flags.enable.push(trimmed.to_string());
                         }
                     }
-                    flags.cli_enable = true;
                     i += 1;
                 }
             }
@@ -1292,21 +1276,18 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--proxy-bypass" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.proxy_bypass = Some(s.clone());
-                    flags.cli_proxy_bypass = true;
                     i += 1;
                 }
             }
             "--args" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.args = Some(s.clone());
-                    flags.cli_args = true;
                     i += 1;
                 }
             }
             "--user-agent" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.user_agent = Some(s.clone());
-                    flags.cli_user_agent = true;
                     i += 1;
                 }
             }
