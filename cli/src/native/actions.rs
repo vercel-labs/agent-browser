@@ -10141,21 +10141,42 @@ fn snapshot_delta_response(
         "deleteCount": before_lines.len() - prefix - suffix,
         "lines": after_lines[prefix..after_lines.len() - suffix],
     });
-    let delta = json!({
+    // The bounded hunk diff is optional: it is skipped for very large trees, and
+    // the splice alone still reconstructs them, so a large tree with one changed
+    // row stays a tiny `treeChange` delta. `hunks` duplicate the splice for
+    // readability, so measure each payload that could actually be emitted: the
+    // readable delta, then the splice-only delta, and only then `full`.
+    let hunks = super::diff::line_hunks_bounded(&previous.tree, tree);
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(hunks) = &hunks {
+        candidates.push(json!({
+            "kind": "delta",
+            "baseRevision": previous.revision,
+            "revision": revision,
+            "changes": &changes,
+            "treeChange": &tree_change,
+            "hunks": hunks,
+        }));
+    }
+    candidates.push(json!({
         "kind": "delta",
         "baseRevision": previous.revision,
         "revision": revision,
-        "changes": changes,
-        "treeChange": tree_change,
+        "changes": &changes,
+        "treeChange": &tree_change,
+    }));
+    // Exact 70% comparison in u128: no overflow and no integer-division
+    // rounding. An empty new tree still falls back to `full`.
+    let delta = candidates.into_iter().find(|candidate| {
+        let size = serde_json::to_vec(candidate).map_or(usize::MAX, |bytes| bytes.len());
+        (size as u128) * 10 < (tree.len() as u128) * 7
     });
-    let delta_size = serde_json::to_vec(&delta).map_or(usize::MAX, |bytes| bytes.len());
-    if delta_size >= tree.len().saturating_mul(7) / 10 {
-        json!({
+    match delta {
+        Some(delta) => json!({ "snapshot": delta, "origin": origin }),
+        None => json!({
             "snapshot": { "kind": "full", "revision": revision, "tree": tree, "refs": refs },
             "origin": origin,
-        })
-    } else {
-        json!({ "snapshot": delta, "origin": origin })
+        }),
     }
 }
 
@@ -31714,6 +31735,417 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(changes
             .iter()
             .any(|change| change["op"] == "add" && change["ref"] == "@e3"));
+    }
+
+    #[test]
+    fn test_snapshot_delta_distant_two_edits_stays_delta_with_two_hunks() {
+        let before_lines: Vec<String> = (0..400)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut after_lines = before_lines.clone();
+        after_lines[10] = "- row \"Changed One\" [ref=e10]".to_string();
+        after_lines[60] = "- row \"Changed Two\" [ref=e60]".to_string();
+        let before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+
+        let previous_refs: serde_json::Map<String, Value> = (0..400)
+            .map(|i| {
+                (
+                    format!("e{i}"),
+                    json!({"role": "row", "name": format!("Row {i}")}),
+                )
+            })
+            .collect();
+        let previous = SnapshotRevision {
+            revision: 1,
+            url: "https://example.com".to_string(),
+            options: "{}".to_string(),
+            tree: before.clone(),
+            refs: previous_refs.clone(),
+        };
+        let mut refs = previous_refs;
+        refs["e10"]["name"] = json!("Changed One");
+        refs["e60"]["name"] = json!("Changed Two");
+
+        let result = snapshot_delta_response(&previous, 2, &after, &refs, &previous.url);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        let hunks: Vec<diff::LineHunk> =
+            serde_json::from_value(result["snapshot"]["hunks"].clone()).unwrap();
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(diff::apply_line_hunks(&before, &hunks), after);
+
+        let hunk_lines: Vec<&str> = hunks
+            .iter()
+            .flat_map(|hunk| hunk.removed.iter().chain(&hunk.added))
+            .map(String::as_str)
+            .collect();
+        for change in result["snapshot"]["changes"].as_array().unwrap() {
+            let ref_id = change["ref"].as_str().unwrap();
+            let expected = format!("[ref={}]", ref_id.trim_start_matches('@'));
+            assert!(
+                hunk_lines.iter().any(|line| line.contains(&expected)),
+                "{ref_id} is missing from the hunks"
+            );
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_large_reorder_falls_back_to_full() {
+        let before_lines: Vec<String> = (0..300)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut after_lines = before_lines.clone();
+        after_lines.reverse();
+        let before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+        let previous = SnapshotRevision {
+            revision: 1,
+            url: "https://example.com".to_string(),
+            options: "{}".to_string(),
+            tree: before,
+            refs: serde_json::Map::new(),
+        };
+
+        let result =
+            snapshot_delta_response(&previous, 2, &after, &serde_json::Map::new(), &previous.url);
+        assert_eq!(result["snapshot"]["kind"], "full");
+        assert_eq!(result["snapshot"]["revision"], 2);
+        assert_eq!(result["snapshot"]["tree"].as_str(), Some(after.as_str()));
+    }
+
+    fn snapshot_revision(tree: &str, refs: serde_json::Map<String, Value>) -> SnapshotRevision {
+        SnapshotRevision {
+            revision: 1,
+            url: "https://example.com".to_string(),
+            options: "{}".to_string(),
+            tree: tree.to_string(),
+            refs,
+        }
+    }
+
+    fn replay_tree_change(before: &str, patch: &Value) -> String {
+        let start = patch["startLine"].as_u64().unwrap() as usize;
+        let count = patch["deleteCount"].as_u64().unwrap() as usize;
+        let mut lines: Vec<&str> = before.split('\n').collect();
+        lines.splice(
+            start..start + count,
+            patch["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap()),
+        );
+        lines.join("\n")
+    }
+
+    fn assert_lossless_delta(before: &str, after: &str, result: &Value) {
+        assert_eq!(result["snapshot"]["kind"], "delta", "{before:?}");
+        // Hunks are omitted when the bounded diff is skipped for very large
+        // trees; the splice alone must still reconstruct them.
+        if let Some(hunks) = result["snapshot"].get("hunks") {
+            let hunks: Vec<diff::LineHunk> = serde_json::from_value(hunks.clone()).unwrap();
+            assert_eq!(diff::apply_line_hunks(before, &hunks), after);
+        }
+        assert_eq!(
+            replay_tree_change(before, &result["snapshot"]["treeChange"]),
+            after
+        );
+    }
+
+    fn assert_delta_never_larger_than_full(
+        previous: &SnapshotRevision,
+        after: &str,
+        refs: &serde_json::Map<String, Value>,
+    ) {
+        let result = snapshot_delta_response(previous, 2, after, refs, &previous.url);
+        let full_size = serde_json::to_vec(&json!({
+            "kind": "full",
+            "revision": 2,
+            "tree": after,
+            "refs": refs,
+        }))
+        .unwrap()
+        .len();
+        match result["snapshot"]["kind"].as_str() {
+            Some("delta") => {
+                let delta_size = serde_json::to_vec(&result["snapshot"]).unwrap().len();
+                assert!(
+                    delta_size < full_size,
+                    "delta {delta_size} B is not smaller than full {full_size} B"
+                );
+                assert_lossless_delta(&previous.tree, after, &result);
+            }
+            Some("full") => {
+                assert_eq!(result["snapshot"]["tree"].as_str(), Some(after));
+                assert_eq!(result["snapshot"]["revision"], 2);
+            }
+            other => panic!("unexpected snapshot kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_edge_empty_and_trailing_newline() {
+        for (before, after) in [
+            ("", "a\n"),
+            ("a\n", ""),
+            ("a", "a\n"),
+            ("", "\n"),
+            ("\n", ""),
+        ] {
+            let previous = snapshot_revision(before, serde_json::Map::new());
+            let result = snapshot_delta_response(
+                &previous,
+                2,
+                after,
+                &serde_json::Map::new(),
+                &previous.url,
+            );
+            // A tiny new tree costs more as a patch than as `full`, so the
+            // transition is lossless without carrying a hunk set.
+            assert_eq!(
+                result["snapshot"]["kind"], "full",
+                "{before:?} -> {after:?}"
+            );
+            assert_eq!(result["snapshot"]["revision"], 2);
+            assert_eq!(result["snapshot"]["tree"].as_str(), Some(after));
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_padded_edits_replay_hunks_and_tree_change() {
+        let pad = |count: usize| {
+            (0..count)
+                .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+                .collect::<Vec<_>>()
+        };
+
+        // CRLF line endings keep their carriage returns.
+        let before_crlf = pad(40).join("\r\n");
+        let mut after_crlf_lines = pad(40);
+        after_crlf_lines[20] = "- row \"Changed\" [ref=e20]".to_string();
+        let after_crlf = after_crlf_lines.join("\r\n");
+
+        // Multibyte text stays byte-identical.
+        let utf8 = |changed: bool| {
+            (0..40)
+                .map(|i| {
+                    if changed && i == 30 {
+                        "- row \"héllo 日本語 changed\" [ref=e30]".to_string()
+                    } else {
+                        format!("- row \"héllo 日本語 {i}\" [ref=e{i}]")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Deletions at the start and at the end of the tree.
+        let lines = pad(40);
+        let full = lines.join("\n");
+        let without_head = lines[1..].join("\n");
+        let without_tail = lines[..39].join("\n");
+
+        for (before, after) in [
+            (before_crlf, after_crlf),
+            (utf8(false), utf8(true)),
+            (full, without_head),
+            (lines.join("\n"), without_tail),
+        ] {
+            let previous = snapshot_revision(&before, serde_json::Map::new());
+            let result = snapshot_delta_response(
+                &previous,
+                2,
+                &after,
+                &serde_json::Map::new(),
+                &previous.url,
+            );
+            assert_lossless_delta(&before, &after, &result);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_size_cutoff_straddles_seventy_percent() {
+        let edit_before = "x".repeat(80);
+        let edit_after = "y".repeat(80);
+        let build = |padding: usize| {
+            (
+                format!("{}{edit_before}", "line\n".repeat(padding)),
+                format!("{}{edit_after}", "line\n".repeat(padding)),
+            )
+        };
+        // Both payloads the response may emit, plus the tree it replaces.
+        let payload = |padding: usize| {
+            let (before, after) = build(padding);
+            let hunks = diff::line_hunks(&before, &after);
+            let before_lines: Vec<&str> = before.split('\n').collect();
+            let after_lines: Vec<&str> = after.split('\n').collect();
+            let prefix = before_lines
+                .iter()
+                .zip(&after_lines)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = before_lines[prefix..]
+                .iter()
+                .rev()
+                .zip(after_lines[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let tree_change = json!({
+                "startLine": prefix,
+                "deleteCount": before_lines.len() - prefix - suffix,
+                "lines": after_lines[prefix..after_lines.len() - suffix],
+            });
+            let splice = serde_json::to_vec(&json!({
+                "kind": "delta",
+                "baseRevision": 1,
+                "revision": 2,
+                "changes": Vec::<Value>::new(),
+                "treeChange": tree_change,
+            }))
+            .unwrap()
+            .len();
+            let readable = serde_json::to_vec(&json!({
+                "kind": "delta",
+                "baseRevision": 1,
+                "revision": 2,
+                "changes": Vec::<Value>::new(),
+                "treeChange": tree_change,
+                "hunks": hunks,
+            }))
+            .unwrap()
+            .len();
+            (readable, splice, after.len())
+        };
+        let fits = |size: usize, tree_len: usize| size * 10 < tree_len * 7;
+        let first_fit = |index: fn(&(usize, usize, usize)) -> usize| {
+            (0..500)
+                .find(|&padding| {
+                    let (readable, splice, tree_len) = payload(padding);
+                    fits(index(&(readable, splice, tree_len)), tree_len)
+                })
+                .expect("payload was never cheaper than 70% of a padded tree")
+        };
+        let splice_padding = first_fit(|sizes| sizes.1);
+        let readable_padding = first_fit(|sizes| sizes.0);
+        assert!(splice_padding > 0);
+        assert!(readable_padding > splice_padding);
+        let (_, previous_splice, previous_len) = payload(splice_padding - 1);
+        assert!(previous_splice * 10 >= previous_len * 7);
+        let (previous_readable, _, readable_len) = payload(readable_padding - 1);
+        assert!(previous_readable * 10 >= readable_len * 7);
+
+        let respond = |padding: usize| {
+            let (before, after) = build(padding);
+            let previous = snapshot_revision(&before, serde_json::Map::new());
+            let result = snapshot_delta_response(
+                &previous,
+                2,
+                &after,
+                &serde_json::Map::new(),
+                &previous.url,
+            );
+            (before, after, result)
+        };
+
+        // Below the splice threshold even the smallest delta costs too much.
+        let (_, smaller_after, result) = respond(splice_padding - 1);
+        assert_eq!(result["snapshot"]["kind"], "full");
+        assert_eq!(result["snapshot"]["revision"], 2);
+        assert_eq!(
+            result["snapshot"]["tree"].as_str(),
+            Some(smaller_after.as_str())
+        );
+
+        // The splice fits but the duplicated hunks do not: ship the splice only.
+        let (before, after, result) = respond(splice_padding);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        assert!(result["snapshot"].get("hunks").is_none());
+        assert_lossless_delta(&before, &after, &result);
+
+        // Near the readable threshold the splice remains the cheaper payload.
+        let (before, after, result) = respond(readable_padding - 1);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        assert!(result["snapshot"].get("hunks").is_none());
+        assert_lossless_delta(&before, &after, &result);
+
+        // Past it both fields fit and the readable hunk diff ships.
+        let (before, after, result) = respond(readable_padding);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        assert!(result["snapshot"].get("hunks").is_some());
+        assert_lossless_delta(&before, &after, &result);
+    }
+
+    #[test]
+    fn test_snapshot_delta_separated_edits_never_exceed_full_size() {
+        // ctate's repro: an 80-row tree edited at rows 1 and 78 sent a 2612 B
+        // delta where `full` was 2277 B, because the cutoff measured `hunks` and
+        // `treeChange` separately instead of the combined payload.
+        let before_lines: Vec<String> = (0..80)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut after_lines = before_lines.clone();
+        after_lines[1] = "- row \"Changed One\" [ref=e1]".to_string();
+        after_lines[78] = "- row \"Changed Two\" [ref=e78]".to_string();
+        let before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+        let refs = serde_json::Map::new();
+
+        let previous = snapshot_revision(&before, refs.clone());
+        assert_delta_never_larger_than_full(&previous, &after, &refs);
+        let result = snapshot_delta_response(&previous, 2, &after, &refs, &previous.url);
+        assert_eq!(result["snapshot"]["kind"], "full");
+        assert_eq!(result["snapshot"]["tree"].as_str(), Some(after.as_str()));
+
+        // The same invariant across deltas of different shapes.
+        let one_edit_rows: Vec<String> = (0..300)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut one_edit = one_edit_rows.clone();
+        one_edit[150] = "- row \"Changed\" [ref=e150]".to_string();
+        let previous = snapshot_revision(&one_edit_rows.join("\n"), refs.clone());
+        assert_delta_never_larger_than_full(&previous, &one_edit.join("\n"), &refs);
+    }
+
+    #[test]
+    fn test_snapshot_delta_beyond_hunk_limits_keeps_small_tree_change_delta() {
+        // A 303 KB tree edited in one row returned `full` once the bounded hunk
+        // diff hit its byte limit, dropping the cheap splice the base shipped.
+        let padded: Vec<String> = (0..6_000)
+            .map(|i| format!("- row \"Row {i} {}\" [ref=e{i}]", "x".repeat(32)))
+            .collect();
+        let many_lines: Vec<String> = (0..21_000).map(|i| format!("- row {i}")).collect();
+        for (before_lines, edit_index) in [(padded, 3_000), (many_lines, 10_000)] {
+            let mut after_lines = before_lines.clone();
+            after_lines[edit_index] = format!("{} changed", after_lines[edit_index]);
+            let before = before_lines.join("\n");
+            let after = after_lines.join("\n");
+            assert!(
+                diff::line_hunks_bounded(&before, &after).is_none(),
+                "fixture must exceed the bounded hunk diff limits"
+            );
+
+            let refs = serde_json::Map::new();
+            let previous = snapshot_revision(&before, refs.clone());
+            let result = snapshot_delta_response(&previous, 2, &after, &refs, &previous.url);
+            assert_eq!(result["snapshot"]["kind"], "delta");
+            assert!(
+                result["snapshot"].get("hunks").is_none(),
+                "hunks are only shipped when the bounded diff ran"
+            );
+            let delta_size = serde_json::to_vec(&result["snapshot"]).unwrap().len();
+            assert!(
+                delta_size < 1_024,
+                "single-row edit delta grew to {delta_size} B"
+            );
+            assert!(
+                (delta_size as u128) * 10 < (after.len() as u128) * 7,
+                "single-row edit delta must stay under the cutoff"
+            );
+            assert_eq!(
+                replay_tree_change(&before, &result["snapshot"]["treeChange"]),
+                after
+            );
+        }
     }
 
     #[test]
