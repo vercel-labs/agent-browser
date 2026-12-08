@@ -13891,6 +13891,689 @@ async fn e2e_snapshot_selector_matches_skip_nested() {
     assert_success(&resp);
 }
 
+/// A visible `aria-modal` dialog is the whole snapshot: the page behind it is unreachable, the
+/// way it is for a screen reader, while a selector keeps its explicit scope.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_omits_the_page_behind_an_aria_modal_dialog() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r#"<!doctype html>
+        <main><input type="range" aria-label="Maximum price" min="0" max="100"><button>Open filters</button></main>
+        <div id="filters" role="dialog" aria-modal="true" aria-label="Filters"
+             style="position:fixed;inset:40px;background:#fff">
+          <input type="range" aria-label="Maximum price" min="0" max="100"><button>Apply filters</button>
+        </div>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let interactive = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    let full = execute_command(&json!({ "id": "4", "action": "snapshot" }), &mut state).await;
+    let scoped = execute_command(
+        &json!({ "id": "5", "action": "snapshot", "interactive": true, "selector": "main" }),
+        &mut state,
+    )
+    .await;
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+
+    for response in [&interactive, &full, &scoped] {
+        assert_success(response);
+    }
+
+    let snapshot = get_data(&interactive)["snapshot"].as_str().unwrap();
+    assert_eq!(
+        snapshot.matches("slider \"Maximum price\"").count(),
+        1,
+        "only the dialog slider is reachable: {snapshot}"
+    );
+    assert!(
+        snapshot_line_has_ref(snapshot, "Apply filters"),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains("Open filters"), "{snapshot}");
+    let refs = get_data(&interactive)["refs"].as_object().unwrap();
+    assert!(
+        refs.values().all(|entry| entry["name"] != "Open filters"),
+        "no ref may point at the page behind the dialog: {refs:?}"
+    );
+
+    let snapshot = get_data(&full)["snapshot"].as_str().unwrap();
+    assert!(snapshot.contains("dialog \"Filters\""), "{snapshot}");
+    assert!(
+        snapshot_line_has_ref(snapshot, "Apply filters"),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains("Open filters"), "{snapshot}");
+
+    let snapshot = get_data(&scoped)["snapshot"].as_str().unwrap();
+    assert!(
+        snapshot_line_has_ref(snapshot, "Open filters"),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains("Apply filters"), "{snapshot}");
+}
+
+/// A dialog that is closed, hidden, or has no box never hides the page.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_keeps_the_page_for_dialogs_that_are_not_on_screen() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r#"<!doctype html>
+        <main><button>Open filters</button></main>
+        <div id="filters" role="dialog" aria-modal="true" aria-label="Filters" style="display:none">
+          <button>Apply filters</button>
+        </div>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let closed = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "4",
+        "document.querySelector('#filters').style.display = ''; true",
+        json!(true),
+    )
+    .await;
+    let shown = execute_command(
+        &json!({ "id": "5", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "6",
+        "(() => { const dialog = document.querySelector('#filters'); dialog.style.width = '0'; \
+         dialog.style.height = '0'; dialog.style.overflow = 'hidden'; return true; })()",
+        json!(true),
+    )
+    .await;
+    let zero_size = execute_command(
+        &json!({ "id": "7", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "8",
+        "(() => { const dialog = document.querySelector('#filters'); dialog.removeAttribute('style'); \
+         dialog.setAttribute('aria-hidden', 'true'); return true; })()",
+        json!(true),
+    )
+    .await;
+    let aria_hidden = execute_command(
+        &json!({ "id": "9", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "10",
+        "(() => { const dialog = document.querySelector('#filters'); \
+         dialog.removeAttribute('aria-hidden'); dialog.style.visibility = 'hidden'; return true; })()",
+        json!(true),
+    )
+    .await;
+    let invisible = execute_command(
+        &json!({ "id": "11", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+
+    for response in [&closed, &shown, &zero_size, &aria_hidden, &invisible] {
+        assert_success(response);
+    }
+
+    let snapshot = get_data(&closed)["snapshot"].as_str().unwrap();
+    assert!(
+        snapshot_line_has_ref(snapshot, "Open filters"),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains("Apply filters"), "{snapshot}");
+
+    let snapshot = get_data(&shown)["snapshot"].as_str().unwrap();
+    assert!(
+        snapshot_line_has_ref(snapshot, "Apply filters"),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains("Open filters"), "{snapshot}");
+
+    let snapshot = get_data(&zero_size)["snapshot"].as_str().unwrap();
+    assert!(
+        snapshot_line_has_ref(snapshot, "Open filters"),
+        "a dialog with no box must not hide the page: {snapshot}"
+    );
+    for response in [&aria_hidden, &invisible] {
+        let snapshot = get_data(response)["snapshot"].as_str().unwrap();
+        assert!(
+            snapshot_line_has_ref(snapshot, "Open filters"),
+            "a dialog hidden with aria-hidden or visibility must not hide the page: {snapshot}"
+        );
+        assert!(!snapshot.contains("Apply filters"), "{snapshot}");
+    }
+}
+
+/// The dialog opened on top of another one is the one that scopes the snapshot.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_scopes_to_the_dialog_opened_on_top() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = r#"<!doctype html>
+        <main><button>Background</button></main>
+        <div role="dialog" aria-modal="true" aria-label="Filters" style="position:fixed;inset:20px">
+          <button>Apply filters</button>
+          <div role="dialog" aria-modal="true" aria-label="Confirm" style="position:fixed;inset:60px">
+            <button>Confirm apply</button>
+          </div>
+        </div>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
+    assert!(
+        snapshot_line_has_ref(snapshot, "Confirm apply"),
+        "{snapshot}"
+    );
+    assert!(!snapshot.contains("Apply filters"), "{snapshot}");
+    assert!(!snapshot.contains("Background"), "{snapshot}");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// `get attr` separates a missing attribute (JSON null, an empty line in the CLI) from an
+/// attribute that holds an empty string and from one that holds a value.
+#[tokio::test]
+#[ignore]
+async fn e2e_get_attribute_reports_missing_empty_and_present_values() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let html = "data:text/html,<button id='save' data-state='idle' title='null'>Save</button>\
+        <a id='empty' href='' data-note=''>Empty</a>";
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let cases = [
+        ("#save", "href", json!(null)),
+        ("#save", "data-state", json!("idle")),
+        ("#empty", "href", json!("")),
+        ("#save", "title", json!("null")),
+    ];
+    for (index, (selector, attribute, expected)) in cases.iter().enumerate() {
+        let resp = execute_command(
+            &json!({
+                "id": format!("attr-{index}"),
+                "action": "getattribute",
+                "selector": selector,
+                "attribute": attribute,
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&resp);
+        assert_eq!(
+            get_data(&resp)["value"],
+            *expected,
+            "{selector} [{attribute}]"
+        );
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// Interactive snapshot text, for the modal dialog scope tests below.
+async fn modal_scope_snapshot(state: &mut DaemonState, id: &str) -> String {
+    let resp = execute_command(
+        &json!({ "id": id, "action": "snapshot", "interactive": true }),
+        state,
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["snapshot"].as_str().unwrap().to_string()
+}
+
+/// Navigates to `html` through a data URL so the fixture needs no server.
+async fn modal_scope_navigate(state: &mut DaemonState, id: &str, html: &str) {
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": id, "action": "navigate", "url": url }),
+        state,
+    )
+    .await;
+    assert_success(&resp);
+}
+
+/// A dialog that cannot be seen never hides the page behind it, whether the page makes it
+/// transparent, an ancestor transparent, paints it off-canvas, or clips it away.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_keeps_the_page_for_modal_dialogs_that_are_not_on_screen() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let html = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="veil">
+          <div id="filters" role="dialog" aria-modal="true" aria-label="Filters"
+               style="position:fixed;top:20px;left:20px;width:320px;height:600px;background:#fff">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "2", html).await;
+
+    // The same dialog with one style changed must flip the page between hidden and visible.
+    let panel = "position:fixed;top:20px;left:20px;width:320px;height:600px;background:#fff";
+    let drawer = "position:fixed;top:20px;left:0;width:320px;height:600px;background:#fff";
+    for (index, (style, visible)) in [
+        (panel.to_string(), false),
+        (format!("{panel};opacity:0"), true),
+        (format!("{panel};left:-10000px"), true),
+        (format!("{drawer};transform:translateX(-100%)"), true),
+        (format!("{panel};clip-path:inset(50%)"), true),
+        (format!("{panel};clip:rect(0px,1px,1px,0px)"), true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let script = format!(
+            "document.getElementById('filters').style.cssText = {}; true",
+            serde_json::to_string(style).unwrap()
+        );
+        assert_evaluate(&mut state, &format!("style-{index}"), &script, json!(true)).await;
+        let snapshot = modal_scope_snapshot(&mut state, &format!("style-snap-{index}")).await;
+        assert_eq!(
+            snapshot.contains("Page background"),
+            *visible,
+            "with style `{style}` the page {} be visible: {snapshot}",
+            if *visible { "must" } else { "must not" }
+        );
+    }
+
+    // A transparent wrapper composites its whole subtree away, dialog included.
+    assert_evaluate(
+        &mut state,
+        "veil",
+        "document.getElementById('filters').style.cssText = \
+         'position:fixed;top:20px;left:20px;width:320px;height:600px;background:#fff'; \
+         document.getElementById('veil').style.opacity = '0'; true",
+        json!(true),
+    )
+    .await;
+    let snapshot = modal_scope_snapshot(&mut state, "veil-snap").await;
+    assert!(
+        snapshot.contains("Page background"),
+        "an opacity: 0 ancestor must not hide the page: {snapshot}"
+    );
+
+    // An opaque dialog that merely contains a transparent one still scopes, and to the outer.
+    let nested = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="outer" role="dialog" aria-modal="true" aria-label="Outer"
+             style="position:fixed;inset:20px;background:#fff">
+          <button>Outer action</button>
+          <div id="inner" role="dialog" aria-modal="true" aria-label="Inner"
+               style="position:fixed;inset:60px;background:#fff;opacity:0">
+            <button>Inner action</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "nested", nested).await;
+    let snapshot = modal_scope_snapshot(&mut state, "nested-snap").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Outer action"),
+        "the opaque outer dialog must stay in scope: {snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Page background"),
+        "the opaque outer dialog must hide the page: {snapshot}"
+    );
+
+    // A native <dialog> without `open` paints nothing, even when a stylesheet forces a box.
+    let closed = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <dialog id="closed" aria-modal="true" aria-label="Closed" style="display:block">
+          <button>Closed apply</button>
+        </dialog>"#;
+    modal_scope_navigate(&mut state, "closed", closed).await;
+    let snapshot = modal_scope_snapshot(&mut state, "closed-snap").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a closed <dialog> must not hide the page: {snapshot}"
+    );
+
+    // The same element asked to be modal does hide the page.
+    assert_evaluate(
+        &mut state,
+        "open",
+        "document.getElementById('closed').showModal(); true",
+        json!(true),
+    )
+    .await;
+    let snapshot = modal_scope_snapshot(&mut state, "open-snap").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Closed apply"),
+        "a <dialog> opened with showModal must scope the snapshot: {snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Page background"),
+        "a <dialog> opened with showModal must hide the page: {snapshot}"
+    );
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// A clip on an ancestor takes the dialog off screen with every other pixel it clips, while a
+/// dialog that still paints inside a clipped wrapper keeps hiding the page.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_keeps_the_page_for_a_dialog_clipped_by_an_ancestor() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The wrapper is clipped to nothing, so the dialog inside it paints no pixel although its
+    // own box is on screen and carries no clip style.
+    let clipped_wrapper = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="veil" style="position:fixed;inset:20px;background:#fff;clip-path:inset(50%)">
+          <div role="dialog" aria-modal="true" aria-label="Filters" style="position:absolute;inset:0">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "2", clipped_wrapper).await;
+    let snapshot = modal_scope_snapshot(&mut state, "3").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a dialog inside a clipped wrapper must not hide the page: {snapshot}"
+    );
+
+    // Lifting only that clip puts the same dialog back on screen, so the ancestor clip decided it.
+    assert_evaluate(
+        &mut state,
+        "3b",
+        "document.getElementById('veil').style.clipPath = 'none'; true",
+        json!(true),
+    )
+    .await;
+    let snapshot = modal_scope_snapshot(&mut state, "3c").await;
+    assert!(
+        !snapshot.contains("Page background"),
+        "without the ancestor clip the dialog must hide the page: {snapshot}"
+    );
+
+    // A wrapper with no box clips the absolutely positioned dialog it contains, whatever box the
+    // dialog itself has.
+    let zero_wrapper = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div style="position:absolute;top:0;left:0;width:0;height:0;overflow:hidden">
+          <div role="dialog" aria-modal="true" aria-label="Filters"
+               style="position:absolute;top:40px;left:40px;width:320px;height:400px;background:#fff">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "4", zero_wrapper).await;
+    let snapshot = modal_scope_snapshot(&mut state, "5").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a dialog clipped by a zero-sized overflow wrapper must not hide the page: {snapshot}"
+    );
+
+    // The same wrapper once it is big enough leaves the dialog visible, so the page stays hidden.
+    let roomy_wrapper = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div style="position:absolute;top:0;left:0;width:600px;height:600px;overflow:hidden">
+          <div role="dialog" aria-modal="true" aria-label="Filters"
+               style="position:absolute;top:40px;left:40px;width:320px;height:400px;background:#fff">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "6", roomy_wrapper).await;
+    let snapshot = modal_scope_snapshot(&mut state, "7").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Apply filters"),
+        "a dialog its wrapper only clips at the edges still scopes the snapshot: {snapshot}"
+    );
+    assert!(!snapshot.contains("Page background"), "{snapshot}");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// A clipped modal dialog inside a shadow root is recognized through its own tree's hit test,
+/// where document.elementsFromPoint stops at the shadow host.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_scopes_to_a_clipped_dialog_inside_a_shadow_root() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let html = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="host"></div>
+        <script>
+          document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
+            '<div role="dialog" aria-modal="true" aria-label="Shadow filters" ' +
+            'style="position:fixed;inset:20px;background:#fff;clip-path:inset(0 round 8px)">' +
+            '<button>Shadow apply</button></div>';
+        </script>"#;
+    modal_scope_navigate(&mut state, "2", html).await;
+    let snapshot = modal_scope_snapshot(&mut state, "3").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Shadow apply"),
+        "a clipped dialog inside a shadow root must scope the snapshot: {snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Page background"),
+        "a clipped dialog inside a shadow root must hide the page: {snapshot}"
+    );
+
+    // The same dialog clipped to nothing inside its shadow root leaves the page alone.
+    assert_evaluate(
+        &mut state,
+        "4",
+        "(() => { const dialog = document.getElementById('host').shadowRoot.querySelector('[role=dialog]'); \
+         dialog.style.clipPath = 'inset(50%)'; return true; })()",
+        json!(true),
+    )
+    .await;
+    let snapshot = modal_scope_snapshot(&mut state, "5").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a dialog clipped to nothing inside a shadow root must not hide the page: {snapshot}"
+    );
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// Stacked modal dialogs scope to the one the browser paints last, not to the deepest one and
+/// not to the last one in DOM order.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_scopes_to_the_dialog_painted_on_top() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A confirm dialog portaled to <body> with z-index 20 sits above a filters dialog nested
+    // three wrappers deep with z-index 10.
+    let html = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div><div><div>
+          <div id="filters" role="dialog" aria-modal="true" aria-label="Filters"
+               style="position:fixed;inset:20px;background:#fff;z-index:10">
+            <button>Apply filters</button>
+          </div>
+        </div></div></div>
+        <div id="confirm" role="dialog" aria-modal="true" aria-label="Confirm"
+             style="position:fixed;inset:60px;background:#fff;z-index:20">
+          <button>Confirm apply</button>
+        </div>"#;
+    modal_scope_navigate(&mut state, "2", html).await;
+    let snapshot = modal_scope_snapshot(&mut state, "3").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Confirm apply"),
+        "the higher z-index confirm dialog must front the stack: {snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Apply filters") && !snapshot.contains("Page background"),
+        "only the topmost dialog may render: {snapshot}"
+    );
+
+    // The first dialog in DOM order has z-index 10, the one after it z-index 1.
+    let reversed = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="first" role="dialog" aria-modal="true" aria-label="First"
+             style="position:fixed;inset:20px;background:#fff;z-index:10">
+          <button>First action</button>
+        </div>
+        <div id="second" role="dialog" aria-modal="true" aria-label="Second"
+             style="position:fixed;inset:40px;background:#fff;z-index:1">
+          <button>Second action</button>
+        </div>"#;
+    modal_scope_navigate(&mut state, "4", reversed).await;
+    let snapshot = modal_scope_snapshot(&mut state, "5").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "First action"),
+        "the higher z-index dialog wins even when it comes first in the DOM: {snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Second action"),
+        "the lower z-index dialog must not scope: {snapshot}"
+    );
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// An explicit `-s` scope survives an open modal dialog inside an expanded iframe: the frame
+/// keeps `options.selector` while its own backend ids are resolved per document, so the
+/// selector itself has to keep modal scoping out of the frame.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_selector_keeps_an_iframe_whole_under_an_open_modal_dialog() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let html = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="child"><iframe srcdoc='<main><button>Frame background</button></main><div role="dialog" aria-modal="true" aria-label="Frame filters" style="position:fixed;inset:20px;background:#fff"><button>Frame apply</button></div>'></iframe></div>"#;
+    modal_scope_navigate(&mut state, "2", html).await;
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "selector": "#child" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let snapshot = get_data(&resp)["snapshot"].as_str().unwrap();
+    assert!(
+        snapshot_line_has_ref(snapshot, "Frame background"),
+        "the selected iframe keeps its whole document under an open modal dialog: {snapshot}"
+    );
+    assert!(
+        snapshot_line_has_ref(snapshot, "Frame apply"),
+        "the dialog inside the selected iframe still renders: {snapshot}"
+    );
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 /// `snapshot -s` scopes to every element the selector matches.
 #[tokio::test]
 #[ignore]
@@ -25534,7 +26217,6 @@ struct RunningFirefox {
     child: bidi_firefox::Child,
     _profile: tempfile::TempDir,
     bidi_port: u16,
-    devtools_port: u16,
 }
 
 impl RunningFirefox {
@@ -25564,21 +26246,11 @@ fn available_port(exclude: Option<u16>) -> u16 {
 
 fn start_running_firefox(pages: &[&str]) -> RunningFirefox {
     let bidi_port = available_port(None);
-    let devtools_port = available_port(Some(bidi_port));
     let profile = tempfile::tempdir().unwrap();
-    std::fs::write(
-        profile.path().join("user.js"),
-        "user_pref(\"devtools.debugger.remote-enabled\", true);\n\
-         user_pref(\"devtools.chrome.enabled\", true);\n\
-         user_pref(\"devtools.debugger.prompt-connection\", false);\n",
-    )
-    .unwrap();
     let mut args = bidi_firefox::base_args(true);
     args.extend([
         "--remote-debugging-port".into(),
         bidi_port.to_string(),
-        "--start-debugger-server".into(),
-        devtools_port.to_string(),
         "-profile".into(),
         profile.path().to_string_lossy().into_owned(),
         "-no-remote".into(),
@@ -25594,7 +26266,6 @@ fn start_running_firefox(pages: &[&str]) -> RunningFirefox {
         child,
         _profile: profile,
         bidi_port,
-        devtools_port,
     };
     let stderr = firefox
         .child
@@ -25632,10 +26303,7 @@ async fn e2e_firefox_attach_to_running_firefox() {
     let mut firefox = start_running_firefox(&[&fixture.url, &forms_url]);
     let mut state = DaemonState::new();
 
-    let target = format!(
-        "http://127.0.0.1:{}?devtools={}",
-        firefox.bidi_port, firefox.devtools_port
-    );
+    let target = format!("http://127.0.0.1:{}", firefox.bidi_port);
     let resp = firefox_command(
         &mut state,
         json!({ "id": "attach", "action": "launch", "cdpUrl": target }),
@@ -25688,10 +26356,7 @@ async fn e2e_firefox_attach_to_running_firefox() {
         "close must not stop a Firefox the daemon attached to"
     );
 
-    let ws_target = format!(
-        "ws://127.0.0.1:{}/session?devtools={}",
-        firefox.bidi_port, firefox.devtools_port
-    );
+    let ws_target = format!("ws://127.0.0.1:{}/session", firefox.bidi_port);
     let resp = firefox_command(
         &mut state,
         json!({ "id": "attach-ws", "action": "launch", "cdpUrl": ws_target }),
@@ -25702,11 +26367,11 @@ async fn e2e_firefox_attach_to_running_firefox() {
     firefox_switch_to_title(&mut state, "Hello Ada").await;
     firefox_close(&mut state).await;
 
-    let wrong = available_port(Some(firefox.devtools_port));
-    let target = format!("http://127.0.0.1:{}?devtools={}", firefox.bidi_port, wrong);
+    let wrong = available_port(Some(firefox.bidi_port));
+    let target = format!("http://127.0.0.1:{}", wrong);
     let resp = firefox_command(
         &mut state,
-        json!({ "id": "attach-bad-devtools", "action": "launch", "cdpUrl": target }),
+        json!({ "id": "attach-bad-target", "action": "launch", "cdpUrl": target }),
     )
     .await;
     assert_eq!(resp["success"], false, "{resp}");
@@ -25734,10 +26399,7 @@ async fn e2e_firefox_attach_undoes_changes_with_a_privileged_tab_open() {
     let mut firefox = start_running_firefox(&["about:home", &fixture.url]);
     let mut state = DaemonState::new();
 
-    let target = format!(
-        "http://127.0.0.1:{}?devtools={}",
-        firefox.bidi_port, firefox.devtools_port
-    );
+    let target = format!("http://127.0.0.1:{}", firefox.bidi_port);
     let resp = firefox_command(
         &mut state,
         json!({ "id": "attach", "action": "launch", "cdpUrl": target }),
@@ -25745,7 +26407,7 @@ async fn e2e_firefox_attach_undoes_changes_with_a_privileged_tab_open() {
     .await;
     assert_success(&resp);
 
-    let bidi = state.firefox.as_ref().unwrap().bidi.clone();
+    let bidi = state.bidi.as_ref().unwrap().bidi.clone();
     let tree = bidi
         .send("browsingContext.getTree", json!({"maxDepth": 0}))
         .await
@@ -25907,10 +26569,7 @@ async fn e2e_firefox_attach_adopts_the_selected_tab() {
     let _env = firefox_test_environment(tmp.path());
     let fixture = firefox_fixture().await;
     let firefox = start_running_firefox(&[&fixture.url]);
-    let target = format!(
-        "http://127.0.0.1:{}?devtools={}",
-        firefox.bidi_port, firefox.devtools_port
-    );
+    let target = format!("http://127.0.0.1:{}", firefox.bidi_port);
     let selected = format!("{}two", fixture.url);
     let mut state = DaemonState::new();
     for step in [
@@ -25943,10 +26602,7 @@ async fn e2e_firefox_attach_opens_a_tab_when_none_runs_scripts() {
     let tmp = tempfile::tempdir().unwrap();
     let _env = firefox_test_environment(tmp.path());
     let firefox = start_running_firefox(&["about:home"]);
-    let target = format!(
-        "http://127.0.0.1:{}?devtools={}",
-        firefox.bidi_port, firefox.devtools_port
-    );
+    let target = format!("http://127.0.0.1:{}", firefox.bidi_port);
     let mut state = DaemonState::new();
     let resp = firefox_command(
         &mut state,
@@ -26983,7 +27639,7 @@ async fn e2e_firefox_smoke() {
     firefox_open(&mut state, &fixture.url).await;
     firefox_eval(&mut state, "localStorage.setItem('visited', 'from-a')").await;
     let saved_path = {
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         let path = super::bidi::storage::save_auto_state(ff, "firefox-smoke", "autosave")
             .await
             .unwrap();
@@ -26995,7 +27651,7 @@ async fn e2e_firefox_smoke() {
         path
     };
     firefox_open(&mut state, &fixture.other).await;
-    let ff = state.firefox.as_mut().unwrap();
+    let ff = state.bidi.as_mut().unwrap();
     let first_path = super::bidi::storage::save_auto_state(ff, "firefox-first", "autosave")
         .await
         .unwrap();
@@ -27498,7 +28154,7 @@ async fn e2e_firefox_stream_modifier_masks() {
         }"#,
     )
     .await;
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let live = super::bidi::stream::FirefoxLive {
         bidi: Arc::clone(&ff.bidi),
         context: ff.contexts.active_tab().to_string(),
@@ -27549,43 +28205,16 @@ async fn e2e_firefox_stream_modifier_masks() {
     firefox_close(&mut state).await;
 }
 
-/// Dashboard paste isolates clipboard text in the BiDi sandbox across cross-origin iframes,
-/// and owned launches lock down DevTools preferences once the daemon connects.
+/// Dashboard paste isolates clipboard text in the BiDi sandbox across cross-origin iframes.
 #[tokio::test]
 #[ignore = "requires FIREFOX_BIN; run serially"]
-async fn e2e_firefox_stream_paste_isolates_clipboard_and_locks_devtools() {
+async fn e2e_firefox_stream_paste_isolates_clipboard() {
     required_firefox_binary();
     let tmp = tempfile::tempdir().unwrap();
     let _env = firefox_test_environment(tmp.path());
     let fixture = firefox_fixture().await;
     let mut state = DaemonState::new();
     launch_firefox(&mut state, json!({})).await;
-
-    {
-        let ff = state.firefox.as_ref().unwrap();
-        let root = ff.rdp.request("root", "getRoot", json!({})).await.unwrap();
-        let prefs = root["preferenceActor"].as_str().unwrap();
-        let prompt = ff
-            .rdp
-            .request(
-                prefs,
-                "getBoolPref",
-                json!({"value": "devtools.debugger.prompt-connection"}),
-            )
-            .await
-            .unwrap();
-        let remote = ff
-            .rdp
-            .request(
-                prefs,
-                "getBoolPref",
-                json!({"value": "devtools.debugger.remote-enabled"}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(prompt["value"], json!(true));
-        assert_eq!(remote["value"], json!(false));
-    }
 
     let child_url = format!("{}/frame.html", fixture.other);
     firefox_open(&mut state, &fixture.url).await;
@@ -27639,7 +28268,7 @@ async fn e2e_firefox_stream_paste_isolates_clipboard_and_locks_devtools() {
     );
 
     let live = {
-        let ff = state.firefox.as_ref().unwrap();
+        let ff = state.bidi.as_ref().unwrap();
         super::bidi::stream::FirefoxLive {
             bidi: Arc::clone(&ff.bidi),
             context: ff.contexts.active_tab().to_string(),
@@ -27832,7 +28461,7 @@ async fn e2e_firefox_click_new_tab_retargets_live_view() {
     launch_firefox(&mut state, json!({})).await;
     firefox_open(&mut state, &fixture.url).await;
     let first = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27852,7 +28481,7 @@ async fn e2e_firefox_click_new_tab_retargets_live_view() {
     let failed = firefox_act(&mut state, "click", &broken, json!({ "newTab": true })).await;
     assert_eq!(failed["success"], false, "{failed}");
     let second = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -27873,7 +28502,7 @@ async fn e2e_firefox_click_new_tab_retargets_live_view() {
     let link = firefox_ref(&mut state, "Live tab").await;
     assert_success(&firefox_act(&mut state, "click", &link, json!({ "newTab": true })).await);
     let third = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -28058,7 +28687,7 @@ async fn e2e_firefox_iframe_and_shadow_root_refs() {
     .await;
     assert_success(&navigated);
     assert_eq!(get_data(&navigated)["url"], target_url);
-    let session = state.firefox.as_ref().unwrap();
+    let session = state.bidi.as_ref().unwrap();
     assert_eq!(session.contexts.active(), session.contexts.active_tab());
     assert_eq!(firefox_title(&mut state).await, "Frame");
     firefox_close(&mut state).await;
@@ -28159,7 +28788,7 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     launch_firefox(&mut state, json!({})).await;
     firefox_open(&mut state, &fixture.url).await;
     let owner_context = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -28191,7 +28820,7 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     let resp = firefox_command(&mut state, json!({ "id": "third", "action": "tab_new" })).await;
     assert_success(&resp);
     let opener_context = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -28203,13 +28832,13 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     );
     for _ in 0..100 {
         state.drain_cdp_events_background().await.unwrap();
-        if state.firefox.as_ref().unwrap().contexts.active_tab() != opener_context {
+        if state.bidi.as_ref().unwrap().contexts.active_tab() != opener_context {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
     let popup_context = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
@@ -28217,24 +28846,24 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
         .to_string();
     assert_ne!(popup_context, opener_context);
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active(),
+        state.bidi.as_ref().unwrap().contexts.active(),
         popup_context
     );
 
     assert_eq!(firefox_eval(&mut state, "window.close(); 1").await, 1);
     for _ in 0..100 {
         state.drain_cdp_events_background().await.unwrap();
-        if state.firefox.as_ref().unwrap().contexts.active_tab() == opener_context {
+        if state.bidi.as_ref().unwrap().contexts.active_tab() == opener_context {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active_tab(),
+        state.bidi.as_ref().unwrap().contexts.active_tab(),
         opener_context
     );
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active(),
+        state.bidi.as_ref().unwrap().contexts.active(),
         opener_context
     );
     assert_eq!(firefox_eval(&mut state, "1 + 1").await, 2);
@@ -28242,13 +28871,13 @@ async fn e2e_firefox_frame_dialog_does_not_block_new_tab() {
     assert_eq!(firefox_eval(&mut state, "window.close(); 1").await, 1);
     for _ in 0..100 {
         state.drain_cdp_events_background().await.unwrap();
-        if state.firefox.as_ref().unwrap().contexts.active_tab() != opener_context {
+        if state.bidi.as_ref().unwrap().contexts.active_tab() != opener_context {
             break;
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     }
     assert_eq!(firefox_eval(&mut state, "1 + 1").await, 2);
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     assert_ne!(ff.contexts.active_tab(), opener_context);
     assert_eq!(ff.contexts.active(), ff.contexts.active_tab());
     firefox_close(&mut state).await;
@@ -28284,7 +28913,7 @@ async fn e2e_firefox_vanished_prompt_releases_the_held_button() {
         .and_then(|dialog| dialog.session_id.clone())
         .expect("the prompt must name the context that opened it");
     state
-        .firefox
+        .bidi
         .as_ref()
         .expect("Firefox must be running")
         .bidi
@@ -28471,7 +29100,7 @@ async fn e2e_firefox_screenshot_annotate_excludes_iframe_overlays() {
         .iter()
         .map(|label| label.as_str().unwrap().parse::<u64>().unwrap())
         .collect::<Vec<_>>();
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let in_frame = |annotation: &Value| {
         annotation["ref"]
             .as_str()
@@ -28497,7 +29126,7 @@ async fn e2e_firefox_screenshot_annotate_excludes_iframe_overlays() {
 }
 
 async fn firefox_text_of(state: &mut DaemonState, target: &Target) -> String {
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let this = json!({ "sharedId": target.shared_id });
     let text = ff
         .bidi
@@ -28513,7 +29142,7 @@ async fn firefox_text_of(state: &mut DaemonState, target: &Target) -> String {
 }
 
 async fn firefox_value_of(state: &mut DaemonState, target: &Target) -> String {
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let this = json!({ "sharedId": target.shared_id });
     let value = ff
         .bidi
@@ -28545,13 +29174,7 @@ async fn e2e_firefox_resolve_target() {
     let go = firefox_ref(&mut state, "Go").await;
     let shadow = firefox_ref(&mut state, "Shadow button").await;
     let frame = firefox_ref(&mut state, "Frame button").await;
-    let top = state
-        .firefox
-        .as_ref()
-        .unwrap()
-        .contexts
-        .active()
-        .to_string();
+    let top = state.bidi.as_ref().unwrap().contexts.active().to_string();
 
     for (selector, text) in [(&first, "First"), (&shadow, "Shadow button")] {
         let target = resolve_target(&mut state, selector).await.unwrap();
@@ -29274,7 +29897,7 @@ async fn e2e_firefox_download() {
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "downloaded");
 
     let wait_dest = out.path().join("waited.txt");
-    let ff = state.firefox.as_ref().unwrap();
+    let ff = state.bidi.as_ref().unwrap();
     let bidi = ff.bidi.clone();
     let context = ff.contexts.active_tab().to_string();
     let trigger = tokio::spawn(async move {
@@ -29578,14 +30201,14 @@ async fn e2e_firefox_emulation() {
     );
 
     let original = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .contexts
         .active_tab()
         .to_string();
     let created = state
-        .firefox
+        .bidi
         .as_ref()
         .unwrap()
         .bidi
@@ -29597,22 +30220,10 @@ async fn e2e_firefox_emulation() {
         .unwrap();
     let background = created["context"].as_str().unwrap().to_string();
     tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
-    let tabs = state
-        .firefox
-        .as_ref()
-        .unwrap()
-        .rdp
-        .request("root", "listTabs", json!({}))
-        .await
-        .unwrap();
-    assert!(tabs["tabs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tab| tab["selected"] == true && tab["url"] == fixture.url));
+    assert_eq!(state.bidi.as_ref().unwrap().contexts.active_tab(), original);
     assert_eq!(
-        state.firefox.as_ref().unwrap().contexts.active_tab(),
-        original
+        firefox_eval(&mut state, "document.visibilityState").await,
+        json!("visible")
     );
 
     assert_success(
@@ -29812,7 +30423,7 @@ async fn e2e_firefox_popup_has_the_session_emulation_before_it_loads() {
     .await;
     assert_success(&firefox_act(&mut state, "click", "#pop", json!({})).await);
 
-    let bidi = state.firefox.as_ref().unwrap().bidi.clone();
+    let bidi = state.bidi.as_ref().unwrap().bidi.clone();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let probe = loop {
         let tree = bidi
@@ -30038,12 +30649,9 @@ async fn e2e_firefox_relaunch_keeps_session_setup() {
     }
 
     let forced = json!({"id":"relaunch", "action":"evaluate", "script":"true", "settings":{"relaunch":true}});
-    let previous = state.firefox.as_ref().unwrap().bidi.clone();
+    let previous = state.bidi.as_ref().unwrap().bidi.clone();
     assert_success(&firefox_command(&mut state, forced.clone()).await);
-    assert!(!Arc::ptr_eq(
-        &previous,
-        &state.firefox.as_ref().unwrap().bidi
-    ));
+    assert!(!Arc::ptr_eq(&previous, &state.bidi.as_ref().unwrap().bidi));
     assert_eq!(firefox_eval(&mut state, "[innerWidth, innerHeight, devicePixelRatio, navigator.userAgent, Intl.DateTimeFormat().resolvedOptions().timeZone, Intl.NumberFormat().resolvedOptions().locale, matchMedia('(prefers-color-scheme: dark)').matches, navigator.onLine]").await,
         json!([800, 600, 1.5, "runtime agent", "Asia/Tokyo", "fr-FR", true, false]));
 
@@ -30068,13 +30676,10 @@ async fn e2e_firefox_relaunch_keeps_session_setup() {
         )
         .await,
     );
-    let previous = state.firefox.as_ref().unwrap().bidi.clone();
+    let previous = state.bidi.as_ref().unwrap().bidi.clone();
     let implicit = firefox_command(&mut state, json!({"id":"new-flags", "action":"launch", "userAgent":"new launch agent", "colorScheme":"light"})).await;
     assert_success(&implicit);
-    assert!(!Arc::ptr_eq(
-        &previous,
-        &state.firefox.as_ref().unwrap().bidi
-    ));
+    assert!(!Arc::ptr_eq(&previous, &state.bidi.as_ref().unwrap().bidi));
     firefox_open(&mut state, &fixture.url).await;
     assert_eq!(
         firefox_eval(&mut state, headers).await,
@@ -30089,12 +30694,9 @@ async fn e2e_firefox_relaunch_keeps_session_setup() {
         )
         .await,
     );
-    let previous = state.firefox.as_ref().unwrap().bidi.clone();
+    let previous = state.bidi.as_ref().unwrap().bidi.clone();
     assert_success(&firefox_command(&mut state, forced).await);
-    assert!(!Arc::ptr_eq(
-        &previous,
-        &state.firefox.as_ref().unwrap().bidi
-    ));
+    assert!(!Arc::ptr_eq(&previous, &state.bidi.as_ref().unwrap().bidi));
     firefox_open(&mut state, &fixture.url).await;
     assert_eq!(firefox_eval(&mut state, headers).await, json!([null, null]));
     firefox_close(&mut state).await;
@@ -30189,13 +30791,7 @@ async fn e2e_firefox_review_live_dialog_setting() {
     let mut state = DaemonState::new();
     launch_firefox(&mut state, json!({})).await;
     firefox_open(&mut state, &fixture.url).await;
-    let context = state
-        .firefox
-        .as_ref()
-        .unwrap()
-        .contexts
-        .active()
-        .to_string();
+    let context = state.bidi.as_ref().unwrap().contexts.active().to_string();
     let before = firefox_command(&mut state, json!({"id":"before", "action":"session_info"})).await;
     assert_success(&before);
     for disabled in [true, false] {
@@ -30251,7 +30847,7 @@ async fn e2e_firefox_review_live_dialog_setting() {
             get_data(&before)["launchHash"],
             get_data(&after)["launchHash"]
         );
-        assert_eq!(state.firefox.as_ref().unwrap().contexts.active(), context);
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), context);
     }
     firefox_eval(
         &mut state,
@@ -30814,7 +31410,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
     )
     .await;
     let path = super::bidi::storage::save_auto_state(
-        state.firefox.as_mut().unwrap(),
+        state.bidi.as_mut().unwrap(),
         "blocked-storage",
         "autosave",
     )
@@ -30840,7 +31436,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
         )
         .await;
         super::bidi::storage::save_auto_state(
-            state.firefox.as_mut().unwrap(),
+            state.bidi.as_mut().unwrap(),
             "blocked-storage",
             "autosave",
         )
@@ -30857,7 +31453,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
 
     firefox_open(&mut state, "about:blank").await;
     super::bidi::storage::save_auto_state(
-        state.firefox.as_mut().unwrap(),
+        state.bidi.as_mut().unwrap(),
         "blocked-storage",
         "autosave",
     )
@@ -30873,7 +31469,7 @@ async fn e2e_firefox_autosave_preserves_blocked_storage_and_clears_readable_empt
     )
     .await;
     super::bidi::storage::save_auto_state(
-        state.firefox.as_mut().unwrap(),
+        state.bidi.as_mut().unwrap(),
         "blocked-storage",
         "autosave",
     )
@@ -36459,10 +37055,7 @@ async fn e2e_firefox_attached_scroll_is_instant() {
     let _env = firefox_test_environment(tmp.path());
     let fixture = firefox_fixture().await;
     let firefox = start_running_firefox(&["about:blank"]);
-    let target = format!(
-        "http://127.0.0.1:{}?devtools={}",
-        firefox.bidi_port, firefox.devtools_port
-    );
+    let target = format!("http://127.0.0.1:{}", firefox.bidi_port);
     let mut state = DaemonState::new();
     assert_success(
         &firefox_command(
@@ -37124,6 +37717,392 @@ async fn e2e_endless_scroll_loop_warns_after_cap_without_wedge() {
         get_data(&resp)["result"],
         2,
         "the page must stay responsive after the warning: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A button whose click starts a smooth scroll from the top of a tall page.
+const CLICK_SMOOTH_SCROLLTO_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0;height:5000px}#go{position:absolute;top:8px;left:8px}",
+    "</style></head><body>",
+    "<button id='go' onclick=\"window.scrollTo({ top: 2000, behavior: 'smooth' })\">Go</button>",
+    "</body></html>"
+);
+
+/// A button whose click defers its smooth scroll to the next animation frame.
+const CLICK_RAF_SMOOTH_SCROLLTO_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0;height:5000px}#go{position:absolute;top:8px;left:8px}",
+    "</style></head><body>",
+    "<button id='go' onclick=\"requestAnimationFrame(() => window.scrollTo({ top: 1500, behavior: 'smooth' }))\">Go</button>",
+    "</body></html>"
+);
+
+/// A button that starts a smooth scroll inside an overflow container.
+const OVERFLOW_SMOOTH_SCROLLTO_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "body{margin:0}#go{display:block;margin:8px}",
+    "#box{width:300px;height:200px;overflow:auto}#tall{height:2000px}",
+    "</style></head><body><button id='go'>Go</button>",
+    "<div id='box'><div id='tall'></div></div><script>",
+    "document.getElementById('go').addEventListener('click', () => {",
+    "document.getElementById('box').scrollTo({ top: 800, behavior: 'smooth' });",
+    "});",
+    "</script></body></html>"
+);
+
+/// A tall smooth-scrolling page whose input scrolls to a fixed offset when it
+/// takes focus, so `fill` has to wait out that scroll before it returns. The
+/// `input` handler repeats the move after the browser's own focus scroll.
+const SMOOTH_FOCUS_FILL_PAGE: &str = concat!(
+    "<!doctype html><html><head><style>",
+    "html{scroll-behavior:smooth}body{margin:0;height:6000px}",
+    "input{margin-top:3000px;width:160px}",
+    "</style></head><body><input id='target'><script>",
+    "const to = () => window.scrollTo({ top: 2200, behavior: 'smooth' });",
+    "const target = document.getElementById('target');",
+    "target.addEventListener('focus', to);",
+    "target.addEventListener('input', to);",
+    "</script></body></html>"
+);
+
+/// Aborts a test server when the test ends, including when it panics.
+struct LazyServer(tokio::task::JoinHandle<()>);
+
+impl Drop for LazyServer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads one HTTP request head, stopping at the blank line, a 5s stall, or the
+/// 8 KiB bound instead of assuming a single read holds the whole request.
+async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
+    const MAX_HEAD: usize = 8 * 1024;
+    const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    while head.len() < MAX_HEAD && !head.ends_with(b"\r\n\r\n") {
+        match tokio::time::timeout(STALL, stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// A parent page on `127.0.0.1` with a tall cross-origin child on `localhost`
+/// whose button starts a smooth scroll in the frame's own document.
+async fn start_click_smooth_oopif_server() -> (u16, LazyServer) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve_click_smooth_oopif(stream, port));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+
+    (port, LazyServer(handle))
+}
+
+async fn serve_click_smooth_oopif(mut stream: tokio::net::TcpStream, port: u16) {
+    let request = read_request_head(&mut stream).await;
+    let path = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let body = match path {
+        "/" => format!(
+            "<!doctype html><html><head><style>body{{margin:0;height:4000px}}\
+             </style></head><body>\
+             <iframe id='oopif' src='http://localhost:{port}/child.html' \
+             style='width:600px;height:400px'></iframe>\
+             </body></html>"
+        ),
+        "/child.html" => concat!(
+            "<!doctype html><html><head><style>",
+            "html{scroll-behavior:smooth}body{margin:0;height:5000px}",
+            "</style></head><body><button id='go' ",
+            "onclick=\"window.scrollTo({ top: 1200, behavior: 'smooth' })\">Go</button>",
+            "</body></html>"
+        )
+        .to_string(),
+        _ => "not found".to_string(),
+    };
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+/// The first input after a load is a click that starts a smooth scroll, before
+/// any settle run has installed its listener. The click still returns only once
+/// the scroll it started has reached its target.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_smooth_scrollto_first_input_after_load() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(CLICK_SMOOTH_SCROLLTO_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        scroll_offset(&mut state, "read-scroll").await,
+        2000,
+        "the click must return once its smooth scroll has settled: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click whose smooth scroll starts in the next animation frame returns only
+/// once that scroll has settled, so no later frame moves the page.
+#[tokio::test]
+#[ignore]
+async fn e2e_click_raf_deferred_smooth_scroll_settles() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(CLICK_RAF_SMOOTH_SCROLLTO_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        scroll_offset(&mut state, "read-scroll").await,
+        1500,
+        "the click must wait for the deferred scroll it started: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click that starts a smooth scroll inside an overflow container returns
+/// only once that container has settled on its target offset.
+#[tokio::test]
+#[ignore]
+async fn e2e_overflow_container_smooth_scroll_settles() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(OVERFLOW_SMOOTH_SCROLLTO_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        evaluate_value(
+            &mut state,
+            "Math.round(document.getElementById('box').scrollTop)"
+        )
+        .await,
+        json!(800),
+        "the click must return once the container's smooth scroll has settled: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// Filling an off-screen input on a smooth-scrolling page waits out the scroll
+/// its focus handler starts, so the offset is already final when `fill` returns.
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_offscreen_input_smooth_focus_scroll_settles() {
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": scroll_page_url(SMOOTH_FOCUS_FILL_PAGE)
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "fill", "action": "fill", "selector": "#target", "value": "hello" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    assert_eq!(
+        scroll_offset(&mut state, "read-scroll").await,
+        2200,
+        "the fill must return once the focus scroll has settled: {resp}"
+    );
+    assert_eq!(
+        evaluate_value(&mut state, "document.getElementById('target').value").await,
+        json!("hello"),
+        "the fill must land in the off-screen input: {resp}"
+    );
+
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+}
+
+/// A click inside a cross-origin frame that starts a smooth scroll returns only
+/// once that frame has reached its target offset.
+#[tokio::test]
+#[ignore]
+async fn e2e_oopif_click_smooth_scroll_settles() {
+    let (port, _server) = start_click_smooth_oopif_server().await;
+    let (_env, _dir) = scroll_test_environment();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "launch",
+                "action": "launch",
+                "headless": true,
+                "smoothScrolling": true
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": format!("http://127.0.0.1:{port}/")
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    wait_for_oopif_frame(&mut state, "/child.html").await;
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "frame", "action": "frame", "selector": "#oopif" }),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = execute_command(
+        &json!({ "id": "click", "action": "click", "selector": "#go" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_no_warning(&resp);
+    let resp = execute_command(
+        &json!({ "id": "read", "action": "evaluate", "script": "Math.round(window.scrollY)" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        get_data(&resp)["result"],
+        1200,
+        "the cross-origin frame must settle on its target offset: {resp}"
     );
 
     let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;

@@ -4,7 +4,7 @@ navTitle: "Firefox"
 description: "Drive a system Firefox install over WebDriver BiDi from agent-browser."
 ---
 
-The Firefox engine drives a Firefox install on the local machine over WebDriver BiDi. Snapshots come from Firefox's DevTools accessibility tree, so refs work the same way they do with Chrome.
+The Firefox engine drives a Firefox install on the local machine over WebDriver BiDi. Snapshots walk each frame's composed DOM inside an isolated BiDi sandbox, so refs work the same way they do with Chrome and WebDriver backends without needing Firefox's DevTools server.
 
 ## Installation
 
@@ -12,7 +12,7 @@ The Firefox engine requires Firefox 150 or newer. agent-browser does not downloa
 
 agent-browser finds Firefox on your `PATH` and in standard install locations. To use a specific binary, pass `--executable-path` or set `AGENT_BROWSER_EXECUTABLE_PATH`.
 
-Owned Firefox launches are disabled on Windows because its DevTools transport cannot isolate local accounts. Use Chrome on Windows, or launch Firefox on macOS or Linux.
+Owned Firefox launches work on macOS, Linux, and Windows.
 
 On macOS and Linux, install Firefox 150 or newer. The Snap package is not supported because it cannot use temporary profiles; use the Mozilla tarball and pass `--executable-path`.
 
@@ -63,7 +63,7 @@ Each launch uses a fresh temporary profile, so cookies and storage start clean u
 
 ## Attach to a running Firefox
 
-Firefox 150 or newer attaches over WebDriver BiDi when it runs with remote debugging and its DevTools server. See [Attach to Firefox](/cdp-mode#attach-to-firefox) for the full workflow, its options, and what `close` restores.
+Firefox 150 or newer attaches over WebDriver BiDi when it runs with `--remote-debugging-port`. See [Attach to Firefox](/cdp-mode#attach-to-firefox) for the full workflow, its options, and what `close` restores.
 
 ## Supported features
 
@@ -77,7 +77,7 @@ Firefox cancels an HTTP auth challenge that the session has no credentials for, 
 
 Pointer commands inside an iframe that has a CSS transform can miss their target.
 
-Media emulation on Firefox supports only `prefers-color-scheme` and print media. Other media features return an error that lists the supported ones.
+`set media` sends `prefers-color-scheme` and `prefers-reduced-motion` through the WebDriver BiDi `emulation.setMediaFeaturesOverride` command. Firefox currently supports `prefers-color-scheme` (`dark`, `light`, `no-preference`) and rejects `prefers-reduced-motion` with an error. Print media emulation is not supported over BiDi, and other media features return an error that lists the supported ones.
 
 `find text` and `find label` search the main document only, like Chrome. The dashboard live view polls screenshots of the active tab and forwards mouse and keyboard input, so it works without screencast.
 
@@ -103,7 +103,7 @@ Input commands that can start a scroll of their own, including `click`, `scroll`
 
 ## Chrome-only features
 
-These commands return a clear "Chrome-only" error on Firefox. Any other command without a Firefox implementation returns a "not supported on Firefox" error.
+These commands fail with `` `<action>` requires Chrome (CDP) and is not supported on BiDi ``. Any other command without a BiDi implementation fails with `` `<action>` is not supported on BiDi ``.
 
 <table>
   <thead>
@@ -140,11 +140,9 @@ Not every launch option applies to Firefox. These are rejected when combined wit
 
 ## Security
 
-When it launches Firefox on macOS and Linux, the daemon enables Firefox's DevTools server only for the profile it owns. The server listens on a private unix socket inside a directory with `0700` permissions.
+An owned Firefox launch uses a fresh temporary profile, and agent-browser writes no DevTools preferences into it. The daemon connects to the WebDriver BiDi address that Firefox prints on stderr. Closing the session stops the owned Firefox and deletes its profile.
 
-Immediately after verifying the launch nonce on an owned Firefox process, the daemon sets `devtools.debugger.prompt-connection` to `true` and `devtools.debugger.remote-enabled` to `false` so later clients cannot attach without approval. The nonce authenticates the server to the daemon, not incoming debugger clients. Windows launches fail before Firefox starts because loopback TCP is accessible to other local accounts, including during the initial handshake before lockdown.
-
-Explicit attachment to an externally managed Firefox is unchanged. You must secure that browser's debugging endpoints; attaching does not add an OS-level isolation boundary.
+Explicit attachment to an externally managed Firefox needs only its WebDriver BiDi address; no companion DevTools port or `?devtools=` parameter is required. You must secure that browser's debugging endpoints; attaching does not add an OS-level isolation boundary.
 
 ## When to Use Firefox
 

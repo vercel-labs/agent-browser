@@ -12,7 +12,7 @@ use tokio::signal;
 use tokio::sync::{Notify, RwLock};
 
 use super::actions::{
-    auto_save_restore_state, close_all_browser_backends, close_current_browser, execute_command,
+    auto_save_restore_state, close_all_browser_backends, execute_command,
     maybe_autosave_restore_state, DaemonState,
 };
 use super::cdp::client::CdpClient;
@@ -606,11 +606,12 @@ fn spawn_background_tick_if_idle(
             .browser
             .as_mut()
             .map(|mgr| mgr.has_process_exited())
-            .or_else(|| state.firefox.as_mut().map(|ff| ff.has_exited()))
+            .or_else(|| state.bidi.as_mut().map(|ff| ff.has_exited()))
+            .or_else(|| state.webdriver.as_mut().map(|wb| wb.has_exited()))
             .unwrap_or(false);
         if process_exited {
-            let _ = close_current_browser(&mut state).await;
-        } else if state.browser.is_some() || state.firefox.is_some() {
+            let _ = close_all_browser_backends(&mut state).await;
+        } else if state.browser.is_some() || state.bidi.is_some() {
             if let Err(error) = state.drain_cdp_events_background().await {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -925,7 +926,7 @@ mod tests {
         let mut state = DaemonState::new();
         assert!(!state.blocks_default_idle_shutdown());
 
-        state.backend_type = crate::native::actions::BackendType::WebDriver;
+        state.webdriver = Some(crate::native::webdriver::backend::WebDriverSession::stub());
         assert!(state.blocks_default_idle_shutdown());
     }
 
