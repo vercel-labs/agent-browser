@@ -306,10 +306,9 @@ async fn discover_cdp_ws(
     };
 
     tokio::time::timeout(timeout, async {
-        let (mut ws_stream, _) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await
-                .map_err(|e| format!("WebSocket connect failed at {}: {}", ws_url, e))?;
+        let mut ws_stream = super::proxy::connect(request, None, connector)
+            .await
+            .map_err(|e| format!("WebSocket connect failed at {}: {}", ws_url, e))?;
 
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
         ws_stream
@@ -349,7 +348,26 @@ async fn reqwest_get_string(
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
 ) -> Result<String, String> {
-    let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?;
+    reqwest_get_string_with_env(url, headers, trust, &|name| std::env::var(name).ok()).await
+}
+
+/// `reqwest_get_string`, reading the proxy variables from `env`. Discovery must
+/// route exactly as the WebSocket attach does, so the client reads no proxy
+/// variable itself and instead uses the one proxy decision `cdp::proxy` makes.
+async fn reqwest_get_string_with_env(
+    url: &str,
+    headers: &[(String, String)],
+    trust: &crate::tls::TrustOptions,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?.no_proxy();
+    let parsed = url::Url::parse(url).map_err(|e| format!("Invalid CDP URL {url}: {e}"))?;
+    if let Some(proxy) = super::proxy::http_proxy(&parsed, env)? {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy.as_str())
+                .map_err(|e| format!("Invalid CDP proxy URL: {e}"))?,
+        );
+    }
     if !headers.is_empty() {
         // Custom auth headers would follow a redirect to any host; keep them on
         // the origin the user supplied.
@@ -654,5 +672,86 @@ mod tests {
             .unwrap();
         assert_eq!(ws_url, format!("ws://127.0.0.1:{}/?mode=Hello", port));
         server.await.unwrap();
+    }
+
+    /// A forward proxy that answers any request itself, recording what it saw.
+    async fn forward_proxy(
+        response: String,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&chunk[..read]);
+                    }
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&head).into_owned());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn cdp_discovery_uses_the_proxy_the_attach_would_use() {
+        let (addr, seen) = forward_proxy(http_200(r#"{"Browser":"Chrome/"}"#)).await;
+        let env = move |name: &str| (name == "HTTP_PROXY").then(|| format!("http://{addr}"));
+        // The host does not resolve, so reaching it proves the proxy carried it.
+        let body = reqwest_get_string_with_env(
+            "http://cdp.proxy.test:9222/json/version",
+            &[],
+            &crate::tls::TrustOptions::default(),
+            &env,
+        )
+        .await
+        .unwrap();
+        assert!(body.contains("Browser"), "{body}");
+
+        let seen = seen.lock().unwrap();
+        let head = seen.first().expect("the proxy should see the request");
+        assert!(
+            head.starts_with("GET http://cdp.proxy.test:9222/json/version HTTP/1.1\r\n"),
+            "{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_discovery_never_sends_a_request_around_an_unsupported_proxy() {
+        let env = |name: &str| {
+            (name == "HTTP_PROXY").then(|| "socks5://proxyuser:s3cret@proxy.corp:1080".to_string())
+        };
+        let error = reqwest_get_string_with_env(
+            "http://cdp.proxy.test:9222/json/version",
+            &[],
+            &crate::tls::TrustOptions::default(),
+            &env,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("SOCKS proxy"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
     }
 }

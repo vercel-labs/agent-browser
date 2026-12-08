@@ -734,14 +734,9 @@ impl CdpClient {
         ws_config: WebSocketConfig,
         connector: Option<Connector>,
     ) -> Result<Self, String> {
-        let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            Some(ws_config),
-            false,
-            connector,
-        )
-        .await
-        .map_err(|e| format!("CDP WebSocket connect failed: {}", e))?;
+        let ws_stream = super::proxy::connect(request, Some(ws_config), connector)
+            .await
+            .map_err(|error| format!("CDP WebSocket connect failed: {error}"))?;
 
         enable_tcp_keepalive(ws_stream.get_ref());
         let tcp_stream = underlying_tcp_stream(ws_stream.get_ref())
