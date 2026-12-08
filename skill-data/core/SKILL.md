@@ -31,7 +31,7 @@ agent-browser click @e3         # 3. Act on refs from the snapshot
 agent-browser snapshot -i       # 4. Re-snapshot after any page change
 ```
 
-Refs stay valid for elements that survive a same-document update. A ref used after the page navigated to a new document, including a navigation caused by a click, fails with a "no longer loaded" error. Take a fresh snapshot after navigation or to observe page changes. `back` and `forward` are the exception: when Chrome restores a document you already snapshotted from its back/forward cache, the refs from that document still work.
+Refs stay valid for elements that survive a same-document update. A ref used after the page navigated to a new document, including a navigation caused by a click, fails with a "no longer loaded" error. Take a fresh snapshot after navigation or to observe page changes. `back` and `forward` are the exception: when Chrome restores a document you already snapshotted from its back/forward cache, the refs from that document still work. When you want the change itself rather than a fresh tree, add `--observe` to the action and its reply carries the delta snapshot.
 
 Prefer snapshots. Take a screenshot only when the user asks for one, or for something the DOM cannot represent, such as a canvas. Never screenshot to check whether an element exists or the page finished loading. If the snapshot is missing an element you expect, the page is usually still loading: wait for it (`wait --text "<text you expect>"` or `wait @eN`, see [Waiting](#waiting)) and snapshot again. A snapshot is faster and uses far fewer tokens.
 

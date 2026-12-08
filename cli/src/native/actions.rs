@@ -5,7 +5,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{broadcast, oneshot, RwLock};
@@ -233,6 +233,9 @@ pub struct FetchPausedRequest {
     pub resource_type: String,
     pub frame_id: String,
     pub session_id: String,
+    /// `Fetch.requestPaused`'s `networkId`, absent for a browser-process
+    /// download that never entered the page network stack (#2882).
+    pub network_id: Option<String>,
     /// Original request headers from the Fetch.requestPaused event, needed
     /// because Fetch.continueRequest replaces (not merges) headers.
     pub request_headers: Option<serde_json::Map<String, Value>>,
@@ -737,11 +740,26 @@ const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
     "--host-resolver-rules",
 ];
 
+/// Page state an observation can change: refs, the delta baseline, and the
+/// implicit `diff snapshot` baseline. A failed or stalled observation is rolled
+/// back to this instead of leaving half-applied refs and revisions behind.
+pub(crate) struct ObservationCheckpoint {
+    ref_map: RefMap,
+    snapshot_revisions: HashMap<String, SnapshotRevision>,
+    last_snapshots: HashMap<String, LastSnapshot>,
+    /// Firefox's ref/node-id tracking; a capture can move it and then cancel.
+    firefox: Option<super::bidi::snapshot::SnapshotCheckpoint>,
+}
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub webdriver: Option<WebDriverSession>,
     pub bidi: Option<bidi::session::BidiSession>,
     pub bidi_poller: Option<bidi::stream::Poller>,
+    /// Page session key a unit test stands in for, so an observation test can
+    /// reach the delta baseline without a live browser.
+    #[cfg(test)]
+    pub(crate) session_key_override: Option<String>,
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
@@ -852,6 +870,11 @@ pub struct DaemonState {
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
+    /// `set offline on`, read by the fetch handler so a browser-process
+    /// download, which `Network.emulateNetworkConditions` does not cover, is
+    /// failed instead of sent (#2882). Set before Fetch interception starts
+    /// and cleared only once it no longer has to fail those downloads.
+    offline: Arc<AtomicBool>,
     /// Background task that processes Fetch.requestPaused events in real-time,
     /// handling domain filtering, route interception, and origin-scoped headers
     /// without deadlocking navigation/evaluate.
@@ -1103,6 +1126,112 @@ impl DaemonState {
         self.pending_action_warning.as_deref()
     }
 
+    /// Takes the warning queued for the command in flight.
+    pub(crate) fn take_action_warning(&mut self) -> Option<String> {
+        self.pending_action_warning.take()
+    }
+
+    /// Drops failure data a nested command staged for its own reply.
+    pub(crate) fn discard_error_data(&mut self) {
+        self.error_data = None;
+    }
+
+    /// The option set of the delta baseline recorded for a page session, so an
+    /// observation continues the same revision series.
+    pub(crate) fn delta_baseline_options(&self, session_id: &str) -> Option<String> {
+        self.snapshot_revisions
+            .get(session_id)
+            .map(|entry| entry.options.clone())
+    }
+
+    /// Captures everything an observation can change, so a failure leaves the
+    /// session exactly as the successful action left it.
+    pub(crate) fn checkpoint_observation(&self) -> ObservationCheckpoint {
+        ObservationCheckpoint {
+            ref_map: self.ref_map.clone(),
+            snapshot_revisions: self.snapshot_revisions.clone(),
+            last_snapshots: self.last_snapshots.clone(),
+            firefox: self
+                .bidi
+                .as_ref()
+                .map(super::bidi::snapshot::SnapshotCheckpoint::capture),
+        }
+    }
+
+    pub(crate) fn restore_observation(&mut self, checkpoint: ObservationCheckpoint) {
+        let ObservationCheckpoint {
+            ref_map,
+            snapshot_revisions,
+            last_snapshots,
+            firefox,
+        } = checkpoint;
+        self.ref_map = ref_map;
+        self.snapshot_revisions = snapshot_revisions;
+        self.last_snapshots = last_snapshots;
+        if let (Some(session), Some(firefox)) = (self.bidi.as_mut(), firefox) {
+            firefox.restore(session);
+        }
+    }
+
+    /// Restores only the implicit `diff snapshot` baseline a checkpoint captured,
+    /// keeping the refs and revisions an observation committed. A frame-scoped
+    /// observation renders another frame's tree, which must not replace the tab's
+    /// baseline.
+    pub(crate) fn restore_snapshot_baseline(&mut self, checkpoint: ObservationCheckpoint) {
+        self.last_snapshots = checkpoint.last_snapshots;
+    }
+
+    /// Mutates every piece of state a checkpoint covers, so a rollback test can
+    /// tell a restore apart from an untouched session.
+    #[cfg(test)]
+    pub(crate) fn pollute_observation_state(&mut self) {
+        self.ref_map = RefMap::new();
+        self.snapshot_revisions.insert(
+            "polluted".to_string(),
+            SnapshotRevision {
+                revision: 99,
+                url: "https://polluted.test/".to_string(),
+                options: "{}".to_string(),
+                tree: "- polluted".to_string(),
+                refs: serde_json::Map::new(),
+            },
+        );
+        self.last_snapshots.insert(
+            "polluted".to_string(),
+            LastSnapshot {
+                session_id: "polluted".to_string(),
+                frame_id: None,
+                scope: SnapshotScope::default(),
+                text: "- polluted".to_string(),
+            },
+        );
+    }
+
+    /// A stable rendering of the checkpointed state, for rollback assertions.
+    #[cfg(test)]
+    pub(crate) fn observation_state_fingerprint(&self) -> String {
+        let mut refs: Vec<String> = self.ref_map.ref_ids().into_iter().collect();
+        refs.sort();
+        let mut revisions: Vec<String> = self
+            .snapshot_revisions
+            .iter()
+            .map(|(session, entry)| {
+                format!(
+                    "{session}:{}:{}:{}:{}",
+                    entry.revision, entry.url, entry.options, entry.tree
+                )
+            })
+            .collect();
+        revisions.sort();
+        let mut snapshots: Vec<String> = self
+            .last_snapshots
+            .iter()
+            .map(|(session, entry)| format!("{session}:{:?}:{}", entry.frame_id, entry.text))
+            .collect();
+        snapshots.sort();
+        format!("refs={refs:?}\nrevisions={revisions:?}\nsnapshots={snapshots:?}")
+    }
+
     /// The client received the `page_wedged` response to request `id`, so it
     /// is not replayed. A newer report from another request stays pending.
     pub fn wedge_report_delivered(&mut self, id: &str) {
@@ -1148,6 +1277,8 @@ impl DaemonState {
             webdriver: None,
             bidi: None,
             bidi_poller: None,
+            #[cfg(test)]
+            session_key_override: None,
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
@@ -1232,6 +1363,7 @@ impl DaemonState {
             poppy_proxies: Vec::new(),
             poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
+            offline: Arc::new(AtomicBool::new(false)),
             fetch_handler_task: None,
             dialog_handler_task: None,
             mouse_state: MouseState::default(),
@@ -1460,7 +1592,8 @@ impl DaemonState {
 
     /// Start the background task that processes Fetch.requestPaused and
     /// Fetch.authRequired events in real-time (domain filtering, route
-    /// interception, origin-scoped headers, proxy authentication).
+    /// interception, origin-scoped headers, proxy authentication, and
+    /// downloads that bypass offline emulation).
     /// Must be called after the browser is set and events are subscribed.
     fn start_fetch_handler(&mut self) {
         // Abort any existing handler.
@@ -1486,6 +1619,7 @@ impl DaemonState {
         let proxy_credentials = self.proxy_credentials.clone();
         let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
+        let offline = self.offline.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
             loop {
@@ -1602,7 +1736,7 @@ impl DaemonState {
                             Some((_guard, super::poppy::AdoptOutcome::Released)) => None,
                             Some((guard, super::poppy::AdoptOutcome::Active)) => Some(guard),
                         };
-                        setup_auto_attached_session(
+                        setup_auto_attached_session_with_offline(
                             &client,
                             &sid,
                             target_info.as_ref(),
@@ -1610,6 +1744,7 @@ impl DaemonState {
                             df.as_ref(),
                             has_proxy_creds,
                             joining_guard.as_ref(),
+                            offline.load(Ordering::SeqCst),
                         )
                         .await;
                     }
@@ -1697,6 +1832,12 @@ impl DaemonState {
                         if state::owns_storage_session(&sid) {
                             continue;
                         }
+                        let network_id = event
+                            .params
+                            .get("networkId")
+                            .and_then(|v| v.as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string);
 
                         let paused = FetchPausedRequest {
                             request_id,
@@ -1704,8 +1845,21 @@ impl DaemonState {
                             resource_type,
                             frame_id,
                             session_id: sid,
+                            network_id,
                             request_headers,
                         };
+
+                        // A browser-process download never enters the page
+                        // network stack, so `set offline on` cannot stop it
+                        // through network emulation (#2882). It is decided here
+                        // and failed only at the end of the pause, after a
+                        // custom route or the `poppy join` guard had its say.
+                        let offline_download = offline.load(Ordering::SeqCst)
+                            && network::offline_download_pause(
+                                &paused.resource_type,
+                                paused.network_id.as_deref(),
+                                &paused.url,
+                            );
 
                         let guard = poppy_guard.read().await.clone();
                         if let Some(guard) = guard {
@@ -1752,6 +1906,7 @@ impl DaemonState {
                             &rt,
                             &oh,
                             &blocked_documents,
+                            offline_download,
                             &paused,
                         )
                         .await;
@@ -2418,6 +2573,8 @@ impl DaemonState {
                             iframe_sid,
                             filter.as_ref(),
                             has_proxy_creds,
+                            // A frame still paused before its first document
+                            // takes the patch from the new document.
                             drained.waiting_for_debugger_sessions.contains(iframe_sid),
                         )
                         .await?;
@@ -2468,6 +2625,16 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            // A tab that opens while offline has to start offline: the browser
+            // process loads its downloads without consulting the page's network
+            // condition, so this tab needs its own emulation and the
+            // interception that fails those downloads (#2882).
+            let offline = self.offline.load(Ordering::SeqCst);
+            let offline_patterns = if offline {
+                build_fetch_patterns(self).await
+            } else {
+                Vec::new()
+            };
             let follow_opener = self.follow_opened_tabs;
             let mut background_tab = None;
             let setup_result = if let Some(ref mut mgr) = self.browser {
@@ -2482,6 +2649,18 @@ impl DaemonState {
                             drained.waiting_for_debugger_sessions.contains(page_sid),
                         )
                         .await?;
+                    }
+                    if offline && !target_is_worker_like(target_info) {
+                        network::set_offline(&mgr.client, page_sid, true).await?;
+                        if !controls_active {
+                            mgr.client
+                                .send_command(
+                                    "Fetch.enable",
+                                    Some(json!({ "patterns": offline_patterns })),
+                                    Some(page_sid),
+                                )
+                                .await?;
+                        }
                     }
 
                     let mut page_url = target_info.url.clone();
@@ -2552,7 +2731,7 @@ impl DaemonState {
                 Err(error) if is_session_detached_error(&error) => {
                     log_detached_during_setup("page", &error);
                 }
-                Err(error) if controls_active => {
+                Err(error) if controls_active || offline => {
                     return close_after_network_control_failure(self, error).await;
                 }
                 Err(error) => {
@@ -2650,6 +2829,12 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let offline = self.offline.load(Ordering::SeqCst);
+            let offline_patterns = if offline {
+                build_fetch_patterns(self).await
+            } else {
+                Vec::new()
+            };
             let follow_opener = self.follow_opened_tabs;
             let mut background_tab = None;
             let setup_result = if let Some(ref mut mgr) = self.browser {
@@ -2676,6 +2861,18 @@ impl DaemonState {
                             false,
                         )
                         .await?;
+                    }
+                    if offline && !target_is_worker_like(&te.target_info) {
+                        network::set_offline(&mgr.client, &attach.session_id, true).await?;
+                        if !controls_active {
+                            mgr.client
+                                .send_command(
+                                    "Fetch.enable",
+                                    Some(json!({ "patterns": offline_patterns })),
+                                    Some(&attach.session_id),
+                                )
+                                .await?;
+                        }
                     }
 
                     let mut page_url = te.target_info.url.clone();
@@ -2718,7 +2915,7 @@ impl DaemonState {
                 Err(error) if is_session_detached_error(&error) => {
                     log_detached_during_setup("page", &error);
                 }
-                Err(error) if controls_active => {
+                Err(error) if controls_active || offline => {
                     return close_after_network_control_failure(self, error).await;
                 }
                 Err(error) => {
@@ -4003,6 +4200,7 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
+    state.offline.store(false, Ordering::SeqCst);
     state.active_frame_id = None;
     state.iframe_sessions.clear();
     state.active_iframe_sessions.clear();
@@ -4247,6 +4445,17 @@ fn attach_flow_stop(resp: &mut Value, state: &mut DaemonState) {
     }
 }
 
+/// A command parked for confirmation keeps its work but not its observation: the
+/// reply that carries an observation is the one the client is waiting for, and a
+/// replay after `confirm` must not capture one nobody rendered.
+fn parked_confirmation_cmd(cmd: &Value) -> Value {
+    let mut parked = cmd.clone();
+    if let Some(object) = parked.as_object_mut() {
+        object.remove("observe");
+    }
+    parked
+}
+
 /// Parks a `flow_run` whose writes the policy does not cover, for confirmation.
 #[inline(never)]
 fn park_unconfirmed_flow_write(
@@ -4263,7 +4472,7 @@ fn park_unconfirmed_flow_write(
     let policy_action = unconfirmed_flow_write(cmd, flow, state)?;
     state.pending_confirmation = Some(PendingConfirmation {
         action: policy_action.clone(),
-        cmd: cmd.clone(),
+        cmd: parked_confirmation_cmd(cmd),
         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
         flow: Some(Box::new(flow.clone())),
     });
@@ -4629,6 +4838,31 @@ fn policy_actions_for_command(
     actions
 }
 
+/// Whether an observation snapshot may run. The active policy can deny it, or
+/// require a confirmation the client never asked for; an observation never
+/// parks one, so that reply carries no page state.
+pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static str> {
+    let confirmed = state.confirmed_policy_actions.contains("snapshot");
+    if let Some(policy) = state.policy.as_ref() {
+        match policy.check("snapshot") {
+            PolicyResult::Allow => {}
+            PolicyResult::Deny(_) => return Some("policy"),
+            PolicyResult::RequiresConfirmation if !confirmed => {
+                return Some("confirmation_required");
+            }
+            PolicyResult::RequiresConfirmation => {}
+        }
+    }
+    if state
+        .confirm_actions
+        .as_ref()
+        .is_some_and(|confirm| !confirmed && confirm.requires_confirmation("snapshot"))
+    {
+        return Some("confirmation_required");
+    }
+    None
+}
+
 /// Whether a lowercase provider name is driven over WebDriver instead of CDP.
 fn is_webdriver_provider(provider: &str) -> bool {
     provider == "ios" || LocalDriver::from_provider(provider).is_some()
@@ -4720,9 +4954,11 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 
 /// The command future is large; boxing it keeps it off the caller's stack,
 /// which a debug-build test thread would otherwise overflow.
-/// Fields the CLI adds to every command to carry session configuration. They
-/// are not part of the action, so stream broadcasts and flow recordings drop them.
+/// Fields the CLI adds to a command for the daemon rather than for the page:
+/// session configuration and per-request switches. They are not part of the
+/// action, so stream broadcasts and flow recordings drop them.
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
+    "observe",
     "capabilities",
     "capabilitiesTarget",
     "plugins",
@@ -4774,6 +5010,9 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
         state.flow.end(seq, ok, url, value, traits);
         resp["recorded"] = json!({ "seq": seq });
     }
+    // After the flow closes, so the observation is not recorded as a step, and
+    // before version warnings, so the reply keeps its own top-level warning.
+    Box::pin(super::observe::attach(cmd, state, &mut resp)).await;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if !skip_launch_action(action) {
         warn_if_browser_outdated(state, &mut resp).await;
@@ -5097,7 +5336,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         if let Some(policy_action) = confirmation_required {
             state.pending_confirmation = Some(PendingConfirmation {
                 action: policy_action.clone(),
-                cmd: cmd.clone(),
+                cmd: parked_confirmation_cmd(cmd),
                 approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                 flow: run_flow.clone(),
             });
@@ -5125,7 +5364,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 if ca.requires_confirmation(policy_action) {
                     state.pending_confirmation = Some(PendingConfirmation {
                         action: policy_action.to_string(),
-                        cmd: cmd.clone(),
+                        cmd: parked_confirmation_cmd(cmd),
                         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                         flow: run_flow.clone(),
                     });
@@ -6075,10 +6314,8 @@ pub(super) enum AutoAttachedSetup {
     Held,
 }
 
-/// Installs network controls on a session that browser-level auto-attach
-/// reported, then resumes it. This runs in the background handler that also
-/// answers `Fetch.requestPaused` for the page, so a dead child session must
-/// not stall it.
+/// [`setup_auto_attached_session_with_offline`] for a target attached while the
+/// session is online, so nothing offline-specific has to be replayed.
 pub(super) async fn setup_auto_attached_session(
     client: &CdpClient,
     sid: &str,
@@ -6087,6 +6324,37 @@ pub(super) async fn setup_auto_attached_session(
     domain_filter: Option<&DomainFilter>,
     has_proxy_creds: bool,
     poppy_guard: Option<&super::poppy::JoinGuard>,
+) -> AutoAttachedSetup {
+    setup_auto_attached_session_with_offline(
+        client,
+        sid,
+        target_info,
+        waiting_for_debugger,
+        domain_filter,
+        has_proxy_creds,
+        poppy_guard,
+        false,
+    )
+    .await
+}
+
+/// Installs network controls on a session that browser-level auto-attach
+/// reported, then resumes it. This runs in the background handler that also
+/// answers `Fetch.requestPaused` for the page, so a dead child session must
+/// not stall it.
+///
+/// `offline` replays this session's offline state on the new target: a tab
+/// opened while offline must not resume with working downloads (#2882).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn setup_auto_attached_session_with_offline(
+    client: &CdpClient,
+    sid: &str,
+    target_info: Option<&TargetInfo>,
+    waiting_for_debugger: bool,
+    domain_filter: Option<&DomainFilter>,
+    has_proxy_creds: bool,
+    poppy_guard: Option<&super::poppy::JoinGuard>,
+    offline: bool,
 ) -> AutoAttachedSetup {
     // The join tab is attached explicitly, and that session already carries
     // every control. A second auto-attach session for the same target must not
@@ -6109,7 +6377,8 @@ pub(super) async fn setup_auto_attached_session(
     // A join runs behind its own loopback proxy, so every session the guard
     // covers has to answer proxy auth challenges too.
     let has_proxy_creds = has_proxy_creds || poppy_guard.is_some();
-    let controls_active = domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some();
+    let controls_active =
+        domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some() || offline;
     // Take the join gate before reading the phase and hold it through the
     // resume, so teardown either sees this setup finish or this setup sees the
     // teardown. A target that loses that race is never resumed.
@@ -6217,9 +6486,27 @@ pub(super) async fn setup_auto_attached_session(
                         sid,
                         domain_filter,
                         has_proxy_creds,
+                        // A target paused before its first document takes the
+                        // patch from the new document instead (#2715).
                         waiting_for_debugger,
                     )
                     .await?;
+                }
+                // A tab that opens while offline resumes into a browser that
+                // still loads its downloads itself, so replay both the
+                // emulation and the interception that fails them before it is
+                // resumed (#2882).
+                if offline && !target_is_worker_like(target) {
+                    network::set_offline(client, sid, true).await?;
+                    if domain_filter.is_none() && !has_proxy_creds {
+                        client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                                Some(sid),
+                            )
+                            .await?;
+                    }
                 }
                 if let Some(guard) = poppy_guard.filter(|_| join_controls) {
                     guard
@@ -6771,6 +7058,9 @@ async fn apply_session_setup_reporting(
     }
 
     if let Some(offline) = setup.offline {
+        // The fetch handler reads this before it answers a pause, so set it
+        // before this tab's Fetch.enable can produce the first one.
+        state.offline.store(offline, Ordering::SeqCst);
         network::set_offline(&client, session_id, offline).await?;
     }
 
@@ -6796,13 +7086,14 @@ async fn apply_session_setup_reporting(
             .insert(session_id.to_string(), identifier.to_string());
     }
 
-    // `route` and origin-scoped `--headers` are resolved by the background
-    // fetch handler for any session, but only sessions with Fetch enabled
-    // emit requestPaused. Domain filtering and proxy auth install their own
-    // Fetch.enable; this covers the case where neither is active.
+    // `route`, origin-scoped `--headers`, and offline downloads are resolved by
+    // the background fetch handler for any session, but only sessions with
+    // Fetch enabled emit requestPaused. Domain filtering and proxy auth install
+    // their own Fetch.enable; this covers the case where neither is active.
     let has_routes = !state.routes.read().await.is_empty();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
-    if has_routes || has_origin_headers {
+    let offline = state.session_setup.offline.unwrap_or(false);
+    if has_routes || has_origin_headers || offline {
         let patterns = build_fetch_patterns(state).await;
         let params = build_fetch_enable_params(state, patterns).await;
         client
@@ -10575,7 +10866,7 @@ pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
     }
 }
 
-async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -12421,12 +12712,57 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 }
 
 async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let offline = cmd.get("offline").and_then(|v| v.as_bool()).unwrap_or(true);
-    network::set_offline(&mgr.client, &session_id, offline).await?;
+    let (client, page_sessions) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?.to_string();
+        let mut page_sessions: Vec<String> = mgr
+            .controlled_pages()
+            .into_iter()
+            .map(|page| page.session_id)
+            .collect();
+        if !page_sessions.iter().any(|id| id == &session_id) {
+            page_sessions.push(session_id.clone());
+        }
+        (mgr.client.clone(), page_sessions)
+    };
+    // A cross-origin iframe runs in its own CDP session, so it keeps its own
+    // copy of both controls and a page that went offline with its iframes has
+    // to come back online with them. Frame ids are retained across tab changes
+    // and can map to the same session, so each session is applied once and a
+    // session a tab already covers is skipped.
+    let mut iframe_sessions: Vec<String> = Vec::new();
+    let mut covered: HashSet<String> = page_sessions.iter().cloned().collect();
+    for iframe_session in state.iframe_sessions.values() {
+        if covered.insert(iframe_session.clone()) {
+            iframe_sessions.push(iframe_session.clone());
+        }
+    }
     // Online is the default for a fresh target and needs no replay.
     state.session_setup.offline = offline.then_some(true);
+    // The fetch handler reads this before it answers a pause, so set it before
+    // the interception below can produce the first one.
+    state.offline.store(offline, Ordering::SeqCst);
+    // Every tab this session controls goes offline and comes back online
+    // together: the browser process loads a download without consulting the
+    // page's network condition, so emulating the active tab alone leaves the
+    // other tabs' downloads working and their `fetch` calls succeeding. The
+    // active tab is always in this list.
+    for page_session in &page_sessions {
+        network::set_offline(&client, page_session, offline).await?;
+    }
+    // Interception is what fails a download in any of those tabs.
+    for page_session in &page_sessions {
+        sync_fetch_interception(state, page_session).await?;
+    }
+    // The iframes are reached through the tab that attached them, so one that
+    // detached since its attach event cannot be updated; its entry is dropped
+    // with the detach event, and it must not keep the rest of the page from
+    // going offline or coming back online.
+    for iframe_session in &iframe_sessions {
+        let _ = network::set_offline(&client, iframe_session, offline).await;
+        let _ = sync_fetch_interception(state, iframe_session).await;
+    }
     Ok(json!({ "offline": offline }))
 }
 
@@ -18592,6 +18928,7 @@ async fn resolve_fetch_paused(
     routes: &[RouteEntry],
     origin_headers: &HashMap<String, HashMap<String, String>>,
     blocked_documents: &std::sync::Mutex<HashMap<String, String>>,
+    offline_download: bool,
     paused: &FetchPausedRequest,
 ) {
     let session_id = &paused.session_id;
@@ -18706,6 +19043,25 @@ async fn resolve_fetch_paused(
         }
     }
 
+    // Nothing local answered this pause, so it would go to the network. While
+    // offline, a browser-process download must not: it already left the page
+    // network stack that `Network.emulateNetworkConditions` covers, so failing
+    // it here is what keeps `set offline on` from saving the file (#2882).
+    // Routes above already returned, so a mocked route still answers offline.
+    if offline_download {
+        let _ = client
+            .send_command(
+                "Fetch.failRequest",
+                Some(json!({
+                    "requestId": paused.request_id,
+                    "errorReason": "InternetDisconnected"
+                })),
+                Some(session_id),
+            )
+            .await;
+        return;
+    }
+
     // No matching route — continue, injecting origin-scoped headers if applicable.
     let extra = url::Url::parse(&paused.url)
         .ok()
@@ -18751,8 +19107,10 @@ async fn resolve_fetch_paused(
 // ---------------------------------------------------------------------------
 
 /// Build the Fetch.enable patterns list from current routes, domain filter,
-/// and origin headers state.  When domain filtering or origin-scoped headers
-/// are active a wildcard pattern is included so all requests are intercepted.
+/// origin headers, and offline mode.  When any of those needs every request, a
+/// wildcard pattern is included. Offline mode needs it because a
+/// browser-process download matches no route and never enters the page network
+/// stack that network emulation covers.
 async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let routes = state.routes.read().await;
     let mut patterns: Vec<Value> = routes
@@ -18763,7 +19121,8 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
     let has_poppy_guard = state.poppy_guard.read().await.is_some();
-    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard)
+    let offline = state.session_setup.offline.unwrap_or(false);
+    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard || offline)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
         patterns.push(json!({ "urlPattern": "*" }));
@@ -28405,6 +28764,326 @@ pub(crate) mod tests {
         assert_eq!(sent(&seen, TOUCH).len(), 1);
     }
 
+    /// Polls the recording server for a command aimed at one request.
+    async fn wait_for_request_command(seen: &Recorded, method: &str, request_id: &str) -> Value {
+        for _ in 0..200 {
+            if let Some((_, params)) = sent(seen, method)
+                .into_iter()
+                .find(|(_, params)| params["requestId"] == request_id)
+            {
+                return params;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no {method} for {request_id}");
+    }
+
+    /// `set offline on` intercepts every tab this session controls, because a
+    /// browser-process download never consults the page network condition that
+    /// emulation sets on the active tab (#2882).
+    #[tokio::test]
+    async fn offline_intercepts_downloads_on_every_controlled_page() {
+        let (mut state, seen) = recording_state(&[], &["S-A", "S-B"]).await;
+
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let mut intercepted: Vec<String> = sent(&seen, "Fetch.enable")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["patterns"], json!([{ "urlPattern": "*" }]));
+                session
+            })
+            .collect();
+        intercepted.sort();
+        assert_eq!(intercepted, vec!["S-A".to_string(), "S-B".to_string()]);
+
+        let mut emulated: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["offline"], true);
+                session
+            })
+            .collect();
+        emulated.sort();
+        assert_eq!(
+            emulated,
+            vec!["S-A".to_string(), "S-B".to_string()],
+            "every controlled tab goes offline, not just the active one"
+        );
+        assert!(state.offline.load(Ordering::SeqCst));
+        assert_eq!(state.session_setup.offline, Some(true));
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+
+        assert!(!state.offline.load(Ordering::SeqCst));
+        assert_eq!(state.session_setup.offline, None);
+        let mut restored: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .filter(|(_, params)| params["offline"] == false)
+            .map(|(session, _)| session)
+            .collect();
+        restored.sort();
+        assert_eq!(
+            restored,
+            vec!["S-A".to_string(), "S-B".to_string()],
+            "every controlled tab comes back online"
+        );
+        let mut released: Vec<String> = sent(&seen, "Fetch.disable")
+            .into_iter()
+            .map(|(session, _)| session)
+            .collect();
+        released.sort();
+        assert_eq!(released, vec!["S-A".to_string(), "S-B".to_string()]);
+    }
+
+    /// A cross-origin iframe keeps its own CDP session and therefore its own
+    /// copy of both controls, so `set offline` has to reach that session too:
+    /// otherwise the iframe keeps loading its downloads while the page is
+    /// offline and stays offline after `set offline off` restores the page.
+    #[tokio::test]
+    async fn offline_reaches_attached_cross_origin_iframe_sessions() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        // Two frame ids can point at one retained session; it is applied once.
+        state
+            .iframe_sessions
+            .insert("F-ONE".to_string(), "S-IFRAME".to_string());
+        state
+            .iframe_sessions
+            .insert("F-TWO".to_string(), "S-IFRAME".to_string());
+
+        let emulated = |session: &str| -> Vec<bool> {
+            sent(&seen, "Network.emulateNetworkConditions")
+                .into_iter()
+                .filter(|(target, _)| target == session)
+                .map(|(_, params)| params["offline"].as_bool().unwrap())
+                .collect()
+        };
+
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(emulated("S-A"), vec![true]);
+        assert_eq!(
+            emulated("S-IFRAME"),
+            vec![true],
+            "the iframe goes offline with the page that attached it"
+        );
+        let iframe_interception = sent(&seen, "Fetch.enable")
+            .into_iter()
+            .filter(|(target, _)| target == "S-IFRAME")
+            .collect::<Vec<_>>();
+        assert_eq!(iframe_interception.len(), 1, "applied once per session");
+        assert_eq!(
+            iframe_interception[0].1["patterns"],
+            json!([{ "urlPattern": "*" }]),
+            "the iframe's downloads are failed while offline"
+        );
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(emulated("S-A"), vec![true, false]);
+        assert_eq!(
+            emulated("S-IFRAME"),
+            vec![true, false],
+            "the iframe comes back online with the page"
+        );
+        let mut released: Vec<String> = sent(&seen, "Fetch.disable")
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect();
+        released.sort();
+        assert_eq!(released, vec!["S-A".to_string(), "S-IFRAME".to_string()]);
+    }
+
+    /// While offline, a paused browser download is failed once it would reach
+    /// the network, and page requests are left to emulation. Going back online
+    /// continues the same download request instead.
+    #[tokio::test]
+    async fn offline_fails_a_paused_browser_download_only() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.start_fetch_handler();
+        let client = state.browser.as_ref().unwrap().client.clone();
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let pause = |request_id: &str, resource_type: &str, url: &str, network_id: Option<&str>| {
+            let mut params = json!({
+                "requestId": request_id,
+                "resourceType": resource_type,
+                "frameId": "frame",
+                "request": { "url": url, "headers": {} },
+            });
+            if let Some(network_id) = network_id {
+                params["networkId"] = json!(network_id);
+            }
+            json!({
+                "method": "Fetch.requestPaused",
+                "sessionId": "S-A",
+                "params": params,
+            })
+        };
+        for event in [
+            pause(
+                "req-download",
+                "Document",
+                "http://127.0.0.1/file.txt",
+                None,
+            ),
+            pause(
+                "req-nav",
+                "Document",
+                "http://127.0.0.1/other.html",
+                Some("151789.10"),
+            ),
+            pause("req-xhr", "XHR", "http://127.0.0.1/ping", Some("151789.11")),
+            pause("req-data", "Document", "data:text/plain,hello", None),
+        ] {
+            client
+                .send_command("Test.emit", Some(json!({ "event": event })), None)
+                .await
+                .unwrap();
+        }
+
+        let download = wait_for_request_command(&seen, "Fetch.failRequest", "req-download").await;
+        assert_eq!(download["errorReason"], "InternetDisconnected");
+        for request_id in ["req-nav", "req-xhr", "req-data"] {
+            wait_for_request_command(&seen, "Fetch.continueRequest", request_id).await;
+        }
+        assert_eq!(sent(&seen, "Fetch.failRequest").len(), 1);
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+        client
+            .send_command(
+                "Test.emit",
+                Some(json!({
+                    "event": pause("req-after", "Document", "http://127.0.0.1/file.txt", None)
+                })),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for_request_command(&seen, "Fetch.continueRequest", "req-after").await;
+        assert_eq!(sent(&seen, "Fetch.failRequest").len(), 1);
+    }
+
+    /// A custom route answers a download before offline mode can fail it, so a
+    /// mocked download still saves while offline with no server hit, while the
+    /// unmocked download on the same tab fails (#2882).
+    #[tokio::test]
+    async fn a_mocked_route_answers_a_download_while_offline() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.start_fetch_handler();
+        let client = state.browser.as_ref().unwrap().client.clone();
+        add_route(
+            &json!({ "url": "**/file.txt", "body": "mocked-file" }),
+            &state,
+        )
+        .await
+        .unwrap();
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let pause = |request_id: &str, url: &str| {
+            json!({
+                "method": "Fetch.requestPaused",
+                "sessionId": "S-A",
+                "params": {
+                    "requestId": request_id,
+                    "resourceType": "Document",
+                    "frameId": "frame",
+                    "request": { "url": url, "headers": {} },
+                },
+            })
+        };
+        for event in [
+            pause("req-mocked", "http://127.0.0.1/file.txt"),
+            pause("req-live", "http://127.0.0.1/other.txt"),
+        ] {
+            client
+                .send_command("Test.emit", Some(json!({ "event": event })), None)
+                .await
+                .unwrap();
+        }
+
+        let mocked = wait_for_request_command(&seen, "Fetch.fulfillRequest", "req-mocked").await;
+        assert_eq!(
+            mocked["responseCode"], 200,
+            "the route answers the download"
+        );
+        assert_eq!(
+            mocked["body"],
+            json!(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"mocked-file"
+            )),
+            "the mocked body is what the download saves"
+        );
+        let unmocked = wait_for_request_command(&seen, "Fetch.failRequest", "req-live").await;
+        assert_eq!(unmocked["errorReason"], "InternetDisconnected");
+        assert_eq!(sent(&seen, "Fetch.continueRequest").len(), 0);
+    }
+
+    /// A tab created while offline intercepts its downloads before its first
+    /// navigation.
+    #[tokio::test]
+    async fn a_new_tab_inherits_offline_download_interception() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        apply_session_setup(&mut state, "S-NEW").await.unwrap();
+
+        assert!(sent(&seen, "Network.emulateNetworkConditions")
+            .iter()
+            .any(|(session, params)| session == "S-NEW" && params["offline"] == true));
+        assert!(sent(&seen, "Fetch.enable").iter().any(|(session, params)| {
+            session == "S-NEW" && params["patterns"] == json!([{ "urlPattern": "*" }])
+        }));
+        assert!(state.offline.load(Ordering::SeqCst));
+    }
+
+    /// A tab the browser reports while offline is emulated offline and
+    /// intercepted before it is resumed, even when offline is the only control
+    /// this session needs (#2882).
+    #[tokio::test]
+    async fn a_page_reported_while_offline_is_offline_before_it_resumes() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let mut drained = DrainedEvents::default();
+        drained
+            .attached_page_sessions
+            .push((setup_test_target("T-POPUP", "page"), "S-POPUP".to_string()));
+        state.apply_drained_events(drained).await.unwrap();
+
+        assert!(
+            sent(&seen, "Network.emulateNetworkConditions")
+                .iter()
+                .any(|(session, params)| session == "S-POPUP" && params["offline"] == true),
+            "the popup goes offline with the tab that opened it"
+        );
+        assert!(
+            sent(&seen, "Fetch.enable").iter().any(|(session, params)| {
+                session == "S-POPUP" && params["patterns"] == json!([{ "urlPattern": "*" }])
+            }),
+            "the popup's downloads are intercepted"
+        );
+    }
+
     #[test]
     fn a_configured_viewport_counts_as_pending_session_setup() {
         let mut setup = SessionSetup::default();
@@ -31034,6 +31713,38 @@ pub(crate) mod tests {
             state.settings.security().action_policy_path.as_deref(),
             deny_read.to_str()
         );
+    }
+
+    /// An observation never rides a parked confirmation: approving it later must
+    /// not capture a page state nobody asked to render (O2).
+    #[tokio::test]
+    async fn test_a_parked_confirmation_drops_the_observation() {
+        let mut state = DaemonState::new();
+        let parked = execute_command(
+            &json!({
+                "id": "parked",
+                "action": "navigate",
+                "url": "https://a.test/",
+                "observe": true,
+                "settings": { "confirm-actions": "navigate" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(parked["data"]["confirmation_required"], true, "{parked}");
+        let pending = state.pending_confirmation.as_ref().expect("parked");
+        assert!(pending.cmd.get("observe").is_none(), "{}", pending.cmd);
+        assert_eq!(pending.cmd["url"], "https://a.test/");
+        state.pending_confirmation = None;
+
+        let cmd = json!({ "action": "click", "selector": "@e1", "observe": true });
+        let parked = parked_confirmation_cmd(&cmd);
+        assert!(parked.get("observe").is_none(), "{parked}");
+        assert_eq!(parked["selector"], "@e1");
+        assert_eq!(cmd["observe"], true, "the caller's command stays intact");
+        assert!(confirmation_replay_command(&parked)
+            .get("observe")
+            .is_none());
     }
 
     #[test]

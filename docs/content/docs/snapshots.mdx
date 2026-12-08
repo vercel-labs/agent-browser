@@ -11,6 +11,8 @@ Filter output to reduce size:
 
 Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
+While a visible modal dialog (`aria-modal="true"` on a `dialog` or `alertdialog`) is open, a snapshot without a selector shows only the content inside the topmost one, the way a screen reader ignores the page behind it. The topmost dialog is the one the browser paints last, so nesting depth, DOM order, and `z-index` do not decide it on their own. A dialog that is closed, hidden, transparent, off-canvas, clipped, or has no size does not hide the page, and `-s` keeps an explicit scope.
+
 ```bash
 agent-browser snapshot                    # Full accessibility tree
 agent-browser snapshot -i                 # Interactive elements only (recommended)
@@ -172,3 +174,13 @@ agent-browser snapshot --json
 ```
 
 Note: JSON uses more tokens than text output. The default text format is preferred for AI agents.
+
+## Post-action observations
+
+Pass `--observe` to a command that changes the page and its reply carries `data.observation` with the same full, unchanged, or delta body, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`.
+
+```bash
+agent-browser --observe click @e3
+```
+
+See [Commands](/commands#post-action-observations) for the skip and error cases, frame-scoped snapshots, the `batch` rule, and the `AGENT_BROWSER_OBSERVE`, `observe` config, and `--observe=false` switches.

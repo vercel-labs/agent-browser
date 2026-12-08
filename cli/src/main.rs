@@ -1944,6 +1944,9 @@ fn main() {
         return;
     }
     attach_input_mode(&mut cmd, &flags);
+    if flags.observe && native::observe::is_observable_command(&cmd) {
+        cmd["observe"] = json!(true);
+    }
     if cmd.get("action").and_then(|v| v.as_str()) == Some("poppy_join") {
         cmd["cwd"] = json!(std::env::current_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
@@ -2346,6 +2349,32 @@ fn read_batch_stdin(flags: &Flags) -> Vec<Vec<String>> {
     }
 }
 
+/// Index of the batch item whose reply carries the observation: the last item
+/// that parses to a page-changing command, unless a later `snapshot` shows the
+/// change itself. Items are parsed without reading stdin or import files and
+/// without printing notices, so planning cannot block on input or report on a
+/// command the run has not reached. An item that fails to parse fills neither
+/// role: the run reports its error and the observation stays where it was.
+fn observe_index(commands: &[Vec<String>], flags: &Flags) -> Option<usize> {
+    let parsed: Vec<Option<Result<serde_json::Value, ParseError>>> = commands::dry_parse(|| {
+        commands
+            .iter()
+            .map(|item| (!item.is_empty()).then(|| commands::parse_batch_command(item, flags)))
+            .collect()
+    });
+    let last = parsed.iter().rposition(
+        |item| matches!(item, Some(Ok(cmd)) if native::observe::is_observable_command(cmd)),
+    )?;
+    let later_snapshot = parsed[last + 1..].iter().any(|item| {
+        matches!(
+            item,
+            Some(Ok(cmd))
+                if cmd.get("action").and_then(serde_json::Value::as_str) == Some("snapshot")
+        )
+    });
+    (!later_snapshot).then_some(last)
+}
+
 /// Runs a batch, optionally omitting command arrays without redacting errors or response data.
 fn run_batch(
     flags: &Flags,
@@ -2364,6 +2393,11 @@ fn run_batch(
     }
 
     let output_opts = OutputOptions::from_flags(flags);
+
+    let observe_at = flags
+        .observe
+        .then(|| observe_index(&commands, flags))
+        .flatten();
 
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut had_error = false;
@@ -2421,6 +2455,9 @@ fn run_batch(
         let settings = batch_item_settings(flags, &parsed, relaunch_applied);
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;
+        }
+        if Some(i) == observe_at {
+            parsed["observe"] = json!(true);
         }
 
         match send_command_with_respawn(parsed, &flags.session, daemon_opts) {
@@ -4114,6 +4151,207 @@ mod tests {
         assert_eq!(prompt.action, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.description, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.confirmation_id, "original-command");
+    }
+
+    fn batch_argv(items: &[&str]) -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                if item.is_empty() {
+                    return Vec::new();
+                }
+                commands::shell_words_split(item)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn observe_index_picks_the_last_page_changing_command() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(
+                &batch_argv(&["open about:blank", "click @e1", "get text @e2"]),
+                &flags
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_defers_to_a_later_snapshot() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "snapshot"]), &flags),
+            None
+        );
+        assert_eq!(
+            observe_index(
+                &batch_argv(&["click @e1", "hover @e1", "snapshot -i"]),
+                &flags
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn observe_index_ignores_a_snapshot_before_the_change() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["snapshot", "click @e1"]), &flags),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_reads_the_item_after_a_snapshot() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "snapshot", "click @e1"]), &flags),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn observe_index_skips_empty_items_and_read_only_commands() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["", "snapshot", "get text @e1"]), &flags),
+            None
+        );
+        assert_eq!(observe_index(&[], &flags), None);
+    }
+
+    #[test]
+    fn observe_index_follows_the_parsed_command() {
+        let flags = parse_flags(&[]);
+        for item in [
+            "open about:blank",
+            "goto about:blank",
+            "navigate about:blank",
+            "back",
+            "forward",
+            "reload",
+            "click @e1",
+            "dblclick @e1",
+            "fill #a hello",
+            "type #a hello",
+            "hover #a",
+            "check #a",
+            "uncheck #a",
+            "select #a value",
+            "drag #a #b",
+            "upload #a /tmp/probe.txt",
+            "press Enter",
+            "key Enter",
+            "keyboard type hello",
+            "scroll down 100",
+            "scrollintoview #a",
+            "scrollinto #a",
+            "tap @e1",
+            "swipe down 200",
+            "find role button",
+            "find role button click",
+            "find text \"Save changes\" click",
+            "find nth 0 #a fill",
+            "mouse wheel 0 100",
+        ] {
+            assert_eq!(
+                observe_index(&batch_argv(&["click @e1", item]), &flags),
+                Some(1),
+                "{item}"
+            );
+        }
+
+        for item in [
+            // Bare `open` launches the browser, so it changes no page.
+            "open",
+            "get text @e1",
+            "eval 1+1",
+            "keydown Shift",
+            "mouse move 10 10",
+            "find role button text",
+            "find nth 0 #a count",
+            "close",
+        ] {
+            assert_eq!(
+                observe_index(&batch_argv(&["click @e1", item]), &flags),
+                Some(0),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn observe_index_does_not_let_an_invalid_item_take_the_observation() {
+        let flags = parse_flags(&[]);
+        for item in ["click", "snapshot --depth nope"] {
+            let argv = batch_argv(&["click @e1", item]);
+            assert!(
+                commands::parse_batch_command(&argv[1], &flags).is_err(),
+                "{item}"
+            );
+            // A bare `click` reports its own error instead of claiming the slot,
+            // and an invalid `snapshot` does not suppress the observation.
+            assert_eq!(observe_index(&argv, &flags), Some(0), "{item}");
+        }
+    }
+
+    #[test]
+    fn observe_index_plans_without_reading_input() {
+        let flags = parse_flags(&[]);
+        let argv = batch_argv(&["click @e1", "cookies set --curl /nonexistent/cookies.txt"]);
+
+        // Planning parses without the import file, which the live parse needs.
+        assert_eq!(observe_index(&argv, &flags), Some(0));
+        assert!(commands::parse_batch_command(&argv[1], &flags).is_err());
+
+        // The same holds for an item that reads stdin.
+        let argv = batch_argv(&["click @e1", "eval --stdin"]);
+        assert_eq!(observe_index(&argv, &flags), Some(0));
+    }
+
+    #[test]
+    fn dry_parse_skips_input_but_still_validates_arguments() {
+        let flags = parse_flags(&[]);
+        for item in [
+            "cookies set --curl /nonexistent/cookies.txt",
+            "webmcp invoke search --params @/nonexistent/params.json",
+        ] {
+            let argv = batch_argv(&[item]);
+            assert!(
+                commands::dry_parse(|| commands::parse_batch_command(&argv[0], &flags)).is_ok(),
+                "{item}"
+            );
+            assert!(
+                commands::parse_batch_command(&argv[0], &flags).is_err(),
+                "{item}"
+            );
+        }
+        for item in ["click", "snapshot --depth nope"] {
+            let argv = batch_argv(&[item]);
+            assert!(
+                commands::dry_parse(|| commands::parse_batch_command(&argv[0], &flags)).is_err(),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_items_reject_the_global_observe_flag() {
+        let flags = parse_flags(&["click".to_string(), "@e1".to_string()]);
+        for item in [
+            ["click", "@e1", "--observe"],
+            ["click", "@e1", "--observe=false"],
+        ] {
+            let command: Vec<String> = item.iter().map(|value| value.to_string()).collect();
+            let error = commands::parse_batch_command(&command, &flags)
+                .unwrap_err()
+                .format();
+            assert!(
+                error.contains("outer batch invocation"),
+                "{item:?}: {error}"
+            );
+        }
     }
 
     #[test]
