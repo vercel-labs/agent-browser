@@ -350,6 +350,50 @@ fn state_show_resolves_a_relative_path_against_the_caller() {
 }
 
 #[test]
+fn state_show_follows_symlinks_before_parent_components() {
+    let session = Session::new(r#"{"default":"allow"}"#);
+    let daemon_dir = session.tmp.path().join("daemon");
+    let caller_dir = session.tmp.path().join("caller");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::create_dir_all(caller_dir.join("sub").join("nested")).unwrap();
+
+    // `link` points at `sub/nested`, so `link/../target.json` names
+    // `sub/target.json` once the kernel resolves it. The file at the caller's
+    // top level holds no cookies, so a lexically collapsed path shows.
+    std::os::unix::fs::symlink("sub/nested", caller_dir.join("link")).unwrap();
+    fs::write(
+        caller_dir.join("sub").join("target.json"),
+        r#"{"cookies":[{"name":"sid","value":"abc","domain":".example.com","path":"/"}],"origins":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        caller_dir.join("target.json"),
+        r#"{"cookies":[],"origins":[]}"#,
+    )
+    .unwrap();
+
+    // The daemon starts and keeps running from another directory.
+    let out = text(&session.command_at(&daemon_dir, true, &[], &["state", "list"]));
+    assert!(out.contains("\"success\":true"), "{out}");
+
+    let out = text(&session.command_at(
+        &caller_dir,
+        true,
+        &[],
+        &["state", "show", "link/../target.json"],
+    ));
+    assert!(out.contains("\"success\":true"), "{out}");
+    assert!(
+        out.contains("link/../target.json"),
+        "the daemon reads the path as the caller named it: {out}"
+    );
+    assert!(
+        out.contains("\"cookieCount\":1"),
+        "`link/../target.json` resolves to sub/target.json: {out}"
+    );
+}
+
+#[test]
 fn state_commands_follow_a_policy_kept_by_the_session() {
     // A deny stored with the session still reaches the daemon on a later
     // state command that repeats none of the flags.

@@ -249,27 +249,19 @@ fn absolutize_state_paths(cmd: &mut serde_json::Value) {
         };
         let path = std::path::Path::new(value);
         if path.is_relative() {
-            cmd[key] = json!(normalize_path(&cwd.join(path)));
+            cmd[key] = json!(joined_state_path(&cwd, path));
         }
     }
 }
 
-/// Joins a relative path to an absolute one and resolves `.` and `..` without
-/// touching the filesystem, so a path that does not exist yet still reads
-/// cleanly.
-fn normalize_path(path: &std::path::Path) -> String {
-    use std::path::Component;
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized.to_string_lossy().into_owned()
+/// Names a caller's relative path from the daemon's side by joining it to the
+/// caller's directory. `..` components stay in the result: the kernel resolves
+/// them together with the symlinks the path crosses, so `link/../file.json`
+/// reaches the file the caller named even when `link` points at another
+/// directory. Popping `..` here would resolve it lexically and name a
+/// different file.
+fn joined_state_path(cwd: &std::path::Path, path: &std::path::Path) -> String {
+    cwd.join(path).to_string_lossy().into_owned()
 }
 
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
@@ -2604,6 +2596,22 @@ fn batch_parse_error_result(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn relative_state_paths_keep_parent_components() {
+        let cwd = std::path::Path::new("/tmp/caller");
+        // `..` stays in the path the daemon receives: the kernel resolves it
+        // after following `link`, so dropping it here would name another file.
+        assert_eq!(
+            super::joined_state_path(cwd, std::path::Path::new("link/../target.json")),
+            "/tmp/caller/link/../target.json"
+        );
+        assert_eq!(
+            super::joined_state_path(cwd, std::path::Path::new("state.json")),
+            "/tmp/caller/state.json"
+        );
+    }
+
     #[test]
     fn test_validate_allowed_domains_flag_absent_or_real_is_ok() {
         let mut flags = parse_flags(&[]);
