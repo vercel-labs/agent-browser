@@ -50,10 +50,11 @@ impl Relation {
     /// The relation as a `function(receiver, allowOverlay) { .. }` source for
     /// `Runtime.callFunctionOn`. Both relations first normalize a genuine
     /// pseudo-element to the element that generates it, and both report what
-    /// accepted the press: `'self'` for the element's own subtree, `'overlay'`
-    /// for another link to the same destination (only when the caller allows
-    /// it), `'label'` for a label that activates it, `'keyboard'` for a control
-    /// whose own drawn face covers the point, and `''` for anything else.
+    /// accepted the press: `'self'` for the element's own subtree, the covering
+    /// link itself for another link to the same destination (only when the
+    /// caller allows it), `'label'` for a label that activates it, `'keyboard'`
+    /// for a control whose own drawn face covers the point, and `''` for
+    /// anything else.
     fn source(self) -> String {
         let body = match self {
             Self::Element => ELEMENT_RELATION_BODY_JS,
@@ -273,6 +274,7 @@ async fn confirm_receiver(
             ref_frame,
             receiver,
             backend_node_id,
+            target,
             relation,
             allow_overlay,
         )
@@ -592,13 +594,16 @@ async fn hit_test(
 /// ref, an element inside it, another link to the same destination, a label that
 /// activates it, or the ref's own non-interactive drawn face. The comparison
 /// runs in an isolated world, so page script cannot redefine the tree accessors
-/// it reads.
+/// it reads. An accepted covering link is checked for press handlers of its own
+/// before the press is called equivalent.
+#[allow(clippy::too_many_arguments)]
 async fn node_activates_ref(
     client: &CdpClient,
     session: &str,
     ref_frame: &str,
     receiver: &Receiver,
     backend_node_id: i64,
+    target: &str,
     relation: Relation,
     allow_overlay: bool,
 ) -> Result<Option<Delivery>, String> {
@@ -622,7 +627,11 @@ async fn node_activates_ref(
                     { "objectId": receiver_object },
                     { "value": allow_overlay },
                 ],
-                "returnByValue": true,
+                // The relation answers with a verdict string, or with the
+                // covering link itself when it accepts that link, so the
+                // listener check below inspects the node the comparator
+                // validated in this same call.
+                "returnByValue": false,
             })),
             Some(session),
         )
@@ -633,17 +642,32 @@ async fn node_activates_ref(
                 error
             )
         })?;
-    let verdict = response
-        .pointer("/result/value")
+    if let Some(overlay_object) = response
+        .pointer("/result/objectId")
         .and_then(Value::as_str)
-        .map(str::to_string);
-    if verdict.as_deref() == Some("overlay") {
+        .map(String::from)
+    {
         // A listener added with `addEventListener` makes the overlay run its own
-        // handler, which an inline attribute check cannot see.
-        if overlay_runs_press_handlers(client, session, &receiver_object).await {
-            return Ok(None);
-        }
-        return Ok(Some(Delivery::Pointer));
+        // handler, which the comparator's inline attribute check cannot see.
+        let handlers = overlay_press_handlers(client, session, &overlay_object).await;
+        let _ = client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(serde_json::json!({ "objectId": overlay_object })),
+                Some(session),
+            )
+            .await;
+        return match handlers {
+            // The covering link opens the same page and runs nothing of its own.
+            PressHandlers::None => Ok(Some(Delivery::Pointer)),
+            // It runs its own handler, so the press is not the same press.
+            PressHandlers::Present => Ok(None),
+            // Without the listener list the link cannot be shown equivalent.
+            PressHandlers::Unknown => Err(format!(
+                "Cannot confirm that the link covering '{}' at the click point opens the same page without running a press handler of its own, so the click was refused: the browser did not report the link's event listeners.",
+                target
+            )),
+        };
     }
     Ok(delivery_of(
         response
@@ -652,37 +676,30 @@ async fn node_activates_ref(
     ))
 }
 
-/// Whether the overlay link runs its own press handler. The comparator already
-/// refuses an `onclick` attribute; this asks the browser for listeners added
-/// with `addEventListener`. An engine that cannot answer keeps the comparator's
-/// other rules.
-async fn overlay_runs_press_handlers(
+/// What the browser reported about a node's own press handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PressHandlers {
+    /// The browser returned a complete listener list with no press handler.
+    None,
+    /// A listener would run on a press, so the node is not a passive cover.
+    Present,
+    /// The browser could not report the listeners, or its answer was malformed.
+    Unknown,
+}
+
+/// The listener types that would run page code on a pointer press.
+const PRESS_EVENTS: [&str; 3] = ["click", "mousedown", "pointerdown"];
+
+/// Whether `object_id`, a link the comparator accepted, runs press handlers of
+/// its own. Only a reported, well-formed listener list without a press handler
+/// counts as `None`: a failed command or an unexpected reply is `Unknown`, so
+/// the caller refuses the equivalence instead of assuming the link is passive.
+pub(crate) async fn overlay_press_handlers(
     client: &CdpClient,
     session: &str,
-    receiver_object: &str,
-) -> bool {
-    let Ok(overlay) = client
-        .send_command(
-            "Runtime.callFunctionOn",
-            Some(serde_json::json!({
-                "objectId": receiver_object,
-                "functionDeclaration": "function() { return this.closest ? this.closest('a[href]') : null; }",
-                "returnByValue": false,
-            })),
-            Some(session),
-        )
-        .await
-    else {
-        return true;
-    };
-    let Some(object_id) = overlay
-        .pointer("/result/objectId")
-        .and_then(Value::as_str)
-        .map(String::from)
-    else {
-        return true;
-    };
-    let listeners = client
+    object_id: &str,
+) -> PressHandlers {
+    let reported = client
         .send_command(
             "DOMDebugger.getEventListeners",
             Some(serde_json::json!({
@@ -693,27 +710,57 @@ async fn overlay_runs_press_handlers(
             Some(session),
         )
         .await;
-    let _ = client
-        .send_command(
-            "Runtime.releaseObject",
-            Some(serde_json::json!({ "objectId": object_id })),
-            Some(session),
-        )
-        .await;
-    let Ok(listeners) = listeners else {
-        return false;
+    match reported {
+        Ok(response) => press_handlers_from_response(&response),
+        Err(_) => PressHandlers::Unknown,
+    }
+}
+
+/// Reads a `DOMDebugger.getEventListeners` reply. A press listener anywhere in
+/// the list is `Present`; only a complete list of well-formed entries without
+/// one is `None`.
+pub(crate) fn press_handlers_from_response(response: &Value) -> PressHandlers {
+    let Some(listeners) = response.get("listeners").and_then(Value::as_array) else {
+        return PressHandlers::Unknown;
     };
-    listeners
-        .get("listeners")
-        .and_then(Value::as_array)
-        .is_some_and(|listeners| {
-            listeners.iter().any(|listener| {
-                matches!(
-                    listener.get("type").and_then(Value::as_str),
-                    Some("click" | "mousedown" | "pointerdown")
-                )
-            })
-        })
+    let mut malformed = false;
+    for listener in listeners {
+        match listener.get("type").and_then(Value::as_str) {
+            Some(kind) if PRESS_EVENTS.contains(&kind) => return PressHandlers::Present,
+            Some(_) => {}
+            None => malformed = true,
+        }
+        // Every protocol `EventListener` carries `useCapture`, `passive`,
+        // `once`, `scriptId`, `lineNumber`, and `columnNumber`. An entry without
+        // them is not a listener the browser fully reported, so the list cannot
+        // certify that the link is passive.
+        if !listener_is_complete(listener) {
+            malformed = true;
+        }
+    }
+    if malformed {
+        PressHandlers::Unknown
+    } else {
+        PressHandlers::None
+    }
+}
+
+/// Whether one `DOMDebugger.getEventListeners` entry carries the fields the CDP
+/// `EventListener` type requires.
+fn listener_is_complete(listener: &Value) -> bool {
+    listener.get("type").and_then(Value::as_str).is_some()
+        && listener
+            .get("useCapture")
+            .and_then(Value::as_bool)
+            .is_some()
+        && listener.get("passive").and_then(Value::as_bool).is_some()
+        && listener.get("once").and_then(Value::as_bool).is_some()
+        && listener.get("scriptId").and_then(Value::as_str).is_some()
+        && listener.get("lineNumber").and_then(Value::as_i64).is_some()
+        && listener
+            .get("columnNumber")
+            .and_then(Value::as_i64)
+            .is_some()
 }
 
 async fn isolated_context(
@@ -806,25 +853,50 @@ pub(crate) const OVERLAY_REACHES_JS: &str = r#"
 
 /// One conservative comparator for two `<a>` elements: both must navigate to a
 /// real page other than the one they sit in, neither may carry an inline
-/// handler, and the destinations and their effects must match exactly. A page
-/// also embeds this unchanged in `BLOCKER_AT_JS`, so both paths agree.
+/// handler, and the destinations and the navigation's effect on the opener and
+/// the referrer must match exactly. The flags are the browser's effective ones,
+/// not the spelled attributes. A page also embeds this unchanged in
+/// `BLOCKER_AT_JS`, so both paths agree.
 pub(crate) const SAME_DESTINATION_JS: &str = r#"
     // Only the reserved keywords fold case: a named target is compared as the
     // author spelled it, since `_self` and `_Self` are the same place but
     // `Report` and `report` are two different windows.
     const RESERVED_TARGETS = ['_self', '_blank', '_parent', '_top'];
-    const effectiveTarget = (a) => {
-        const declared = (a.getAttribute('target') || '').trim();
+    // HTML separates tokens on ASCII whitespace only; JS `\s` would also split
+    // on NBSP, which an attribute value keeps inside a token.
+    const ASCII_WHITESPACE = /[\t\n\f\r ]+/;
+    // "Get an element's target" keeps the attribute value as authored, even
+    // when it is empty, and consults `<base target>` only when the attribute is
+    // absent. A value that holds both an ASCII tab or newline and "<" is the
+    // standard's legacy `_blank` case. ASCII tab or newline is TAB, LF, and CR;
+    // a form feed is neither, so it stays part of the authored value here even
+    // though it still separates `rel` tokens below.
+    const declaredTarget = (a) => {
+        if (a.hasAttribute('target')) return a.getAttribute('target');
         const doc = a.ownerDocument;
-        const base = declared || !doc || !doc.querySelector ? null : doc.querySelector('base[target]');
-        const resolved = declared || (base ? (base.getAttribute('target') || '').trim() : '');
-        if (!resolved) return '_self';
-        const folded = resolved.toLowerCase();
-        return RESERVED_TARGETS.includes(folded) ? folded : resolved;
+        if (!doc || !doc.querySelector) return null;
+        const base = doc.querySelector('base[target]');
+        return base ? base.getAttribute('target') : null;
     };
+    const effectiveTarget = (a) => {
+        let target = declaredTarget(a);
+        if (target !== null && /[\t\n\r]/.test(target) && target.indexOf('<') !== -1) target = '_blank';
+        if (target === null || target === '') return '_self';
+        const folded = target.toLowerCase();
+        return RESERVED_TARGETS.includes(folded) ? folded : target;
+    };
+    // The flags the browser applies to this link's navigation, per "get an
+    // element's noopener": `noopener` or `noreferrer` make noopener true, and a
+    // `_blank` target makes it true unless the author asked for `opener`. No
+    // other target gets noopener implicitly, and an explicit `noopener` wins
+    // over `opener` everywhere. `noreferrer` also changes the request, so it is
+    // compared on its own.
     const relPolicy = (a) => {
-        const tokens = ((a.getAttribute('rel') || '').toLowerCase()).split(/\s+/);
-        return { noopener: tokens.includes('noopener'), noreferrer: tokens.includes('noreferrer') };
+        const tokens = (a.getAttribute('rel') || '').split(ASCII_WHITESPACE).map((token) => token.toLowerCase());
+        const noreferrer = tokens.includes('noreferrer');
+        const noopener = tokens.includes('noopener') || noreferrer
+            || (effectiveTarget(a) === '_blank' && !tokens.includes('opener'));
+        return { noopener: noopener, noreferrer: noreferrer };
     };
     // A fragment link to the page it sits in opens nothing new: the press only
     // runs page script, which two different links would run differently.
@@ -920,10 +992,12 @@ const ELEMENT_RELATION_BODY_JS: &str = r#"
     // A plain left click on a link covered by an overlay link to the same
     // destination opens the same page as the link it covers, so the press
     // reaches the same place. Other clicks, and the other paths that place a
-    // point, pass allowOverlay false and keep refusing.
+    // point, pass allowOverlay false and keep refusing. The validated link is
+    // returned itself, so the caller inspects that exact node instead of
+    // looking one up again.
     const overlay = receiver.closest ? receiver.closest('a[href]') : null;
     if (allowOverlay && overlay && overlayReaches(receiver, overlay)
-        && this.matches && this.matches('a[href]') && sameDestination(overlay, this)) return 'overlay';
+        && this.matches && this.matches('a[href]') && sameDestination(overlay, this)) return overlay;
     return '';
 "#;
 
@@ -1222,8 +1296,8 @@ mod tests {
         assert_eq!(delivery_of(Some(&verdict("true"))), None);
         assert_eq!(delivery_of(Some(&Value::Bool(true))), None);
         assert_eq!(delivery_of(None), None);
-        // The overlay verdict is a pointer press only after the browser shows
-        // the overlay runs no press handler of its own, so it is not read here.
+        // A covering link is reported as the link itself, not as a verdict
+        // string, and becomes a pointer press only after the listener check.
         assert_eq!(delivery_of(Some(&verdict("overlay"))), None);
     }
 
@@ -1231,7 +1305,8 @@ mod tests {
     fn campaign_click_allows_only_an_equivalent_overlay_link() {
         let js = Relation::Element.source();
         // The overlay rule compares the resolved href, the effective target,
-        // the exact download attribute, and the rel policies.
+        // the exact download attribute, and the effective opener and referrer
+        // flags.
         assert!(js.contains("if (overlayHref !== linkHref) return false;"));
         assert!(
             js.contains("if (effectiveTarget(overlay) !== effectiveTarget(link)) return false;")
@@ -1241,12 +1316,29 @@ mod tests {
         ));
         assert!(js.contains("if (overlayRel.noopener !== linkRel.noopener) return false;"));
         assert!(js.contains("if (overlayRel.noreferrer !== linkRel.noreferrer) return false;"));
-        // Only the reserved keywords fold case; a named target keeps its case.
+        // An explicit `noopener` or `noreferrer` wins over `opener`, and only a
+        // `_blank` target gets `noopener` implicitly.
+        assert!(js.contains("const noopener = tokens.includes('noopener') || noreferrer"));
+        assert!(js.contains("(effectiveTarget(a) === '_blank' && !tokens.includes('opener'))"));
+        // rel tokens split on HTML ASCII whitespace only, never on NBSP. A form
+        // feed is HTML whitespace here.
+        assert!(js.contains(r"const ASCII_WHITESPACE = /[\t\n\f\r ]+/;"));
+        assert!(js.contains("(a.getAttribute('rel') || '').split(ASCII_WHITESPACE)"));
+        // Only the reserved keywords fold case; a named target keeps its case
+        // and its exact value, including spaces.
         assert!(js.contains("const RESERVED_TARGETS = ['_self', '_blank', '_parent', '_top'];"));
-        assert!(js.contains("if (!resolved) return '_self';"));
-        assert!(js.contains("return RESERVED_TARGETS.includes(folded) ? folded : resolved;"));
-        // The target comes from `<base target>` when the link declares none.
+        assert!(js.contains("if (target === null || target === '') return '_self';"));
+        assert!(js.contains("return RESERVED_TARGETS.includes(folded) ? folded : target;"));
+        // The attribute value is kept as authored; `<base target>` applies only
+        // when the link has no target attribute, and the tab or newline plus
+        // "<" case follows the standard.
+        assert!(js.contains("if (a.hasAttribute('target')) return a.getAttribute('target');"));
         assert!(js.contains("doc.querySelector('base[target]')"));
+        assert!(js.contains("target.indexOf('<') !== -1) target = '_blank';"));
+        // The legacy `_blank` case tests ASCII tab or newline, which is TAB, LF,
+        // and CR, not form feed.
+        assert!(js.contains("if (target !== null && /[\\t\\n\\r]/.test(target)"));
+        assert!(!js.contains("/[\\t\\n\\f\\r]/.test(target)"));
         // A fragment-only link and an inline handler both make the press run
         // page script, so neither link may be one.
         assert!(js.contains("return String(href).split('#')[0] === String(doc.URL).split('#')[0];"));
@@ -1256,7 +1348,279 @@ mod tests {
         // The receiver must reach the overlay with no other control between.
         assert!(js.contains("if (isInteractive(n)) return false;"));
         assert!(js.contains("if (allowOverlay && overlay && overlayReaches(receiver, overlay)"));
-        assert!(js.contains("return 'overlay';"));
+        // The relation answers with the validated link itself, so the listener
+        // check inspects that node rather than looking one up again.
+        assert!(js.contains("&& sameDestination(overlay, this)) return overlay;"));
+        assert!(!js.contains("return 'overlay';"));
+    }
+
+    /// The opener and referrer policy the comparator applies, run over the real
+    /// script against plain link objects: `cargo test` needs no browser for it.
+    #[test]
+    fn campaign_click_opener_policy_follows_the_html_standard() {
+        const HARNESS: &str = r#"
+__SAME_DESTINATION_JS__
+const link = (attrs, baseTarget) => {
+    const owner = {
+        URL: 'https://example.test/current',
+        querySelector: () => (baseTarget ? { getAttribute: () => baseTarget } : null),
+    };
+    return {
+        nodeType: 1,
+        localName: 'a',
+        href: 'https://example.test/target',
+        protocol: 'https:',
+        ownerDocument: owner,
+        getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+        hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name),
+    };
+};
+const cases = [
+    { name: 'blank matches blank', overlay: { target: '_blank' }, ref: { target: '_blank' }, same: true },
+    { name: 'opener drops the implicit noopener', overlay: { target: '_blank', rel: 'opener' }, ref: { target: '_blank' }, same: false },
+    { name: 'explicit noopener beats opener', overlay: { target: '_blank', rel: 'opener noopener' }, ref: { target: '_blank', rel: 'opener' }, same: false },
+    { name: 'explicit noopener matches the implicit one', overlay: { target: '_blank', rel: 'noopener' }, ref: { target: '_blank' }, same: true },
+    { name: 'a named target gets no implicit noopener', overlay: { target: 'Report' }, ref: { target: 'Report', rel: 'noopener' }, same: false },
+    { name: 'a named target keeps its noopener', overlay: { target: 'Report', rel: 'noopener' }, ref: { target: 'Report', rel: 'noopener' }, same: true },
+    { name: 'noreferrer is compared on its own', overlay: { target: '_blank', rel: 'noreferrer' }, ref: { target: '_blank' }, same: false },
+    { name: 'rel keywords fold ASCII case', overlay: { target: '_blank', rel: 'NOOPENER' }, ref: { target: '_blank' }, same: true },
+    { name: 'NBSP does not separate rel tokens', overlay: { target: 'Report', rel: 'noopener\u00a0noreferrer' }, ref: { target: 'Report', rel: 'noreferrer' }, same: false },
+    { name: 'a trailing NBSP stays in its token', overlay: { target: 'Report', rel: 'noreferrer\u00a0' }, ref: { target: 'Report' }, same: true },
+    { name: 'reserved targets fold case', overlay: { target: '_SELF' }, ref: { target: '_self' }, same: true },
+    { name: 'named targets keep their case', overlay: { target: 'Report' }, ref: { target: 'report' }, same: false },
+    { name: 'a base target supplies the target', overlay: {}, overlayBase: '_blank', ref: { target: '_blank' }, same: true },
+    { name: 'a base target still yields to opener', overlay: { rel: 'opener' }, overlayBase: '_blank', ref: { target: '_blank' }, same: false },
+    // The target attribute value is compared as authored, with no trimming.
+    { name: 'a trailing space keeps a named target distinct', overlay: { target: 'Report ' }, ref: { target: 'Report' }, same: false },
+    { name: 'a leading space stops the _blank keyword', overlay: { target: ' _blank ' }, ref: { target: ' _blank ', rel: 'noopener' }, same: false },
+    { name: 'a spaced _blank is not the keyword', overlay: { target: ' _blank ' }, ref: { target: '_blank' }, same: false },
+    // An explicitly empty target is empty, so `<base target>` is not consulted.
+    { name: 'an empty target matches _self', overlay: { target: '' }, ref: { target: '_self' }, same: true },
+    { name: 'an empty target ignores the base target', overlay: { target: '' }, overlayBase: '_blank', ref: { target: '_blank' }, same: false },
+    { name: 'a base target keeps its trailing space', overlay: {}, overlayBase: '_blank ', ref: { target: '_blank' }, same: false },
+    // A target holding an ASCII tab or newline and "<" is the legacy _blank
+    // case, even with unrelated text around them.
+    { name: 'a tab and < select _blank', overlay: { target: 'a\tb<' }, ref: { target: '_blank' }, same: true },
+    { name: 'a newline and < select _blank', overlay: { target: 'a\nb<' }, ref: { target: '_blank' }, same: true },
+    { name: 'a tab alone stays a named target', overlay: { target: 'a\tb' }, ref: { target: '_blank' }, same: false },
+    // A form feed is not ASCII tab or newline, so it never selects `_blank`,
+    // whether the target is declared on the link or on `<base>`.
+    { name: 'a form feed and < stay a named target', overlay: { target: 'a\fb<' }, ref: { target: '_blank' }, same: false },
+    { name: 'a base form feed and < stay a named target', overlay: {}, overlayBase: 'a\fb<', ref: { target: 'a\fb<' }, same: true },
+    // A base target with a tab and < still selects `_blank`.
+    { name: 'a base tab and < select _blank', overlay: {}, overlayBase: 'a\tb<', ref: { target: '_blank' }, same: true },
+    // A form feed does still separate `rel` tokens.
+    { name: 'a form feed separates rel tokens', overlay: { target: 'Report', rel: 'noopener\fnoreferrer' }, ref: { target: 'Report', rel: 'noreferrer' }, same: true },
+];
+let failures = 0;
+for (const test of cases) {
+    const actual = sameDestination(link(test.overlay, test.overlayBase), link(test.ref, test.refBase));
+    if (actual !== test.same) {
+        failures += 1;
+        console.log('mismatch: ' + test.name + ' expected ' + test.same + ' got ' + actual);
+    }
+}
+console.log('checked ' + cases.length + ' cases');
+if (failures > 0) process.exitCode = 1;
+"#;
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            return;
+        }
+        let script = HARNESS.replace("__SAME_DESTINATION_JS__", SAME_DESTINATION_JS);
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node runs the opener policy harness");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("checked 27 cases"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn campaign_click_overlay_listener_report_counts_only_a_complete_list() {
+        // The fields the CDP EventListener type requires.
+        let listener = |kind: &str| {
+            serde_json::json!({
+                "type": kind,
+                "useCapture": false,
+                "passive": false,
+                "once": false,
+                "scriptId": "3",
+                "lineNumber": 12,
+                "columnNumber": 4,
+            })
+        };
+        // A reported list without a press handler is a verified passive link.
+        assert_eq!(
+            press_handlers_from_response(&serde_json::json!({ "listeners": [] })),
+            PressHandlers::None
+        );
+        assert_eq!(
+            press_handlers_from_response(&serde_json::json!({
+                "listeners": [listener("focus"), listener("keydown")]
+            })),
+            PressHandlers::None
+        );
+        for press in ["click", "mousedown", "pointerdown"] {
+            assert_eq!(
+                press_handlers_from_response(&serde_json::json!({
+                    "listeners": [listener("focus"), listener(press)]
+                })),
+                PressHandlers::Present,
+                "{press}"
+            );
+        }
+        // A type alone still names a press handler, so it is not passive, but a
+        // type-only entry with no press type cannot certify the list.
+        assert_eq!(
+            press_handlers_from_response(&serde_json::json!({
+                "listeners": [{ "type": "click" }]
+            })),
+            PressHandlers::Present
+        );
+        assert_eq!(
+            press_handlers_from_response(&serde_json::json!({
+                "listeners": [{ "type": "focus" }]
+            })),
+            PressHandlers::Unknown
+        );
+        // Anything that is not a complete, well-formed listener list leaves the
+        // answer unverified rather than counting as no listener.
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({ "listeners": "none" }),
+            serde_json::json!({ "listeners": { "length": 0 } }),
+            serde_json::json!({ "listeners": [4] }),
+            serde_json::json!({ "listeners": [{ "type": 4 }] }),
+            serde_json::json!({ "listeners": [{ "listener": {} }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "scriptId": "3" }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "lineNumber": 12 }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": "no", "passive": false, "once": false, "scriptId": "3", "lineNumber": 12 }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "scriptId": 3, "lineNumber": 12, "columnNumber": 4 }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "scriptId": "3", "lineNumber": "12", "columnNumber": 4 }] }),
+            // `columnNumber` is required and must be an integer: an entry that
+            // carries the other five fields without it, or with a non-integer,
+            // is not a listener the browser fully reported.
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "scriptId": "3", "lineNumber": 12 }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "scriptId": "3", "lineNumber": 12, "columnNumber": "4" }] }),
+            serde_json::json!({ "listeners": [{ "type": "focus", "useCapture": false, "passive": false, "once": false, "scriptId": "3", "lineNumber": 12, "columnNumber": 4.5 }] }),
+        ] {
+            assert_eq!(
+                press_handlers_from_response(&malformed),
+                PressHandlers::Unknown,
+                "{malformed}"
+            );
+        }
+    }
+
+    /// Runs `node_activates_ref` against a mock browser whose relation call
+    /// answers with the covering link, and reports how the listener check went.
+    async fn overlay_listener_check(
+        listeners: Result<Value, String>,
+    ) -> (
+        Result<Option<Delivery>, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        let (client, calls) = crate::native::test_support::mock_cdp(move |request| {
+            match request["method"].as_str().unwrap_or_default() {
+                "Page.createIsolatedWorld" => Ok(serde_json::json!({ "executionContextId": 7 })),
+                "DOM.resolveNode" => {
+                    let id = request["params"]["backendNodeId"]
+                        .as_i64()
+                        .unwrap_or_default();
+                    Ok(serde_json::json!({ "object": { "objectId": format!("node-{id}") } }))
+                }
+                "Runtime.callFunctionOn" => Ok(serde_json::json!({
+                    "result": {
+                        "type": "object",
+                        "subtype": "node",
+                        "className": "HTMLAnchorElement",
+                        "objectId": "overlay-in-frame",
+                    }
+                })),
+                "DOMDebugger.getEventListeners" => listeners.clone(),
+                _ => Ok(serde_json::json!({})),
+            }
+        })
+        .await;
+        let receiver = Receiver {
+            backend_node_id: 43,
+            frame_id: "frame-1".to_string(),
+        };
+        let delivery = node_activates_ref(
+            &client,
+            "session",
+            "frame-1",
+            &receiver,
+            42,
+            "a#ref",
+            Relation::Element,
+            true,
+        )
+        .await;
+        (delivery, calls)
+    }
+
+    #[tokio::test]
+    async fn campaign_click_overlay_listener_check_inspects_the_validated_link() {
+        let (delivery, calls) =
+            overlay_listener_check(Ok(serde_json::json!({ "listeners": [] }))).await;
+        assert_eq!(delivery, Ok(Some(Delivery::Pointer)));
+        let calls = calls.lock().unwrap();
+        let inspected: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
+            .collect();
+        assert_eq!(inspected.len(), 1, "the covering link is inspected once");
+        assert_eq!(inspected[0]["params"]["objectId"], "overlay-in-frame");
+        // The relation answers with a handle, and nothing looks the link up a
+        // second time.
+        let relations: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["method"] == "Runtime.callFunctionOn")
+            .collect();
+        assert_eq!(relations.len(), 1, "one relation call");
+        assert_eq!(relations[0]["params"]["returnByValue"], false);
+    }
+
+    #[tokio::test]
+    async fn campaign_click_overlay_listener_check_accounts_for_every_answer() {
+        // A handler of its own makes the covering link a different press.
+        let (present, _) = overlay_listener_check(Ok(serde_json::json!({
+            "listeners": [{ "type": "focus" }, { "type": "pointerdown" }]
+        })))
+        .await;
+        assert_eq!(present, Ok(None), "a press handler refuses the equivalence");
+
+        // A command that fails or a reply that is not a listener list cannot
+        // verify the link, so the equivalence is refused with a reason.
+        for unavailable in [
+            Err("DOMDebugger.getEventListeners is not supported".to_string()),
+            Ok(serde_json::json!({})),
+            Ok(serde_json::json!({ "listeners": { "length": 0 } })),
+            Ok(serde_json::json!({ "listeners": [{ "type": null }] })),
+        ] {
+            let (delivery, _) = overlay_listener_check(unavailable).await;
+            let error = delivery.expect_err("an unverified covering link is refused");
+            assert!(
+                error.contains("did not report the link's event listeners"),
+                "{error}"
+            );
+            assert!(error.contains("a#ref"), "{error}");
+        }
     }
 
     #[test]

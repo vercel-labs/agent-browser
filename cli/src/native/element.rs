@@ -5,7 +5,8 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::click_point::{
-    place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Delivery, Relation,
+    overlay_press_handlers, place_label_in_dispatch_viewport, place_with_relation, ClickPoint,
+    Delivery, PressHandlers, Relation,
 };
 
 const BFCACHE_LRU_CAPACITY: usize = 6;
@@ -1860,8 +1861,10 @@ fn overlay_rules() -> String {
 /// Names what covers the click point at `(x, y)`, or null when the press
 /// reaches `el`. With `allowOverlay`, a plain left click may pass an overlay
 /// link to the element's own destination; the `/*OVERLAY_RULES*/` marker is
-/// replaced with the comparator shared with `click_point`.
-const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant, allowOverlay) => {
+/// replaced with the comparator shared with `click_point`, and the accepted
+/// link is written to the caller's `accepted.overlay`, so the caller can check
+/// that exact node instead of hit-testing again.
+const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant, allowOverlay, accepted) => {
     // Descend from the given document through same-origin iframes so a point
     // over a frame resolves to the element inside it, in that frame's space.
     let d = doc, lx = x, ly = y;
@@ -1941,7 +1944,13 @@ const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant, allo
     // Right, middle, modified and double clicks pass allowOverlay false.
     if (allowOverlay && el.matches && el.matches('a[href]')) {
         const overlay = hit.closest ? hit.closest('a[href]') : null;
-        if (overlay && overlayReaches(hit, overlay) && sameDestination(overlay, el)) return null;
+        if (overlay && overlayReaches(hit, overlay) && sameDestination(overlay, el)) {
+            // Hand back the link this check validated, hit-tested in the
+            // dispatch document and resolved through the same frames as the
+            // press, so the caller inspects that node and not a new one.
+            if (accepted) accepted.overlay = overlay;
+            return null;
+        }
     }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
@@ -2056,7 +2065,10 @@ pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
 /// Measures a resolved node by handle: its click point, why it cannot be
 /// pressed, and what covers it. It never re-runs a selector, so the node
 /// measured is the node that was resolved. `allow_overlay` lets a plain left
-/// click pass an overlay link to the node's own destination.
+/// click pass an overlay link to the node's own destination, and the answer
+/// carries that link itself as a handle, so the listener check inspects the node
+/// this measurement validated. The answer is an object handle because it can
+/// contain that node.
 fn measure_click_point_js(allow_overlay: bool) -> String {
     let blocker = blocker_at_js();
     format!(
@@ -2068,7 +2080,11 @@ fn measure_click_point_js(allow_overlay: bool) -> String {
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
             const allowOverlay = {allow_overlay};
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly, false, allowOverlay) || blockerAt(topDoc, el, point.x, point.y, false, allowOverlay) }};
+            const accepted = {{ overlay: null }};
+            const reason = notActionable(el, point.inView);
+            const blocker = blockerAt(document, el, point.lx, point.ly, false, allowOverlay, accepted)
+                || blockerAt(topDoc, el, point.x, point.y, false, allowOverlay, accepted);
+            return {{ x: point.x, y: point.y, reason: reason, blocker: blocker, overlay: blocker ? null : accepted.overlay }};
         }}"#
     )
 }
@@ -2105,6 +2121,9 @@ async fn resolve_by_selector(
         return Err(format!("Element not found: {}", selector));
     };
 
+    // Every object this path creates is released once the answer is known,
+    // including the measurement and the link it may hand back.
+    let mut releases: Vec<String> = Vec::new();
     let result = async {
         let backend_node_id = object_backend_node(client, session_id, &object_id)
             .await
@@ -2135,26 +2154,76 @@ async fn resolve_by_selector(
                 Some(serde_json::json!({
                     "objectId": object_id,
                     "functionDeclaration": measure_click_point_js(allow_overlay),
-                    "returnByValue": true,
+                    // The measurement can carry the accepted link itself, so it
+                    // comes back as a handle and its fields are read by name.
+                    "returnByValue": false,
                     "awaitPromise": true,
                 })),
                 Some(session_id),
             )
             .await?;
-        let val = measured
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let Some(measurement) = measured
+            .pointer("/result/objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+        else {
+            return Err(format!("Element not found: {}", selector));
+        };
+        let query = serde_json::json!({
+            "objectId": measurement,
+            "ownProperties": true,
+        });
+        releases.push(measurement);
+        let properties = client
+            .send_command("Runtime.getProperties", Some(query), Some(session_id))
+            .await
+            .map_err(|error| format!("Cannot read the click point: {}", error))?;
         if require_actionable {
-            if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
+            if let Some(reason) = own_value(&properties, "reason").and_then(Value::as_str) {
                 return Err(not_actionable_error(selector, reason));
             }
         }
-        if let Some(blocker) = val.get("blocker").and_then(|v| v.as_str()) {
+        if let Some(blocker) = own_value(&properties, "blocker").and_then(Value::as_str) {
             return Err(intercepted_error(selector, blocker));
         }
-        let x = val.get("x").and_then(|v| v.as_f64());
-        let y = val.get("y").and_then(|v| v.as_f64());
+        // The measurement accepted a covering link only because that link opens
+        // the same destination. The browser must then show the link runs no
+        // press handler of its own: a listener, or a report that never arrived,
+        // means the press would not be the same press. The reply must name the
+        // accepted link or say plainly that none covers the element; any other
+        // shape leaves it unknown which link the click would reach, so only a
+        // null RemoteObject or a node handle is accepted, and everything else
+        // fails closed.
+        match own_property_raw(&properties, "overlay") {
+            Some(value) => match overlay_reply(value) {
+                // A null RemoteObject says plainly that no link covered the
+                // element.
+                Some(None) => {}
+                Some(Some(overlay)) => {
+                    let handlers = overlay_press_handlers(client, session_id, overlay).await;
+                    releases.push(overlay.to_string());
+                    match handlers {
+                        PressHandlers::None => {}
+                        PressHandlers::Present => {
+                            return Err(intercepted_error(
+                                selector,
+                                "a[href] that runs its own press handler",
+                            ))
+                        }
+                        PressHandlers::Unknown => {
+                            return Err(format!(
+                                "Element '{}' is covered by a link to the same destination, so the input could reach it only through that link, but the browser did not report whether the link runs a press handler of its own, so the click was refused.",
+                                selector
+                            ))
+                        }
+                    }
+                }
+                None => return Err(malformed_click_point_reply(selector)),
+            },
+            None => return Err(malformed_click_point_reply(selector)),
+        }
+        let x = own_value(&properties, "x").and_then(Value::as_f64);
+        let y = own_value(&properties, "y").and_then(Value::as_f64);
 
         match (x, y) {
             // The page-script check accepts only a press on the element itself,
@@ -2170,6 +2239,15 @@ async fn resolve_by_selector(
     }
     .await;
 
+    for object in releases {
+        let _ = client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(serde_json::json!({ "objectId": object })),
+                Some(session_id),
+            )
+            .await;
+    }
     let _ = client
         .send_command(
             "Runtime.releaseObject",
@@ -2178,6 +2256,56 @@ async fn resolve_by_selector(
         )
         .await;
     result
+}
+
+/// The browser's description of one own property of an object it returned.
+/// `None` for a property the object does not have, and for a property set to
+/// null.
+fn own_property<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
+    own_property_raw(properties, name)
+        .filter(|value| value.get("subtype").and_then(Value::as_str) != Some("null"))
+}
+
+/// One own property of the object the browser returned, including an explicit
+/// null, so a caller can tell a null reply from a missing property.
+fn own_property_raw<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
+    properties
+        .get("result")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|property| property.get("name").and_then(Value::as_str) == Some(name))?
+        .get("value")
+}
+
+/// The covering link a `Runtime.getProperties` reply names for `overlay`:
+/// `Some(None)` for the null RemoteObject that says no link covers the element,
+/// `Some(Some(object_id))` for the node handle of the accepted link, and `None`
+/// for any other shape. The null subtype must not carry an `objectId`, and only
+/// the node subtype may name one, since any other object is not the link the
+/// measurement validated.
+fn overlay_reply(value: &Value) -> Option<Option<&str>> {
+    if value.get("type").and_then(Value::as_str) != Some("object") {
+        return None;
+    }
+    match value.get("subtype").and_then(Value::as_str) {
+        Some("null") if value.get("objectId").is_none() => Some(None),
+        Some("node") => value.get("objectId").and_then(Value::as_str).map(Some),
+        _ => None,
+    }
+}
+
+/// The refusal for a click-point reply that names neither a covering link nor
+/// an explicit null, so the press cannot be placed on a known node.
+fn malformed_click_point_reply(selector: &str) -> String {
+    format!(
+        "Element '{}' was measured, but the browser's click-point reply did not say whether a link covers it, so the click was refused.",
+        selector
+    )
+}
+
+/// The primitive of one own property of an object the browser returned.
+fn own_value<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
+    own_property(properties, name)?.get("value")
 }
 
 pub(crate) fn intercepted_error(target: &str, blocker: &str) -> String {
@@ -3434,5 +3562,236 @@ mod tests {
             !ACTIONABILITY_JS.contains("aria-disabled"),
             "click actionability must not change"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: a covering link the selector path accepted
+    // -----------------------------------------------------------------------
+
+    /// Runs `resolve_by_selector` against a mock browser whose measurement
+    /// reports a clear point, optionally handing back a covering link. The
+    /// `listeners` answer is what `DOMDebugger.getEventListeners` returns, so a
+    /// failed command and a malformed reply can both be exercised.
+    async fn selector_measurement(
+        overlay: bool,
+        listeners: Result<Value, String>,
+    ) -> (
+        Result<PlacedClickPoint, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        let reply = if overlay {
+            Some(serde_json::json!({
+                "type": "object",
+                "subtype": "node",
+                "className": "HTMLAnchorElement",
+                "objectId": "overlay-in-frame",
+            }))
+        } else {
+            // `Runtime.getProperties` reports a null property as a RemoteObject
+            // with the null subtype.
+            Some(serde_json::json!({ "type": "object", "subtype": "null", "value": null }))
+        };
+        selector_measurement_reply(reply, listeners).await
+    }
+
+    /// Like `selector_measurement`, but with control over the whole `overlay`
+    /// property. `None` omits the property from the measurement reply.
+    async fn selector_measurement_reply(
+        overlay: Option<Value>,
+        listeners: Result<Value, String>,
+    ) -> (
+        Result<PlacedClickPoint, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        let mut properties = vec![
+            serde_json::json!({ "name": "x", "value": { "type": "number", "value": 120, "description": "120" } }),
+            serde_json::json!({ "name": "y", "value": { "type": "number", "value": 240, "description": "240" } }),
+            serde_json::json!({ "name": "reason", "value": { "type": "object", "subtype": "null", "value": null } }),
+            serde_json::json!({ "name": "blocker", "value": { "type": "object", "subtype": "null", "value": null } }),
+        ];
+        if let Some(overlay) = overlay {
+            properties.push(serde_json::json!({ "name": "overlay", "value": overlay }));
+        }
+        let properties = serde_json::json!({ "result": properties });
+        let (client, calls) = crate::native::test_support::mock_cdp(move |request| {
+            match request["method"].as_str().unwrap_or_default() {
+                "Runtime.evaluate" => Ok(serde_json::json!({
+                    "result": { "type": "object", "objectId": "el-1" }
+                })),
+                "DOM.describeNode" => Ok(serde_json::json!({ "node": { "backendNodeId": 42 } })),
+                "Runtime.callFunctionOn" => {
+                    let js = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if js.contains("localName === 'input'") {
+                        Ok(serde_json::json!({ "result": { "value": false } }))
+                    } else {
+                        Ok(serde_json::json!({
+                            "result": { "type": "object", "objectId": "measurement-1" }
+                        }))
+                    }
+                }
+                "Runtime.getProperties" => Ok(properties.clone()),
+                "DOMDebugger.getEventListeners" => listeners.clone(),
+                _ => Ok(serde_json::json!({})),
+            }
+        })
+        .await;
+        let placed = resolve_by_selector(&client, "session", "a.covered", true, true).await;
+        (placed, calls)
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_accepts_a_listener_free_overlay_from_a_frame() {
+        let (placed, calls) =
+            selector_measurement(true, Ok(serde_json::json!({ "listeners": [] }))).await;
+        let placed = placed.expect("a listener-free covering link places the press");
+        assert_eq!(placed.point, ClickPoint { x: 120.0, y: 240.0 });
+        assert_eq!(placed.delivery, Delivery::Pointer);
+        assert_eq!(placed.backend_node_id, 42);
+        let calls = calls.lock().unwrap();
+        let inspected: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
+            .collect();
+        assert_eq!(inspected.len(), 1, "the covering link is inspected once");
+        assert_eq!(inspected[0]["params"]["objectId"], "overlay-in-frame");
+        // The measurement ran once and answered with the link it validated, so
+        // nothing hit-tests the point again for a different node.
+        let measurements: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["method"] == "Runtime.callFunctionOn")
+            .filter(|call| {
+                !call["params"]["functionDeclaration"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("localName === 'input'")
+            })
+            .collect();
+        assert_eq!(measurements.len(), 1, "one measurement");
+        assert_eq!(measurements[0]["params"]["returnByValue"], false);
+    }
+
+    /// The refusal a placement returned, for a case that must not place.
+    fn refusal(placed: Result<PlacedClickPoint, String>) -> String {
+        match placed {
+            Ok(_) => panic!("expected the press to be refused"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_rejects_a_covering_link_that_runs_its_own_handler() {
+        let (placed, calls) = selector_measurement(
+            true,
+            Ok(serde_json::json!({ "listeners": [{ "type": "click" }] })),
+        )
+        .await;
+        let error = refusal(placed);
+        assert!(error.contains("runs its own press handler"), "{error}");
+        assert!(error.contains("a.covered"), "{error}");
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_refuses_when_listener_inspection_is_unavailable() {
+        for unavailable in [
+            Err("DOMDebugger.getEventListeners is not supported".to_string()),
+            Ok(serde_json::json!({})),
+            Ok(serde_json::json!({ "listeners": { "length": 0 } })),
+            Ok(serde_json::json!({ "listeners": [{ "type": null }] })),
+        ] {
+            let (placed, _) = selector_measurement(true, unavailable).await;
+            let error = refusal(placed);
+            assert!(
+                error.contains("did not report whether the link runs a press handler"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_never_inspects_listeners_without_a_covering_link() {
+        let (placed, calls) =
+            selector_measurement(false, Ok(serde_json::json!({ "listeners": [] }))).await;
+        assert!(placed.is_ok());
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_requires_an_explicit_overlay_reply() {
+        // The browser's null RemoteObject is the only reply that lets valid
+        // coordinates place the press without inspecting a link.
+        let (placed, _) =
+            selector_measurement(false, Ok(serde_json::json!({ "listeners": [] }))).await;
+        assert!(placed.is_ok());
+
+        // A missing property or anything that is neither a plain null
+        // RemoteObject nor a node handle leaves the covering link unknown, so
+        // the press is refused even though the reply carries usable coordinates.
+        for reply in [
+            None,
+            // A bare JSON null is not the object the browser describes.
+            Some(Value::Null),
+            // The null subtype must be an object and carry no node handle.
+            Some(serde_json::json!({ "type": "string", "subtype": "null", "value": null })),
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "null", "value": null, "objectId": "overlay-in-frame" }),
+            ),
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "null", "value": null, "objectId": null }),
+            ),
+            // A non-node object is never the covering link, even with a handle.
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "array", "objectId": "overlay-in-frame" }),
+            ),
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "date", "objectId": "overlay-in-frame" }),
+            ),
+            // The node subtype must be an object with a string handle.
+            Some(
+                serde_json::json!({ "type": "string", "subtype": "node", "objectId": "overlay-in-frame" }),
+            ),
+            Some(serde_json::json!({ "type": "object", "subtype": "node" })),
+            Some(serde_json::json!({ "type": "object", "subtype": "node", "objectId": 7 })),
+            Some(serde_json::json!({ "type": "object", "subtype": "node", "objectId": null })),
+            Some(serde_json::json!({ "type": "undefined" })),
+            Some(serde_json::json!({ "type": "string", "value": "overlay-in-frame" })),
+            Some(serde_json::json!({ "type": "object", "objectId": 7 })),
+        ] {
+            let (placed, calls) =
+                selector_measurement_reply(reply, Ok(serde_json::json!({ "listeners": [] }))).await;
+            let error = refusal(placed);
+            assert!(
+                error.contains("did not say whether a link covers it"),
+                "{error}"
+            );
+            assert_eq!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
+                    .count(),
+                0,
+                "no listener check without a known link"
+            );
+        }
     }
 }
