@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -35,25 +35,35 @@ impl Session {
         Self { tmp, policy }
     }
 
+    /// The policy named on the command line, run from the session directory.
     fn command(&self, extra: &[&str], args: &[&str]) -> Output {
+        self.command_at(self.tmp.path(), true, extra, args)
+    }
+
+    /// Runs the same command without naming the policy, as a later invocation
+    /// that relies on the settings the session kept does.
+    fn command_without_policy(&self, extra: &[&str], args: &[&str]) -> Output {
+        self.command_at(self.tmp.path(), false, extra, args)
+    }
+
+    fn command_at(&self, dir: &Path, with_policy: bool, extra: &[&str], args: &[&str]) -> Output {
         let mut cmd = Command::new(BIN);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
                 cmd.env_remove(key);
             }
         }
-        cmd.current_dir(self.tmp.path())
+        cmd.current_dir(dir)
             .env("HOME", self.tmp.path())
             .env("AGENT_BROWSER_SOCKET_DIR", self.tmp.path().join("sock"))
             .env("AGENT_BROWSER_SESSION", SESSION)
             .env("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome")
             .env("NO_COLOR", "1")
-            .args(["--json", "--action-policy"])
-            .arg(&self.policy)
-            .args(extra)
-            .args(args)
-            .output()
-            .unwrap()
+            .args(["--json"]);
+        if with_policy {
+            cmd.arg("--action-policy").arg(&self.policy);
+        }
+        cmd.args(extra).args(args).output().unwrap()
     }
 
     /// One request and response line on the daemon socket, without the CLI's
@@ -313,4 +323,54 @@ fn state_file_commands_respect_the_gates() {
     let out = text(&session.command(&["--confirm-actions", "state"], &["state", "list"]));
     assert!(out.contains("\"confirmation_required\":true"), "{out}");
     assert!(out.contains("\"action\":\"state_list\""), "{out}");
+}
+
+#[test]
+fn state_show_resolves_a_relative_path_against_the_caller() {
+    let session = Session::new(r#"{"default":"allow"}"#);
+    let daemon_dir = session.tmp.path().join("daemon");
+    let caller_dir = session.tmp.path().join("caller");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::create_dir_all(&caller_dir).unwrap();
+    fs::write(
+        caller_dir.join("state.json"),
+        r#"{"cookies":[{"name":"sid","value":"abc","domain":".example.com","path":"/"}],"origins":[]}"#,
+    )
+    .unwrap();
+
+    // The daemon starts and keeps running from another directory.
+    let out = text(&session.command_at(&daemon_dir, true, &[], &["state", "list"]));
+    assert!(out.contains("\"success\":true"), "{out}");
+
+    // `./state.json` names the caller's file, not one under the daemon's
+    // working directory.
+    let out = text(&session.command_at(&caller_dir, true, &[], &["state", "show", "./state.json"]));
+    assert!(out.contains("\"success\":true"), "{out}");
+    assert!(out.contains("\"cookieCount\":1"), "{out}");
+}
+
+#[test]
+fn state_commands_follow_a_policy_kept_by_the_session() {
+    // A deny stored with the session still reaches the daemon on a later
+    // state command that repeats none of the flags.
+    let session = Session::new(r#"{"default":"allow","deny":["state"]}"#);
+    let out = text(&session.command(&[], &["state", "list"]));
+    assert!(out.contains(DENIED), "{out}");
+
+    let out = text(&session.command_without_policy(&[], &["state", "list"]));
+    assert!(
+        out.contains(DENIED),
+        "the session's policy must gate a state command that names no policy: {out}"
+    );
+
+    // The same holds for a confirmation rule.
+    let session = Session::new(r#"{"default":"allow"}"#);
+    let out = text(&session.command(&["--confirm-actions", "state"], &["state", "list"]));
+    assert!(out.contains("\"confirmation_required\":true"), "{out}");
+
+    let out = text(&session.command_without_policy(&[], &["state", "list"]));
+    assert!(
+        out.contains("\"confirmation_required\":true"),
+        "the session's confirmation rule must gate a state command that names none: {out}"
+    );
 }

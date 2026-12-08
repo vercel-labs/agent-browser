@@ -171,12 +171,9 @@ fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings:
     patch
 }
 
-/// Whether a `close` needs a daemon to answer it: an action policy or
-/// confirmation rules are configured for the command, and only the daemon
-/// evaluates them. A close answered without a daemon would clear the saved
-/// attach and pin state with none of those rules having run.
-fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
-    let patch = command_settings(flags, cmd);
+/// Whether a settings patch sets an action policy or a confirmation rule.
+/// Only the daemon evaluates those.
+fn patch_has_policy_or_confirm(patch: &session_settings::Patch) -> bool {
     [
         session_settings::Key::ActionPolicy,
         session_settings::Key::ConfirmActions,
@@ -188,6 +185,91 @@ fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
             .and_then(serde_json::Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     })
+}
+
+/// Whether a `close` needs a daemon to answer it: an action policy or
+/// confirmation rules are configured for the command, and only the daemon
+/// evaluates them. A close answered without a daemon would clear the saved
+/// attach and pin state with none of those rules having run.
+fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    patch_has_policy_or_confirm(&command_settings(flags, cmd))
+}
+
+/// Whether `session` keeps an action policy or confirmation rule from an
+/// earlier command. A later command that repeats neither still has to reach
+/// the daemon, the only place those rules run.
+fn session_has_stored_policy_or_confirm(session: &str) -> bool {
+    let store = session_settings::FsStore::new(&get_socket_dir(), session);
+    match session_settings::Store::load(&store) {
+        Ok(Some(view)) => {
+            view.action_policy_path
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                || view
+                    .confirm_actions
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        }
+        // A stored file that cannot be read refuses a daemon start; send the
+        // command to the daemon so it reports why instead of bypassing it.
+        Err(_) => true,
+        Ok(None) => false,
+    }
+}
+
+/// Whether a state-file command has to be answered by the daemon: this
+/// invocation configures a policy or confirmation rule, the session keeps one,
+/// or a daemon is already up. The CLI otherwise runs these file operations
+/// itself, which would skip the gates.
+fn state_commands_need_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    patch_has_policy_or_confirm(&command_settings(flags, cmd))
+        || session_has_stored_policy_or_confirm(&flags.session)
+        || connection::daemon_ready(&flags.session)
+}
+
+/// State-file commands whose `path`-like arguments name files the caller can
+/// see. The daemon works from its own directory, so a relative path is
+/// resolved here, against the caller's directory, before the command is sent.
+fn absolutize_state_paths(cmd: &mut serde_json::Value) {
+    let Some(action) = cmd.get("action").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if !matches!(
+        action,
+        "state_show" | "state_save" | "state_load" | "state_clear" | "state_rename"
+    ) {
+        return;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    for key in ["path", "oldPath", "newPath"] {
+        let Some(value) = cmd.get(key).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let path = std::path::Path::new(value);
+        if path.is_relative() {
+            cmd[key] = json!(normalize_path(&cwd.join(path)));
+        }
+    }
+}
+
+/// Joins a relative path to an absolute one and resolves `.` and `..` without
+/// touching the filesystem, so a path that does not exist yet still reads
+/// cleanly.
+fn normalize_path(path: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
 }
 
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
@@ -1920,10 +2002,21 @@ fn main() {
     // Handle state management commands locally — these are pure file operations
     // that don't need a daemon, avoiding an unnecessary daemon startup that
     // would lack runtime config like session_name. With an action policy or a
-    // confirmation gate configured, they go to the daemon instead so the gate
-    // covers their file access as it covers every other command.
-    let policy_gated = flags.action_policy.is_some() || flags.confirm_actions.is_some();
-    if !policy_gated {
+    // confirmation gate configured here or kept by the session, or with a
+    // daemon already running, they go to the daemon instead so the gate covers
+    // their file access as it covers every other command. A relative path the
+    // caller named is resolved here first: the daemon never runs in the
+    // caller's directory.
+    let state_needs_daemon = state_commands_need_daemon(&flags, &cmd);
+    let state_runs_on_daemon = state_needs_daemon
+        || matches!(
+            cmd.get("action").and_then(serde_json::Value::as_str),
+            Some("state_save" | "state_load")
+        );
+    if state_runs_on_daemon {
+        absolutize_state_paths(&mut cmd);
+    }
+    if !state_needs_daemon {
         if let Some(result) = native::state::dispatch_state_command(&cmd) {
             let action = cmd.get("action").and_then(|v| v.as_str());
             let resp = match result {
