@@ -12379,6 +12379,18 @@ async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         }
         (mgr.client.clone(), page_sessions)
     };
+    // A cross-origin iframe runs in its own CDP session, so it keeps its own
+    // copy of both controls and a page that went offline with its iframes has
+    // to come back online with them. Frame ids are retained across tab changes
+    // and can map to the same session, so each session is applied once and a
+    // session a tab already covers is skipped.
+    let mut iframe_sessions: Vec<String> = Vec::new();
+    let mut covered: HashSet<String> = page_sessions.iter().cloned().collect();
+    for iframe_session in state.iframe_sessions.values() {
+        if covered.insert(iframe_session.clone()) {
+            iframe_sessions.push(iframe_session.clone());
+        }
+    }
     // Online is the default for a fresh target and needs no replay.
     state.session_setup.offline = offline.then_some(true);
     // The fetch handler reads this before it answers a pause, so set it before
@@ -12395,6 +12407,14 @@ async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     // Interception is what fails a download in any of those tabs.
     for page_session in &page_sessions {
         sync_fetch_interception(state, page_session).await?;
+    }
+    // The iframes are reached through the tab that attached them, so one that
+    // detached since its attach event cannot be updated; its entry is dropped
+    // with the detach event, and it must not keep the rest of the page from
+    // going offline or coming back online.
+    for iframe_session in &iframe_sessions {
+        let _ = network::set_offline(&client, iframe_session, offline).await;
+        let _ = sync_fetch_interception(state, iframe_session).await;
     }
     Ok(json!({ "offline": offline }))
 }
@@ -28181,6 +28201,68 @@ mod tests {
             .collect();
         released.sort();
         assert_eq!(released, vec!["S-A".to_string(), "S-B".to_string()]);
+    }
+
+    /// A cross-origin iframe keeps its own CDP session and therefore its own
+    /// copy of both controls, so `set offline` has to reach that session too:
+    /// otherwise the iframe keeps loading its downloads while the page is
+    /// offline and stays offline after `set offline off` restores the page.
+    #[tokio::test]
+    async fn offline_reaches_attached_cross_origin_iframe_sessions() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        // Two frame ids can point at one retained session; it is applied once.
+        state
+            .iframe_sessions
+            .insert("F-ONE".to_string(), "S-IFRAME".to_string());
+        state
+            .iframe_sessions
+            .insert("F-TWO".to_string(), "S-IFRAME".to_string());
+
+        let emulated = |session: &str| -> Vec<bool> {
+            sent(&seen, "Network.emulateNetworkConditions")
+                .into_iter()
+                .filter(|(target, _)| target == session)
+                .map(|(_, params)| params["offline"].as_bool().unwrap())
+                .collect()
+        };
+
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(emulated("S-A"), vec![true]);
+        assert_eq!(
+            emulated("S-IFRAME"),
+            vec![true],
+            "the iframe goes offline with the page that attached it"
+        );
+        let iframe_interception = sent(&seen, "Fetch.enable")
+            .into_iter()
+            .filter(|(target, _)| target == "S-IFRAME")
+            .collect::<Vec<_>>();
+        assert_eq!(iframe_interception.len(), 1, "applied once per session");
+        assert_eq!(
+            iframe_interception[0].1["patterns"],
+            json!([{ "urlPattern": "*" }]),
+            "the iframe's downloads are failed while offline"
+        );
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(emulated("S-A"), vec![true, false]);
+        assert_eq!(
+            emulated("S-IFRAME"),
+            vec![true, false],
+            "the iframe comes back online with the page"
+        );
+        let mut released: Vec<String> = sent(&seen, "Fetch.disable")
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect();
+        released.sort();
+        assert_eq!(released, vec!["S-A".to_string(), "S-IFRAME".to_string()]);
     }
 
     /// While offline, a paused browser download is failed once it would reach
