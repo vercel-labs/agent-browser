@@ -15051,8 +15051,7 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
         // When only-dynamic is set, filter the JSON payload too so callers
         // get consistent output regardless of format choice.
         if only_dynamic {
-            let filtered: Vec<&react::Boundary> =
-                boundaries.iter().filter(|b| b.is_dynamic_hole()).collect();
+            let filtered = react::only_dynamic_json(&boundaries_json, &boundaries);
             Ok(json!({ "boundaries": filtered }))
         } else {
             Ok(json!({ "boundaries": boundaries_json }))

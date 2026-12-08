@@ -488,7 +488,15 @@ pub const RENDERS_STOP: &str = r#"
 })()
 "#;
 
-/// Suspense boundary walker. Returns boundaries with suspendedBy metadata as JSON.
+/// Suspense boundary collector. Returns every Suspense boundary the DevTools
+/// backend knows about as a JSON string, the root (shell) boundary included.
+///
+/// The boundary tree, rects, suspended flag, end time, and environments come
+/// from the backend's operations. Suspenders, stacks, owners, and props come
+/// from `inspectElement`, which the backend computes on request. Frames are
+/// reported as the backend has them: for Server Components that is a
+/// `about://React/<Env>/<file>?<n>` URL with the line and column of the
+/// server bundle, not of the source file.
 pub const SUSPENSE_WALK: &str = r#"
 (async () => {
   const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
@@ -517,17 +525,21 @@ pub const SUSPENSE_WALK: &str = r#"
 
   const results = [];
   for (const b of boundaryMap.values()) {
-    if (b.parentID === 0) continue;
     const boundary = {
       id: b.id,
       parentID: b.parentID,
       name: b.name,
+      key: null,
       isSuspended: b.isSuspended,
       environments: b.environments,
+      hasUniqueSuspenders: b.hasUniqueSuspenders,
+      endTime: b.endTime,
+      rects: b.rects,
+      fallback: null,
+      stack: null,
+      owners: [],
       suspendedBy: [],
       unknownSuspenders: null,
-      owners: [],
-      jsxSource: null,
     };
     if (ri.hasElementWithId(b.id)) {
       const displayName = ri.getDisplayNameForElementID(b.id);
@@ -574,23 +586,38 @@ pub const SUSPENSE_WALK: &str = r#"
         const isSuspended = ops[i + 4] === 1;
         const numRects = ops[i + 5];
         i += 6;
+        const rects = readRects(ops, i, numRects);
         if (numRects !== -1) i += numRects * 4;
-        map.set(id, { id, parentID, name: strings[nameStrID] || null, isSuspended, environments: [] });
+        map.set(id, {
+          id,
+          parentID,
+          name: strings[nameStrID] || null,
+          isSuspended,
+          environments: [],
+          hasUniqueSuspenders: false,
+          endTime: null,
+          rects,
+        });
       } else if (op === 9) {
-        i += 2 + ops[i + 1];
+        const numIDs = ops[i + 1];
+        for (let r = 0; r < numIDs; r++) map.delete(ops[i + 2 + r]);
+        i += 2 + numIDs;
       } else if (op === 10) {
         i += 3 + ops[i + 2];
       } else if (op === 11) {
+        const id = ops[i + 1];
         const numRects = ops[i + 2];
         i += 3;
+        const node = map.get(id);
+        if (node) node.rects = readRects(ops, i, numRects);
         if (numRects !== -1) i += numRects * 4;
       } else if (op === 12) {
         i++;
         const changeLen = ops[i++];
         for (let c = 0; c < changeLen; c++) {
           const id = ops[i++];
-          i++;
-          i++;
+          const hasUniqueSuspenders = ops[i++] === 1;
+          const endTime = ops[i++];
           const isSuspended = ops[i++] === 1;
           const envLen = ops[i++];
           const envs = [];
@@ -601,6 +628,8 @@ pub const SUSPENSE_WALK: &str = r#"
           const node = map.get(id);
           if (node) {
             node.isSuspended = isSuspended;
+            node.hasUniqueSuspenders = hasUniqueSuspenders;
+            node.endTime = decodeEndTime(endTime);
             for (const env of envs) {
               if (!node.environments.includes(env)) node.environments.push(env);
             }
@@ -614,27 +643,70 @@ pub const SUSPENSE_WALK: &str = r#"
     }
   }
 
+  // Rects are sent as x, y, width, height multiplied by 1000. -1 means the
+  // boundary was not measured.
+  function readRects(ops, start, numRects) {
+    if (numRects === -1) return null;
+    const rects = [];
+    for (let r = 0; r < numRects; r++) {
+      const at = start + r * 4;
+      rects.push({
+        x: ops[at] / 1000,
+        y: ops[at + 1] / 1000,
+        width: ops[at + 2] / 1000,
+        height: ops[at + 3] / 1000,
+      });
+    }
+    return rects;
+  }
+
+  // The backend sends the end time in microseconds and adds 1,000,000 ms to
+  // I/O that has an environment so that it sorts after client I/O. Undo both
+  // to get milliseconds on the page's performance timeline. 0 means the
+  // boundary has no timed suspender.
+  function decodeEndTime(raw) {
+    if (!raw) return null;
+    const ms = raw / 1000;
+    return roundMs(ms >= 1000000 ? ms - 1000000 : ms);
+  }
+
+  function roundMs(v) {
+    return typeof v === "number" && isFinite(v) ? Math.round(v * 10) / 10 : null;
+  }
+
   function parseInspection(boundary, data) {
     const rawSuspendedBy = data.suspendedBy;
     const rawSuspenders = Array.isArray(rawSuspendedBy)
       ? rawSuspendedBy
       : rawSuspendedBy && Array.isArray(rawSuspendedBy.data) ? rawSuspendedBy.data : null;
     if (rawSuspenders) {
+      let lastEnd = null;
       for (const entry of rawSuspenders) {
         const awaited = entry && entry.awaited;
         if (!awaited) continue;
-        const desc = preview(awaited.description) || preview(awaited.value);
+        const start = roundMs(awaited.start);
+        const end = roundMs(awaited.end);
+        if (end != null && (lastEnd == null || end > lastEnd)) lastEnd = end;
         boundary.suspendedBy.push({
           name: awaited.name || "unknown",
-          description: desc,
+          description: typeof awaited.description === "string" ? awaited.description : "",
+          value: preview(awaited.value),
+          status: thenableStatus(awaited.value),
+          start,
+          end,
           duration: awaited.end && awaited.start ? Math.round(awaited.end - awaited.start) : 0,
-          env: awaited.env || (entry && entry.env) || null,
-          ownerName: (awaited.owner && awaited.owner.displayName) || null,
-          ownerStack: parseStack((awaited.owner && awaited.owner.stack) || awaited.stack),
-          awaiterName: (entry && entry.owner && entry.owner.displayName) || null,
-          awaiterStack: parseStack((entry && entry.owner && entry.owner.stack) || (entry && entry.stack)),
+          byteSize: typeof awaited.byteSize === "number" ? awaited.byteSize : null,
+          env: awaited.env || null,
+          stack: parseStack(awaited.stack),
+          owner: parseOwner(awaited.owner),
+          awaitEnv: entry.env || null,
+          awaitStack: parseStack(entry.stack),
+          awaitOwner: parseOwner(entry.owner),
         });
       }
+      // The inspected suspenders carry exact end times; prefer them over the
+      // decoded operation value.
+      if (lastEnd != null) boundary.endTime = lastEnd;
     }
     if (data.unknownSuspenders && data.unknownSuspenders !== 0) {
       const reasons = {
@@ -646,27 +718,35 @@ pub const SUSPENSE_WALK: &str = r#"
     }
     if (Array.isArray(data.owners)) {
       for (const o of data.owners) {
-        if (o && o.displayName) {
-          const src = Array.isArray(o.stack) && o.stack.length > 0 && Array.isArray(o.stack[0])
-            ? [o.stack[0][1] || "(unknown)", o.stack[0][2], o.stack[0][3]]
-            : null;
-          boundary.owners.push({ name: o.displayName, env: o.env || null, source: src });
-        }
+        const owner = parseOwner(o);
+        if (owner) boundary.owners.push(owner);
       }
     }
-    if (Array.isArray(data.stack) && data.stack.length > 0) {
-      const frame = data.stack[0];
-      if (Array.isArray(frame) && frame.length >= 4) {
-        boundary.jsxSource = [frame[1] || "(unknown)", frame[2], frame[3]];
-      }
-    }
+    boundary.stack = parseStack(data.stack);
+    if (data.key != null) boundary.key = String(data.key);
+    const props = data.props && data.props.data;
+    if (props && props.fallback != null) boundary.fallback = preview(props.fallback) || null;
+  }
+
+  function parseOwner(o) {
+    if (!o || !o.displayName) return null;
+    return { name: o.displayName, env: o.env || null, stack: parseStack(o.stack) };
   }
 
   function parseStack(raw) {
     if (!Array.isArray(raw) || raw.length === 0) return null;
     return raw
       .filter((f) => Array.isArray(f) && f.length >= 4)
-      .map((f) => [f[0] || "", f[1] || "", f[2] || 0, f[3] || 0]);
+      .map((f) => ({ function: f[0] || "", file: f[1] || "", line: f[2] || 0, column: f[3] || 0 }));
+  }
+
+  // DevTools names a dehydrated thenable "<status> Thenable".
+  function thenableStatus(v) {
+    const name = v && typeof v === "object" && typeof v.name === "string" ? v.name : "";
+    for (const status of ["fulfilled", "rejected", "pending"]) {
+      if (name.startsWith(status + " ")) return status;
+    }
+    return null;
   }
 
   function preview(v) {

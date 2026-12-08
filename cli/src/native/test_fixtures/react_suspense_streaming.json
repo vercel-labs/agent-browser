@@ -1,252 +1,633 @@
 [
   {
+    "endTime": 90.8,
     "environments": [],
+    "fallback": null,
+    "hasUniqueSuspenders": true,
+    "id": 57,
+    "isSuspended": false,
+    "key": null,
+    "name": "Initial Paint",
+    "owners": [],
+    "parentID": 0,
+    "rects": [
+      {
+        "height": 802,
+        "width": 1280,
+        "x": 0,
+        "y": 0
+      }
+    ],
+    "stack": null,
+    "suspendedBy": [
+      {
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": null,
+          "name": "__next_viewport_boundary__",
+          "stack": null
+        },
+        "awaitStack": null,
+        "byteSize": 21341,
+        "description": "",
+        "duration": 38,
+        "end": 90.8,
+        "env": null,
+        "name": "script",
+        "owner": null,
+        "stack": [
+          {
+            "column": 1,
+            "file": "http://localhost:3000/_next/static/chunks/0a07_next_dist_1gzlt89ux8prm._.js",
+            "function": "Client Component Bundle",
+            "line": 1
+          }
+        ],
+        "start": 52.8,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {\"http://localhost:3000/_next/static/chunks/0a07_ne\u2026}"
+      },
+      {
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": null,
+          "name": "__next_viewport_boundary__",
+          "stack": null
+        },
+        "awaitStack": null,
+        "byteSize": 631,
+        "description": "",
+        "duration": 33,
+        "end": 85.8,
+        "env": null,
+        "name": "script",
+        "owner": null,
+        "stack": [
+          {
+            "column": 1,
+            "file": "http://localhost:3000/_next/static/chunks/_06cijpqguwd9g._.js",
+            "function": "Client Component Bundle",
+            "line": 1
+          }
+        ],
+        "start": 52.8,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {\"http://localhost:3000/_next/static/chunks/_06cijp\u2026}"
+      },
+      {
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": null,
+          "name": "link",
+          "stack": null
+        },
+        "awaitStack": null,
+        "byteSize": 2807,
+        "description": "",
+        "duration": 9,
+        "end": 61.7,
+        "env": null,
+        "name": "stylesheet",
+        "owner": {
+          "env": null,
+          "name": "link",
+          "stack": null
+        },
+        "stack": null,
+        "start": 52.4,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {CSSStyleSheet}"
+      },
+      {
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": null,
+          "name": "ActionForm",
+          "stack": [
+            {
+              "column": 478,
+              "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?27",
+              "function": "StreamingPage",
+              "line": 259
+            }
+          ]
+        },
+        "awaitStack": null,
+        "byteSize": 5542,
+        "description": "",
+        "duration": 38,
+        "end": 90.7,
+        "env": null,
+        "name": "script",
+        "owner": null,
+        "stack": [
+          {
+            "column": 1,
+            "file": "http://localhost:3000/_next/static/chunks/_11wwpy8pr30zh._.js",
+            "function": "Client Component Bundle",
+            "line": 1
+          }
+        ],
+        "start": 52.8,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {\"http://localhost:3000/_next/static/chunks/_11wwpy\u2026}"
+      }
+    ],
+    "unknownSuspenders": null
+  },
+  {
+    "endTime": 90.8,
+    "environments": [],
+    "fallback": null,
+    "hasUniqueSuspenders": false,
     "id": 92,
     "isSuspended": false,
-    "jsxSource": null,
+    "key": null,
     "name": "Next.Metadata",
     "owners": [
       {
         "env": "Prerender",
         "name": "MetadataWrapper",
-        "source": null
+        "stack": null
       }
     ],
     "parentID": 57,
+    "rects": [],
+    "stack": null,
     "suspendedBy": [],
     "unknownSuspenders": null
   },
   {
+    "endTime": 455.7,
     "environments": [
       "Server"
     ],
+    "fallback": "<section />",
+    "hasUniqueSuspenders": true,
     "id": 178,
     "isSuspended": false,
-    "jsxSource": [
-      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?30",
-      277,
-      478
-    ],
+    "key": null,
     "name": "StreamingPage",
     "owners": [
       {
         "env": "Prerender",
         "name": "StreamingPage",
-        "source": null
+        "stack": null
       }
     ],
     "parentID": 57,
+    "rects": [
+      {
+        "height": 130,
+        "width": 456,
+        "x": 176,
+        "y": 456.188
+      }
+    ],
+    "stack": [
+      {
+        "column": 478,
+        "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?30",
+        "function": "StreamingPage",
+        "line": 277
+      }
+    ],
     "suspendedBy": [
       {
-        "awaiterName": "ServerSample",
-        "awaiterStack": [
-          [
-            "StreamingPage",
-            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
-            285,
-            492
+        "awaitEnv": "Server",
+        "awaitOwner": {
+          "env": "Prerender",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 492,
+              "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+              "function": "StreamingPage",
+              "line": 285
+            }
           ]
+        },
+        "awaitStack": [
+          {
+            "column": 345,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?46",
+            "function": "ServerSample",
+            "line": 83
+          }
         ],
-        "description": "fulfilled Promise {undefined}",
-        "duration": 15,
+        "byteSize": null,
+        "description": "",
+        "duration": 34,
+        "end": 46,
         "env": "Server",
         "name": "io",
-        "ownerName": null,
-        "ownerStack": null
+        "owner": null,
+        "stack": null,
+        "start": 11.6,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {undefined}"
       },
       {
-        "awaiterName": "ServerSample",
-        "awaiterStack": [
-          [
-            "StreamingPage",
-            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
-            285,
-            492
+        "awaitEnv": "Server",
+        "awaitOwner": {
+          "env": "Prerender",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 492,
+              "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+              "function": "StreamingPage",
+              "line": 285
+            }
           ]
+        },
+        "awaitStack": [
+          {
+            "column": 25,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0jn0mzytdyvi3._.js?43",
+            "function": "measureWork",
+            "line": 94
+          },
+          {
+            "column": 169,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?44",
+            "function": "ServerSample",
+            "line": 84
+          }
         ],
-        "description": "fulfilled Promise {undefined}",
-        "duration": 402,
+        "byteSize": null,
+        "description": "",
+        "duration": 401,
+        "end": 446.9,
         "env": "Server",
         "name": "wait",
-        "ownerName": "ServerSample",
-        "ownerStack": [
-          [
-            "StreamingPage",
-            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
-            285,
-            492
+        "owner": {
+          "env": "Prerender",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 492,
+              "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+              "function": "StreamingPage",
+              "line": 285
+            }
           ]
-        ]
+        },
+        "stack": [
+          {
+            "column": 12,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0jn0mzytdyvi3._.js?41",
+            "function": "wait",
+            "line": 90
+          },
+          {
+            "column": 325,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?42",
+            "function": "",
+            "line": 84
+          },
+          {
+            "column": 25,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0jn0mzytdyvi3._.js?43",
+            "function": "measureWork",
+            "line": 94
+          },
+          {
+            "column": 169,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?44",
+            "function": "ServerSample",
+            "line": 84
+          }
+        ],
+        "start": 46.1,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {undefined}"
       },
       {
-        "awaiterName": "ServerSample",
-        "awaiterStack": [
-          [
-            "StreamingPage",
-            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
-            285,
-            492
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": "Prerender",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 492,
+              "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+              "function": "StreamingPage",
+              "line": 285
+            }
           ]
-        ],
-        "description": "fulfilled Promise {ReadableStream}",
+        },
+        "awaitStack": null,
+        "byteSize": 11349,
+        "description": "",
         "duration": 0,
+        "end": 455.7,
         "env": null,
         "name": "rsc stream",
-        "ownerName": null,
-        "ownerStack": null
+        "owner": null,
+        "stack": null,
+        "start": 0,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {ReadableStream}"
       }
     ],
     "unknownSuspenders": null
   },
   {
+    "endTime": null,
     "environments": [],
+    "fallback": "<section />",
+    "hasUniqueSuspenders": false,
     "id": 179,
     "isSuspended": false,
-    "jsxSource": [
-      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?33",
-      297,
-      478
-    ],
+    "key": null,
     "name": "StreamingPage",
     "owners": [
       {
         "env": "Prerender",
         "name": "StreamingPage",
-        "source": null
+        "stack": null
       }
     ],
     "parentID": 57,
+    "rects": [
+      {
+        "height": 130,
+        "width": 456,
+        "x": 648,
+        "y": 456.188
+      }
+    ],
+    "stack": [
+      {
+        "column": 478,
+        "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?33",
+        "function": "StreamingPage",
+        "line": 297
+      }
+    ],
     "suspendedBy": [],
     "unknownSuspenders": null
   },
   {
+    "endTime": 1594.9,
     "environments": [],
+    "fallback": "<section />",
+    "hasUniqueSuspenders": true,
     "id": 180,
     "isSuspended": false,
-    "jsxSource": [
-      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?34",
-      315,
-      470
-    ],
+    "key": null,
     "name": "StreamingPage",
     "owners": [
       {
         "env": "Prerender",
         "name": "StreamingPage",
-        "source": null
+        "stack": null
       }
     ],
     "parentID": 57,
+    "rects": [
+      {
+        "height": 128,
+        "width": 928,
+        "x": 176,
+        "y": 602.188
+      }
+    ],
+    "stack": [
+      {
+        "column": 470,
+        "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?34",
+        "function": "StreamingPage",
+        "line": 315
+      }
+    ],
     "suspendedBy": [
       {
-        "awaiterName": "EffectSample",
-        "awaiterStack": [
-          [
-            "StreamingPage",
-            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?35",
-            323,
-            484
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": null,
+          "name": "EffectSample",
+          "stack": [
+            {
+              "column": 484,
+              "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?35",
+              "function": "StreamingPage",
+              "line": 323
+            }
           ]
+        },
+        "awaitStack": [
+          {
+            "column": 376,
+            "file": "http://localhost:3000/_next/static/chunks/_11wwpy8pr30zh._.js",
+            "function": "EffectSample",
+            "line": 145
+          }
         ],
-        "description": "fulfilled Promise {undefined}",
-        "duration": 1007,
+        "byteSize": null,
+        "description": "",
+        "duration": 1000,
+        "end": 1594.9,
         "env": null,
         "name": "Promise",
-        "ownerName": null,
-        "ownerStack": null
+        "owner": null,
+        "stack": null,
+        "start": 594.5,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {undefined}"
       }
     ],
     "unknownSuspenders": null
   },
   {
+    "endTime": null,
     "environments": [],
+    "fallback": null,
+    "hasUniqueSuspenders": false,
     "id": 184,
     "isSuspended": false,
-    "jsxSource": null,
+    "key": null,
     "name": "Next.MetadataOutlet",
     "owners": [
       {
         "env": "Prerender",
         "name": "Next.MetadataOutlet",
-        "source": null
+        "stack": null
       }
     ],
     "parentID": 57,
+    "rects": null,
+    "stack": null,
     "suspendedBy": [],
     "unknownSuspenders": null
   },
   {
+    "endTime": 1859.8,
     "environments": [
       "Server"
     ],
-    "id": 191,
+    "fallback": "<section />",
+    "hasUniqueSuspenders": true,
+    "id": 187,
     "isSuspended": false,
-    "jsxSource": [
-      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?36",
-      198,
-      461
-    ],
+    "key": "d6e9646b-029f-4351-a811-0722fac9302c",
     "name": "ResettableSample",
     "owners": [],
     "parentID": 179,
+    "rects": [
+      {
+        "height": 130,
+        "width": 456,
+        "x": 648,
+        "y": 456.188
+      }
+    ],
+    "stack": [
+      {
+        "column": 461,
+        "file": "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?36",
+        "function": "ResettableSample",
+        "line": 198
+      }
+    ],
     "suspendedBy": [
       {
-        "awaiterName": "ServerSample",
-        "awaiterStack": [
-          [
-            "ResettableSample",
-            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
-            200,
-            468
+        "awaitEnv": "Server",
+        "awaitOwner": {
+          "env": "Server",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 468,
+              "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+              "function": "ResettableSample",
+              "line": 200
+            }
           ]
+        },
+        "awaitStack": [
+          {
+            "column": 345,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?46",
+            "function": "ServerSample",
+            "line": 83
+          }
         ],
-        "description": "fulfilled Promise {undefined}",
-        "duration": 15,
+        "byteSize": null,
+        "description": "",
+        "duration": 34,
+        "end": 46,
         "env": "Server",
         "name": "io",
-        "ownerName": null,
-        "ownerStack": null
+        "owner": null,
+        "stack": null,
+        "start": 11.6,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {undefined}"
       },
       {
-        "awaiterName": "ServerSample",
-        "awaiterStack": [
-          [
-            "ResettableSample",
-            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
-            200,
-            468
+        "awaitEnv": "Server",
+        "awaitOwner": {
+          "env": "Server",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 468,
+              "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+              "function": "ResettableSample",
+              "line": 200
+            }
           ]
+        },
+        "awaitStack": [
+          {
+            "column": 25,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0jn0mzytdyvi3._.js?43",
+            "function": "measureWork",
+            "line": 94
+          },
+          {
+            "column": 169,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?44",
+            "function": "ServerSample",
+            "line": 84
+          }
         ],
-        "description": "fulfilled Promise {undefined}",
-        "duration": 1803,
+        "byteSize": null,
+        "description": "",
+        "duration": 1801,
+        "end": 1847.7,
         "env": "Server",
         "name": "wait",
-        "ownerName": "ServerSample",
-        "ownerStack": [
-          [
-            "ResettableSample",
-            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
-            200,
-            468
+        "owner": {
+          "env": "Server",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 468,
+              "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+              "function": "ResettableSample",
+              "line": 200
+            }
           ]
-        ]
+        },
+        "stack": [
+          {
+            "column": 12,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0jn0mzytdyvi3._.js?41",
+            "function": "wait",
+            "line": 90
+          },
+          {
+            "column": 325,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?42",
+            "function": "",
+            "line": 84
+          },
+          {
+            "column": 25,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0jn0mzytdyvi3._.js?43",
+            "function": "measureWork",
+            "line": 94
+          },
+          {
+            "column": 169,
+            "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?44",
+            "function": "ServerSample",
+            "line": 84
+          }
+        ],
+        "start": 47,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {undefined}"
       },
       {
-        "awaiterName": "ServerSample",
-        "awaiterStack": [
-          [
-            "ResettableSample",
-            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
-            200,
-            468
+        "awaitEnv": null,
+        "awaitOwner": {
+          "env": "Server",
+          "name": "ServerSample",
+          "stack": [
+            {
+              "column": 468,
+              "file": "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+              "function": "ResettableSample",
+              "line": 200
+            }
           ]
-        ],
-        "description": "fulfilled Promise {ReadableStream}",
+        },
+        "awaitStack": null,
+        "byteSize": 11847,
+        "description": "",
         "duration": 0,
+        "end": 1859.8,
         "env": null,
         "name": "rsc stream",
-        "ownerName": null,
-        "ownerStack": null
+        "owner": null,
+        "stack": null,
+        "start": 0,
+        "status": "fulfilled",
+        "value": "fulfilled Promise {ReadableStream}"
       }
     ],
     "unknownSuspenders": null
