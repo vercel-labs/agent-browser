@@ -3610,7 +3610,9 @@ Settings:
                              unsupported in Firefox (use set viewport plus the --user-agent
                              launch flag or AGENT_BROWSER_USER_AGENT)
   geo <lat> <lng>            Set geolocation (coordinates must be finite)
-  offline [on|off]           Toggle offline mode; off restores the new-tab default
+  offline [on|off]           Toggle offline mode; blocks browser-initiated downloads
+                             on every tab, popup and iframe; off restores the new-tab
+                             default
   headers <json>             Set extra HTTP headers; use {} to clear them for new tabs
   credentials <user> <pass>  Set HTTP authentication for current and future tabs
   media [dark|light]         Set color scheme preference
