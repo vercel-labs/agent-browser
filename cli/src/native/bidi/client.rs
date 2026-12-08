@@ -478,6 +478,26 @@ impl BidiClient {
         .await
     }
 
+    /// Runs a function in a named sandbox and requests serialized walker output.
+    pub(crate) async fn call_function_in_sandbox_serialized(
+        &self,
+        context: &str,
+        sandbox: &str,
+        js: &str,
+        args: Vec<Value>,
+        serialization_options: Value,
+    ) -> Result<Value, String> {
+        self.call_function_target_serialized(
+            json!({"context": context, "sandbox": sandbox}),
+            js,
+            None,
+            args,
+            serialization_options,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
     /// Runs a function in a named sandbox with `this` set to a remote object reference.
     pub(crate) async fn call_function_on_in_sandbox(
         &self,
@@ -498,8 +518,15 @@ impl BidiClient {
         js: &str,
         args: Vec<Value>,
     ) -> Result<Script, BidiError> {
-        self.script_call(json!({"context": context}), js, None, args, DEFAULT_TIMEOUT)
-            .await
+        self.script_call(
+            json!({"context": context}),
+            js,
+            None,
+            args,
+            None,
+            DEFAULT_TIMEOUT,
+        )
+        .await
     }
 
     /// Runs a function in `context` with `this` set to a remote object
@@ -516,6 +543,7 @@ impl BidiClient {
             js,
             Some(this),
             args,
+            None,
             DEFAULT_TIMEOUT,
         )
         .await
@@ -530,7 +558,26 @@ impl BidiClient {
         timeout: Duration,
     ) -> Result<Value, String> {
         match self
-            .script_call(target, js, this, args, timeout)
+            .script_call(target, js, this, args, None, timeout)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Script::Returned(value) => Ok(value),
+            Script::Threw(text) => Err(text),
+        }
+    }
+
+    async fn call_function_target_serialized(
+        &self,
+        target: Value,
+        js: &str,
+        this: Option<Value>,
+        args: Vec<Value>,
+        serialization_options: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        match self
+            .script_call(target, js, this, args, Some(serialization_options), timeout)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -545,6 +592,7 @@ impl BidiClient {
         js: &str,
         this: Option<Value>,
         args: Vec<Value>,
+        serialization_options: Option<Value>,
         timeout: Duration,
     ) -> Result<Script, BidiError> {
         let mut params = json!({
@@ -554,6 +602,9 @@ impl BidiClient {
             "awaitPromise": true,
             "resultOwnership": "none",
         });
+        if let Some(options) = serialization_options {
+            params["serializationOptions"] = options;
+        }
         if let Some(t) = this {
             params["this"] = t;
         }
@@ -843,5 +894,49 @@ mod tests {
             remote_to_json(&non_json),
             json!([null, null, null, null, null, {"nested": null}])
         );
+    }
+
+    #[tokio::test]
+    async fn serialized_sandbox_call_sets_walker_limits_only_for_the_serialized_path() {
+        let (url, listener) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let request: Value = serde_json::from_str(
+                &websocket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(request["method"], "script.callFunction");
+            assert_eq!(
+                request["params"]["serializationOptions"],
+                json!({"maxDomDepth": 0, "maxObjectDepth": null})
+            );
+            websocket
+                .send(Message::Text(
+                    json!({"type":"success","id":request["id"],"result":{"type":"success","result":{"type":"object","value":[]}}})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+        });
+        let client = BidiClient::connect(&url).await.unwrap();
+        let result = client
+            .call_function_in_sandbox_serialized(
+                "ctx-1",
+                "agent-browser",
+                "() => 1",
+                vec![],
+                json!({"maxDomDepth": 0, "maxObjectDepth": null}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, json!({}));
+        server.await.unwrap();
     }
 }
