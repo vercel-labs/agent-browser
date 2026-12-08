@@ -784,23 +784,64 @@ const MODAL_DIALOG_VISIBLE_FUNCTION: &str = r#"function() {
     // pixel inside the viewport, so part of the box has to land on screen.
     const viewWidth = document.documentElement.clientWidth || window.innerWidth;
     const viewHeight = document.documentElement.clientHeight || window.innerHeight;
-    const left = Math.max(rect.left, 0);
-    const top = Math.max(rect.top, 0);
-    const right = Math.min(rect.right, viewWidth);
-    const bottom = Math.min(rect.bottom, viewHeight);
-    if (!(right > left) || !(bottom > top)) return false;
+    const screen = {
+        left: Math.max(rect.left, 0),
+        top: Math.max(rect.top, 0),
+        right: Math.min(rect.right, viewWidth),
+        bottom: Math.min(rect.bottom, viewHeight),
+    };
+    if (!(screen.right > screen.left) || !(screen.bottom > screen.top)) return false;
     // A clip keeps the box and drops the painted pixels (clip-path: inset(50%) leaves nothing,
     // and clip: rect(0px, 1px, 1px, 0px) leaves a sliver), and no computed style reports the
-    // result as a size, so the middle of the visible box is hit-tested instead.
-    // elementsFromPoint lists every box painted at that point, so a dialog covered by another
-    // dialog is still on screen and only a dialog with nothing painted there is not.
+    // result as a size. A clip reaches a dialog from its own style or from any ancestor: a
+    // wrapper clipped to nothing takes every dialog laid out inside it off screen, so every
+    // clipping ancestor narrows the visible box. A shadow root hides the chain from
+    // parentElement, so its host carries the walk into the tree above it.
     if (style.clipPath !== 'none' || style.clip !== 'auto') {
         // A clipped box with pointer-events: none cannot be hit-tested, so it counts as hidden.
         if (style.pointerEvents === 'none') return false;
-        const stack = document.elementsFromPoint((left + right) / 2, (top + bottom) / 2);
-        if (!stack.some(function(el) { return el === self || self.contains(el); })) return false;
     }
-    return true;
+    let clipped = false;
+    // Overflow alone can empty the box, so whether that clip really lands is left to the hit test.
+    let unsettled = false;
+    let visible = screen;
+    for (let el = self; el; el = el.parentElement || el.getRootNode().host) {
+        const elStyle = window.getComputedStyle(el);
+        const clipsItsBox = elStyle.clipPath !== 'none' || elStyle.clip !== 'auto';
+        const clipsOverflow = elStyle.overflowX !== 'visible' || elStyle.overflowY !== 'visible';
+        if (!clipsItsBox && !clipsOverflow) continue;
+        const box = el.getBoundingClientRect();
+        visible = {
+            left: Math.max(visible.left, box.left),
+            top: Math.max(visible.top, box.top),
+            right: Math.min(visible.right, box.right),
+            bottom: Math.min(visible.bottom, box.bottom),
+        };
+        if (!(visible.right > visible.left) || !(visible.bottom > visible.top)) {
+            // clip-path and clip cut the dialog wherever they sit on the chain. Overflow only
+            // cuts the boxes laid out inside it, so a box that escapes it (position: fixed, or
+            // position: absolute below its containing block) still paints and leaves the hit
+            // test below to decide.
+            if (clipsItsBox) return false;
+            unsettled = true;
+            break;
+        }
+        clipped = clipped || clipsItsBox;
+    }
+    // Without a clip the narrowed box is on screen as it stands.
+    if (!clipped && !unsettled) return true;
+    // elementsFromPoint lists every box painted at that point, so a dialog covered by another
+    // dialog is still on screen and only a dialog with nothing painted there is not. A dialog
+    // inside a shadow root has to ask its own tree, because document.elementsFromPoint stops at
+    // the shadow host and reports the host rather than the clipped dialog.
+    const point = unsettled ? screen : visible;
+    const cx = (point.left + point.right) / 2;
+    const cy = (point.top + point.bottom) / 2;
+    const root = self.getRootNode();
+    const hits = typeof root.elementsFromPoint === 'function'
+        ? root.elementsFromPoint(cx, cy)
+        : document.elementsFromPoint(cx, cy);
+    return hits.some(function(el) { return el === self || self.contains(el); });
 }"#;
 
 /// Render root for the topmost visible `aria-modal` dialog, if one is open. Content outside an
