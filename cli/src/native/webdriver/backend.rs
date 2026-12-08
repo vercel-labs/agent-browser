@@ -11,9 +11,11 @@ use super::client::{WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
 use crate::native::browser::format_tab_id;
 use crate::native::connect::{is_loopback_url, Endpoint};
+use crate::native::cookies::Cookie;
 use crate::native::element::{
     intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
 };
+use crate::native::state::StorageEntry;
 
 const BIDI_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
 const BIDI_UPGRADE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -222,9 +224,22 @@ pub struct WebDriverSession {
     pub(super) next_tab_id: u64,
     /// The window `--pin-tab` keeps the session on.
     pub(super) pin: ClassicPinState,
+    /// Cookies observed across paths and earlier origins in this session, keyed by
+    /// `(name, lowercase_domain, path)`, reconciled against live `GET /cookie` reads so
+    /// `state save` keeps non-current-path cookies without sending network requests.
+    pub(super) observed_cookies: HashMap<(String, String, String), Cookie>,
+    /// `localStorage` captured from earlier origins before departure or tab close, keyed by
+    /// origin string, so `state save` keeps prior-origin storage without reopening pages.
+    pub(super) observed_origins: HashMap<String, Vec<StorageEntry>>,
     #[cfg(test)]
     owned_stub: bool,
 }
+
+/// Cap on observed cookies retained across paths and origins for `state save`.
+const MAX_OBSERVED_COOKIES: usize = 2048;
+
+/// Cap on observed origin storage snapshots retained across navigations for `state save`.
+const MAX_OBSERVED_ORIGINS: usize = 128;
 
 /// An element kept for id stability, with the snapshot that last saw it.
 pub(super) struct RetainedElement {
@@ -254,9 +269,115 @@ impl WebDriverSession {
             tab_ids: Vec::new(),
             next_tab_id: 1,
             pin: ClassicPinState::Off,
+            observed_cookies: HashMap::new(),
+            observed_origins: HashMap::new(),
             #[cfg(test)]
             owned_stub: false,
         }
+    }
+
+    /// Reconciles observed cookies against a live `GET /cookie` snapshot for `current_url`.
+    /// Entries covered by `current_url` are replaced by the live jar; entries outside
+    /// `current_url` (other paths or origins) are preserved.
+    pub(super) fn reconcile_cookies<F>(
+        &mut self,
+        current_url: Option<&Url>,
+        live: &[Cookie],
+        matches_url: F,
+    ) where
+        F: Fn(&Cookie, &Url) -> bool,
+    {
+        if let Some(url) = current_url {
+            self.observed_cookies
+                .retain(|_, cookie| !matches_url(cookie, url));
+        }
+        for cookie in live {
+            self.upsert_observed_cookie(cookie.clone());
+        }
+    }
+
+    /// Upserts one cookie into the observed set, or removes it when `deleting` is true.
+    pub(super) fn record_set_cookie(&mut self, cookie: Cookie, deleting: bool) {
+        let key = (
+            cookie.name.clone(),
+            cookie.domain.to_ascii_lowercase(),
+            cookie.path.clone(),
+        );
+        if deleting {
+            self.observed_cookies.remove(&key);
+        } else {
+            self.upsert_observed_cookie(cookie);
+        }
+    }
+
+    /// Drops observed cookies scoped to `current_url` (or all when no URL is known).
+    pub(super) fn clear_observed_cookies<F>(&mut self, current_url: Option<&Url>, matches_url: F)
+    where
+        F: Fn(&Cookie, &Url) -> bool,
+    {
+        if let Some(url) = current_url {
+            self.observed_cookies
+                .retain(|_, cookie| !matches_url(cookie, url));
+        } else {
+            self.observed_cookies.clear();
+        }
+    }
+
+    /// Records the latest `localStorage` for `origin`, removing it when empty.
+    pub(super) fn record_origin_local_storage(
+        &mut self,
+        origin: String,
+        entries: Vec<StorageEntry>,
+    ) {
+        if entries.is_empty() {
+            self.observed_origins.remove(&origin);
+            return;
+        }
+        if !self.observed_origins.contains_key(&origin)
+            && self.observed_origins.len() >= MAX_OBSERVED_ORIGINS
+        {
+            return;
+        }
+        self.observed_origins.insert(origin, entries);
+    }
+
+    /// Merges `entries` into any cached `localStorage` for `origin` (matching `setItem`
+    /// semantics so pre-existing keys on that origin are not dropped by `state load`).
+    pub(super) fn merge_origin_local_storage(
+        &mut self,
+        origin: String,
+        entries: Vec<StorageEntry>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        if !self.observed_origins.contains_key(&origin)
+            && self.observed_origins.len() >= MAX_OBSERVED_ORIGINS
+        {
+            return;
+        }
+        let target = self.observed_origins.entry(origin).or_default();
+        for entry in entries {
+            if let Some(existing) = target.iter_mut().find(|item| item.name == entry.name) {
+                existing.value = entry.value;
+            } else {
+                target.push(entry);
+            }
+        }
+    }
+
+    fn upsert_observed_cookie(&mut self, cookie: Cookie) {
+        let key = (
+            cookie.name.clone(),
+            cookie.domain.to_ascii_lowercase(),
+            cookie.path.clone(),
+        );
+        if !self.observed_cookies.contains_key(&key)
+            && self.observed_cookies.len() >= MAX_OBSERVED_COOKIES
+        {
+            return;
+        }
+        self.observed_cookies.insert(key, cookie);
     }
 
     /// Opens a session through the module-level [`open`], so both entry points share one path.
