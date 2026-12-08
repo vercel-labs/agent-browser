@@ -360,35 +360,38 @@ async fn reqwest_get_string_with_env(
     trust: &crate::tls::TrustOptions,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
-    let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?.no_proxy();
+    // The proxy decision below is made once, for `url`. A redirect would name a
+    // different target whose routing was never checked, and following it would
+    // dial that host directly, outside the environment's proxy policy. A CDP
+    // discovery endpoint does not redirect, so refuse the response instead of
+    // following it.
+    let builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid CDP URL {url}: {e}"))?;
-    if let Some(proxy) = super::proxy::http_proxy(&parsed, env)? {
-        builder = builder.proxy(
+    let builder = match super::proxy::http_proxy(&parsed, env)? {
+        Some(proxy) => builder.proxy(
             reqwest::Proxy::all(proxy.as_str())
                 .map_err(|e| format!("Invalid CDP proxy URL: {e}"))?,
-        );
-    }
-    if !headers.is_empty() {
-        // Custom auth headers would follow a redirect to any host; keep them on
-        // the origin the user supplied.
-        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt
-                .previous()
-                .first()
-                .is_some_and(|first| first.origin() == attempt.url().origin());
-            if same_origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }));
-    }
+        ),
+        None => builder,
+    };
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(url);
     for (key, value) in headers {
         request = request.header(key, value);
     }
     let resp = request.send().await.map_err(|e| e.to_string())?;
+    if resp.status().is_redirection() {
+        let target = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("no Location header");
+        return Err(format!(
+            "Refusing CDP discovery redirect from {url} to {target}: a CDP discovery endpoint does not redirect"
+        ));
+    }
     resp.text().await.map_err(|e| e.to_string())
 }
 
@@ -472,9 +475,43 @@ mod tests {
         });
 
         let headers = vec![("X-API-Key".to_string(), "secret".to_string())];
-        let _ = discover_cdp_url_with_headers("127.0.0.1", port, None, &headers, false).await;
+        let error = discover_cdp_url_with_headers("127.0.0.1", port, None, &headers, false)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Refusing CDP discovery redirect"), "{error}");
+        // No request reaches the other origin, so its auth header cannot either.
         let request = other_server.await.unwrap();
-        assert!(!request.contains("x-api-key"), "{request}");
+        assert!(request.is_empty(), "{request}");
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_a_redirect_that_would_bypass_the_proxy_policy() {
+        // A loopback discovery endpoint is exempt from the proxy, and its
+        // redirect names a host whose routing was never decided. Following it
+        // would dial that host directly instead of through the proxy the
+        // environment selects, so the redirect must be refused.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            accept_http(
+                &listener,
+                "HTTP/1.1 302 Found\r\nLocation: http://198.51.100.1/json/version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        });
+        let env =
+            |name: &str| (name == "HTTP_PROXY").then(|| "http://proxy.corp.test:3128".to_string());
+        let url = format!("http://127.0.0.1:{port}/json/version");
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            reqwest_get_string_with_env(&url, &[], &crate::tls::TrustOptions::default(), &env),
+        )
+        .await
+        .expect("the redirect target must never be dialled")
+        .unwrap_err();
+        assert!(error.contains("Refusing CDP discovery redirect"), "{error}");
+        assert!(error.contains("198.51.100.1"), "{error}");
+        server.await.unwrap();
     }
 
     #[tokio::test]
