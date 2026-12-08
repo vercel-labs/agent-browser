@@ -1,3 +1,4 @@
+mod action_policy_cli;
 mod allowed_domains_cli;
 mod batch_cli;
 mod daemon_acquire_cli;

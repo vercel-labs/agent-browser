@@ -1919,33 +1919,38 @@ fn main() {
 
     // Handle state management commands locally — these are pure file operations
     // that don't need a daemon, avoiding an unnecessary daemon startup that
-    // would lack runtime config like session_name.
-    if let Some(result) = native::state::dispatch_state_command(&cmd) {
-        let action = cmd.get("action").and_then(|v| v.as_str());
-        let resp = match result {
-            Ok(data) => connection::Response {
-                success: true,
-                data: Some(data),
-                error: None,
-                code: None,
-                warning: None,
-                recorded: None,
-            },
-            Err(e) => connection::Response {
-                success: false,
-                data: None,
-                error: Some(e),
-                code: None,
-                warning: None,
-                recorded: None,
-            },
-        };
-        let output_opts = OutputOptions::from_flags(&flags);
-        output::print_response_with_opts(&resp, action, &output_opts);
-        if !resp.success {
-            exit(1);
+    // would lack runtime config like session_name. With an action policy or a
+    // confirmation gate configured, they go to the daemon instead so the gate
+    // covers their file access as it covers every other command.
+    let policy_gated = flags.action_policy.is_some() || flags.confirm_actions.is_some();
+    if !policy_gated {
+        if let Some(result) = native::state::dispatch_state_command(&cmd) {
+            let action = cmd.get("action").and_then(|v| v.as_str());
+            let resp = match result {
+                Ok(data) => connection::Response {
+                    success: true,
+                    data: Some(data),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                },
+                Err(e) => connection::Response {
+                    success: false,
+                    data: None,
+                    error: Some(e),
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                },
+            };
+            let output_opts = OutputOptions::from_flags(&flags);
+            output::print_response_with_opts(&resp, action, &output_opts);
+            if !resp.success {
+                exit(1);
+            }
+            return;
         }
-        return;
     }
 
     let launch_mode_error = if command_is_browserless(&cmd) {
