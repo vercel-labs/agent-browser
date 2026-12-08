@@ -6,9 +6,11 @@ use tokio::sync::broadcast;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
+use super::click_point::{confirm_focus, focus_node, Delivery};
 use super::element::{
-    document_gone, hidden_control_label_point, place_object_click_point, resolve_element_center,
-    resolve_element_object_id, session_viewport_offset, target_frame_id, RefMap,
+    document_gone, hidden_control_label_point, intercepted_error, place_object_click_point,
+    resolve_element_center, resolve_element_object_id, session_viewport_offset, target_frame_id,
+    ElementPress, RefMap,
 };
 use super::forms::{CallError, FormControl};
 use super::pointer::{ClickSpec, Modifiers, MouseButton};
@@ -25,6 +27,8 @@ pub struct ClickResult {
     pub position: (f64, f64),
     pub dialog_opened: bool,
     pub pending_release: Option<PendingRelease>,
+    /// Key releases a keyboard activation still owes when a dialog stopped it.
+    pub key_releases: Option<PendingKeyReleases>,
     pub x: f64,
     pub y: f64,
     pub button_pressed: bool,
@@ -73,6 +77,7 @@ pub async fn click(
     selector_or_ref: &str,
     spec: ClickSpec,
     iframe_sessions: &HashMap<String, String>,
+    auto_dialog: bool,
 ) -> Result<ClickResult, String> {
     click_element(
         client,
@@ -82,6 +87,7 @@ pub async fn click(
         spec,
         iframe_sessions,
         true,
+        auto_dialog,
     )
     .await
 }
@@ -95,32 +101,77 @@ async fn click_element(
     spec: ClickSpec,
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
+    auto_dialog: bool,
 ) -> Result<ClickResult, String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let press = resolve_element_center(
         client,
         session_id,
         ref_map,
         selector_or_ref,
         iframe_sessions,
         require_actionable,
+        // Only a plain left click may pass an overlay link to the same page.
+        spec.is_plain(),
     )
     .await?;
     // A click-triggered dialog can fire on the frame's own session (OOPIF) or
     // on the top-level page session; both count as "ours". A dialog on any
     // other session belongs to a background tab and must not abort this click.
     let offset =
-        session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
-    let mut result = dispatch_click(
-        client,
-        &effective_session_id,
-        &[effective_session_id.as_str(), session_id],
-        x,
-        y,
-        spec,
-    )
-    .await?;
+        session_viewport_offset(client, session_id, &press.session, iframe_sessions).await?;
+    let mut result = if press.delivery == Delivery::Keyboard {
+        if !spec.is_plain() {
+            return Err(format!(
+                "Element '{}' cannot be clicked safely: its own drawn face covers its click point, so only a plain click can activate it, from the keyboard",
+                selector_or_ref
+            ));
+        }
+        // A checkbox or radio whose own drawn face covers its click point takes
+        // no pointer press there. Focus it, confirm the focus stayed on it, then
+        // toggle it with Space the way a person's keyboard does.
+        focus_node(
+            client,
+            &press.session,
+            press.backend_node_id,
+            selector_or_ref,
+        )
+        .await?;
+        confirm_focus(
+            client,
+            &press.session,
+            press.frame_id.as_deref(),
+            press.backend_node_id,
+            selector_or_ref,
+        )
+        .await?;
+        let outcome = press_space(
+            client,
+            &press.session,
+            &[press.session.as_str(), session_id],
+            PressOptions {
+                target_macos: false,
+                auto_dialog,
+            },
+        )
+        .await?;
+        ClickResult {
+            dialog_opened: outcome.dialog_opened,
+            key_releases: outcome.pending_releases,
+            ..ClickResult::default()
+        }
+    } else {
+        dispatch_click(
+            client,
+            &press.session,
+            &[press.session.as_str(), session_id],
+            press.point.x,
+            press.point.y,
+            spec,
+        )
+        .await?
+    };
     // Compute before dispatch: a click may navigate or open a blocking dialog.
-    result.position = (x + offset.0, y + offset.1);
+    result.position = (press.point.x + offset.0, press.point.y + offset.1);
     (result.x, result.y) = result.position;
     Ok(result)
 }
@@ -132,24 +183,26 @@ pub async fn hover(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<(f64, f64), String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let press = resolve_element_center(
         client,
         session_id,
         ref_map,
         selector_or_ref,
         iframe_sessions,
         false,
+        false,
     )
     .await?;
+    refuse_keyboard_only(&press, selector_or_ref)?;
     let offset =
-        session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+        session_viewport_offset(client, session_id, &press.session, iframe_sessions).await?;
     client
         .send_command_typed::<_, Value>(
             "Input.dispatchMouseEvent",
             &DispatchMouseEventParams {
                 event_type: "mouseMoved".to_string(),
-                x,
-                y,
+                x: press.point.x,
+                y: press.point.y,
                 button: None,
                 buttons: None,
                 click_count: None,
@@ -157,10 +210,24 @@ pub async fn hover(
                 delta_y: None,
                 modifiers: None,
             },
-            Some(&effective_session_id),
+            Some(&press.session),
         )
         .await?;
-    Ok((x + offset.0, y + offset.1))
+    Ok((press.point.x + offset.0, press.point.y + offset.1))
+}
+
+/// Refuses a press only the keyboard can make, for a caller that cannot press a
+/// key. The refusal names what covers the point, the same error a covered
+/// element gets, so the agent learns which element is in the way.
+pub(crate) fn refuse_keyboard_only(press: &ElementPress, target: &str) -> Result<(), String> {
+    if press.delivery != Delivery::Keyboard {
+        return Ok(());
+    }
+    let cover = press
+        .cover
+        .as_deref()
+        .unwrap_or("the control's own drawn face");
+    Err(intercepted_error(target, cover))
 }
 
 pub(crate) const FOCUS_JS: &str = "function() { this.focus(); }";
@@ -179,6 +246,10 @@ pub(crate) struct CdpControl<'a> {
     session: String,
     object_id: String,
     through_label: bool,
+    /// `alert` and `beforeunload` dialogs dismiss themselves for this daemon.
+    auto_dialog: bool,
+    /// Key releases a keyboard activation owes when a dialog stopped it.
+    pending_key_releases: Option<PendingKeyReleases>,
 }
 
 impl<'a> CdpControl<'a> {
@@ -204,7 +275,21 @@ impl<'a> CdpControl<'a> {
             session,
             object_id,
             through_label: false,
+            auto_dialog: false,
+            pending_key_releases: None,
         })
+    }
+
+    /// Uses the daemon's auto-dialog policy for the keys this control presses.
+    pub(crate) fn with_auto_dialog(mut self, auto_dialog: bool) -> Self {
+        self.auto_dialog = auto_dialog;
+        self
+    }
+
+    /// Takes the key releases a dialog left owed, so the daemon can drain them
+    /// once the dialog closes.
+    pub(crate) fn take_key_releases(&mut self) -> Option<PendingKeyReleases> {
+        self.pending_key_releases.take()
     }
 
     async fn call_function(
@@ -316,7 +401,7 @@ impl FormControl for CdpControl<'_> {
     }
 
     async fn click(&mut self) -> Result<(f64, f64), CallError> {
-        let (x, y, through_label) = place_object_click_point(
+        let (point, delivery, _cover) = place_object_click_point(
             self.client,
             &self.session,
             self.frame_id.as_deref(),
@@ -325,7 +410,7 @@ impl FormControl for CdpControl<'_> {
         )
         .await
         .map_err(cdp_error)?;
-        self.through_label = through_label;
+        self.through_label = delivery == Delivery::Label;
         let offset = session_viewport_offset(
             self.client,
             self.page_session,
@@ -334,17 +419,62 @@ impl FormControl for CdpControl<'_> {
         )
         .await
         .map_err(cdp_error)?;
-        dispatch_click(
-            self.client,
-            &self.session,
-            &[self.session.as_str(), self.page_session],
-            x,
-            y,
-            ClickSpec::default(),
-        )
-        .await
-        .map_err(cdp_error)?;
-        Ok((x + offset.0, y + offset.1))
+        match delivery {
+            // The control's own drawn face covers its box, so a pointer press
+            // would land on the face: focus the control, confirm the focus
+            // stayed on it, and toggle it with Space.
+            Delivery::Keyboard => {
+                let backend_node_id = super::element::object_backend_node(
+                    self.client,
+                    &self.session,
+                    &self.object_id,
+                )
+                .await
+                .map_err(cdp_error)?;
+                focus_node(self.client, &self.session, backend_node_id, self.target)
+                    .await
+                    .map_err(cdp_error)?;
+                confirm_focus(
+                    self.client,
+                    &self.session,
+                    self.frame_id.as_deref(),
+                    backend_node_id,
+                    self.target,
+                )
+                .await
+                .map_err(cdp_error)?;
+                let outcome = press_space(
+                    self.client,
+                    &self.session,
+                    &[self.session.as_str(), self.page_session],
+                    PressOptions {
+                        target_macos: false,
+                        auto_dialog: self.auto_dialog,
+                    },
+                )
+                .await
+                .map_err(cdp_error)?;
+                // A dialog stops the press mid-way; the releases it left owed
+                // belong to the daemon, which sends them when the dialog closes.
+                self.pending_key_releases = outcome.pending_releases;
+                if outcome.dialog_opened {
+                    return Err(CallError::Dialog);
+                }
+            }
+            Delivery::Pointer | Delivery::Label => {
+                dispatch_click(
+                    self.client,
+                    &self.session,
+                    &[self.session.as_str(), self.page_session],
+                    point.x,
+                    point.y,
+                    ClickSpec::default(),
+                )
+                .await
+                .map_err(cdp_error)?;
+            }
+        }
+        Ok((point.x + offset.0, point.y + offset.1))
     }
 
     fn pressed_through_label(&self) -> bool {
@@ -392,6 +522,29 @@ impl FormControl for CdpControl<'_> {
         .await
         .map_err(cdp_error)?;
         Ok(Some((point.x + offset.0, point.y + offset.1)))
+    }
+
+    async fn press_key(&mut self, key: &str) -> Result<bool, CallError> {
+        let outcome = press_key_with_chord_and_held(
+            self.client,
+            &self.session,
+            &[self.session.as_str(), self.page_session],
+            key,
+            0,
+            0,
+            None,
+            PressOptions {
+                target_macos: false,
+                auto_dialog: self.auto_dialog,
+            },
+        )
+        .await
+        .map_err(cdp_error)?;
+        self.pending_key_releases = outcome.pending_releases;
+        if outcome.dialog_opened {
+            return Err(CallError::Dialog);
+        }
+        Ok(true)
     }
 }
 
@@ -474,6 +627,28 @@ pub struct PressOptions {
     pub auto_dialog: bool,
 }
 
+/// Presses Space on the element the page focused: the activation a person's
+/// keyboard sends, so a checkbox or radio toggles and the page sees the
+/// keydown, keyup, input and change a real press produces.
+pub(crate) async fn press_space(
+    client: &CdpClient,
+    session_id: &str,
+    accept_sessions: &[&str],
+    options: PressOptions,
+) -> Result<PressOutcome, String> {
+    press_key_with_chord_and_held(
+        client,
+        session_id,
+        accept_sessions,
+        " ",
+        0,
+        0,
+        None,
+        options,
+    )
+    .await
+}
+
 /// A press that stopped on a JavaScript dialog instead of finishing.
 #[derive(Default)]
 pub struct PressOutcome {
@@ -539,7 +714,14 @@ impl PendingKeyReleases {
         while let Some(params) = self.releases.first().cloned() {
             let raced = tokio::time::timeout(
                 KEY_RECOVERY_DEADLINE,
-                dispatch_key_or_dialog(client, &mut events, &self.session_id, &params, auto_dialog),
+                dispatch_key_or_dialog(
+                    client,
+                    &mut events,
+                    &self.session_id,
+                    &[&self.session_id],
+                    &params,
+                    auto_dialog,
+                ),
             )
             .await;
             match raced {
@@ -666,9 +848,11 @@ fn press_steps(
 /// Dispatch keyDown/keyUp for `key` with chord modifiers (emitting keyDown/keyUp
 /// for chord modifiers not already held) combined with `held_modifiers`, racing
 /// every event against a dialog that would block the renderer.
+#[allow(clippy::too_many_arguments)]
 pub async fn press_key_with_chord_and_held(
     client: &CdpClient,
     session_id: &str,
+    accept_sessions: &[&str],
     key: &str,
     chord_modifiers: i32,
     held_modifiers: i32,
@@ -688,6 +872,7 @@ pub async fn press_key_with_chord_and_held(
             client,
             &mut events,
             session_id,
+            accept_sessions,
             &step.params,
             options.auto_dialog,
         )
@@ -844,6 +1029,29 @@ pub(crate) fn owned_dialog_needs_agent(
         )
 }
 
+/// Whether a dialog event belongs to an input dispatched to one of
+/// `accept_sessions`: the frame the input went to and the page it was drawn in.
+/// A session-less event has no flat session and is treated as the top-level
+/// page, which every input drawn in it belongs to.
+pub(crate) fn dialog_belongs_to(
+    event: &CdpEvent,
+    accept_sessions: &[&str],
+    auto_dialog: bool,
+) -> bool {
+    let ours = match event.session_id.as_deref() {
+        Some(session) => accept_sessions.contains(&session),
+        None => true,
+    };
+    ours && dialog_needs_attention(
+        event
+            .params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        auto_dialog,
+    )
+}
+
 /// What happened to one key event on its way to the page.
 enum KeyDispatch {
     /// The browser acknowledged the event.
@@ -860,7 +1068,7 @@ enum KeyDispatch {
 /// until the agent resolves it.
 fn queued_owned_dialog(
     events: &mut broadcast::Receiver<CdpEvent>,
-    session_id: &str,
+    accept_sessions: &[&str],
     auto_dialog: bool,
 ) -> Option<DialogHit> {
     use tokio::sync::broadcast::error::TryRecvError;
@@ -869,7 +1077,7 @@ fn queued_owned_dialog(
         match events.try_recv() {
             Ok(event)
                 if event.method == "Page.javascriptDialogOpening"
-                    && owned_dialog_needs_agent(&event, session_id, auto_dialog) =>
+                    && dialog_belongs_to(&event, accept_sessions, auto_dialog) =>
             {
                 return Some(DialogHit {
                     session: event.session_id,
@@ -891,12 +1099,13 @@ async fn dispatch_key_or_dialog(
     client: &CdpClient,
     events: &mut broadcast::Receiver<CdpEvent>,
     session_id: &str,
+    accept_sessions: &[&str],
     params: &DispatchKeyEventParams,
     auto_dialog: bool,
 ) -> KeyDispatch {
     use tokio::sync::broadcast::error::RecvError;
 
-    if let Some(dialog) = queued_owned_dialog(events, session_id, auto_dialog) {
+    if let Some(dialog) = queued_owned_dialog(events, accept_sessions, auto_dialog) {
         return KeyDispatch::Skipped(dialog);
     }
 
@@ -914,10 +1123,9 @@ async fn dispatch_key_or_dialog(
             event = events.recv() => {
                 match event {
                     Ok(e) if e.method == "Page.javascriptDialogOpening" => {
-                        // `session_matches` is the daemon's direct-page rule: a
-                        // session-less event only belongs to a direct-page
-                        // session, never to a background tab.
-                        if owned_dialog_needs_agent(&e, session_id, auto_dialog) {
+                        // Only a dialog on this press's frame or page session
+                        // aborts it; a background-tab dialog must not.
+                        if dialog_belongs_to(&e, accept_sessions, auto_dialog) {
                             return KeyDispatch::Interrupted(DialogHit { session: e.session_id });
                         }
                     }
@@ -1462,24 +1670,26 @@ pub async fn tap_touch(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let press = resolve_element_center(
         client,
         session_id,
         ref_map,
         selector_or_ref,
         iframe_sessions,
         false,
+        false,
     )
     .await?;
+    refuse_keyboard_only(&press, selector_or_ref)?;
 
     client
         .send_command(
             "Input.dispatchTouchEvent",
             Some(serde_json::json!({
                 "type": "touchStart",
-                "touchPoints": [{ "x": x, "y": y }],
+                "touchPoints": [{ "x": press.point.x, "y": press.point.y }],
             })),
-            Some(&effective_session_id),
+            Some(&press.session),
         )
         .await?;
 
@@ -1490,7 +1700,7 @@ pub async fn tap_touch(
                 "type": "touchEnd",
                 "touchPoints": [],
             })),
-            Some(&effective_session_id),
+            Some(&press.session),
         )
         .await?;
 
@@ -1652,6 +1862,7 @@ async fn dispatch_click(
                 x,
                 y,
                 button_pressed,
+                key_releases: None,
             });
         }
         phase = current.next(&spec);
@@ -1663,6 +1874,7 @@ async fn dispatch_click(
         x,
         y,
         button_pressed: true,
+        key_releases: None,
     })
 }
 
@@ -2469,20 +2681,51 @@ mod tests {
         // Another tab's dialog is not ours, and an auto-handled alert does not
         // block the page for the agent.
         tx.send(dialog(Some("S-OTHER"), "confirm")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, &["S-PAGE"], true).is_none());
         tx.send(dialog(Some("S-PAGE"), "alert")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, &["S-PAGE"], true).is_none());
 
         // Our own confirm is found before any event goes out on the wire.
         tx.send(dialog(Some("S-PAGE"), "confirm")).unwrap();
-        let hit = queued_owned_dialog(&mut events, "S-PAGE", true).expect("own dialog");
+        let hit = queued_owned_dialog(&mut events, &["S-PAGE"], true).expect("own dialog");
         assert_eq!(hit.session.as_deref(), Some("S-PAGE"));
 
-        // A direct-page session owns session-less events.
+        // A session-less event has no flat session, so it is the top-level
+        // page's dialog and belongs to the input drawn there.
         tx.send(dialog(None, "confirm")).unwrap();
-        assert!(queued_owned_dialog(&mut events, "", true).is_some());
+        assert!(queued_owned_dialog(&mut events, &["S-PAGE"], true).is_some());
         // With nothing queued the send proceeds.
-        assert!(queued_owned_dialog(&mut events, "S-PAGE", true).is_none());
+        assert!(queued_owned_dialog(&mut events, &["S-PAGE"], true).is_none());
+    }
+
+    #[test]
+    fn campaign_dialog_on_the_page_session_belongs_to_an_iframe_press() {
+        // A press sent to a cross-origin frame can open its dialog on the frame
+        // session or on the page session that owns it; both abort the press
+        // instead of leaving it to the client read timeout.
+        let (tx, _) = broadcast::channel::<CdpEvent>(8);
+        let mut events = tx.subscribe();
+        let press = ["S-IFRAME", "S-PAGE"];
+        for session in ["S-IFRAME", "S-PAGE"] {
+            tx.send(CdpEvent {
+                method: "Page.javascriptDialogOpening".to_string(),
+                params: serde_json::json!({ "type": "confirm", "message": "sure?" }),
+                session_id: Some(session.to_string()),
+            })
+            .unwrap();
+            assert!(
+                queued_owned_dialog(&mut events, &press, true).is_some(),
+                "a dialog on {session} belongs to the press"
+            );
+        }
+        // A dialog on a background tab still does not.
+        tx.send(CdpEvent {
+            method: "Page.javascriptDialogOpening".to_string(),
+            params: serde_json::json!({ "type": "confirm", "message": "sure?" }),
+            session_id: Some("S-OTHER".to_string()),
+        })
+        .unwrap();
+        assert!(queued_owned_dialog(&mut events, &press, true).is_none());
     }
 
     #[test]
