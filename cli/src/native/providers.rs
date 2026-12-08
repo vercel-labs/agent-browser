@@ -1,7 +1,8 @@
-//! Browser provider connections for remote CDP sessions.
+//! Browser provider connections for remote sessions.
 //!
-//! Supports AgentCore, Browserbase, Browserless, Browser Use, and Kernel providers.
-//! Each provider returns a CDP WebSocket URL for connecting via BrowserManager.
+//! Supports AgentCore, Browserbase, Browserless, Browser Use, and Kernel providers,
+//! plus `browser.provider` plugins. Each returns an endpoint that speaks CDP,
+//! WebDriver BiDi, or WebDriver.
 
 use crate::session_settings::Running;
 use serde_json::{json, Value};
@@ -11,6 +12,15 @@ use std::time::Duration;
 const BROWSER_USE_API_BASE: &str = "https://api.browser-use.com/api/v4";
 const BROWSER_USE_CREATE_DEADLINE: Duration = Duration::from_secs(10);
 const BROWSER_USE_STOP_DEADLINE: Duration = Duration::from_secs(4);
+
+/// Whether a provider name is one of the built-in CDP providers, which take
+/// precedence over a plugin with the same name.
+pub fn is_builtin_provider(provider_name: &str) -> bool {
+    matches!(
+        provider_name.to_lowercase().as_str(),
+        "browserbase" | "browserless" | "browser-use" | "browseruse" | "kernel" | "agentcore"
+    )
+}
 
 /// Provider session info for cleanup on failure.
 #[derive(Debug, Clone)]
@@ -25,6 +35,10 @@ pub struct ProviderConnection {
     pub session: Option<ProviderSession>,
     /// If true, the WebSocket IS the page session (no Target.* commands).
     pub direct_page: bool,
+    /// Connect headers the provider needs on its endpoint.
+    pub headers: Option<Vec<(String, String)>>,
+    /// Protocol capabilities the provider negotiated for its endpoint.
+    pub capabilities: Option<Value>,
     pub metadata: Option<Value>,
 }
 
@@ -103,6 +117,8 @@ async fn connect_provider_with_plugins_options_and_trust(
                 ws_url: url,
                 session,
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             })
         }
@@ -112,6 +128,8 @@ async fn connect_provider_with_plugins_options_and_trust(
                 ws_url: url,
                 session,
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             })
         }
@@ -121,6 +139,8 @@ async fn connect_provider_with_plugins_options_and_trust(
                 ws_url: url,
                 session,
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             })
         }
@@ -130,6 +150,8 @@ async fn connect_provider_with_plugins_options_and_trust(
                 ws_url: url,
                 session,
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             })
         }
@@ -139,6 +161,8 @@ async fn connect_provider_with_plugins_options_and_trust(
                 ws_url: url,
                 session,
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             })
         }
@@ -152,12 +176,6 @@ async fn connect_provider_with_plugins_options_and_trust(
             .await
         }
     }
-}
-
-/// Close a provider session (call on CDP connect failure).
-pub async fn close_provider_session(session: &ProviderSession) -> Result<(), String> {
-    let plugins = crate::plugins::plugins_from_env();
-    close_provider_session_with_plugins(session, &plugins).await
 }
 
 /// Close a provider session with the plugin registry that created it.
@@ -244,14 +262,6 @@ pub async fn close_provider_session_with_plugins_and_trust(
     Ok(())
 }
 
-pub async fn connect_plugin_provider_with_plugins(
-    provider_name: &str,
-    plugins: &[crate::plugins::PluginConfig],
-    settings: &Running,
-) -> Result<ProviderConnection, String> {
-    connect_plugin_provider_with_plugins_and_options(provider_name, plugins, settings, None).await
-}
-
 pub async fn connect_plugin_provider_with_plugins_and_options(
     provider_name: &str,
     plugins: &[crate::plugins::PluginConfig],
@@ -295,10 +305,14 @@ pub async fn connect_plugin_provider_with_plugins_and_options(
         provider: format!("plugin:{}", provider_name),
         session_id: serde_json::to_string(cleanup).unwrap_or_else(|_| "{}".to_string()),
     });
+    let headers: Option<Vec<(String, String)>> =
+        browser.headers.map(|headers| headers.into_iter().collect());
     Ok(ProviderConnection {
-        ws_url: browser.cdp_url,
+        ws_url: browser.endpoint,
         session,
         direct_page: browser.direct_page,
+        headers,
+        capabilities: browser.capabilities,
         metadata: browser.metadata,
     })
 }

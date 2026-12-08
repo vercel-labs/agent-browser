@@ -726,12 +726,18 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     args.extend(user_args);
 
     if options.restrict_webrtc {
-        // Append this after user and plugin arguments so an unsafe custom
-        // policy cannot override the containment setting. JavaScript-level
-        // RTCPeerConnection blocking is the primary control; this prevents
-        // direct UDP traffic if page code obtains a native constructor.
-        args.retain(|arg| !arg.starts_with("--force-webrtc-ip-handling-policy="));
-        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+        // Domain-restricted sessions must not leak through native WebRTC.
+        // Ordinary sessions retain their policy choice; Poppy admission checks
+        // for an explicit safe launch policy before allowing a join.
+        args.retain(|arg| webrtc_policy_value(arg).is_none());
+        let policy_index = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.insert(
+            policy_index,
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        );
     }
 
     if should_disable_sandbox(&args) {
@@ -747,6 +753,29 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         user_data_dir,
         temp_user_data_dir,
     })
+}
+
+/// Chromium accepts both single- and double-dash switches. A bare policy
+/// switch has an empty value and must not count as confinement.
+fn webrtc_policy_value(arg: &str) -> Option<&str> {
+    let switch = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+    #[cfg(windows)]
+    let switch = switch.or_else(|| arg.strip_prefix('/'));
+    let switch = switch?;
+    let (name, value) = switch.split_once('=').unwrap_or((switch, ""));
+    (name == "webrtc-ip-handling-policy").then_some(value)
+}
+
+/// Confirms confinement from the final argv of an owned Chrome, not from
+/// mutable session settings or profile preferences. Conflicting policies fail
+/// closed. Switches after the end-of-options marker cannot establish safety.
+pub(crate) fn has_confined_webrtc(args: &[String]) -> bool {
+    let mut policies = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| webrtc_policy_value(arg));
+    policies.next() == Some("disable_non_proxied_udp")
+        && policies.all(|value| value == "disable_non_proxied_udp")
 }
 
 #[cfg(target_os = "linux")]
@@ -2005,7 +2034,13 @@ fn prepare_profile_preferences(user_data_dir: &Path, args: &[String]) {
 }
 
 /// Directories to exclude when copying a Chrome profile. These are large
-/// non-auth directories that are not needed for reusing login state.
+/// non-auth directories that are not needed for reusing login state, plus the
+/// extension and session directories that would otherwise restore unrelated
+/// tabs and background workers and make the copy exceed the CLI timeout
+/// (#2637). Sign-in state lives in files (`Cookies`, `Login Data`, `Web Data`)
+/// and in the `Local Storage`, `Session Storage` and `IndexedDB` directories,
+/// which stay: sites that keep their session token in IndexedDB (Firebase Auth,
+/// several SPAs) drop out of the profile otherwise.
 const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -2016,7 +2051,50 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "GCM Store",
     "optimization_guide",
     "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
     "component_crx_cache",
+    "Extensions",
+    "Extension State",
+    "Extension Rules",
+    "Extension Scripts",
+    "Local Extension Settings",
+    "Sync Extension Settings",
+    "Managed Extension Settings",
+    "Sessions",
+    "shared_proto_db",
+    "Site Characteristics Database",
+    "Segmentation Platform",
+    "Sync Data",
+    "Media Cache",
+    "Application Cache",
+    "Platform Notifications",
+];
+
+/// Files to exclude when copying a Chrome profile: browsing history and the
+/// session files that make Chrome restore every tab the human had open
+/// (#2637). Files that hold sign-in state (`Cookies`, `Network/Cookies`,
+/// `Login Data`, `Web Data`, `Local State`, `Preferences`) are always copied.
+const PROFILE_COPY_EXCLUDE_FILES: &[&str] = &[
+    "History",
+    "History-journal",
+    "History Provider Cache",
+    "Favicons",
+    "Favicons-journal",
+    "Top Sites",
+    "Top Sites-journal",
+    "Visited Links",
+    "Shortcuts",
+    "Shortcuts-journal",
+    "Media History",
+    "Media History-journal",
+    "Network Action Predictor",
+    "Current Session",
+    "Current Tabs",
+    "Last Session",
+    "Last Tabs",
 ];
 
 /// Copies a Chrome profile subdirectory and `Local State` to a temp directory
@@ -2084,8 +2162,10 @@ pub fn copy_chrome_profile(
     Ok(temp_dir)
 }
 
-/// Recursively copies a directory, skipping entries in [`PROFILE_COPY_EXCLUDE_DIRS`].
-/// Individual file copy failures are logged to stderr but do not fail the operation.
+/// Recursively copies a directory, skipping entries in
+/// [`PROFILE_COPY_EXCLUDE_DIRS`] and [`PROFILE_COPY_EXCLUDE_FILES`] and any
+/// symlink. Individual file copy failures are logged to stderr but do not fail
+/// the operation.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
@@ -2125,11 +2205,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             }
         };
 
+        // A profile directory is user-writable, so a link inside it can point
+        // anywhere: `fs::copy` would follow it and pull the target's contents
+        // into the copy, and a link loop would recurse forever. Skip links.
+        if file_type.is_symlink() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Warning: skipping symlink {} in the profile copy",
+                src_path.display()
+            );
+            continue;
+        }
+
         if file_type.is_dir() {
             if PROFILE_COPY_EXCLUDE_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
             copy_dir_recursive(&src_path, &dst_path)?;
+        } else if PROFILE_COPY_EXCLUDE_FILES.contains(&name_str.as_ref()) {
+            continue;
         } else if let Err(e) = std::fs::copy(&src_path, &dst_path) {
             let _ = writeln!(
                 std::io::stderr(),
@@ -3118,25 +3212,106 @@ exec sleep 60
     }
 
     #[test]
-    fn test_build_args_restrict_webrtc_enforces_safe_policy() {
+    fn test_build_args_confines_only_restricted_sessions_including_persistent_profiles() {
+        for persistent in [false, true] {
+            for restrict_webrtc in [false, true] {
+                let profile = tempfile::tempdir().unwrap();
+                let opts = LaunchOptions {
+                    restrict_webrtc,
+                    profile: persistent.then(|| profile.path().to_string_lossy().into_owned()),
+                    args: vec![
+                        "--webrtc-ip-handling-policy=default".to_string(),
+                        "-webrtc-ip-handling-policy=default".to_string(),
+                        "--webrtc-ip-handling-policy".to_string(),
+                    ],
+                    ..Default::default()
+                };
+                let result = build_chrome_args(&opts).unwrap();
+                let policies: Vec<_> = result
+                    .args
+                    .iter()
+                    .filter_map(|arg| webrtc_policy_value(arg))
+                    .collect();
+                if restrict_webrtc {
+                    assert_eq!(policies, vec!["disable_non_proxied_udp"]);
+                    assert!(has_confined_webrtc(&result.args));
+                } else {
+                    assert_eq!(policies, vec!["default", "default", ""]);
+                    assert!(!has_confined_webrtc(&result.args));
+                }
+                if let Some(ref dir) = result.temp_user_data_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_args_confines_webrtc_before_end_of_options() {
         let opts = LaunchOptions {
             restrict_webrtc: true,
-            args: vec!["--force-webrtc-ip-handling-policy=default".to_string()],
+            args: vec!["--".to_string(), "about:blank".to_string()],
             ..Default::default()
         };
         let result = build_chrome_args(&opts).unwrap();
-        let policies: Vec<&String> = result
-            .args
-            .iter()
-            .filter(|arg| arg.starts_with("--force-webrtc-ip-handling-policy="))
-            .collect();
-        assert_eq!(
-            policies,
-            vec![&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()]
-        );
+        assert!(has_confined_webrtc(&result.args));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn test_ordinary_chrome_preserves_explicit_webrtc_opt_in() {
+        for args in [
+            vec![],
+            vec!["--webrtc-ip-handling-policy=default".to_string()],
+            vec!["--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()],
+        ] {
+            let opts = LaunchOptions {
+                args: args.clone(),
+                ..Default::default()
+            };
+            let result = build_chrome_args(&opts).unwrap();
+            let policies: Vec<_> = result
+                .args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            let expected: Vec<_> = args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            assert_eq!(policies, expected);
+            assert_eq!(
+                has_confined_webrtc(&result.args),
+                has_confined_webrtc(&args)
+            );
+            if let Some(ref dir) = result.temp_user_data_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn test_webrtc_confinement_requires_unambiguous_launch_evidence() {
+        let safe = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
+        for args in [
+            vec![],
+            vec!["--disable-background-networking"],
+            vec!["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            vec!["--webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy"],
+            vec![safe, "-webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy=default", safe],
+            vec!["--", safe],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(!has_confined_webrtc(&args), "{args:?}");
+        }
+        assert!(has_confined_webrtc(&[safe.to_string()]));
+        assert!(has_confined_webrtc(&[
+            "-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()
+        ]));
     }
 
     #[test]
@@ -3775,6 +3950,98 @@ exec sleep 60
         assert!(temp.join("Default/Cookies").is_file());
     }
 
+    /// A profile copy keeps what reusing a login needs and leaves the heavy,
+    /// non-auth directories and the session files behind (#2637).
+    ///
+    /// Sign-in state is not only in `Cookies`: sites that keep their session in
+    /// `Local Storage` or `IndexedDB` (Firebase Auth and several SPAs) stay
+    /// signed in only if those directories come along.
+    #[test]
+    fn test_copy_chrome_profile_keeps_auth_and_skips_heavy_entries() {
+        let src = TempDir::new("copy-auth-only");
+        create_fake_local_state(&src, &[("Default", "Person 1")]);
+        let profile = src.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        for file in ["Cookies", "Preferences", "Login Data", "Web Data"] {
+            std::fs::write(profile.join(file), "auth").unwrap();
+        }
+        std::fs::create_dir_all(profile.join("Network")).unwrap();
+        std::fs::write(profile.join("Network/Cookies"), "auth").unwrap();
+        std::fs::create_dir_all(profile.join("Local Storage/leveldb")).unwrap();
+        std::fs::write(profile.join("Local Storage/leveldb/000003.log"), "auth").unwrap();
+        // IndexedDB holds auth state for some sites, so it must survive.
+        std::fs::create_dir_all(profile.join("IndexedDB/https_example.com_0.indexeddb.leveldb"))
+            .unwrap();
+        std::fs::write(
+            profile.join("IndexedDB/https_example.com_0.indexeddb.leveldb/000005.ldb"),
+            "auth",
+        )
+        .unwrap();
+        let heavy_dirs = [
+            "Extensions",
+            "Extension State",
+            "Sessions",
+            "Cache",
+            "Code Cache",
+            "Service Worker",
+        ];
+        for dir in heavy_dirs {
+            std::fs::create_dir_all(profile.join(dir)).unwrap();
+            std::fs::write(profile.join(dir).join("bulk"), "heavy").unwrap();
+        }
+        for file in ["History", "Favicons", "Current Session", "Last Tabs"] {
+            std::fs::write(profile.join(file), "heavy").unwrap();
+        }
+
+        let temp = TempDir(copy_chrome_profile(&src, "Default").unwrap());
+        let copied = temp.join("Default");
+
+        for file in [
+            "Cookies",
+            "Preferences",
+            "Login Data",
+            "Web Data",
+            "Network/Cookies",
+            "Local Storage/leveldb/000003.log",
+            "IndexedDB/https_example.com_0.indexeddb.leveldb/000005.ldb",
+        ] {
+            assert!(copied.join(file).is_file(), "{file} must be copied");
+        }
+        for dir in heavy_dirs {
+            assert!(!copied.join(dir).exists(), "{dir} must not be copied");
+        }
+        for file in ["History", "Favicons", "Current Session", "Last Tabs"] {
+            assert!(!copied.join(file).exists(), "{file} must not be copied");
+        }
+    }
+
+    /// A symlink inside a profile can point anywhere, so the copy skips it
+    /// instead of following it out of the profile or into a loop.
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_dir_recursive_skips_symlinks() {
+        let src = TempDir::new("copy-symlink-src");
+        let dst = TempDir::new("copy-symlink-dst");
+        let outside = TempDir::new("copy-symlink-outside");
+        std::fs::create_dir_all(&*outside).unwrap();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        std::fs::create_dir_all(src.join("keep")).unwrap();
+        std::fs::write(src.join("keep/data"), "keep-data").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), src.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(&*outside, src.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&*src, src.join("loop")).unwrap();
+
+        copy_dir_recursive(&src, &dst).unwrap();
+
+        assert!(dst.join("keep/data").is_file());
+        for link in ["linked-file", "linked-dir", "loop"] {
+            assert!(
+                std::fs::symlink_metadata(dst.join(link)).is_err(),
+                "{link} must not be copied"
+            );
+        }
+    }
+
     #[test]
     fn test_copy_dir_recursive_excludes() {
         let src = TempDir::new("copy-excludes-src");
@@ -3785,11 +4052,21 @@ exec sleep 60
             std::fs::create_dir_all(src.join(excluded)).unwrap();
             std::fs::write(src.join(excluded).join("file"), "excluded").unwrap();
         }
+        for excluded in PROFILE_COPY_EXCLUDE_FILES {
+            std::fs::write(src.join(excluded), "excluded").unwrap();
+        }
 
         copy_dir_recursive(&src, &dst).unwrap();
 
         assert!(dst.join("keep/data").is_file());
         for excluded in PROFILE_COPY_EXCLUDE_DIRS {
+            assert!(
+                !dst.join(excluded).exists(),
+                "{} should be excluded",
+                excluded
+            );
+        }
+        for excluded in PROFILE_COPY_EXCLUDE_FILES {
             assert!(
                 !dst.join(excluded).exists(),
                 "{} should be excluded",

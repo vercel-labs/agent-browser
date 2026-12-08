@@ -557,3 +557,71 @@ fn mcp_survives_selected_config_removed_or_corrupted_after_startup() {
             });
     }
 }
+
+#[test]
+fn default_profile_lists_dialog_recovery_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"profiles\",\"version\":\"1\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+    );
+    let output = run(command(&home).arg("mcp"), input);
+    assert!(output.status.success(), "{output:?}");
+    let responses: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let names: Vec<&str> = responses[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "agent_browser_dialog_status",
+        "agent_browser_dialog_accept",
+        "agent_browser_dialog_dismiss",
+    ] {
+        assert!(
+            names.contains(&name),
+            "{name} missing from the default profile: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn server_session_scopes_tool_session_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    let (output, calls) = mcp_stdio(
+        command(&home)
+            .env("AGENT_BROWSER_SESSION", "server")
+            .args(["mcp", "--tools", "state"]),
+        &[json!({ "session": "shop" }), json!({})],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_mcp_session(&calls[0]["result"], "s6_server_shop");
+    assert_mcp_session(&calls[1]["result"], "server");
+}
+
+/// `session_info` reports the scoped name, so sending that name back must reach
+/// the same session rather than a new one scoped under it again.
+#[test]
+fn server_session_accepts_the_scoped_name_it_reports() {
+    let home = tempfile::tempdir().unwrap();
+    let (output, calls) = mcp_stdio(
+        command(&home)
+            .env("AGENT_BROWSER_SESSION", "server")
+            .args(["mcp", "--tools", "state"]),
+        &[
+            json!({ "session": "shop" }),
+            json!({ "session": "s6_server_shop" }),
+            json!({ "session": "s6_server_s6_server_shop" }),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_mcp_session(&calls[0]["result"], "s6_server_shop");
+    assert_mcp_session(&calls[1]["result"], "s6_server_shop");
+    assert_mcp_session(&calls[2]["result"], "s6_server_s6_server_shop");
+}

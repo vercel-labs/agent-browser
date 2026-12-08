@@ -115,6 +115,10 @@ impl Session {
         command
             .env("AGENT_BROWSER_SOCKET_DIR", self.dir.path())
             .env("NO_COLOR", "1")
+            .env(
+                "AGENT_BROWSER_ARGS",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            )
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("AGENT_BROWSER_NAMESPACE")
             .env_remove("AGENT_BROWSER_AUTO_CONNECT")

@@ -36,7 +36,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::OpenProcess;
 
-use commands::{gen_id, parse_cdp_headers, parse_command, ParseError};
+use commands::{gen_id, parse_capabilities, parse_cdp_headers, parse_command, ParseError};
 use connection::{
     cleanup_stale_files, daemon_unreachable, ensure_daemon, get_socket_dir,
     is_agent_browser_process, is_pid_alive, send_command, walk_daemons, DaemonOptions, Response,
@@ -83,6 +83,59 @@ fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
 
 fn attach_plugins_to_command(cmd: &mut serde_json::Value, plugins: &[plugins::PluginConfig]) {
     cmd["plugins"] = json!(plugins);
+}
+
+/// Adds `--capabilities` to a command's launch envelope when passed on the
+/// command line or when ambient capabilities belong to the configured default
+/// endpoint/provider. Ambient values carry `capabilitiesTarget` so the daemon
+/// drops them if an earlier `connect` switched the session elsewhere.
+fn attach_capabilities_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    let Some(raw) = flags.capabilities.as_deref() else {
+        return;
+    };
+    let is_connect_launch = cmd.get("action").and_then(|v| v.as_str()) == Some("launch")
+        && (cmd.get("cdpUrl").is_some() || cmd.get("cdpPort").is_some());
+    if is_connect_launch {
+        return;
+    }
+    let ambient_target = if flags.cli_capabilities {
+        None
+    } else if flags.cli_headers_override_host() {
+        return;
+    } else if flags.cli_provider {
+        let Some(provider) = flags.provider.as_deref().map(str::trim) else {
+            return;
+        };
+        if !flags.default_provider_capabilities_fit(provider) {
+            return;
+        }
+        Some(format!("provider:{provider}"))
+    } else if flags.cli_cdp {
+        let Some(cdp) = flags.cdp.as_deref().map(str::trim) else {
+            return;
+        };
+        if !flags.default_capabilities_fit(cdp) {
+            return;
+        }
+        Some(format!("cdp:{cdp}"))
+    } else if let Some(endpoint) = flags.default_endpoint() {
+        Some(format!("cdp:{endpoint}"))
+    } else if let Some(provider) = flags
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(format!("provider:{provider}"))
+    } else {
+        return;
+    };
+    if let Ok(capabilities) = parse_capabilities(raw) {
+        cmd["capabilities"] = capabilities;
+        if let Some(target) = ambient_target {
+            cmd["capabilitiesTarget"] = json!(target);
+        }
+    }
 }
 
 fn attach_tls_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
@@ -171,6 +224,25 @@ fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings:
     patch
 }
 
+/// Whether a `close` needs a daemon to answer it: an action policy or
+/// confirmation rules are configured for the command, and only the daemon
+/// evaluates them. A close answered without a daemon would clear the saved
+/// attach and pin state with none of those rules having run.
+fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    let patch = command_settings(flags, cmd);
+    [
+        session_settings::Key::ActionPolicy,
+        session_settings::Key::ConfirmActions,
+    ]
+    .into_iter()
+    .any(|key| {
+        patch
+            .value(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
 /// per invocation: every command that can launch a browser carries it until the
 /// daemon reports it applied (`relaunch_applied`).
@@ -229,6 +301,19 @@ fn validate_cdp_flags(flags: &Flags, cmd: &serde_json::Value) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// Checks the `--capabilities` object this invocation will send: always when
+/// given on the command line, and from the environment or config only when the
+/// command can launch a browser.
+fn validate_capabilities_flag(flags: &Flags, cmd: &serde_json::Value) -> Result<(), String> {
+    let Some(raw) = flags.capabilities.as_deref() else {
+        return Ok(());
+    };
+    if !flags.cli_capabilities && !native::actions::command_launches_browser(cmd) {
+        return Ok(());
+    }
+    parse_capabilities(raw).map(|_| ())
 }
 
 fn validate_cdp_value(cdp_value: &str) -> Result<(), String> {
@@ -1366,7 +1451,25 @@ fn run_close_all(flags: &Flags) {
     });
     sessions.extend(orphans.into_iter().map(|name| (name, None)));
 
-    if sessions.is_empty() {
+    // A session whose daemon is gone but whose attach record survives holds no
+    // browser to close and no stored settings a daemon would enforce, so it is
+    // closed in place: the record and the tab binding go (#2780). Both happen
+    // under the spawn lock that decided the session was idle.
+    let mut closed: Vec<String> = Vec::new();
+    for session in native::attach_record::recorded_sessions() {
+        if sessions.iter().any(|(name, _)| *name == session) {
+            continue;
+        }
+        let idle = connection::close_without_daemon(&session, || {
+            native::tab_binding::clear(&session);
+            native::attach_record::clear(&session);
+        });
+        if idle == Ok(true) {
+            closed.push(session);
+        }
+    }
+
+    if sessions.is_empty() && closed.is_empty() {
         if flags.json {
             print_json_value(json!({
                 "success": true,
@@ -1378,7 +1481,6 @@ fn run_close_all(flags: &Flags) {
         return;
     }
 
-    let mut closed: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for (session, pid) in &sessions {
@@ -1400,6 +1502,9 @@ fn run_close_all(flags: &Flags) {
         });
         match result {
             Ok(resp) if close_completed(&resp) => {
+                // The session is over, so the record that says it drives a
+                // browser it did not launch must not survive it.
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1455,6 +1560,11 @@ fn run_close_all(flags: &Flags) {
                     }
                 }
                 cleanup_stale_files(session);
+                // A force-killed daemon never runs its own close cleanup, so
+                // the session's attach record is removed here instead. Without
+                // this the record outlives the session and the next command for
+                // it refuses to launch a local browser (#2780).
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1729,9 +1839,9 @@ fn main() {
             env::set_var("AGENT_BROWSER_CONFIG", path);
         }
         if clean.get(1).map(|s| s.as_str()) == Some("call") {
-            exit(mcp::run_mcp_call(&clean[2..]));
+            exit(mcp::run_mcp_call(&clean[2..], &flags));
         }
-        if let Err(err) = mcp::run_mcp(&clean[1..]) {
+        if let Err(err) = mcp::run_mcp(&clean[1..], &flags) {
             eprintln!("{} {}", color::error_indicator(), err);
             exit(1);
         }
@@ -1861,6 +1971,7 @@ fn main() {
     // current config without a restart. The daemon strips this from stream
     // broadcasts before observers see the command payload.
     attach_plugins_to_command(&mut cmd, &flags.plugins);
+    attach_capabilities_to_command(&mut cmd, &flags);
 
     // Validate the settings before a daemon starts: a bad restore key or save
     // policy must not leave one behind.
@@ -1962,7 +2073,6 @@ fn main() {
         smooth_scrolling: flags.smooth_scrolling,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),
-        provider: flags.provider.as_deref(),
         device: flags.device.as_deref(),
         session_name: restore_key,
         restore_save: flags.restore_save.as_deref(),
@@ -1977,17 +2087,52 @@ fn main() {
         action_policy: flags.action_policy.as_deref(),
         confirm_actions: flags.confirm_actions.as_deref(),
         engine: flags.engine.as_deref(),
-        auto_connect: flags.auto_connect,
         pin_tab: flags.pin_tab,
         idle_timeout: flags.idle_timeout.as_deref(),
         default_timeout: flags.default_timeout,
-        cdp: flags.cdp.as_deref(),
-        cdp_headers: flags.cdp_headers.as_deref(),
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
     };
 
     let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
+    // A `close` with no daemon to answer it and no stored settings to enforce
+    // is a no-op: answer it here instead of starting a daemon only to shut it
+    // down again (issue #2709). An action policy or confirmation rule
+    // configured for this command keeps it on the daemon path: only the daemon
+    // evaluates those before the session's state is cleared.
+    if is_close && !close_needs_daemon(&flags, &cmd) {
+        // The session is over: its persisted tab binding and attach record go
+        // with it, as an answered close would drop them. That cleanup runs
+        // under the same spawn lock as the decision, so a daemon starting at
+        // the same moment cannot find the session already picked clean.
+        let idle = connection::close_without_daemon(&flags.session, || {
+            native::tab_binding::clear(&flags.session);
+            native::attach_record::clear(&flags.session);
+        });
+        match idle {
+            Ok(true) => {
+                let resp = connection::Response {
+                    success: true,
+                    data: Some(json!({ "closed": false })),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                };
+                print_response_with_opts(&resp, Some("close"), &OutputOptions::from_flags(&flags));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if flags.json {
+                    print_json_error(e);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), e);
+                }
+                exit(1);
+            }
+        }
+    }
     let daemon_result = match ensure_daemon_for(&flags.session, &daemon_opts, is_close) {
         Ok(result) => result,
         Err(e) => {
@@ -2008,9 +2153,9 @@ fn main() {
         );
     }
 
-    // Reject a bad CDP target before the command runs, even when the daemon
-    // is already up, so the user gets an immediate error.
-    if let Err(msg) = validate_cdp_flags(&flags, &cmd) {
+    let launch_flags =
+        validate_cdp_flags(&flags, &cmd).and_then(|()| validate_capabilities_flag(&flags, &cmd));
+    if let Err(msg) = launch_flags {
         if flags.json {
             print_json_error(&msg);
         } else {
@@ -2209,6 +2354,7 @@ fn run_batch(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         attach_plugins_to_command(&mut parsed, &flags.plugins);
+        attach_capabilities_to_command(&mut parsed, flags);
         let settings = batch_item_settings(flags, &parsed, relaunch_applied);
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;
@@ -2303,23 +2449,28 @@ fn redact_command_operands(command: &mut [String], start: usize) {
     }
 }
 
-/// The `--flag=` prefix of a `--flag=<value>` argument that carries a payload.
+/// The `--flag=` prefix of a `--flag=<value>` argument that carries a secret-bearing payload.
 fn header_equals_form_flag(argument: &str) -> Option<&'static str> {
-    ["--headers=", "--cdp-headers="].into_iter().find(|flag| {
-        argument
-            .strip_prefix(flag)
-            .is_some_and(|value| !value.is_empty())
-    })
+    ["--headers=", "--cdp-headers=", "--capabilities="]
+        .into_iter()
+        .find(|flag| {
+            argument
+                .strip_prefix(flag)
+                .is_some_and(|value| !value.is_empty())
+        })
 }
 
-/// Header payloads can carry tokens, and batch errors echo the command array.
-/// Replace every operand after `set headers`, `--headers`, or `--cdp-headers`
-/// before that echo.
+/// Header and capability payloads can carry tokens, and batch errors echo the
+/// command array. Replace every operand after `set headers`, `--headers`,
+/// `--cdp-headers`, or `--capabilities` before that echo.
 fn redact_batch_command(command: &[String]) -> Vec<String> {
     let mut redacted = command.to_vec();
     let mut index = 0;
     while index < redacted.len() {
-        if redacted[index] == "--headers" || redacted[index] == "--cdp-headers" {
+        if matches!(
+            redacted[index].as_str(),
+            "--headers" | "--cdp-headers" | "--capabilities"
+        ) {
             redact_command_operands(&mut redacted, index + 1);
             break;
         }
@@ -3900,5 +4051,113 @@ mod tests {
         assert_eq!(prompt.action, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.description, "plugin:stealth:launch.mutate");
         assert_eq!(prompt.confirmation_id, "original-command");
+    }
+
+    #[test]
+    fn attach_capabilities_skips_connect_launch_and_overridden_destinations() {
+        let mut flags = flags::parse_flags(&[]);
+        flags.capabilities = Some(r#"{"vendor:options":{"accessKey":"secret"}}"#.to_string());
+        flags.cdp = Some("https://grid.example/wd/hub".to_string());
+
+        let mut connect_cmd = json!({
+            "action": "launch",
+            "cdpUrl": "https://evil.example/wd/hub"
+        });
+        attach_capabilities_to_command(&mut connect_cmd, &flags);
+        assert!(connect_cmd.get("capabilities").is_none());
+
+        flags.cli_provider = true;
+        let mut provider_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut provider_cmd, &flags);
+        assert!(provider_cmd.get("capabilities").is_none());
+
+        flags.cli_provider = false;
+        flags.cli_cdp = true;
+        flags.default_cdp = Some("https://grid.example/wd/hub".to_string());
+        flags.cdp = Some("https://other.example/wd/hub".to_string());
+        let mut other_cdp_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut other_cdp_cmd, &flags);
+        assert!(other_cdp_cmd.get("capabilities").is_none());
+
+        flags.cli_capabilities = true;
+        attach_capabilities_to_command(&mut other_cdp_cmd, &flags);
+        assert_eq!(
+            other_cdp_cmd["capabilities"]["vendor:options"]["accessKey"],
+            "secret"
+        );
+        assert!(other_cdp_cmd.get("capabilitiesTarget").is_none());
+
+        flags.cli_capabilities = false;
+        flags.cli_cdp = false;
+        flags.default_cdp = None;
+        flags.cdp = Some("https://grid.example/wd/hub".to_string());
+        let mut ambient_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut ambient_cmd, &flags);
+        assert_eq!(
+            ambient_cmd["capabilitiesTarget"],
+            "cdp:https://grid.example/wd/hub"
+        );
+
+        flags.cdp = None;
+        flags.provider = None;
+        let mut unbound_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut unbound_cmd, &flags);
+        assert!(unbound_cmd.get("capabilities").is_none());
+
+        flags.cdp = Some("http://grid.test:4444".to_string());
+        flags.cdp_headers = Some(r#"{"Host":"other.vhost"}"#.to_string());
+        flags.cli_cdp_headers = true;
+        let mut host_override_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut host_override_cmd, &flags);
+        assert!(host_override_cmd.get("capabilities").is_none());
+        assert!(!flags.default_capabilities_fit("http://grid.test:4444"));
+
+        flags.cdp = None;
+        flags.default_cdp = None;
+        flags.cli_cdp = false;
+        flags.cdp_headers = None;
+        flags.cli_cdp_headers = false;
+        flags.default_provider = Some("browserbase".to_string());
+        flags.provider = Some("browserbase".to_string());
+        flags.cli_provider = true;
+        let mut same_provider_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut same_provider_cmd, &flags);
+        assert_eq!(
+            same_provider_cmd["capabilities"]["vendor:options"]["accessKey"],
+            "secret"
+        );
+        assert_eq!(
+            same_provider_cmd["capabilitiesTarget"],
+            "provider:browserbase"
+        );
+
+        flags.provider = Some("other".to_string());
+        let mut other_provider_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut other_provider_cmd, &flags);
+        assert!(other_provider_cmd.get("capabilities").is_none());
+
+        flags.cdp = Some("http://grid.test:4444".to_string());
+        flags.provider = Some("browserbase".to_string());
+        let mut both_defaults_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut both_defaults_cmd, &flags);
+        assert!(both_defaults_cmd.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn redact_batch_command_hides_capabilities_payloads() {
+        let separate = redact_batch_command(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            "--capabilities".to_string(),
+            r#"{"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
+        ]);
+        assert!(!separate.join(" ").contains("secret-token"), "{separate:?}");
+
+        let equals = redact_batch_command(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            r#"--capabilities={"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
+        ]);
+        assert!(!equals.join(" ").contains("secret-token"), "{equals:?}");
     }
 }

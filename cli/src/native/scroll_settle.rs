@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 
 use super::actions::DaemonState;
 use super::bidi::client::SANDBOX;
-use super::bidi::session::FirefoxSession;
+use super::bidi::session::BidiSession;
 use super::cdp::client::CdpClient;
+use super::command_spec::Protocol;
 
 const SETTLED: &[&str] = &[
     "click",
@@ -69,23 +70,23 @@ pub(crate) async fn after_input(
     if !should_settle(state, action, result) {
         return;
     }
-    let settled: Option<Result<Settle, tokio::time::error::Elapsed>> = match state.engine.as_str() {
-        "chrome" => match settle_target(state) {
+    let settled: Option<Result<Settle, tokio::time::error::Elapsed>> = match state.protocol() {
+        Some(Protocol::Cdp) => match settle_target(state) {
             Some(target) => Some(tokio::time::timeout(DEADLINE, settle_chrome(&target)).await),
             None => None,
         },
-        "firefox" => match state.firefox.as_ref() {
-            Some(firefox) => {
-                let tab = firefox.contexts.active_tab().to_string();
+        Some(Protocol::Bidi) => match state.bidi.as_ref() {
+            Some(session) => {
+                let tab = session.contexts.active_tab().to_string();
                 if tab.is_empty() {
                     None
                 } else {
-                    Some(tokio::time::timeout(DEADLINE, settle_firefox(firefox, &tab)).await)
+                    Some(tokio::time::timeout(DEADLINE, settle_bidi(session, &tab)).await)
                 }
             }
             None => None,
         },
-        _ => None,
+        Some(Protocol::WebDriver) | None => None,
     };
     match settled {
         Some(Ok(Settle::Done)) | None => {}
@@ -120,7 +121,7 @@ fn should_settle(state: &DaemonState, action: &str, result: &Result<Value, Strin
     if state.pending_dialog.is_some() {
         return false;
     }
-    matches!(state.engine.as_str(), "chrome" | "firefox")
+    matches!(state.protocol(), Some(Protocol::Cdp | Protocol::Bidi))
 }
 
 /// Collects what a Chrome settle run needs, or `None` when there is no active
@@ -136,15 +137,15 @@ fn settle_target(state: &DaemonState) -> Option<SettleTarget> {
 }
 
 /// Runs the settle check in every context of `tab`, ending early when a prompt opens there.
-async fn settle_firefox(firefox: &FirefoxSession, tab: &str) -> Settle {
-    let contexts = firefox.contexts.in_tab(tab);
+async fn settle_bidi(session: &BidiSession, tab: &str) -> Settle {
+    let contexts = session.contexts.in_tab(tab);
     let args = vec![
         json!(CAP.as_millis() as u64),
         json!(QUIET.as_millis() as u64),
     ];
     let pending = async {
         let calls = futures_util::future::join_all(contexts.iter().map(|context| {
-            firefox
+            session
                 .bidi
                 .call_function_in_sandbox(context, SANDBOX, SETTLE_JS, args.clone())
         }))
@@ -159,7 +160,7 @@ async fn settle_firefox(firefox: &FirefoxSession, tab: &str) -> Settle {
                 .collect(),
         ))
     };
-    match firefox.race_prompt(tab, pending).await {
+    match session.race_prompt(tab, pending).await {
         Ok(Some(settle)) => settle,
         Ok(None) | Err(_) => Settle::Done,
     }
@@ -266,6 +267,7 @@ fn verdict(results: Vec<Settle>) -> Settle {
 mod tests {
     use super::*;
     use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
+    use crate::native::webdriver::backend::WebDriverSession;
     use serde_json::json;
 
     enum Call {
@@ -439,9 +441,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_settled_and_non_chrome_engines_exit_early() {
-        let mut state = DaemonState::new();
-        state.engine = "chrome".to_string();
+    async fn non_settled_actions_and_claimed_responses_skip_the_wait() {
+        let mock = spawn_mock(Call::Value("settled"), "S1").await;
+        let mut state = chrome_state(&mock).await;
         let ok = ok_result();
 
         assert!(should_settle(&state, "click", &ok));
@@ -455,28 +457,62 @@ mod tests {
         ));
         state.pending_dialog = Some(crate::native::actions::PendingDialog::default());
         assert!(!should_settle(&state, "click", &ok));
-        state.pending_dialog = None;
-        state.engine = "safari".to_string();
-        assert!(!should_settle(&state, "click", &ok));
+    }
 
-        for engine in ["chrome", "firefox", "safari"] {
-            state.engine = engine.to_string();
+    #[tokio::test]
+    async fn sessions_without_a_scroll_protocol_exit_early() {
+        let mut detached = DaemonState::new();
+        detached.engine = "chrome".to_string();
+        let mut webdriver = DaemonState::new();
+        webdriver.engine = "chrome".to_string();
+        webdriver.webdriver = Some(WebDriverSession::stub());
+
+        for mut state in [detached, webdriver] {
+            assert!(!should_settle(&state, "click", &ok_result()));
             let started = std::time::Instant::now();
-            after_input(&mut state, "click", &ok).await;
-            assert!(started.elapsed() < Duration::from_millis(500), "{engine}");
-            assert!(state.pending_action_warning().is_none(), "{engine}");
+            after_input(&mut state, "click", &ok_result()).await;
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(state.pending_action_warning().is_none());
         }
     }
 
-    fn firefox_state(firefox: FirefoxSession) -> DaemonState {
+    fn bidi_state(session: BidiSession) -> DaemonState {
         let mut state = DaemonState::new();
         state.engine = "firefox".to_string();
-        state.firefox = Some(firefox);
+        state.bidi = Some(session);
         state
     }
 
     #[tokio::test]
-    async fn firefox_tab_and_frame_contexts_decide_the_warning() {
+    async fn settle_follows_the_session_protocol_not_the_engine_name() {
+        let (session, _tx, _) = fake_session_with_replies(|message| {
+            if message["method"] == "script.callFunction" {
+                FakeReply::Result(json!({ "result": { "type": "string", "value": "moving" } }))
+            } else {
+                FakeReply::Result(json!({}))
+            }
+        })
+        .await;
+        let mut state = bidi_state(session);
+        state.engine = "zen".to_string();
+
+        assert!(should_settle(&state, "click", &ok_result()));
+
+        after_input(&mut state, "click", &ok_result()).await;
+        assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
+
+        let mut webdriver = DaemonState::new();
+        webdriver.engine = "zen".to_string();
+        webdriver.webdriver = Some(WebDriverSession::stub());
+        assert!(!should_settle(&webdriver, "click", &ok_result()));
+
+        let mut detached = DaemonState::new();
+        detached.engine = "firefox".to_string();
+        assert!(!should_settle(&detached, "click", &ok_result()));
+    }
+
+    #[tokio::test]
+    async fn bidi_tab_and_frame_contexts_decide_the_warning() {
         let called = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&called);
         let proper = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -503,9 +539,9 @@ mod tests {
             FakeReply::Result(json!({ "result": { "type": "string", "value": next } }))
         })
         .await;
-        let mut state = firefox_state(firefox);
+        let mut state = bidi_state(firefox);
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts
                 .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
             ff.contexts.record(&json!({"context": "ctx-other"}));
@@ -532,13 +568,13 @@ mod tests {
             }
         })
         .await;
-        let mut state = firefox_state(firefox);
+        let mut state = bidi_state(firefox);
         after_input(&mut state, "click", &ok_result()).await;
         assert!(state.pending_action_warning().is_none());
     }
 
     #[tokio::test]
-    async fn prompt_during_firefox_settle_returns_promptly_without_warning() {
+    async fn prompt_during_bidi_settle_returns_promptly_without_warning() {
         let (firefox, tx, _) = fake_session_with_replies(|message| {
             if message["method"] == "script.callFunction" {
                 FakeReply::Silent
@@ -547,7 +583,7 @@ mod tests {
             }
         })
         .await;
-        let mut state = firefox_state(firefox);
+        let mut state = bidi_state(firefox);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let _ = tx.send(json!({
@@ -573,9 +609,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_firefox_settle_warns_at_deadline_without_error() {
+    async fn stalled_bidi_settle_warns_at_deadline_without_error() {
         let (firefox, _tx, _) = fake_session_with_replies(|_| FakeReply::Silent).await;
-        let mut state = firefox_state(firefox);
+        let mut state = bidi_state(firefox);
 
         tokio::time::pause();
         let started = tokio::time::Instant::now();
@@ -586,6 +622,6 @@ mod tests {
         assert!(elapsed >= DEADLINE, "{elapsed:?}");
         assert_eq!(state.pending_action_warning(), Some(STILL_SCROLLING));
         assert!(state.pending_dialog.is_none());
-        assert!(state.firefox.is_some());
+        assert!(state.bidi.is_some());
     }
 }
