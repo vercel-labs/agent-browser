@@ -113,6 +113,8 @@ agent-browser get box <sel>           # Get bounding box
 agent-browser get styles <sel>        # Get computed styles
 ```
 
+`get attr` prints the attribute value, and an empty line when the attribute is missing, the way `get value` prints an empty line for an empty field. With `--json`, a missing attribute is `null`, so a script can tell it apart from an attribute that holds the text `null`.
+
 `get cdp-url` reports the CDP WebSocket URL of a browser that is already running. It requires a running browser and never launches one. A batch containing only `get cdp-url` commands also skips browser launch. A mixed batch can launch a browser for its other commands.
 
 ## Read agent-friendly text

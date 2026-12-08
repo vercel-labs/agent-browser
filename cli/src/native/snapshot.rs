@@ -752,6 +752,267 @@ pub async fn take_snapshot(
     Ok(finish_snapshot(lines, options))
 }
 
+/// Whether a modal dialog candidate is on screen. Chrome drops the dialogs it hides with
+/// `display: none` or `aria-hidden="true"`, but it keeps a closed, transparent, off-canvas,
+/// clipped, or sizeless one in the accessibility tree, so the element, its composited style,
+/// and the viewport decide together. A dialog that cannot be seen must never hide the page, so
+/// every ambiguous case answers "not visible".
+const MODAL_DIALOG_VISIBLE_FUNCTION: &str = r#"function() {
+    // A native <dialog> that is not open paints nothing, whatever a stylesheet says about its
+    // display, because the terminal state of the dialog hides it from the user agent.
+    if (this.tagName === 'DIALOG' && !this.open) return false;
+    const style = window.getComputedStyle(this);
+    if (style.display === 'none') return false;
+    if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    // checkVisibility covers the two cases this element's own computed style cannot: opacity
+    // composites through the ancestors, so an inherited transparent wrapper hides the dialog,
+    // and content-visibility: auto skips painting the whole subtree. The fallback walks the
+    // ancestor chain for opacity on its own when the method is missing.
+    const self = this;
+    if (typeof self.checkVisibility === 'function') {
+        const options = { opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true };
+        if (!self.checkVisibility(options)) return false;
+    } else {
+        for (let el = self; el; el = el.parentElement) {
+            if (parseFloat(window.getComputedStyle(el).opacity) === 0) return false;
+        }
+    }
+    // Chrome keeps a sizeless dialog in the accessibility tree, so the box decides that case.
+    const rect = self.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) return false;
+    // An off-canvas drawer (left: -10000px, transform: translateX(-100%)) has a box but no
+    // pixel inside the viewport, so part of the box has to land on screen.
+    const viewWidth = document.documentElement.clientWidth || window.innerWidth;
+    const viewHeight = document.documentElement.clientHeight || window.innerHeight;
+    const screen = {
+        left: Math.max(rect.left, 0),
+        top: Math.max(rect.top, 0),
+        right: Math.min(rect.right, viewWidth),
+        bottom: Math.min(rect.bottom, viewHeight),
+    };
+    if (!(screen.right > screen.left) || !(screen.bottom > screen.top)) return false;
+    // A clip keeps the box and drops the painted pixels (clip-path: inset(50%) leaves nothing,
+    // and clip: rect(0px, 1px, 1px, 0px) leaves a sliver), and no computed style reports the
+    // result as a size. A clip reaches a dialog from its own style or from any ancestor: a
+    // wrapper clipped to nothing takes every dialog laid out inside it off screen, so every
+    // clipping ancestor narrows the visible box. A shadow root hides the chain from
+    // parentElement, so its host carries the walk into the tree above it.
+    if (style.clipPath !== 'none' || style.clip !== 'auto') {
+        // A clipped box with pointer-events: none cannot be hit-tested, so it counts as hidden.
+        if (style.pointerEvents === 'none') return false;
+    }
+    let clipped = false;
+    // Overflow alone can empty the box, so whether that clip really lands is left to the hit test.
+    let unsettled = false;
+    let visible = screen;
+    for (let el = self; el; el = el.parentElement || el.getRootNode().host) {
+        const elStyle = window.getComputedStyle(el);
+        const clipsItsBox = elStyle.clipPath !== 'none' || elStyle.clip !== 'auto';
+        const clipsOverflow = elStyle.overflowX !== 'visible' || elStyle.overflowY !== 'visible';
+        if (!clipsItsBox && !clipsOverflow) continue;
+        const box = el.getBoundingClientRect();
+        visible = {
+            left: Math.max(visible.left, box.left),
+            top: Math.max(visible.top, box.top),
+            right: Math.min(visible.right, box.right),
+            bottom: Math.min(visible.bottom, box.bottom),
+        };
+        if (!(visible.right > visible.left) || !(visible.bottom > visible.top)) {
+            // clip-path and clip cut the dialog wherever they sit on the chain. Overflow only
+            // cuts the boxes laid out inside it, so a box that escapes it (position: fixed, or
+            // position: absolute below its containing block) still paints and leaves the hit
+            // test below to decide.
+            if (clipsItsBox) return false;
+            unsettled = true;
+            break;
+        }
+        clipped = clipped || clipsItsBox;
+    }
+    // Without a clip the narrowed box is on screen as it stands.
+    if (!clipped && !unsettled) return true;
+    // elementsFromPoint lists every box painted at that point, so a dialog covered by another
+    // dialog is still on screen and only a dialog with nothing painted there is not. A dialog
+    // inside a shadow root has to ask its own tree, because document.elementsFromPoint stops at
+    // the shadow host and reports the host rather than the clipped dialog.
+    const point = unsettled ? screen : visible;
+    const cx = (point.left + point.right) / 2;
+    const cy = (point.top + point.bottom) / 2;
+    const root = self.getRootNode();
+    const hits = typeof root.elementsFromPoint === 'function'
+        ? root.elementsFromPoint(cx, cy)
+        : document.elementsFromPoint(cx, cy);
+    return hits.some(function(el) { return el === self || self.contains(el); });
+}"#;
+
+/// Render root for the topmost visible `aria-modal` dialog, if one is open. Content outside an
+/// open modal dialog is as unreachable for a screen reader as it is for the user, so it leaves
+/// the snapshot. A dialog that is closed or hidden never hides the page.
+async fn modal_dialog_scope(
+    client: &CdpClient,
+    session_id: &str,
+    nodes: &[AXNode],
+) -> Option<usize> {
+    let targets: Vec<(usize, i64)> = modal_dialog_candidates(nodes)
+        .into_iter()
+        .filter_map(|idx| {
+            nodes[idx]
+                .backend_d_o_m_node_id
+                .map(|backend_node_id| (idx, backend_node_id))
+        })
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let mut visible = HashSet::new();
+    for (idx, shown) in
+        call_on_nodes(client, session_id, &targets, MODAL_DIALOG_VISIBLE_FUNCTION).await
+    {
+        if shown.as_bool() == Some(true) {
+            visible.insert(idx);
+        }
+    }
+    // One visible dialog needs no ranking, and the paint order capture walks the whole document,
+    // so it only pays for itself once a page really stacks two dialogs.
+    if visible.len() < 2 {
+        return visible.into_iter().next();
+    }
+    let paint_orders = modal_dialog_paint_orders(client, session_id).await;
+    topmost_modal_dialog(nodes, &visible, &paint_orders)
+}
+
+/// Accessibility nodes that declare an open modal dialog, by position in the capture.
+fn modal_dialog_candidates(nodes: &[AXNode]) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            !node.ignored.unwrap_or(false)
+                && matches!(
+                    normalize_ax_role(extract_ax_string(&node.role)).as_str(),
+                    "dialog" | "alertdialog"
+                )
+                && node.properties.iter().flatten().any(|property| {
+                    property.name == "modal" && property.value.value == Some(Value::Bool(true))
+                })
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Paint order of every layout node in the frame, keyed by `backendNodeId`. `DOMSnapshot` lists
+/// the layout tree in paint order, so a node's place in that list is the browser's own answer to
+/// which element the user sees on top, whatever the DOM nesting or the `z-index` says. Empty when
+/// the capture is unavailable, which leaves the ranking its document order fallback.
+async fn modal_dialog_paint_orders(client: &CdpClient, session_id: &str) -> HashMap<i64, i64> {
+    let snapshot = client
+        .send_command(
+            "DOMSnapshot.captureSnapshot",
+            Some(serde_json::json!({ "computedStyles": [], "includePaintOrder": true })),
+            Some(session_id),
+        )
+        .await;
+    let Ok(snapshot) = snapshot else {
+        return HashMap::new();
+    };
+    let mut orders: HashMap<i64, i64> = HashMap::new();
+    for document in snapshot["documents"].as_array().into_iter().flatten() {
+        let Some(backend_ids) = document
+            .pointer("/nodes/backendNodeId")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let layout = document.get("layout");
+        let node_indices = layout
+            .and_then(|layout| layout.get("nodeIndex"))
+            .and_then(Value::as_array);
+        let paint_orders = layout
+            .and_then(|layout| layout.get("paintOrders"))
+            .and_then(Value::as_array);
+        let (Some(node_indices), Some(paint_orders)) = (node_indices, paint_orders) else {
+            continue;
+        };
+        for (entry, node_index) in node_indices.iter().enumerate() {
+            let backend_node_id = node_index
+                .as_u64()
+                .and_then(|index| backend_ids.get(index as usize))
+                .and_then(Value::as_i64);
+            let paint_order = paint_orders.get(entry).and_then(Value::as_i64);
+            let (Some(backend_node_id), Some(paint_order)) = (backend_node_id, paint_order) else {
+                continue;
+            };
+            orders
+                .entry(backend_node_id)
+                .and_modify(|known| *known = (*known).max(paint_order))
+                .or_insert(paint_order);
+        }
+    }
+    orders
+}
+
+/// The visible candidate painted last, which is the one the user sees on top. Paint order comes
+/// from the browser's layout tree, so a dialog nested deep in the DOM, a later sibling with a
+/// lower `z-index`, and a dialog portaled to `<body>` all rank the way they render. A candidate
+/// without a paint order (the capture failed, or the node has no layout box) leaves the last
+/// candidate in document order, the same tie-break a stack of equal `z-index` dialogs follows.
+fn topmost_modal_dialog(
+    nodes: &[AXNode],
+    candidates: &HashSet<usize>,
+    paint_orders: &HashMap<i64, i64>,
+) -> Option<usize> {
+    let mut painted: Option<(i64, usize)> = None;
+    let mut last_in_document = None;
+    for idx in ax_document_order(nodes) {
+        if !candidates.contains(&idx) {
+            continue;
+        }
+        last_in_document = Some(idx);
+        let order = nodes[idx]
+            .backend_d_o_m_node_id
+            .and_then(|backend_node_id| paint_orders.get(&backend_node_id).copied());
+        let Some(order) = order else {
+            continue;
+        };
+        if painted.is_none_or(|(best, _)| order >= best) {
+            painted = Some((order, idx));
+        }
+    }
+    painted.map(|(_, idx)| idx).or(last_in_document)
+}
+
+/// Every accessibility node in document order. A capture lists parents before children but not
+/// in document order, so the child ids decide the walk.
+fn ax_document_order(nodes: &[AXNode]) -> Vec<usize> {
+    let id_to_idx = ax_node_index_by_id(nodes);
+    let mut is_child = vec![false; nodes.len()];
+    for node in nodes {
+        for child in node.child_ids.iter().flatten() {
+            if let Some(&idx) = id_to_idx.get(child.as_str()) {
+                is_child[idx] = true;
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut seen = vec![false; nodes.len()];
+    let mut stack: Vec<usize> = (0..nodes.len())
+        .rev()
+        .filter(|&idx| !is_child[idx])
+        .collect();
+    while let Some(idx) = stack.pop() {
+        if seen[idx] {
+            continue;
+        }
+        seen[idx] = true;
+        order.push(idx);
+        for child in nodes[idx].child_ids.iter().flatten().rev() {
+            if let Some(&child_idx) = id_to_idx.get(child.as_str()) {
+                stack.push(child_idx);
+            }
+        }
+    }
+    order
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn take_snapshot_inner(
     client: &CdpClient,
@@ -882,6 +1143,16 @@ async fn take_snapshot_inner(
         scope.as_ref().map(|(_, matched_roots)| matched_roots),
     );
 
+    // Chrome prunes the page for a native `<dialog>.showModal()` but not for `aria-modal="true"`
+    // on another element, so an open modal dialog scopes the snapshot itself. An explicit
+    // selector keeps its own scope: a child frame keeps `options.selector` while its own
+    // `selector_backend_ids` are resolved per document, so the selector itself has to decide.
+    let modal_root = if options.selector.is_some() {
+        None
+    } else {
+        modal_dialog_scope(client, effective_session_id, &ax_tree.nodes).await
+    };
+
     // When a selector is given, render from the matched scope roots in page order.
     let effective_roots = if let Some((_, matched_roots)) = scope.as_ref() {
         let id_set = selector_backend_ids.expect("selector scope keeps its backend ids");
@@ -902,6 +1173,8 @@ async fn take_snapshot_inner(
             ));
         }
         roots
+    } else if let Some(root) = modal_root {
+        vec![root]
     } else {
         root_indices
     };
@@ -929,7 +1202,8 @@ async fn take_snapshot_inner(
         document_is_known,
     );
 
-    let rendered = selector_backend_ids.map(|_| reachable_indices(&tree_nodes, &effective_roots));
+    let rendered = (selector_backend_ids.is_some() || modal_root.is_some())
+        .then(|| reachable_indices(&tree_nodes, &effective_roots));
     let hint_nodes = hint_targets(&tree_nodes, rendered.as_deref());
     for (idx, hint) in call_on_nodes(client, effective_session_id, &hint_nodes, HINT_FUNCTION).await
     {
@@ -4036,5 +4310,225 @@ mod cdp_scope_regressions {
             .await
             .0;
         assert_eq!(scoped.tree.trim(), "- StaticText \"World\"");
+    }
+}
+
+#[cfg(test)]
+mod modal_dialog_scope_selection {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, role: &str, modal: Option<bool>, children: &[&str]) -> AXNode {
+        AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(json!(role)),
+            }),
+            name: None,
+            value: None,
+            description: None,
+            properties: modal.map(|modal| {
+                vec![AXProperty {
+                    name: "modal".to_string(),
+                    value: AXValue {
+                        value_type: "boolean".to_string(),
+                        value: Some(json!(modal)),
+                    },
+                }]
+            }),
+            child_ids: Some(children.iter().map(|id| id.to_string()).collect()),
+            backend_d_o_m_node_id: None,
+            ignored: None,
+        }
+    }
+
+    fn painted(mut node: AXNode, backend_node_id: i64) -> AXNode {
+        node.backend_d_o_m_node_id = Some(backend_node_id);
+        node
+    }
+
+    fn ignored(mut node: AXNode) -> AXNode {
+        node.ignored = Some(true);
+        node
+    }
+
+    fn all_visible(nodes: &[AXNode]) -> HashSet<usize> {
+        modal_dialog_candidates(nodes).into_iter().collect()
+    }
+
+    fn paint(orders: &[(i64, i64)]) -> HashMap<i64, i64> {
+        orders.iter().copied().collect()
+    }
+
+    #[test]
+    fn single_modal_dialog_is_the_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "main", None, &["3", "4"]),
+            node("3", "button", None, &[]),
+            node("4", "dialog", Some(true), &["5"]),
+            node("5", "slider", None, &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(3),
+            "a visible aria-modal dialog is the render root"
+        );
+    }
+
+    #[test]
+    fn modal_alertdialog_is_the_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "alertdialog", Some(true), &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_dialog_without_the_modal_state_does_not_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "dialog", None, &[]),
+            node("3", "dialog", Some(false), &[]),
+        ];
+        assert!(modal_dialog_candidates(&nodes).is_empty());
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ignored_modal_dialog_does_not_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "button", None, &[]),
+            ignored(node("3", "dialog", Some(true), &[])),
+        ];
+        assert!(modal_dialog_candidates(&nodes).is_empty());
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dialog_without_a_box_does_not_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "button", None, &[]),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        assert_eq!(
+            modal_dialog_candidates(&nodes),
+            vec![2],
+            "the capture keeps a zero-size dialog, so only the DOM check rules it out"
+        );
+        let verified_nothing = HashSet::new();
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &verified_nothing, &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dialog_inside_another_one_wins() {
+        // The capture lists these in breadth-first order, not document order.
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "dialog", Some(true), &["4", "3"]),
+            node("3", "dialog", Some(true), &[]),
+            node("4", "button", None, &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(2),
+            "the inner dialog is painted above the one that contains it"
+        );
+    }
+
+    #[test]
+    fn the_later_of_two_sibling_dialogs_wins() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "dialog", Some(true), &[]),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(2),
+            "the dialog opened last is the one in front when nothing says otherwise"
+        );
+    }
+
+    #[test]
+    fn a_hidden_dialog_leaves_the_other_visible_one_in_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "dialog", Some(true), &[]),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        let visible = HashSet::from([1]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &visible, &HashMap::new()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_dialog_loses_to_the_higher_portaled_one() {
+        // The confirm dialog is a child of <body> with z-index 20; the filters dialog sits four
+        // levels down with z-index 10, so it is deeper but painted underneath.
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "6"]),
+            node("2", "main", None, &["3"]),
+            node("3", "div", None, &["4"]),
+            node("4", "div", None, &["5"]),
+            painted(node("5", "dialog", Some(true), &[]), 105),
+            painted(node("6", "dialog", Some(true), &[]), 106),
+        ];
+        let orders = paint(&[(105, 7), (106, 9)]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &orders),
+            Some(5),
+            "paint order beats tree depth"
+        );
+    }
+
+    #[test]
+    fn an_earlier_dialog_wins_on_a_higher_z_index() {
+        // The first dialog has z-index 10 and the later one z-index 1, so the later one is
+        // painted underneath even though it arrives last in the tree.
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            painted(node("2", "dialog", Some(true), &[]), 20),
+            painted(node("3", "dialog", Some(true), &[]), 21),
+        ];
+        let orders = paint(&[(20, 9), (21, 4)]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &orders),
+            Some(1),
+            "the higher z-index dialog is on top"
+        );
+    }
+
+    #[test]
+    fn the_one_candidate_with_a_paint_order_wins() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            painted(node("2", "dialog", Some(true), &[]), 30),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        let orders = paint(&[(30, 4)]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &orders),
+            Some(1),
+            "a candidate with no paint order cannot outrank one the browser placed"
+        );
     }
 }

@@ -315,15 +315,18 @@ fn format_storage_text(data: &serde_json::Value) -> Option<String> {
     Some(format!("{}: {}", key, format_storage_value(value)))
 }
 
-/// `get attr` reports a missing attribute as JSON null. Without this branch the
-/// generic string handler finds nothing and the command looks like a success.
+/// `get attr` prints the attribute value, and an empty line for a missing attribute, the way
+/// `get value` prints an empty line for an empty field. `--json` still reports the missing
+/// attribute as null, so a script can tell it apart from an attribute that holds text.
+/// Without this branch the generic string handler finds nothing and the command looks like a
+/// success.
 fn format_get_attribute_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     if action != Some("getattribute") {
         return None;
     }
     let value = data.get("value")?;
     Some(match value {
-        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Null => String::new(),
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
     })
@@ -3502,6 +3505,10 @@ Compact snapshots keep visible text, status text, and their direct ancestors.
 Empty sibling branches are removed. Interactive snapshots filter out noninteractive content. MCP snapshots default to interactive; set
 interactive to false to retain visible text and status text.
 
+While a visible aria-modal dialog is open, a snapshot without a selector shows
+only the topmost one. A closed, hidden, transparent, off-canvas, or sizeless
+dialog does not hide the page.
+
 Hints:
 Controls with an empty or duplicated accessible name print hint="..." after
 the ref, read from the icon, image file, data-testid/name/id, and nearest row.
@@ -5979,11 +5986,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn get_attr_text_distinguishes_missing_empty_and_literal_null() {
+    fn get_attr_text_prints_a_missing_attribute_as_an_empty_line() {
         let text = |value: serde_json::Value| {
             format_get_attribute_text(Some("getattribute"), &json!({ "value": value }))
         };
-        assert_eq!(text(serde_json::Value::Null).as_deref(), Some("null"));
+        assert_eq!(text(serde_json::Value::Null).as_deref(), Some(""));
         assert_eq!(text(json!("")).as_deref(), Some(""));
         assert_eq!(text(json!("null")).as_deref(), Some("null"));
         assert_eq!(text(json!("button")).as_deref(), Some("button"));
