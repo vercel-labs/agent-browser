@@ -682,6 +682,35 @@ fn session_cap_is_shared_by_cli_and_mcp() {
     let _ = run(command(&home).args(["--session", "cli", "close"]), "");
 }
 
+/// An explicit `--max-sessions 0` is the unlimited override for the tool
+/// subprocesses too: a positive cap in the server's environment (or config)
+/// must not come back in the child and refuse a second session.
+#[test]
+fn explicit_unlimited_max_sessions_reaches_tool_subprocesses() {
+    let home = tempfile::tempdir().unwrap();
+
+    for session in ["one", "two"] {
+        let out = run(
+            command(&home).env("AGENT_BROWSER_MAX_SESSIONS", "1").args([
+                "--max-sessions",
+                "0",
+                "mcp",
+                "call",
+                "agent_browser_stream_status",
+                "-",
+            ]),
+            &format!(r#"{{"session":"{session}"}}"#),
+        );
+        let result: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert_eq!(result["isError"], false, "{result}");
+    }
+
+    for session in ["one", "two"] {
+        let _ = run(command(&home).args(["--session", session, "close"]), "");
+    }
+}
+
 /// `--max-sessions` on the MCP command line is the server's cap, so the CLI
 /// subprocesses it starts enforce it too instead of accepting and ignoring it.
 #[test]

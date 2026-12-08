@@ -2010,7 +2010,19 @@ fn main() {
 
     let plugin_registry_json =
         serde_json::to_string(&flags.plugins).unwrap_or_else(|_| "[]".to_string());
-    let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
+    let command_action = cmd.get("action").and_then(|v| v.as_str());
+    let is_close = command_action == Some("close");
+    // `confirm` and `deny` answer a close that parked for a confirmation, and
+    // the exempt daemon that parked it is the only one that can finish it. A
+    // full cap must not refuse that daemon, or the cleanup the close started
+    // could never complete, so these start exempt like the `close` itself while
+    // the session is exempt. Any other command for the session is still
+    // admitted like any other.
+    let answers_parked_close = matches!(command_action, Some("confirm" | "deny"))
+        && session_files::SessionFile::Exempt
+            .path_in(&get_socket_dir(), &flags.session)
+            .exists();
+    let starts_exempt = is_close || answers_parked_close;
     let daemon_opts = DaemonOptions {
         headed: flags.headed,
         debug: flags.debug,
@@ -2055,12 +2067,18 @@ fn main() {
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
         // A close must always reach its daemon: refusing it at the ceiling
-        // would block the cleanup that frees a slot. `close --all` already
-        // starts daemons with `DaemonOptions::bare()`.
-        max_sessions: if is_close { None } else { flags.max_sessions },
+        // would block the cleanup that frees a slot. A parked close's
+        // confirmation is the same cleanup one step later, so it starts the
+        // same way. `close --all` already starts daemons with
+        // `DaemonOptions::bare()`.
+        max_sessions: if starts_exempt {
+            None
+        } else {
+            flags.max_sessions
+        },
         // The daemon records the exemption it started with, so a later
         // command cannot keep using an uncapped daemon for this session.
-        close_exempt: is_close,
+        close_exempt: starts_exempt,
     };
 
     // A `close` with no daemon to answer it and no stored settings to enforce

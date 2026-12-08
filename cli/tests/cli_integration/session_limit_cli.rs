@@ -682,6 +682,76 @@ fn close_exemption_is_cleared_when_the_session_fits() {
     stop_parked(&dir, "parked");
 }
 
+/// A close parked for a confirmation must always be completable: the `confirm`
+/// runs against the exempt daemon the close started, so a cap that another
+/// session filled in the meantime must not refuse it.
+#[test]
+fn parked_close_confirmation_completes_at_the_cap() {
+    let dir = Dir::new();
+    assert!(dir.capped_start("worker", "1").status.success());
+
+    let out = parked_close(&dir);
+    let dumped = text(&out);
+    let response: Value = serde_json::from_slice(&out.stdout).expect("json response");
+    assert_eq!(response["data"]["confirmation_required"], true, "{dumped}");
+    let confirmation = response["data"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation id")
+        .to_string();
+
+    let mut cmd = dir.command("parked");
+    cmd.env("AGENT_BROWSER_MAX_SESSIONS", "1");
+    let out = cmd
+        .args(["--json", "confirm", &confirmation])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains(LIMIT_PREFIX), "{}", text(&out));
+    wait_for(|| !dir.socket_accepts("parked"));
+    assert!(
+        dir.pid("parked").is_none(),
+        "the confirmed close stopped the exempt daemon"
+    );
+    assert!(!dir.sockets().join("parked.exempt").exists());
+    assert!(
+        dir.socket_accepts("worker"),
+        "the session that holds the cap slot is untouched"
+    );
+}
+
+/// Declining a parked close happens the same way: the `deny` reaches the exempt
+/// daemon that parked it even while the cap is full.
+#[test]
+fn parked_close_denial_completes_at_the_cap() {
+    let dir = Dir::new();
+    assert!(dir.capped_start("worker", "1").status.success());
+
+    let out = parked_close(&dir);
+    let response: Value = serde_json::from_slice(&out.stdout).expect("json response");
+    let confirmation = response["data"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation id")
+        .to_string();
+
+    let mut cmd = dir.command("parked");
+    cmd.env("AGENT_BROWSER_MAX_SESSIONS", "1");
+    let out = cmd
+        .args(["--json", "deny", &confirmation])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains(LIMIT_PREFIX), "{}", text(&out));
+    assert!(
+        dir.socket_accepts("parked"),
+        "a denied close leaves the session running"
+    );
+    stop_parked(&dir, "parked");
+}
+
 /// While a session is replaced its daemon files are gone for a moment and its
 /// `.restart` marker stands in for it, so another session's start counts it.
 #[test]

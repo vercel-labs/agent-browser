@@ -2860,6 +2860,9 @@ struct ServerSettings {
     content_boundaries: bool,
     max_output: Option<usize>,
     pinned_session: Option<String>,
+    /// The ceiling every tool subprocess is started with: `Some(n)` with
+    /// `n > 0` caps, `Some(0)` is the explicit unlimited override, and `None`
+    /// leaves the subprocess to its own environment and config.
     max_sessions: Option<usize>,
 }
 
@@ -2879,8 +2882,11 @@ impl ServerSettings {
             max_output: flags.max_output,
             pinned_session: (flags.session_source != "default").then(|| flags.session.clone()),
             // The server's own ceiling applies to every tool call it runs, the
-            // same way a flag on the CLI command line would.
-            max_sessions: flags.max_sessions.filter(|limit| *limit > 0),
+            // same way a flag on the CLI command line would. `0` is kept: it is
+            // the explicit unlimited override, and dropping it would let a
+            // positive cap in the server's environment or config reach the
+            // subprocess after the server's command line said otherwise.
+            max_sessions: flags.max_sessions,
         }
     }
 
@@ -2892,10 +2898,11 @@ impl ServerSettings {
             content_boundaries: false,
             max_output: None,
             pinned_session: env::var("AGENT_BROWSER_SESSION").ok(),
+            // `0` is kept here too, so the override means the same thing with
+            // and without a started server.
             max_sessions: env::var(crate::admission::MAX_SESSIONS_ENV)
                 .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|limit| *limit > 0),
+                .and_then(|value| value.trim().parse::<usize>().ok()),
         }
     }
 
@@ -3036,7 +3043,9 @@ fn cli_tool_args_at(
     // caller that picked one would put its daemon outside this server's
     // ceiling. Refuse the typed argument here and `--namespace` in extraArgs
     // below, so a capped server's cap cannot be escaped.
-    let capped = server_settings().max_sessions.is_some();
+    let capped = server_settings()
+        .max_sessions
+        .is_some_and(|limit| limit > 0);
     if capped && optional_string(arguments, "namespace")?.is_some() {
         return Err(ProtocolError::invalid_params(
             "Tool arguments may not set namespace when this MCP server enforces --max-sessions: \
@@ -5206,7 +5215,9 @@ fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Resu
     // The server's ceiling is resolved once from its own flags, environment, or
     // config, so every tool call it starts carries the same one. Without this,
     // `agent-browser --max-sessions 1 mcp ...` would accept the flag and only
-    // the server's own daemonless work would obey it.
+    // the server's own daemonless work would obey it. An explicit `0` travels
+    // as well, so it overrides a positive cap the subprocess would otherwise
+    // inherit or read from config, instead of the override stopping here.
     if let Some(limit) = server_settings().max_sessions {
         command.env(crate::admission::MAX_SESSIONS_ENV, limit.to_string());
     }
@@ -9455,6 +9466,31 @@ mod flag_shaped_values {
             max_sessions: Some(max_sessions),
             ..pinned(pinned_session)
         }
+    }
+
+    /// `--max-sessions 0` is the explicit unlimited override and stays in the
+    /// settings, so tool subprocesses get it too; an omitted flag stays `None`,
+    /// which leaves the subprocess to its own environment and config.
+    #[test]
+    fn server_settings_keep_an_explicit_unlimited_max_sessions() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            crate::admission::MAX_SESSIONS_ENV,
+            "AGENT_BROWSER_CONFIG",
+        ]);
+        guard.remove(crate::admission::MAX_SESSIONS_ENV);
+        guard.remove("AGENT_BROWSER_CONFIG");
+        let settings = |extra: &[&str]| {
+            let args: Vec<String> = extra
+                .iter()
+                .chain(["mcp", "--tools", "state"].iter())
+                .map(|arg| arg.to_string())
+                .collect();
+            ServerSettings::from_flags(&crate::flags::parse_flags(&args)).max_sessions
+        };
+
+        assert_eq!(settings(&[]), None);
+        assert_eq!(settings(&["--max-sessions", "0"]), Some(0));
+        assert_eq!(settings(&["--max-sessions", "3"]), Some(3));
     }
 
     /// A capped server refuses a caller-supplied namespace: its sessions live

@@ -328,6 +328,32 @@ fn is_zombie(_pid: u32) -> bool {
     false
 }
 
+/// 100ns ticks between 1601 (FILETIME) and 1970 (Rust's `SystemTime`).
+#[cfg(any(windows, test))]
+const FILETIME_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+
+/// `time` in Windows `FILETIME` ticks (100ns since 1601), sub-second part
+/// included. A daemon writes its pid record after it was created, so the record
+/// has to be compared at the precision the clock and the filesystem give it:
+/// truncating to whole seconds would put a daemon created in the same second
+/// after a record it actually wrote.
+#[cfg(any(windows, test))]
+fn record_ticks(time: SystemTime) -> u64 {
+    let since_epoch = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    FILETIME_EPOCH_OFFSET
+        + since_epoch.as_secs() * 10_000_000
+        + u64::from(since_epoch.subsec_nanos()) / 100
+}
+
+/// Whether a process created at `created` (FILETIME ticks) started after the
+/// pid record written at `record`.
+#[cfg(any(windows, test))]
+fn created_after_record(created: u64, record: SystemTime) -> bool {
+    created > record_ticks(record)
+}
+
 /// Whether the process behind `pid` started after `record` was written, which
 /// makes the record a reused pid rather than that process's own daemon.
 #[cfg(windows)]
@@ -337,20 +363,9 @@ fn started_after(pid: u32, record: &Path) -> bool {
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    /// 100ns ticks between 1601 (FILETIME) and 1970 (Rust's `SystemTime`).
-    const EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
-
-    let Ok(written) = fs::metadata(record).and_then(|meta| meta.modified()) else {
+    let Ok(record_time) = fs::metadata(record).and_then(|meta| meta.modified()) else {
         return false;
     };
-    let Ok(age) = SystemTime::now().duration_since(written) else {
-        return false;
-    };
-    let record_time = SystemTime::now() - age;
-    let since_epoch = record_time
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let record_ticks = EPOCH_OFFSET + since_epoch.as_secs() * 10_000_000;
 
     // SAFETY: the handle is closed before returning, and the FILETIME
     // pointers are to live locals that outlast the call.
@@ -372,7 +387,7 @@ fn started_after(pid: u32, record: &Path) -> bool {
             return false;
         }
         let created = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-        created > record_ticks
+        created_after_record(created, record_time)
     }
 }
 
@@ -597,6 +612,39 @@ mod tests {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         let rc = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) };
         assert_eq!(rc, 0, "age {}", path.to_string_lossy());
+    }
+
+    /// A pid record written in the same second as its daemon's creation still
+    /// postdates that creation: the comparison keeps sub-second precision, so a
+    /// daemon is not taken for a reused pid only because both fall in the same
+    /// second.
+    #[test]
+    fn pid_record_keeps_sub_second_precision() {
+        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // The daemon was created at T.200s and wrote its record at T.500s.
+        let record = second + Duration::from_millis(500);
+        assert_eq!(
+            record_ticks(second + Duration::from_millis(200)) / 10_000_000,
+            record_ticks(record) / 10_000_000,
+            "both fall in one whole second, the precision the old comparison truncated to"
+        );
+        assert!(
+            !created_after_record(record_ticks(second + Duration::from_millis(200)), record),
+            "a daemon created before its record is that record's daemon"
+        );
+        assert!(
+            !created_after_record(record_ticks(record), record),
+            "a creation and a record in the same tick are the same daemon"
+        );
+        // A pid handed to a process started at T.800s is a reused one.
+        assert!(
+            created_after_record(record_ticks(second + Duration::from_millis(800)), record),
+            "a process created after the record is not its daemon"
+        );
+        assert!(
+            created_after_record(record_ticks(second + Duration::from_secs(1)), record),
+            "a creation in the next second is after the record"
+        );
     }
 
     /// A record naming this process was left by a daemon whose pid the system
