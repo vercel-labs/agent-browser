@@ -98,9 +98,22 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
     None
 }
 
-/// Sort key that puts the installed Chrome build to prefer first.
+/// Sort key that puts the newest installed Chrome build first.
+///
+/// `chrome-158.0.8127.107` is newer than `chrome-158.0.8127.91`, but sorts
+/// before it as text, so the version parts are compared as numbers. A name
+/// that isn't a dotted version sorts after every version, in reverse text
+/// order as before.
 fn chrome_dir_sort_key(name: &std::ffi::OsStr) -> impl Ord {
-    std::cmp::Reverse(name.to_os_string())
+    let version = name
+        .to_str()
+        .and_then(|n| n.strip_prefix("chrome-"))
+        .and_then(|v| {
+            v.split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()
+        });
+    std::cmp::Reverse((version, name.to_os_string()))
 }
 
 fn chrome_binary_in_dir(dir: &Path) -> Option<PathBuf> {
