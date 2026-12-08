@@ -264,6 +264,42 @@ async fn e2e_campaign_click_hidden_check_control_under_its_own_face() {
         assert_eq!(get_data(&state_now)["checked"], false, "{state_now}");
     }
 
+    // (e) A press handler above the face's own container still runs when the
+    // Space press bubbles its click, and it sees the control as its target
+    // rather than the face. The face therefore no longer stands in for a
+    // pointer press: the click is refused and the control keeps its state.
+    assert_evaluate(
+        &mut state,
+        "delegated",
+        "window.__up = 0; document.body.addEventListener('pointerup', () => { window.__up += 1; }); true",
+        json!(true),
+    )
+    .await;
+    let delegated = execute_command(
+        &json!({"id": "delegated", "action": "click", "selector": format!("@{checkbox_ref}")}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        delegated["success"], false,
+        "expected a press handler above the container to refuse the click: {delegated}"
+    );
+    assert!(
+        delegated["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covered by <div.face>"),
+        "expected the drawn face in the refusal: {delegated}"
+    );
+    assert_evaluate(&mut state, "delegated-up", "window.__up", json!(0)).await;
+    assert_evaluate(
+        &mut state,
+        "delegated-events",
+        "window.__ev['cb'].input === 2 && window.__ev['cb'].change === 2",
+        json!(true),
+    )
+    .await;
+
     assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
     server.abort();
 }
@@ -293,6 +329,13 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         "<h3 style='margin:4px'><a id='report' href='/story/5'>Report</a></h3>",
         "<a id='save' href='/story/5' download tabindex='-1' style='position:absolute;inset:0'></a>",
         "</article>",
+        // An overlay whose hit-tested child runs its own click handler is a
+        // different press, even though the link itself is passive.
+        "<article style='position:relative;width:260px;height:40px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='scripted' href='/story/6'>Scripted story</a></h3>",
+        "<a id='scripted-overlay' href='/story/6' tabindex='-1' style='position:absolute;inset:0'>",
+        "<span id='scripted-face' style='display:block;width:100%;height:100%'></span></a>",
+        "</article>",
         // An overlay holding a role=button span runs that control, not the link.
         "<article style='position:relative;width:260px;height:40px;margin:20px'>",
         "<h3 style='margin:4px'><a id='shared' href='/story/4'>Shared story</a></h3>",
@@ -311,13 +354,20 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         " onclick='window.__fragB=(window.__fragB||0)+1; return false'></a>",
         "</article>",
         "<script>",
-        // A document-level observer records which element took each press and
-        // stops the navigation, so the same page stays loaded.
+        // A window-level observer records which element took each press and
+        // stops the navigation, so the same page stays loaded. It sits above the
+        // document, outside the press path the guard inspects, so it does not
+        // itself make the overlay a different press.
         "window.__pressed = [];",
-        "document.addEventListener('click', (e) => {",
+        "window.addEventListener('click', (e) => {",
         "  window.__pressed.push(e.target.id || e.target.tagName.toLowerCase());",
         "  e.preventDefault();",
         "}, true);",
+        // The hit-tested child of an overlay link running its own click handler
+        // makes that overlay a different press, however passive the link is.
+        "document.getElementById('scripted-face').addEventListener('click', () => {",
+        "  window.__scripted = (window.__scripted || 0) + 1;",
+        "});",
         "</script></body>"
     ))
     .await;
@@ -338,6 +388,14 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         })
         .map(|(reference, _)| reference.clone())
         .unwrap_or_else(|| panic!("no link ref named New bridge opens downtown: {snapshot}"));
+    let scripted_ref = refs
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("link")
+                && metadata["name"].as_str() == Some("Scripted story")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no link ref named Scripted story: {snapshot}"));
 
     // Both links open the same page, so the press lands on the overlay: the ref
     // path (CDP relation) and the selector path (page-script blocker) agree.
@@ -422,6 +480,33 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
     assert_evaluate(&mut state, "frag-a", "window.__fragA || 0", json!(0)).await;
     assert_evaluate(&mut state, "frag-b", "window.__fragB || 0", json!(0)).await;
     assert_evaluate(&mut state, "ad-path", "location.pathname", json!("/")).await;
+
+    // An overlay whose hit-tested child runs its own click handler is a
+    // different press, even though the link itself is passive: the ref path
+    // refuses it before dispatch, so the child's handler never runs.
+    let scripted = execute_command(
+        &json!({"id": "scripted", "action": "click", "selector": format!("@{scripted_ref}")}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        scripted["success"], false,
+        "expected the scripted overlay child to be refused: {scripted}"
+    );
+    assert!(
+        scripted["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<span#scripted-face>"),
+        "expected the overlay child in the refusal: {scripted}"
+    );
+    assert_evaluate(
+        &mut state,
+        "scripted-ran",
+        "window.__scripted || 0",
+        json!(0),
+    )
+    .await;
 
     assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
     server.abort();

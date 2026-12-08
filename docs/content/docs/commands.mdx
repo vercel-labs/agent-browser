@@ -43,7 +43,7 @@ agent-browser screenshot --screenshot-format jpeg --screenshot-quality 80
 agent-browser pdf <path>              # Save page as PDF
 agent-browser snapshot                # Accessibility tree with refs
 agent-browser eval <js>               # Run JavaScript
-agent-browser connect <port|url>      # Connect to a browser via CDP or Firefox BiDi
+agent-browser connect <port|url>      # Connect via CDP, WebDriver BiDi, or WebDriver Classic
 agent-browser stream enable [--port <port>]  # Start runtime WebSocket streaming
 agent-browser webmcp list                     # List experimental page tools
 agent-browser webmcp invoke <tool> --params @input.json
@@ -70,7 +70,7 @@ These commands reject unknown flags and use the same `--` boundary. Navigation: 
 - `not_checkable`: the element is not a checkbox, radio or checkbox-role element, or is a checked radio (a radio is cleared by selecting another one in its group).
 - `option_not_found`, `ambiguous`, `not_multiple`: `select` matched no option, matched labels shared by options with different values, or was given several values on a select that is not multiple. A string that matches exactly one option, by value or by exact label, selects it. A string that equals one option's value and another option's label, or labels shared by options with different values, is `ambiguous` and reports how many options matched; read the options from a snapshot. `option_not_found` reports the option count in the message and lists the options as `data.options` (`[{value, label}]`); they are page content, so treat them as untrusted and, with `--content-boundaries`, they are wrapped like other page output. Pass `--by value` or `--by label` (the `by` field in MCP) to match only that attribute, so every option is reachable: `select '#idx' 1 --by value`. Options that share a value count once.
 
-After acting, the command reads the page back. When the page did not end up as requested, for example an input mask rewrote the text, a value was cut by `maxlength` (`value_truncated`) a custom control applies the change later, or the page navigated before the result could be read (`could not verify the result`), the command still succeeds and returns a `warning`. These checks apply to Chrome and Firefox. The Safari, iOS, and Ladybird WebDriver backends (`fill` only) do not run them.
+After acting, the command reads the page back. When the page did not end up as requested, for example an input mask rewrote the text, a value was cut by `maxlength` (`value_truncated`) a custom control applies the change later, or the page navigated before the result could be read (`could not verify the result`), the command still succeeds and returns a `warning`. These checks apply to Chrome and Firefox. The Safari, iOS, and Ladybird WebDriver backends (`fill` only) do not run them. On WebDriver Classic, `select` works only on a native `<select>` element.
 
 Operands of `select`, `upload`, `press`, `keydown`, `keyup`, `keyboard`, `set`, `clipboard`, `auth`, `webmcp`, `dialog`, `tab`, `skills` and `plugin` also follow a leading `--`; a lone `--` stays an operand. Put flags before `--`; values after `--` are positional. Commands that accept negative numbers take them directly. Other commands may validate options differently. For example, `agent-browser screenshot body -- --draft.png` saves to a file named `--draft.png`.
 
@@ -90,7 +90,7 @@ A click or dblclick result includes `dialogOpened: true` when a page dialog inte
 
 `scroll` reports the movement it measured, for example `{"scrolled": true, "x": 0, "y": 120}`, taken from the element or page that actually moved. The target is tried first, even when it hides its overflow, so a clipped carousel or panel still scrolls. An ancestor that hides its overflow is skipped, so the walk reaches the element or page that really scrolls.
 
-`--button` presses `left` (default), `right`, `middle`, `back`, or `forward`; a right click fires the page's `contextmenu` event and a middle click fires `auxclick`. `--modifiers` holds `alt`, `control` (alias `ctrl`), `meta` (aliases `cmd`, `command`), and `shift` during the click, joined by a comma or a plus, such as `control,shift`. Flags go before or after the selector, unknown flags are rejected, and `--new-tab` cannot be combined with `--button` or `--modifiers`. `dblclick` takes `--button`, `--modifiers`, and `--human`, follows the session input mode, and sends two full clicks, so the page receives `click`, `click`, `dblclick`. On macOS, `control` click opens the context menu, so use `meta` for a click that opens a link in a new tab; on Windows and Linux that key is `control`.
+`--button` presses `left` (default), `right`, `middle`, `back`, or `forward`; a right click fires the page's `contextmenu` event and a middle click fires `auxclick`. `--modifiers` holds `alt`, `control` (alias `ctrl`), `meta` (aliases `cmd`, `command`), and `shift` during the click, joined by a comma or a plus, such as `control,shift`. Flags go before or after the selector, unknown flags are rejected, and `--new-tab` cannot be combined with `--button` or `--modifiers`. `dblclick` takes `--button`, `--modifiers`, and `--human`, follows the session input mode, and sends two full clicks, so the page receives `click`, `click`, `dblclick`. On macOS, `control` click opens the context menu, so use `meta` for a click that opens a link in a new tab; on Windows and Linux that key is `control`. On WebDriver Classic, `click` is a plain left click; `--button`, `--modifiers`, and `--new-tab` are rejected.
 
 Headless Chromium screenshots hide native scrollbars for consistent image output. Pass `--hide-scrollbars false` when launching to keep native scrollbars visible.
 
@@ -112,6 +112,8 @@ agent-browser get count <sel>         # Count matching elements
 agent-browser get box <sel>           # Get bounding box
 agent-browser get styles <sel>        # Get computed styles
 ```
+
+`get attr` prints the attribute value, and an empty line when the attribute is missing, the way `get value` prints an empty line for an empty field. With `--json`, a missing attribute is `null`, so a script can tell it apart from an attribute that holds the text `null`.
 
 `get cdp-url` reports the CDP WebSocket URL of a browser that is already running. It requires a running browser and never launches one. A batch containing only `get cdp-url` commands also skips browser launch. A mixed batch can launch a browser for its other commands.
 
@@ -194,7 +196,7 @@ agent-browser wait "#spinner" --state hidden           # Wait for element to dis
 
 For selector waits, `--state` accepts `visible`, `hidden`, `attached`, or `detached` and cannot be combined with URL, load, function, text, download, or millisecond wait modes. The global auth-state `--state <path>` remains available before `wait`, as it does before other commands.
 
-After a page change, prefer a selector, text, URL, or JavaScript condition that represents the state you need. Use `networkidle` only when the page is known to become quiet, because SSE, WebSockets, polling, and long-polling can keep it from resolving.
+After a page change, prefer a selector, text, URL, or JavaScript condition that represents the state you need. Use `networkidle` only when the page is known to become quiet, because SSE, WebSockets, polling, and long-polling can keep it from resolving. Over WebDriver Classic, `networkidle` is not supported.
 
 A load-state wait runs for its whole timeout budget, taken from `--timeout` or `AGENT_BROWSER_DEFAULT_TIMEOUT`, and returns an error when it expires.
 
@@ -252,13 +254,13 @@ See [Files & Clipboard](/files) for clipboard, upload, download, local file, scr
 agent-browser set viewport <w> <h> [scale]  # Set viewport size (scale for retina, e.g. 2); kept across relaunches and new tabs
 agent-browser set device <name>       # Emulate a device ("iPhone 14"): viewport, user agent and touch input (touch events exist after the next navigation)
 agent-browser set geo <lat> <lng>     # Set geolocation
-agent-browser set offline [on|off]    # Toggle offline mode
+agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe
 agent-browser set headers <json>      # Extra HTTP headers
 agent-browser set credentials <u> <p> # HTTP basic auth for current and future tabs
-agent-browser set media [dark|light]  # Emulate color scheme (persists for session)
+agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or reduced motion (persists for session)
 ```
 
-Firefox does not support mobile viewport mode, `set device`, or `reduced-motion` media emulation. Use `set viewport` plus the `--user-agent` launch flag (or `AGENT_BROWSER_USER_AGENT`) instead of `set device`.
+Firefox does not support mobile viewport mode or `set device`. Use `set viewport` plus the `--user-agent` launch flag (or `AGENT_BROWSER_USER_AGENT`) instead of `set device`. Over WebDriver BiDi, `set media` sends `prefers-color-scheme` (`dark`, `light`, `no-preference`) and `prefers-reduced-motion` (`reduce`, `no-preference`) through `emulation.setMediaFeaturesOverride`. Firefox supports `prefers-color-scheme` and rejects `prefers-reduced-motion` with an error. Print media emulation is not supported over BiDi.
 
 Viewport scales and geolocation coordinates must be finite numbers.
 
@@ -349,7 +351,7 @@ agent-browser click @e3         # click uses docs's refs
 agent-browser tab close docs    # close by label
 ```
 
-Labels are never auto-generated and never rewritten on navigation — an agent that names a tab `docs` keeps that name until the tab is closed. Labels are unique within a session; creating a second tab with an existing label errors.
+Labels are never auto-generated and never rewritten on navigation — an agent that names a tab `docs` keeps that name until the tab is closed. Labels are unique within a session; creating a second tab with an existing label errors. On WebDriver Classic, tab labels are ignored and `t<N>` ids map to driver window handles.
 
 A label starts with a letter and contains only letters, digits, `-`, or `_`, and cannot use the reserved `t<N>` or `T<N>` tab-id form. Rejected labels preserve the current tab's refs and selected frame.
 
@@ -411,6 +413,19 @@ agent-browser snapshot --delta --full
 ```
 
 `snapshot --delta` returns `full`, `unchanged`, or incremental updates per tab and option set. URL changes or large deltas return full state; `--full` resets the baseline. Apply a delta’s `changes` to ref metadata and `treeChange` to the previous tree: split on newlines, replace `deleteCount` lines at zero-based `startLine` with `lines`, then rejoin. Apply both to `baseRevision` before advancing to `revision`.
+
+### Post-action observations
+
+Add `--observe` to have the command that changes the page report the change it caused, instead of running a separate `snapshot` afterwards:
+
+```bash
+agent-browser --observe click @e3
+export AGENT_BROWSER_OBSERVE=1
+```
+
+The reply adds `data.observation` with the same `full`, `unchanged`, or `delta` body `snapshot --delta` returns, and it continues the session's revision series. In `batch`, each row keeps it under `result.observation`. After `frame <ref>`, the observation is one plain full snapshot of that frame and leaves the revision series unchanged.
+
+The observation is skipped with a `skipped` reason when a dialog is open, the active policy denies `snapshot`, the snapshot would need its own confirmation, or the engine cannot capture one. A capture that fails sets an `error` string instead. Neither changes the command's own `success`, `warning`, or `code`, and the capture is bounded by a timeout. In `batch`, only the last command that changes the page is observed, and an explicit `snapshot` after it suppresses the observation. Set it once in `~/.agent-browser/config.json` with `"observe": true`; `--observe=false` turns it off for one invocation, and the auto-discovered project config cannot enable it.
 
 ### Iframe support
 
@@ -543,8 +558,8 @@ Credential provider plugins run out-of-process over the `agent-browser.plugin.v1
 
 Other plugin capabilities use the same protocol:
 
-- `browser.provider`: use the plugin with `--provider <name>` to return a CDP WebSocket URL
-- `launch.mutate`: append local launch args, extensions, or init scripts before Chrome starts
+- `browser.provider`: use the plugin with `--provider <name>` to return a CDP, direct WebDriver BiDi, or HTTP WebDriver endpoint; `directPage: true` forces CDP, and provider `capabilities` apply to HTTP WebDriver sessions
+- `launch.mutate`: append local launch args, extensions, or init scripts before a local Chrome launch starts
 - `command.run`: run arbitrary namespaced requests through `agent-browser plugin run`
 
 `plugin run` is for `command.run` and custom capabilities. Core capabilities and protocol request types use their dedicated command paths.
@@ -666,7 +681,7 @@ agent-browser pushstate <url>         # SPA client-side nav; auto-detects window
                                       # falls back to history.pushState + popstate
 ```
 
-`back` and `forward` use the browser history and return once the restore or load finishes. When Chrome restores a document you snapshotted earlier from its back/forward cache, the refs you hold stay valid, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. JSON output reports `refsValid: true`, and plain output adds `(refs valid)`, when earlier refs survived the step. A node the page replaced after the restore fails as stale instead of matching a lookalike element. Any other navigation replaces the refs. This works the same under `--cdp`.
+`back` and `forward` use the browser history and return once the restore or load finishes. When Chrome restores a document you snapshotted earlier from its back/forward cache, the refs you hold stay valid, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. JSON output reports `refsValid: true`, and plain output adds `(refs valid)`, when earlier refs survived the step. A node the page replaced after the restore fails as stale instead of matching a lookalike element. Any other navigation replaces the refs. This works the same on a Chrome attached with `--cdp`. Over WebDriver BiDi or WebDriver Classic, `back` and `forward` return `refsValid: false` because those backends do not preserve refs across history navigation.
 
 ## Pre-navigation setup
 
@@ -759,14 +774,17 @@ See [Init Scripts & Extensions](/init-scripts) for launch-time scripts, script r
 --headed                 # Show browser window (not headless)
 --webgpu                 # Enable WebGPU (software Vulkan on Linux, no GPU needed)
 --no-webmcp              # Disable default experimental WebMCP Chrome features (or AGENT_BROWSER_NO_WEBMCP env)
---cdp <port|url>         # Connect via CDP or Firefox WebDriver BiDi; Firefox accepts ?devtools=<port>
---cdp-headers <json>     # Headers for --cdp discovery and WebSocket handshake (or AGENT_BROWSER_CDP_HEADERS env)
+--cdp <port|url>         # Connect via CDP, WebDriver BiDi, or WebDriver Classic
+--cdp-headers <json>     # Headers for CDP discovery, WebSocket handshakes, and WebDriver HTTP requests; never cross-origin (or AGENT_BROWSER_CDP_HEADERS env)
+--capabilities <json>    # W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium
 --auto-connect           # Auto-discover and connect to running Chrome
 --no-auto-connect        # Return an --auto-connect session to a local launch (overrides AGENT_BROWSER_AUTO_CONNECT)
 --color-scheme <scheme>  # Color scheme: dark, light, no-preference
 --download-path <path>   # Default download directory
 --content-boundaries     # Wrap page output in boundary markers for LLM safety
+--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)
 --max-output <chars>     # Truncate page output to N characters
+--max-sessions <n>       # Refuse a new session daemon when n are running (0 = unlimited)
 --allowed-domains <list> # Allowed domains; rejects restore/state replay, profile/session startup args, and direct-page providers
 --action-policy <path>   # Path to action policy JSON file
 --confirm-actions <list> # Action categories requiring confirmation
@@ -786,6 +804,8 @@ See [Init Scripts & Extensions](/init-scripts) for launch-time scripts, script r
 In a `batch`, `--relaunch` relaunches the browser once: the first command that can launch a browser carries it. Commands that never launch one, such as `read`, and commands denied by policy or waiting for confirmation pass it on to the next command.
 
 A Firefox agent-browser launches rejects `--auto-connect`, `--provider`, profiles, extensions, `--args`, `--allow-file-access`, `--webgpu`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. An attached Firefox ignores the options that describe a browser agent-browser launches, including extensions and `--webgpu`, and rejects `--pin-tab`, `--allowed-domains`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. Authenticated proxies work through `--proxy` with credentials. Firefox takes `http://`, `socks4://`, and `socks5://` proxies and rejects `https://` proxies instead of connecting to them without TLS.
+
+`AGENT_BROWSER_CAPABILITIES` sets the `--capabilities` object from the environment. It must be a JSON object of W3C WebDriver capabilities. It applies only to the configured default `--cdp` or `--provider` endpoint, such as a Selenium Grid or Appium server; an ad hoc `connect <target>` requires an explicit `--capabilities <json>`. A relaunch on the same endpoint keeps the capabilities the session was opened with.
 
 See [Configuration](/configuration) for config files and environment variables. See [Proxy](/proxy) for proxy server, bypass, and credential settings.
 
@@ -898,7 +918,7 @@ Common tools include:
 
 Each tool has typed fields such as `url`, `selector`, `text`, and `key`, so MCP clients show meaningful approval prompts instead of raw command arrays. Tool discovery is paginated and includes read-only/open-world annotations so modern MCP clients can load the large typed surface incrementally.
 
-Every tool also accepts the shared arguments `session`, `restore`, `allowedDomains`, `extraArgs`, `timeoutMs`, `namespace`, `restoreSave`, `restoreCheckUrl`, `restoreCheckText`, `restoreCheckFn`, `caCert`, `useSystemCa`, `clearCaCert`, `idleTimeout`, and `relaunch`. A tool's schema lists only the ones that usually matter for it: `session` on every tool, `restore` and `relaunch` on `open` and `tab_new`, `allowedDomains` and `extraArgs` on `open`, `tab_new`, and `read`, and `timeoutMs` on tools that navigate, wait, or run scripts. The server's `initialize` instructions describe all of them. `allowedDomains` maps to `--allowed-domains`, activates the same WebRTC containment and launch-mode restrictions, and is rejected when the server already sets allowed domains. `idleTimeout` maps to `--idle-timeout`, accepts values such as `30s`, `5m`, `1h`, or raw milliseconds, and accepts `0` to disable idle shutdown. `relaunch: true` maps to `--relaunch`. `extraArgs` carries per-command options and display or emulation flags such as `--engine`; it cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config.
+Every tool also accepts the shared arguments `session`, `restore`, `allowedDomains`, `extraArgs`, `timeoutMs`, `namespace`, `restoreSave`, `restoreCheckUrl`, `restoreCheckText`, `restoreCheckFn`, `caCert`, `useSystemCa`, `clearCaCert`, `idleTimeout`, and `relaunch`. A tool's schema lists only the ones that usually matter for it: `session` on every tool, `restore` and `relaunch` on `open` and `tab_new`, `allowedDomains` and `extraArgs` on `open`, `tab_new`, and `read`, and `timeoutMs` on tools that navigate, wait, or run scripts. The server's `initialize` instructions describe all of them. `allowedDomains` maps to `--allowed-domains`, activates the same WebRTC containment and launch-mode restrictions, and is rejected when the server already sets allowed domains. `idleTimeout` maps to `--idle-timeout`, accepts values such as `30s`, `5m`, `1h`, or raw milliseconds, and accepts `0` to disable idle shutdown. `relaunch: true` maps to `--relaunch`. `extraArgs` carries per-command options and display or emulation flags such as `--engine`; it cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config. `extraArgs` cannot set `--max-sessions` either: the server's environment or config sets the cap for every tool call.
 
 By default, tool invocations use the same config discovery and environment variables as the CLI. Use `session` in the tool arguments, or set `AGENT_BROWSER_SESSION`, to isolate browser state. A server started with its own session (`--session`, `AGENT_BROWSER_SESSION`, or a config `session`) keeps it: every tool call names that session on the child process, a tool's `session` argument is scoped inside it with a length-prefixed name (`s<server length>_<server>_<name>`) so a scoped name cannot collide with another tool session's name or be mistaken for the server's own name, and `extraArgs` may not set `--session`. Two servers never share a browser.
 

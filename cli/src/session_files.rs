@@ -39,6 +39,15 @@ pub enum SessionFile {
     /// Security settings (allowed domains, action policy, confirm actions).
     /// Survives daemon restarts until `close` (see `session_settings::store`).
     Settings,
+    /// Marks a running daemon that a `close` started under the exemption from
+    /// the session ceiling. Removed with the daemon, so the exemption ends
+    /// when the daemon does.
+    Exempt,
+    /// Held while a running session is stopped and replaced, so a concurrent
+    /// start counts the session as occupying its slot (see
+    /// `connection::ensure_daemon_locked`). Transient, but it must survive the
+    /// daemon files being cleared mid-restart.
+    Restart,
     /// Debug log written when `AGENT_BROWSER_DEBUG` is set.
     Log,
     /// Held while a command starts, restarts or replaces the session's daemon.
@@ -62,6 +71,8 @@ impl SessionFile {
         SessionFile::Target,
         SessionFile::Attach,
         SessionFile::Settings,
+        SessionFile::Exempt,
+        SessionFile::Restart,
         SessionFile::Log,
         SessionFile::Lock,
     ];
@@ -80,6 +91,8 @@ impl SessionFile {
             SessionFile::Target => "target",
             SessionFile::Attach => "attach",
             SessionFile::Settings => "settings",
+            SessionFile::Exempt => "exempt",
+            SessionFile::Restart => "restart",
             SessionFile::Log => "log",
             SessionFile::Lock => "lock",
         }
@@ -96,10 +109,12 @@ impl SessionFile {
             | SessionFile::Stream
             | SessionFile::Engine
             | SessionFile::Provider
-            | SessionFile::Extensions => true,
+            | SessionFile::Extensions
+            | SessionFile::Exempt => true,
             SessionFile::Target
             | SessionFile::Attach
             | SessionFile::Settings
+            | SessionFile::Restart
             | SessionFile::Log
             | SessionFile::Lock => false,
         }
@@ -161,7 +176,14 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            ["s.attach", "s.lock", "s.log", "s.settings", "s.target"]
+            [
+                "s.attach",
+                "s.lock",
+                "s.log",
+                "s.restart",
+                "s.settings",
+                "s.target"
+            ]
         );
         assert_eq!(
             fs::read_to_string(SessionFile::Target.path_in(dir.path(), "s")).unwrap(),

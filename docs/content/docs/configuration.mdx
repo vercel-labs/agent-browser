@@ -96,13 +96,16 @@ Global options can be set in a trusted config file using their camelCase equival
     <tr><td><code>useSystemCa</code></td><td><code>--use-system-ca</code></td><td>boolean</td></tr>
     <tr><td><code>allowFileAccess</code></td><td><code>--allow-file-access</code></td><td>boolean</td></tr>
     <tr><td><code>cdp</code></td><td><code>--cdp</code></td><td>string</td></tr>
+    <tr><td><code>capabilities</code></td><td><code>--capabilities</code></td><td>string (JSON object)</td></tr>
     <tr><td><code>autoConnect</code></td><td><code>--auto-connect</code></td><td>boolean</td></tr>
     <tr><td><code>pinTab</code></td><td><code>--pin-tab</code></td><td>boolean</td></tr>
     <tr><td><code>annotate</code></td><td><code>--annotate</code></td><td>boolean</td></tr>
     <tr><td><code>colorScheme</code></td><td><code>--color-scheme</code></td><td>string (<code>dark</code>, <code>light</code>, <code>no-preference</code>)</td></tr>
     <tr><td><code>downloadPath</code></td><td><code>--download-path</code></td><td>string</td></tr>
     <tr><td><code>contentBoundaries</code></td><td><code>--content-boundaries</code></td><td>boolean</td></tr>
+    <tr><td><code>observe</code></td><td><code>--observe</code></td><td>boolean; attaches a delta snapshot to the reply of a command that changes the page. Ignored in project config</td></tr>
     <tr><td><code>maxOutput</code></td><td><code>--max-output</code></td><td>number</td></tr>
+    <tr><td><code>maxSessions</code></td><td><code>--max-sessions</code></td><td>number; refuse to start a new session daemon when this many are running in the socket directory. <code>0</code> or unset means unlimited. Ignored in project config</td></tr>
     <tr><td><code>allowedDomains</code></td><td><code>--allowed-domains</code></td><td>string[]; must list at least one domain (an empty array is rejected); also disables WebRTC in supported Chromium sessions and requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins</td></tr>
     <tr><td><code>capture</code></td><td><code>--capture</code></td><td>string[]; only <code>flow</code> is supported. A launch setting: passing it to a running session without it relaunches the browser with capture on. Ignored in project config</td></tr>
     <tr><td><code>actionPolicy</code></td><td><code>--action-policy</code></td><td>string</td></tr>
@@ -148,6 +151,8 @@ The examples below use settings outside the project config allowlist. Save them 
 `caCert` imports the supplied CA certificate or PEM bundle into an isolated NSS database for locally launched Chromium on Linux. Hostname, validity period, and unrelated CA verification remain enabled. The CA remains active when later commands omit it. Setting different certificate content or `clearCaCert: true` relaunches Chromium without restarting the daemon. `agent-browser install --with-deps` installs the required `certutil`; otherwise install `libnss3-tools` on Debian/Ubuntu or `nss-tools` on RPM Linux. Browser trust does not support Chrome profiles, CDP attach, providers, Lightpanda, macOS, or Windows.
 
 `caCert` and `useSystemCa` also apply to the CLI's own HTTPS requests on every platform. `read`, `install`, `upgrade`, `doctor`, and cloud provider API, cleanup, and CDP WebSocket connections trust the built-in Mozilla roots by default. On every platform, `--ca-cert` adds the CA to those requests, and `--use-system-ca` switches them to the operating system trust store, which already holds a CA deployed by MDM or an enterprise image. `SSL_CERT_FILE` is used as a fallback CA file and is ignored with a warning when unusable. Neither option disables certificate or hostname verification. For `read` and provider sessions, a selection given on the command line stays in effect for the session until `close`, including across daemon restarts; `--no-ca-cert` or `--use-system-ca false` turns it off. `read` never launches or relaunches a browser because of these options. With a provider, `--ca-cert` and `--use-system-ca` apply to the CLI and daemon connections to the provider and do not change the remote browser's own certificate trust. They do not yet change how agent-browser connects over `--cdp` or `--auto-connect`.
+
+Remote CDP endpoints follow the standard proxy variables. With `--cdp` or a provider that returns a `wss://` URL, agent-browser opens an HTTP CONNECT tunnel through `HTTPS_PROXY` for `wss://` and `HTTP_PROXY` for `ws://`, falling back to `ALL_PROXY`. `NO_PROXY` and `no_proxy` skip the proxy for matching hosts, and loopback endpoints such as `localhost`, `127.0.0.1`, and `::1` always connect directly. Only `http://` proxies can tunnel a CDP connection: a SOCKS or `https://` proxy setting fails with an error naming the variable instead of connecting around the proxy. Credentials in the proxy URL are sent as `Proxy-Authorization: Basic` and never appear in error messages. `AGENT_BROWSER_PROXY` sets the browser's own proxy and does not change how agent-browser reaches the CDP endpoint. The same decision covers the HTTP discovery request for an `http://` or `https://` `--cdp` URL, so discovery and the WebSocket attach always route the same way, and a refused tunnel reports only the proxy's HTTP status code.
 
 Without the CA certificate on hand, fall back to ignoring every certificate error, which is less secure:
 
@@ -311,8 +316,9 @@ These environment variables configure additional daemon and runtime behavior:
     <tr><td><code>AGENT_BROWSER_USE_SYSTEM_CA</code></td><td>Use the operating system trust store for the CLI's own HTTPS requests (<code>1</code> to enable).</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_JSON</code></td><td>Use JSON output by default.</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_ANNOTATE</code></td><td>Enable annotated screenshots by default.</td><td>(disabled)</td></tr>
-    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP port or WebSocket URL.</td><td>(none)</td></tr>
-    <tr><td><code>AGENT_BROWSER_CDP_HEADERS</code></td><td>JSON object of headers sent on CDP discovery and the WebSocket handshake, such as <code>Authorization</code>.</td><td>(none)</td></tr>
+    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP, WebDriver BiDi, or WebDriver Classic endpoint given as a port, HTTP(S) URL, or WebSocket URL. A bare port maps to <code>{"http://127.0.0.1:{port}/"}</code>.</td><td>(none)</td></tr>
+    <tr><td><code>AGENT_BROWSER_CDP_HEADERS</code></td><td>JSON object of headers sent on CDP discovery and WebSocket handshakes and on WebDriver <code>/status</code> and session requests, such as <code>Authorization</code>. Headers are never sent cross-origin.</td><td>(none)</td></tr>
+    <tr><td><code>AGENT_BROWSER_CAPABILITIES</code></td><td>W3C WebDriver capabilities JSON object. Applies only to the configured default <code>--cdp</code> or <code>--provider</code> endpoint; an ad hoc <code>connect &lt;target&gt;</code> requires an explicit <code>--capabilities</code>.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_STREAM_PORT</code></td><td>Override the WebSocket streaming port. By default, an OS-assigned port is used. Set this to bind to a specific port (e.g., <code>9223</code>).</td><td>OS-assigned</td></tr>
     <tr><td><code>AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS</code></td><td>Comma-separated exact HTTPS origins allowed for a reverse-proxied dashboard. Every entry must be valid or dashboard startup fails. Without this setting, only loopback origins are accepted. Loopback access does not require the external dashboard token.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_STREAM_QUALITY</code></td><td>JPEG quality for streamed frames, 0 to 100. Lower values cut bandwidth: quality 20 costs about half the bytes of the default on a busy page.</td><td><code>80</code></td></tr>
@@ -320,10 +326,11 @@ These environment variables configure additional daemon and runtime behavior:
     <tr><td><code>AGENT_BROWSER_STREAM_MAX_HEIGHT</code></td><td>Cap the encoded frame height in pixels.</td><td>the viewport</td></tr>
     <tr><td><code>AGENT_BROWSER_IDLE_TIMEOUT_MS</code></td><td>Auto-shutdown the daemon after N ms without commands or dashboard input. Set <code>0</code> to disable. Headed browsers, Safari and iOS WebDriver sessions, and user-attached browsers are exempt from the default. Provider-owned cloud browsers are eligible for cleanup, and an explicit value applies to every browser.</td><td><code>3600000</code> (1 hour)</td></tr>
     <tr><td><code>AGENT_BROWSER_IOS_DEVICE</code></td><td>Default iOS device name for the <code>ios</code> provider.</td><td>(none)</td></tr>
-    <tr><td><code>AGENT_BROWSER_IOS_UDID</code></td><td>Default iOS device UDID for the <code>ios</code> provider.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_DEBUG</code></td><td>Enable debug output (<code>1</code> to enable).</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_CONTENT_BOUNDARIES</code></td><td>Wrap page output in boundary markers for LLM safety.</td><td>(disabled)</td></tr>
+    <tr><td><code>AGENT_BROWSER_OBSERVE</code></td><td>Attach a delta snapshot to the reply of a command that changes the page.</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_MAX_OUTPUT</code></td><td>Max characters for page output (truncates beyond limit).</td><td>(unlimited)</td></tr>
+    <tr><td><code>AGENT_BROWSER_MAX_SESSIONS</code></td><td>Max live session daemons per socket directory. <code>0</code> or unset means unlimited.</td><td>(unlimited)</td></tr>
     <tr><td><code>AGENT_BROWSER_ALLOWED_DOMAINS</code></td><td>Comma-separated allowed domain patterns (e.g., <code>example.com,*.example.com</code>). An empty value is rejected; unset the variable to run unrestricted. Requires a fresh controllable browser context without profile/session startup args, restore/state replay, or direct-page provider plugins.</td><td>(unrestricted)</td></tr>
     <tr><td><code>AGENT_BROWSER_ACTION_POLICY</code></td><td>Path to action policy JSON file.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_CONFIRM_ACTIONS</code></td><td>Comma-separated action categories requiring confirmation.</td><td>(none)</td></tr>
@@ -344,7 +351,7 @@ These environment variables configure additional daemon and runtime behavior:
   </tbody>
 </table>
 
-Invalid `--max-output` and `AGENT_BROWSER_MAX_OUTPUT` values emit a warning and leave the existing output limit unchanged.
+Invalid `--max-output` and `AGENT_BROWSER_MAX_OUTPUT` values emit a warning and leave the existing output limit unchanged. Invalid `--max-sessions`, `AGENT_BROWSER_MAX_SESSIONS`, and `maxSessions` values emit a warning and are ignored, so the next source applies.
 
 ## Error Handling
 

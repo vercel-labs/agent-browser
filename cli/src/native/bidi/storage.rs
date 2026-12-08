@@ -7,11 +7,10 @@ use std::collections::HashSet;
 use super::client::SANDBOX;
 use super::daemon::session;
 use super::navigation::{self, Load, Wait};
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 use crate::native::cookies::Cookie;
 use crate::native::state::{self, OriginStorage, StorageState};
-use crate::native::storage::storage_js_name;
 
 /// Reads one origin's storage through a sandbox and returns `null` unless the page is still on
 /// `expectedOrigin`, checked in the same call so a navigation cannot race the read.
@@ -209,7 +208,7 @@ fn append_context_urls(contexts: &[Value], urls: &mut Vec<url::Url>) {
     }
 }
 
-async fn cookie_urls(ff: &FirefoxSession, tab: &str) -> Result<Vec<url::Url>, String> {
+async fn cookie_urls(ff: &BidiSession, tab: &str) -> Result<Vec<url::Url>, String> {
     let tree = ff
         .bidi
         .send("browsingContext.getTree", json!({"root": tab}))
@@ -222,7 +221,7 @@ async fn cookie_urls(ff: &FirefoxSession, tab: &str) -> Result<Vec<url::Url>, St
     Ok(urls)
 }
 
-async fn get_all_cookies(ff: &FirefoxSession, tab: &str) -> Result<Vec<Cookie>, String> {
+async fn get_all_cookies(ff: &BidiSession, tab: &str) -> Result<Vec<Cookie>, String> {
     let params = json!({ "partition": ff.contexts.partition(tab) });
     let result = ff.bidi.send("storage.getCookies", params).await?;
     Ok(result["cookies"]
@@ -293,71 +292,10 @@ pub async fn cookies_clear(_cmd: &Value, state: &mut DaemonState) -> Result<Valu
     Ok(json!({ "cleared": true }))
 }
 
-/// Reads local or session storage through evaluate, like Chrome's `handle_storage_get`.
-pub async fn storage_get(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let storage_type = cmd.get("type").and_then(Value::as_str).unwrap_or("local");
-    let st = storage_js_name(storage_type);
-    if let Some(key) = cmd.get("key").and_then(Value::as_str) {
-        let js = format!(
-            "{}.getItem({})",
-            st,
-            serde_json::to_string(key).unwrap_or_default()
-        );
-        let value = ff.eval(&js).await?;
-        Ok(json!({ "key": key, "value": value }))
-    } else {
-        let js = format!(
-            r#"(() => {{
-                const s = {};
-                const data = {{}};
-                for (let i = 0; i < s.length; i++) {{
-                    const key = s.key(i);
-                    data[key] = s.getItem(key);
-                }}
-                return data;
-            }})()"#,
-            st
-        );
-        Ok(json!({ "data": ff.eval(&js).await? }))
-    }
-}
-
-/// Writes local or session storage like Chrome's `handle_storage_set`.
-pub async fn storage_set(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let storage_type = cmd.get("type").and_then(Value::as_str).unwrap_or("local");
-    let key = cmd
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'key' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or("Missing 'value' parameter")?;
-    let js = format!(
-        "{}.setItem({}, {})",
-        storage_js_name(storage_type),
-        serde_json::to_string(key).unwrap_or_default(),
-        serde_json::to_string(value).unwrap_or_default(),
-    );
-    ff.eval(&js).await?;
-    Ok(json!({ "set": true }))
-}
-
-/// Clears local or session storage like Chrome's `handle_storage_clear`.
-pub async fn storage_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let ff = session(state)?;
-    let storage_type = cmd.get("type").and_then(Value::as_str).unwrap_or("local");
-    ff.eval(&format!("{}.clear()", storage_js_name(storage_type)))
-        .await?;
-    Ok(json!({ "cleared": true }))
-}
-
 /// Reads the storage the browser attributes to `expected_origin` in a sandbox realm, so page
 /// scripts cannot alter the result and a reply claiming another origin is dropped.
 async fn read_origin_storage(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     expected_origin: &str,
 ) -> Result<Option<OriginStorage>, String> {
@@ -400,7 +338,7 @@ fn collect_context_origins(
 }
 
 async fn collect_origins(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     tab: &str,
 ) -> Result<(Vec<OriginStorage>, HashSet<String>, HashSet<String>), String> {
     let tree = ff.bidi.send("browsingContext.getTree", json!({})).await?;
@@ -455,7 +393,7 @@ async fn collect_origins(
 }
 
 async fn collect_via_temp_context(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     tab: &str,
     origins: &[String],
 ) -> Result<Vec<OriginStorage>, String> {
@@ -534,7 +472,7 @@ fn merge_previous_origins(
 }
 
 async fn write_state_to(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     path: &str,
     previous_path: Option<&str>,
 ) -> Result<String, String> {
@@ -556,7 +494,7 @@ async fn write_state_to(
 }
 
 pub async fn validate_restore(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     url_pattern: Option<&str>,
     text: Option<&str>,
     expression: Option<&str>,
@@ -610,7 +548,7 @@ pub async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
 /// Saves the `--session-name` state file used by restore-on-close/autosave.
 pub async fn save_auto_state(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     session_name: &str,
     session_id: &str,
 ) -> Result<String, String> {
@@ -720,7 +658,7 @@ mod tests {
 
     /// A session whose BiDi socket reports `tree` for `browsingContext.getTree` and
     /// `script_result` for `script.callFunction`, recording every request it received.
-    async fn fake_storage_session(tree: Value, script_result: Value) -> (FirefoxSession, Requests) {
+    async fn fake_storage_session(tree: Value, script_result: Value) -> (BidiSession, Requests) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -947,7 +885,7 @@ mod tests {
         std::fs::write(&path, r#"{"cookies":[],"origins":[]}"#).unwrap();
         let mut state = DaemonState::new();
         let (ff, _tx, _) = super::super::session::tests::fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.session_name = Some("test".into());
         state.restore_load_failed = true;
         state.restore_status = "failed".into();
@@ -1023,14 +961,14 @@ mod tests {
         .unwrap();
 
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let skipped = load_state_path(&mut state, path.to_str().unwrap())
             .await
             .unwrap();
 
         assert_eq!(skipped, vec!["https://unreachable.example".to_string()]);
         assert!(state
-            .firefox
+            .bidi
             .as_ref()
             .unwrap()
             .visited_origins
@@ -1069,7 +1007,7 @@ mod tests {
         .unwrap();
 
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let skipped = load_state_path(&mut state, path.to_str().unwrap())
             .await
             .unwrap();
