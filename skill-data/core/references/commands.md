@@ -78,6 +78,8 @@ agent-browser snapshot --delta --full # Force full state and refresh baseline
 
 Delta history is per tab and option set. Responses are `full`, `unchanged`, or `delta`; URL changes or large deltas return full state. For a delta, apply `changes` (`add`, `remove`, `replace`) to ref metadata. Split the previous tree on newlines, splice `treeChange.lines` at zero-based `startLine`, replacing `deleteCount` lines, then join with newlines. Apply both parts to `baseRevision` before advancing to `revision`; use `--full` if the baseline is unavailable.
 
+Add `--observe` (or `AGENT_BROWSER_OBSERVE=1`) to a command that changes the page and the reply carries that same `full`, `unchanged`, or `delta` body as `data.observation`, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`. The observation is skipped with a `skipped` reason (`dialog`, `policy`, `confirmation_required`, `unsupported_engine`), and a failed capture sets `error`; neither changes the command's own `success`, `warning`, or `code`, and the capture is bounded by a timeout. After `frame <ref>`, the observation is one plain full snapshot of that frame and leaves the revision series unchanged. In `batch`, only the last item that changes the page is observed, and an explicit `snapshot` after it suppresses the observation. Enable it once with `"observe": true` in `~/.agent-browser/config.json`; `--observe=false` turns it off for one invocation, and the auto-discovered project config cannot enable it.
+
 A ref is tied to the document it was issued in. After a page load or an iframe navigation or removal (a click, script or redirect), using that ref fails with `Ref @eN is from a document that is no longer loaded`; snapshot again. A snapshot taken while the document is being replaced fails with `The document changed while the snapshot was being captured`; run it again. Refs survive same-document changes such as `pushState` and DOM updates.
 
 `back` and `forward` keep the refs of a document Chrome restores from its back/forward cache, or of a document the step stays in, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. A restored ref is checked when an action uses it, so a node the page removed or replaced after the restore fails as stale instead of matching by role and name. Any other navigation, including a page sent with `Cache-Control: no-store`, fails with `Ref @eN is from a document that is no longer loaded`.
@@ -267,7 +269,7 @@ agent-browser set viewport 1920 1080          # Set viewport size (kept across r
 agent-browser set viewport 1920 1080 2        # 2x retina (same CSS size, higher res screenshots)
 agent-browser set device "iPhone 14"          # Emulate a device: viewport, user agent and touch input (touch events exist after the next navigation)
 agent-browser set geo 37.7749 -122.4194       # Set geolocation (alias: geolocation)
-agent-browser set offline on                  # Toggle offline mode
+agent-browser set offline on                  # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe
 agent-browser set headers '{"X-Key":"v"}'     # Extra HTTP headers
 agent-browser set credentials user pass       # HTTP basic auth for current and future tabs (alias: auth)
 agent-browser set media dark                  # Emulate color scheme
@@ -603,7 +605,7 @@ Common tools include:
 - `agent_browser_eval`
 - `agent_browser_close`
 
-Tool calls use the same config files and environment variables as the CLI by default. Each tool accepts typed arguments plus `extraArgs` for per-command options and display or emulation flags such as `--engine`; `extraArgs` cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config. The typed `allowedDomains` argument is rejected when the server's environment or selected config already sets allowed domains. The common `allowedDomains` array maps to `--allowed-domains`, including Firefox blocking non-HTTP document navigations, and activates the same WebRTC containment and launch-mode restrictions. Tool discovery is paginated and includes read-only/open-world annotations so modern MCP clients can load the large typed surface incrementally. Use the `session` tool argument or `AGENT_BROWSER_SESSION` to isolate browser state. A server started with its own session (`--session`, `AGENT_BROWSER_SESSION`, or a config `session`) keeps it: every tool call names that session on the child process, a tool's `session` argument is scoped inside it with a length-prefixed name (`s<server length>_<server>_<name>`) so a scoped name cannot collide with another tool session's name or be mistaken for the server's own name, and `extraArgs` may not set `--session`. Undeclared argument keys are rejected with an invalid-params error that names them. The typed `idleTimeout` argument maps to `--idle-timeout`. The typed `relaunch` argument maps to `--relaunch`; `open` and `tab_new` list it in their schema. The typed `button` and `modifiers` arguments on `agent_browser_click` and `agent_browser_dblclick` map to `--button` and `--modifiers`; `agent_browser_dblclick` also accepts `human`.
+Tool calls use the same config files and environment variables as the CLI by default. Each tool accepts typed arguments plus `extraArgs` for per-command options and display or emulation flags such as `--engine`; `extraArgs` cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config. `extraArgs` cannot set `--max-sessions` either: the server's environment or config sets the cap for every tool call. The typed `allowedDomains` argument is rejected when the server's environment or selected config already sets allowed domains. The common `allowedDomains` array maps to `--allowed-domains`, including Firefox blocking non-HTTP document navigations, and activates the same WebRTC containment and launch-mode restrictions. Tool discovery is paginated and includes read-only/open-world annotations so modern MCP clients can load the large typed surface incrementally. Use the `session` tool argument or `AGENT_BROWSER_SESSION` to isolate browser state. A server started with its own session (`--session`, `AGENT_BROWSER_SESSION`, or a config `session`) keeps it: every tool call names that session on the child process, a tool's `session` argument is scoped inside it with a length-prefixed name (`s<server length>_<server>_<name>`) so a scoped name cannot collide with another tool session's name or be mistaken for the server's own name, and `extraArgs` may not set `--session`. Undeclared argument keys are rejected with an invalid-params error that names them. The typed `idleTimeout` argument maps to `--idle-timeout`. The typed `relaunch` argument maps to `--relaunch`; `open` and `tab_new` list it in their schema. The typed `button` and `modifiers` arguments on `agent_browser_click` and `agent_browser_dblclick` map to `--button` and `--modifiers`; `agent_browser_dblclick` also accepts `human`.
 
 For eve agents, mount the `@agent-browser/eve` extension instead of hand-writing browser tools. It adds namespaced tools such as `browser__open`, `browser__snapshot`, `browser__click`, `browser__fill`, `browser__find`, and `browser__screenshot`, backed by agent-browser inside the eve sandbox. The sandbox bootstrap helpers (`installAgentBrowser`, `agentBrowserRevalidationKey`) ship in `@agent-browser/eve/sandbox`.
 
@@ -618,6 +620,7 @@ The auto-discovered `./agent-browser.json` accepts only `headed`, `json`, `debug
 ```bash
 agent-browser --session <name> ...    # Isolated browser session
 agent-browser --json ...              # JSON output for parsing
+agent-browser --observe ...           # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)
 agent-browser --headed ...            # Show browser window (not headless; on displayless Linux an Xvfb display starts automatically)
 agent-browser --webgpu ...            # Enable WebGPU (SwiftShader software Vulkan on Linux, no GPU needed)
 agent-browser --no-webmcp ...         # Disable default experimental WebMCP Chrome features (or AGENT_BROWSER_NO_WEBMCP env)
@@ -648,6 +651,7 @@ agent-browser --restore [name] ...    # Auto-save and restore session state; def
 agent-browser --restore-save <policy> # auto (default), always, or never
 agent-browser --namespace <name> ...  # Isolate daemon sockets and restore-state directories
 agent-browser --idle-timeout <time>   # Daemon idle shutdown (default 1h; 0 disables)
+agent-browser --max-sessions <n> ...  # Refuse a new session daemon when n are running (0 = unlimited; or AGENT_BROWSER_MAX_SESSIONS)
 agent-browser --relaunch ...          # Relaunch the browser even when no setting changed; once per batch
 agent-browser --help                  # Show help (-h)
 agent-browser --version               # Show version (-V)
@@ -749,6 +753,7 @@ AGENT_BROWSER_INIT_SCRIPTS="/a.js,/b.js"     # Comma-separated init script paths
 AGENT_BROWSER_ENABLE="react-devtools"        # Comma-separated built-in init script features
 AGENT_BROWSER_HIDE_SCROLLBARS="false"        # Keep native scrollbars visible in headless Chromium screenshots
 AGENT_BROWSER_SMOOTH_SCROLLING="1"           # Keep smooth scrolling so scroll and scrollintoview animate (default: off; applies in place on an attached browser)
+AGENT_BROWSER_OBSERVE="1"                    # Attach a delta snapshot to the reply of a command that changes the page
 AGENT_BROWSER_WEBGPU="1"                     # Enable the WebGPU launch preset (see references/webgpu.md)
 AGENT_BROWSER_NO_XVFB="1"                    # Disable automatic Xvfb for headed mode on displayless Linux
 AGENT_BROWSER_NO_VERSION_CHECK="1"           # Skip the outdated-Chrome CVE check and its request to Google

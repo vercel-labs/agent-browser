@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::io::{self, BufRead};
 
 use crate::color;
@@ -396,6 +397,11 @@ fn attach_capabilities(cmd: &mut Value, flags: &Flags, endpoint: &str) -> Result
 /// directory, expanding a leading `~`. The daemon runs elsewhere, so a relative
 /// path sent as-is would resolve there.
 fn absolute_path_arg(path: &str) -> String {
+    // A dry parse classifies the command without looking up the home directory
+    // or the working directory; the run resolves the path when it reaches it.
+    if !parse_reads_input() {
+        return path.to_string();
+    }
     let expanded = match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => {
             match std::env::home_dir() {
@@ -463,6 +469,35 @@ pub fn strip_operand_marker(args: &mut Vec<String>) {
             args.remove(at + 1);
         }
     }
+}
+
+thread_local! {
+    /// Whether a parse may read stdin and import files and print its notices.
+    /// The batch observation planner parses items it may never run, so it turns
+    /// them off; the run then parses each item for real when it reaches it.
+    static PARSE_EFFECTS: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether the current parse may read stdin and files and print notices.
+fn parse_reads_input() -> bool {
+    PARSE_EFFECTS.with(Cell::get)
+}
+
+fn parse_notice(message: std::fmt::Arguments<'_>) {
+    if parse_reads_input() {
+        eprintln!("{message}");
+    }
+}
+
+/// Runs `f` with stdin, file reads, and parse notices turned off, so a caller
+/// can parse a command for its shape without waiting on a pipe, opening an
+/// import file, or reporting on a command the run has not reached yet. Syntax,
+/// arguments, and command resolution still run exactly as they do live.
+pub(crate) fn dry_parse<T>(f: impl FnOnce() -> T) -> T {
+    let previous = PARSE_EFFECTS.with(|enabled| enabled.replace(false));
+    let result = f();
+    PARSE_EFFECTS.with(|enabled| enabled.set(previous));
+    result
 }
 
 fn parse_command_with_batch_scope(
@@ -829,10 +864,10 @@ fn parse_command_inner(
     let id = gen_id();
 
     if flags.cli_annotate && cmd != "screenshot" {
-        eprintln!(
+        parse_notice(format_args!(
             "{} --annotate only applies to the screenshot command",
             color::warning_indicator()
-        );
+        ));
     }
 
     match cmd {
@@ -912,6 +947,16 @@ fn parse_command_inner(
                 context: "fill".to_string(),
                 usage: "fill <selector> <text>",
             })?;
+            // Only text after `--` is literal by request. Before it, `--observe`
+            // is a global flag, not something to type into the field.
+            if rest.get(1) != Some(&"--") {
+                if let Some(flag) = rest[1..]
+                    .iter()
+                    .find(|arg| **arg == "--observe" || arg.starts_with("--observe="))
+                {
+                    reject_batch_global_flag(batch_item, flag)?;
+                }
+            }
             let text = if rest.get(1) == Some(&"--") {
                 &rest[2..]
             } else {
@@ -1505,10 +1550,10 @@ fn parse_command_inner(
             if let Some(q) = flags.screenshot_quality {
                 cmd["quality"] = json!(q);
                 if resolved_format.format != "jpeg" {
-                    eprintln!(
+                    parse_notice(format_args!(
                         "{} --screenshot-quality is ignored for PNG; use --screenshot-format jpeg or a .jpg path",
                         color::warning_indicator()
-                    );
+                    ));
                 }
             }
             if let Some(ref dir) = flags.screenshot_dir {
@@ -1647,14 +1692,19 @@ fn parse_command_inner(
                 };
 
             let script = if is_stdin {
-                // Read script from stdin
-                let stdin = io::stdin();
-                let lines: Vec<String> = stdin
-                    .lock()
-                    .lines()
-                    .map(|l| l.unwrap_or_default())
-                    .collect();
-                lines.join("\n")
+                if parse_reads_input() {
+                    // Read script from stdin
+                    let stdin = io::stdin();
+                    let lines: Vec<String> = stdin
+                        .lock()
+                        .lines()
+                        .map(|l| l.unwrap_or_default())
+                        .collect();
+                    lines.join("\n")
+                } else {
+                    // A dry parse classifies the command without waiting on stdin.
+                    String::new()
+                }
             } else {
                 let raw_script = script_parts.join(" ");
                 if is_base64 {
@@ -2147,6 +2197,15 @@ fn parse_command_inner(
                             usage: "cookies set --curl <file> [--domain <domain>] [--url <url>]",
                         }
                                 })?;
+                        // A dry parse classifies the command without opening the
+                        // file; the import is validated when the item runs.
+                        if !parse_reads_input() {
+                            return Ok(json!({
+                                "id": id,
+                                "action": "cookies_set",
+                                "cookies": [],
+                            }));
+                        }
                         let raw = std::fs::read_to_string(path).map_err(|e| {
                             ParseError::InvalidValue {
                                 message: format!("cookies --curl: cannot read '{}': {}", path, e),
@@ -3203,6 +3262,11 @@ fn set_invoke_params(
             message: "WebMCP params given twice; pass them once, as JSON after the tool name or with --params".to_string(),
             usage: INVOKE_USAGE,
         });
+    }
+    if raw.starts_with('@') && !parse_reads_input() {
+        // A dry parse classifies the tool call without opening the params file.
+        *has_params = true;
+        return Ok(());
     }
     let payload = if let Some(path) = raw.strip_prefix('@') {
         let metadata = std::fs::metadata(path).map_err(|error| ParseError::InvalidValue {
@@ -5198,6 +5262,7 @@ mod tests {
             download_path: None,
             content_boundaries: false,
             max_output: None,
+            max_sessions: None,
             allowed_domains: None,
             capture: None,
             action_policy: None,
@@ -5216,6 +5281,7 @@ mod tests {
             verbose: false,
             quiet: false,
             input_mode: "instant".to_string(),
+            observe: false,
         }
     }
 
@@ -9647,6 +9713,55 @@ mod tests {
                 "{item}"
             );
         }
+    }
+
+    #[test]
+    fn test_batch_fill_rejects_the_observe_flag_before_the_separator() {
+        for item in [
+            "fill #field --observe",
+            "fill #field hello --observe",
+            "fill #field hello --observe=true",
+        ] {
+            let err = parse_batch_command(&args(item), &default_flags())
+                .unwrap_err()
+                .format();
+            assert!(err.contains("outer batch invocation"), "{item}: {err}");
+        }
+        // Text after `--` is literal, so a field can still receive the word.
+        let cmd = parse_batch_command(&args("fill #field -- --observe"), &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "--observe");
+        let cmd = parse_batch_command(&args("fill #field hello"), &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "hello");
+    }
+
+    #[test]
+    fn test_batch_stdin_items_reject_the_observe_flag_the_same_way() {
+        // `batch` reads stdin as an array of argv arrays, and every item goes
+        // through the same batch parser as an argument item.
+        let items: Vec<Vec<String>> =
+            serde_json::from_value(serde_json::json!([["fill", "#field", "--observe"]])).unwrap();
+        let err = parse_batch_command(&items[0], &default_flags())
+            .unwrap_err()
+            .format();
+        assert!(err.contains("outer batch invocation"), "{err}");
+
+        let items: Vec<Vec<String>> =
+            serde_json::from_value(serde_json::json!([["fill", "#field", "--", "--observe"]]))
+                .unwrap();
+        let cmd = parse_batch_command(&items[0], &default_flags()).unwrap();
+        assert_eq!(cmd["value"], "--observe");
+    }
+
+    #[test]
+    fn dry_parse_leaves_a_path_argument_unresolved() {
+        assert_eq!(dry_parse(|| absolute_path_arg("~/foo")), "~/foo");
+        assert_eq!(dry_parse(|| absolute_path_arg("rel/foo")), "rel/foo");
+
+        let home = absolute_path_arg("~/foo");
+        assert_ne!(home, "~/foo");
+        assert!(std::path::Path::new(&home).is_absolute(), "{home}");
+        let relative = absolute_path_arg("rel/foo");
+        assert!(std::path::Path::new(&relative).is_absolute(), "{relative}");
     }
 
     #[test]

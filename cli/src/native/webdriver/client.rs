@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::native::connect::{
-    body_limit_error, format_transport_error, is_loopback_url, read_bounded_body, Endpoint,
+    body_limit_error, format_transport_error, read_bounded_body, Endpoint,
 };
 use crate::tls::{apply_to_reqwest, TrustOptions};
 
@@ -661,15 +661,20 @@ fn http_client(
         default_headers.insert(name, value);
     }
 
-    let mut builder = apply_to_reqwest(reqwest::Client::builder(), trust)
+    let builder = apply_to_reqwest(reqwest::Client::builder(), trust)
         .map_err(|error| ProtocolError::new(format!("Endpoint TLS error: {}", error)))?
         .default_headers(default_headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_max_idle_per_host(0)
         .redirect(redirect_policy());
-    if is_loopback_url(base_url) {
-        builder = builder.no_proxy();
-    }
+    // Route session requests through the same proxy decision as the CDP attach,
+    // so a driver request never leaves the proxy the environment selects.
+    let builder = crate::native::cdp::proxy::route_through_proxy(
+        builder,
+        base_url,
+        &crate::native::cdp::proxy::ProcessEnv,
+    )
+    .map_err(ProtocolError::new)?;
     builder.build().map_err(|error| {
         ProtocolError::new(format!(
             "Failed to build HTTP client: {}",
@@ -1499,5 +1504,51 @@ mod tests {
             0,
             "loopback WebDriver traffic must never reach the ambient proxy"
         );
+    }
+
+    const PROXY_VARS: [&str; 8] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+
+    #[tokio::test]
+    async fn session_requests_route_through_the_environment_proxy() {
+        let proxy = spawn_http(|request| {
+            if request.path.ends_with("/session") {
+                HttpReply::json(r#"{"value":{"sessionId":"s-proxy","capabilities":{}}}"#)
+            } else {
+                HttpReply::status("404 Not Found", "")
+            }
+        })
+        .await;
+        let guard = crate::test_utils::EnvGuard::new(&PROXY_VARS);
+        for name in PROXY_VARS {
+            guard.remove(name);
+        }
+        // An empty uppercase variable falls through to the lowercase one.
+        guard.set("HTTP_PROXY", "");
+        guard.set("http_proxy", &format!("http://127.0.0.1:{}", proxy.port));
+
+        let endpoint = Endpoint::parse(
+            "http://wd.proxy.test:4444/wd/hub",
+            Vec::new(),
+            TrustOptions::default(),
+        )
+        .expect("a remote endpoint parses");
+        let client = WebDriverClient::new_session(&endpoint, json!({}))
+            .await
+            .expect("POST /session must succeed through the proxy");
+        assert_eq!(client.session_id_pub(), Some("s-proxy"));
+
+        let requests = proxy.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "http://wd.proxy.test:4444/wd/hub/session");
     }
 }

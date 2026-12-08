@@ -10,6 +10,7 @@ Multiple isolated browser sessions with state persistence and concurrent browsin
 - [Session Isolation Properties](#session-isolation-properties)
 - [Attaching to a Running Firefox](#attaching-to-a-running-firefox)
 - [Tab Pinning in a Shared Browser](#tab-pinning-in-a-shared-browser)
+- [Limiting Concurrent Sessions](#limiting-concurrent-sessions)
 - [Changing settings on a running session](#changing-settings-on-a-running-session)
 - [Session State Persistence](#session-state-persistence)
 - [Common Patterns](#common-patterns)
@@ -180,6 +181,12 @@ agent-browser open https://example.com
 agent-browser snapshot -i
 agent-browser close  # Closes default session
 ```
+
+## Limiting Concurrent Sessions
+
+`--max-sessions <n>`, `AGENT_BROWSER_MAX_SESSIONS=<n>`, or `"maxSessions": <n>` in a trusted config caps the live session daemons in the socket directory. It is opt-in: unset or `0` is unlimited, and a flag beats the env var, which beats config. The cap is enforced when a daemon starts, so a running session keeps answering commands at the cap and `close` (including `close --all`) always runs. A daemon a `close` started is exempt only while it runs, so the next command for that session is refused at the cap instead of reusing an uncapped daemon. A new session is refused rather than evicting another one, and a crashed session's slot is reclaimed on the next start.
+
+The cap is per socket directory, so namespaces are capped separately, and every caller sharing a directory should use the same value. MCP tool calls are CLI subprocesses, so the MCP server passes the cap it resolved from its own flags, environment, or config to every call it starts; `extraArgs` cannot raise the cap, and a capped server refuses a tool's `namespace` argument because a namespace keeps its own sessions. When a command or tool fails with `type: session_limit`, close a session you no longer need or reuse a running one, then retry.
 
 ## Session Cleanup
 

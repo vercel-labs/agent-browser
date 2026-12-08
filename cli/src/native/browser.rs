@@ -4258,8 +4258,17 @@ fn cdp_port_address(input: &str) -> Option<String> {
 }
 
 /// Polls the CDP port until it stops refusing connections or `window` elapses.
+///
+/// An endpoint the environment routes through a proxy is left alone: a direct
+/// TCP dial would leave the proxy and send packets the proxy setting exists to
+/// prevent, and it would stall the attach for the whole window. That includes a
+/// proxy setting this client rejects, which must not fall back to a direct
+/// connection either.
 #[cfg(test)]
 async fn wait_while_cdp_port_refuses(input: &str, window: Duration) {
+    if super::cdp::proxy::applies_to(input) {
+        return;
+    }
     let Some(address) = cdp_port_address(input) else {
         return;
     };
@@ -4587,6 +4596,75 @@ mod tests {
         wait_while_cdp_port_refuses(&port.to_string(), Duration::from_millis(300)).await;
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A local address that is not loopback, so proxy routing treats it as a
+    /// remote target. UDP `connect` picks the route without sending a packet.
+    fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_loopback()).then_some(ip)
+    }
+
+    #[tokio::test]
+    async fn cdp_port_wait_leaves_a_proxied_target_without_a_direct_dial() {
+        let watched = [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ];
+        let guard = crate::test_utils::EnvGuard::new(&watched);
+        for name in watched {
+            guard.remove(name);
+        }
+
+        let Some(ip) = non_loopback_local_ip() else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = dials.clone();
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let host = if ip.is_ipv6() {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        // Both a proxy this client can use and one it rejects stop the wait:
+        // neither may fall back to a direct dial.
+        for proxy in ["http://proxy.invalid:3128", "socks5://proxy.invalid:1080"] {
+            guard.set("HTTPS_PROXY", proxy);
+            let started = Instant::now();
+            wait_while_cdp_port_refuses(&format!("https://{host}:{port}"), Duration::from_secs(2))
+                .await;
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "{proxy} stalled the port wait"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a proxied target must not be dialled directly"
+        );
+        server.abort();
     }
 
     async fn cdp_probe_server(

@@ -247,14 +247,9 @@ impl BidiClient {
         } else {
             None
         };
-        let (ws, _) = tokio::time::timeout(
+        let ws = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async_tls_with_config(
-                request,
-                Some(config),
-                false,
-                connector,
-            ),
+            crate::native::cdp::proxy::connect(request, Some(config), connector),
         )
         .await
         .map_err(|_| {
@@ -263,7 +258,7 @@ impl BidiClient {
                 CONNECT_TIMEOUT.as_secs()
             )
         })?
-        .map_err(|e| format!("BiDi connect failed: {e}"))?;
+        .map_err(|error| format!("BiDi connect failed: {error}"))?;
         Ok(Self::from_stream(ws, 1))
     }
 
@@ -1170,5 +1165,98 @@ mod tests {
         );
         assert_eq!(scrub_token("/session/abc?token=x"), "/session/abc");
         assert_eq!(scrub_token("plain"), "plain");
+    }
+
+    /// A CONNECT proxy in front of `upstream`, recording each request line so a
+    /// client that dials the destination directly cannot reach the server.
+    async fn tunnel_proxy(upstream: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(read) = client.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&chunk[..read]);
+                    }
+                    recorded.lock().unwrap().push(
+                        String::from_utf8_lossy(&head)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let Ok(mut upstream) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await
+                    else {
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn the_negotiated_websocket_upgrade_routes_through_the_environment_proxy() {
+        let server = crate::native::test_wire::spawn_ws(|message: Value| {
+            let id = message.get("id").cloned()?;
+            Some(json!({"type": "success", "id": id, "result": {}}))
+        })
+        .await;
+        let (proxy_port, seen) = tunnel_proxy(server.port).await;
+        const VARS: [&str; 8] = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let guard = crate::test_utils::EnvGuard::new(&VARS);
+        for name in VARS {
+            guard.remove(name);
+        }
+        // An empty uppercase variable falls through to the lowercase one.
+        guard.set("HTTP_PROXY", "");
+        guard.set("http_proxy", &format!("http://127.0.0.1:{proxy_port}"));
+
+        let client = BidiClient::connect("ws://bidi.proxy.test:9222/session")
+            .await
+            .expect("the upgrade must tunnel through the proxy");
+        client
+            .send("session.status", json!({}))
+            .await
+            .expect("the tunneled session answers");
+        drop(client);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("CONNECT bidi.proxy.test:9222 "),
+            "{seen:?}"
+        );
     }
 }

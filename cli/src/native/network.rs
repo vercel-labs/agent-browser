@@ -45,6 +45,36 @@ pub async fn set_offline(
     Ok(())
 }
 
+/// Whether a paused `Fetch.requestPaused` is a browser-initiated download.
+///
+/// Clicking `<a download>`, or any other request Chrome turns into a download,
+/// leaves the page network stack: the browser process loads the body itself.
+/// `Network.emulateNetworkConditions(offline: true)` only covers that page
+/// stack, so such a request is paused as an HTTP(S) `Document` with no
+/// `networkId` and would otherwise still be sent, saving the file while
+/// offline mode is on (#2882). Navigations and `fetch`/XHR carry a
+/// `networkId` and stay on the emulated path, so they must be continued.
+/// The fetch handler only acts on this once routes and the `poppy join` guard
+/// have had their say, so a mocked route still answers the download.
+pub(crate) fn offline_download_pause(
+    resource_type: &str,
+    network_id: Option<&str>,
+    url: &str,
+) -> bool {
+    resource_type.eq_ignore_ascii_case("Document")
+        && network_id.is_none_or(str::is_empty)
+        && is_http_url(url)
+}
+
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| url.strip_prefix("HTTP://"))
+        .or_else(|| url.strip_prefix("HTTPS://"));
+    rest.is_some_and(|rest| !rest.is_empty())
+}
+
 pub async fn set_content(client: &CdpClient, session_id: &str, html: &str) -> Result<(), String> {
     // Get current frame ID
     let tree_result = client
@@ -242,6 +272,10 @@ async fn install_domain_filter_runtime_script(
         return Ok(());
     }
     let script = domain_filter_script(allowed_domains);
+    // Fail closed: a document context that cannot take the patch is an error,
+    // not an allowlist hole. Chrome defers the patch for a target it attaches
+    // before its first document, which is what keeps a MIME handler guest such
+    // as the PDF viewer from ever reaching this evaluation (#2715).
     let evaluation = client
         .send_command(
             "Runtime.evaluate",
@@ -1225,6 +1259,46 @@ impl EventTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_fails_downloads_the_page_network_stack_never_sees() {
+        // `<a download>` pauses as an HTTP Document with no networkId.
+        assert!(offline_download_pause(
+            "Document",
+            None,
+            "http://127.0.0.1/file.txt"
+        ));
+        assert!(offline_download_pause(
+            "document",
+            Some(""),
+            "https://example.test/pic.png"
+        ));
+        // Navigations and fetches carry a networkId and emulation fails them.
+        assert!(!offline_download_pause(
+            "Document",
+            Some("151789.10"),
+            "http://127.0.0.1/other.html"
+        ));
+        assert!(!offline_download_pause(
+            "XHR",
+            None,
+            "http://127.0.0.1/ping"
+        ));
+        // A local download needs no network, so offline mode must not stop it.
+        assert!(!offline_download_pause(
+            "Document",
+            None,
+            "data:text/plain,hello"
+        ));
+        assert!(!offline_download_pause(
+            "Document",
+            None,
+            "blob:https://example.test/8f3c"
+        ));
+        assert!(!offline_download_pause("Document", None, "about:blank"));
+        // A pause with no URL is not a request this rule can judge.
+        assert!(!offline_download_pause("Document", None, ""));
+    }
 
     async fn install_script_with_runtime_error(
         message: &'static str,

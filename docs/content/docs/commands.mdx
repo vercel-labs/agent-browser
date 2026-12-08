@@ -254,7 +254,7 @@ See [Files & Clipboard](/files) for clipboard, upload, download, local file, scr
 agent-browser set viewport <w> <h> [scale]  # Set viewport size (scale for retina, e.g. 2); kept across relaunches and new tabs
 agent-browser set device <name>       # Emulate a device ("iPhone 14"): viewport, user agent and touch input (touch events exist after the next navigation)
 agent-browser set geo <lat> <lng>     # Set geolocation
-agent-browser set offline [on|off]    # Toggle offline mode
+agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe
 agent-browser set headers <json>      # Extra HTTP headers
 agent-browser set credentials <u> <p> # HTTP basic auth for current and future tabs
 agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or reduced motion (persists for session)
@@ -413,6 +413,19 @@ agent-browser snapshot --delta --full
 ```
 
 `snapshot --delta` returns `full`, `unchanged`, or incremental updates per tab and option set. URL changes or large deltas return full state; `--full` resets the baseline. Apply a delta’s `changes` to ref metadata and `treeChange` to the previous tree: split on newlines, replace `deleteCount` lines at zero-based `startLine` with `lines`, then rejoin. Apply both to `baseRevision` before advancing to `revision`.
+
+### Post-action observations
+
+Add `--observe` to have the command that changes the page report the change it caused, instead of running a separate `snapshot` afterwards:
+
+```bash
+agent-browser --observe click @e3
+export AGENT_BROWSER_OBSERVE=1
+```
+
+The reply adds `data.observation` with the same `full`, `unchanged`, or `delta` body `snapshot --delta` returns, and it continues the session's revision series. In `batch`, each row keeps it under `result.observation`. After `frame <ref>`, the observation is one plain full snapshot of that frame and leaves the revision series unchanged.
+
+The observation is skipped with a `skipped` reason when a dialog is open, the active policy denies `snapshot`, the snapshot would need its own confirmation, or the engine cannot capture one. A capture that fails sets an `error` string instead. Neither changes the command's own `success`, `warning`, or `code`, and the capture is bounded by a timeout. In `batch`, only the last command that changes the page is observed, and an explicit `snapshot` after it suppresses the observation. Set it once in `~/.agent-browser/config.json` with `"observe": true`; `--observe=false` turns it off for one invocation, and the auto-discovered project config cannot enable it.
 
 ### Iframe support
 
@@ -769,7 +782,9 @@ See [Init Scripts & Extensions](/init-scripts) for launch-time scripts, script r
 --color-scheme <scheme>  # Color scheme: dark, light, no-preference
 --download-path <path>   # Default download directory
 --content-boundaries     # Wrap page output in boundary markers for LLM safety
+--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)
 --max-output <chars>     # Truncate page output to N characters
+--max-sessions <n>       # Refuse a new session daemon when n are running (0 = unlimited)
 --allowed-domains <list> # Allowed domains; rejects restore/state replay, profile/session startup args, and direct-page providers
 --action-policy <path>   # Path to action policy JSON file
 --confirm-actions <list> # Action categories requiring confirmation
@@ -903,7 +918,7 @@ Common tools include:
 
 Each tool has typed fields such as `url`, `selector`, `text`, and `key`, so MCP clients show meaningful approval prompts instead of raw command arrays. Tool discovery is paginated and includes read-only/open-world annotations so modern MCP clients can load the large typed surface incrementally.
 
-Every tool also accepts the shared arguments `session`, `restore`, `allowedDomains`, `extraArgs`, `timeoutMs`, `namespace`, `restoreSave`, `restoreCheckUrl`, `restoreCheckText`, `restoreCheckFn`, `caCert`, `useSystemCa`, `clearCaCert`, `idleTimeout`, and `relaunch`. A tool's schema lists only the ones that usually matter for it: `session` on every tool, `restore` and `relaunch` on `open` and `tab_new`, `allowedDomains` and `extraArgs` on `open`, `tab_new`, and `read`, and `timeoutMs` on tools that navigate, wait, or run scripts. The server's `initialize` instructions describe all of them. `allowedDomains` maps to `--allowed-domains`, activates the same WebRTC containment and launch-mode restrictions, and is rejected when the server already sets allowed domains. `idleTimeout` maps to `--idle-timeout`, accepts values such as `30s`, `5m`, `1h`, or raw milliseconds, and accepts `0` to disable idle shutdown. `relaunch: true` maps to `--relaunch`. `extraArgs` carries per-command options and display or emulation flags such as `--engine`; it cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config.
+Every tool also accepts the shared arguments `session`, `restore`, `allowedDomains`, `extraArgs`, `timeoutMs`, `namespace`, `restoreSave`, `restoreCheckUrl`, `restoreCheckText`, `restoreCheckFn`, `caCert`, `useSystemCa`, `clearCaCert`, `idleTimeout`, and `relaunch`. A tool's schema lists only the ones that usually matter for it: `session` on every tool, `restore` and `relaunch` on `open` and `tab_new`, `allowedDomains` and `extraArgs` on `open`, `tab_new`, and `read`, and `timeoutMs` on tools that navigate, wait, or run scripts. The server's `initialize` instructions describe all of them. `allowedDomains` maps to `--allowed-domains`, activates the same WebRTC containment and launch-mode restrictions, and is rejected when the server already sets allowed domains. `idleTimeout` maps to `--idle-timeout`, accepts values such as `30s`, `5m`, `1h`, or raw milliseconds, and accepts `0` to disable idle shutdown. `relaunch: true` maps to `--relaunch`. `extraArgs` carries per-command options and display or emulation flags such as `--engine`; it cannot set `--config` or global flags that change network, file, policy, or host access. Set host-wide options in the MCP server's environment or selected config. `extraArgs` cannot set `--max-sessions` either: the server's environment or config sets the cap for every tool call.
 
 By default, tool invocations use the same config discovery and environment variables as the CLI. Use `session` in the tool arguments, or set `AGENT_BROWSER_SESSION`, to isolate browser state. A server started with its own session (`--session`, `AGENT_BROWSER_SESSION`, or a config `session`) keeps it: every tool call names that session on the child process, a tool's `session` argument is scoped inside it with a length-prefixed name (`s<server length>_<server>_<name>`) so a scoped name cannot collide with another tool session's name or be mistaken for the server's own name, and `extraArgs` may not set `--session`. Two servers never share a browser.
 

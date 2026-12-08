@@ -2,6 +2,14 @@
   "pages": {
     "/commands": [
       {
+        "from": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--max-output <chars>     # Truncate page output to N characters",
+        "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
+      },
+      {
+        "from": "--max-output <chars>     # Truncate page output to N characters\n--allowed-domains <list>",
+        "to": "--max-output <chars>     # Truncate page output to N characters\n--max-sessions <n>       # Refuse a new session daemon when n are running (0 = unlimited)\n--allowed-domains <list>"
+      },
+      {
         "from": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key)",
         "to": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key); dialogOpened: true if a dialog interrupts it"
       },
@@ -140,6 +148,10 @@
       {
         "from": "screenshots, JavaScript eval, close, tab basics, and profile discovery",
         "to": "screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery"
+      },
+      {
+        "from": "agent-browser set offline [on|off]    # Toggle offline mode",
+        "to": "agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe"
       },
       {
         "from": "agent-browser set media [dark|light]  # Emulate color scheme (persists for session)",
@@ -763,8 +775,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10051,
-      "sha256": "f3703c5a6ffe352fd91ab801d1fd1c98867c8f912c9078d947fa0deee97738d0"
+      "size": 10264,
+      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
     }
   }
 }
