@@ -25313,6 +25313,745 @@ async fn e2e_wait_download_claims_a_finished_download_and_moves_it() {
     execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await;
 }
 
+/// A fixture site that records every request path it answers and serves a
+/// click-to-download page plus a valid one-page PDF.
+struct E2eFixtureSite {
+    origin: String,
+    hits: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl E2eFixtureSite {
+    fn hits(&self, path: &str) -> usize {
+        self.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|recorded| recorded.as_str() == path)
+            .count()
+    }
+}
+
+/// A minimal one-page PDF with a valid cross-reference table.
+fn e2e_pdf_bytes() -> Vec<u8> {
+    let content = b"BT /F1 24 Tf 40 100 Td (Hello PDF) Tj ET\n";
+    let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    stream.extend_from_slice(content);
+    stream.extend_from_slice(b"endstream");
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Contents 4 0 R \
+          /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_vec(),
+        stream,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            xref
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+async fn e2e_fixture_site() -> E2eFixtureSite {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = hits.clone();
+    let html = concat!(
+        "<!doctype html><title>fixture</title>",
+        "<a id=\"d\" href=\"/file.txt\" download=\"file.txt\">get</a>",
+        "<a id=\"p\" href=\"/cat.pdf\">pdf</a>",
+        "<a id=\"u\" href=\"/unmocked.txt\" download=\"unmocked.txt\">other</a>",
+        "<button id=\"o\">open</button>",
+        "<span id=\"s\">idle</span>",
+        "<script>",
+        "document.getElementById('d').addEventListener('click', function () {",
+        "  fetch('/ping').then(function () {",
+        "    document.getElementById('s').textContent = 'online';",
+        "  }, function () {",
+        "    document.getElementById('s').textContent = 'fetch failed';",
+        "  });",
+        "});",
+        // A page the agent opens from script: it is a tab of its own, and it
+        // needs its own offline state (#2882).
+        "document.getElementById('o').addEventListener('click', function () {",
+        "  window.open('about:blank');",
+        "});",
+        "</script>"
+    )
+    .to_string();
+    let pdf = e2e_pdf_bytes();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let recorded = recorded.clone();
+            let html = html.clone();
+            let pdf = pdf.clone();
+            tokio::spawn(async move {
+                let request = read_http_request(&mut stream).await;
+                let Some(path) = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .map(str::to_string)
+                else {
+                    return;
+                };
+                recorded.lock().unwrap().push(path.clone());
+                let response: Vec<u8> = if path == "/" || path == "/index.html" {
+                    http_response("200 OK", "Content-Type: text/html\r\n", &html).into_bytes()
+                } else if path == "/cat.pdf" {
+                    let mut head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        pdf.len()
+                    )
+                    .into_bytes();
+                    head.extend_from_slice(&pdf);
+                    head
+                } else if path == "/file.txt" {
+                    http_response("200 OK", "Content-Type: text/plain\r\n", "secret-bytes\n")
+                        .into_bytes()
+                } else if path == "/unmocked.txt" {
+                    http_response("200 OK", "Content-Type: text/plain\r\n", "unmocked-bytes\n")
+                        .into_bytes()
+                } else if path == "/popup.html" {
+                    http_response(
+                        "200 OK",
+                        "Content-Type: text/html\r\n",
+                        "<!doctype html><title>popup</title>\
+                         <a id=\"d\" href=\"/file.txt\" download=\"file.txt\">get</a>",
+                    )
+                    .into_bytes()
+                } else if path == "/ping" {
+                    http_response("200 OK", "Content-Type: text/plain\r\n", "pong").into_bytes()
+                } else {
+                    http_response("404 Not Found", "Content-Type: text/plain\r\n", "missing")
+                        .into_bytes()
+                };
+                let _ = stream.write_all(&response).await;
+            });
+        }
+    });
+    E2eFixtureSite {
+        origin,
+        hits,
+        server,
+    }
+}
+
+/// `set offline on` fails an `<a download>` the way it fails `fetch`: the server
+/// never sees the request and nothing is saved. Turning offline off lets the
+/// same click download normally (#2882).
+#[tokio::test]
+#[ignore]
+async fn e2e_offline_blocks_anchor_downloads() {
+    let site = e2e_fixture_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let download_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1", "action": "launch", "headless": true,
+                "downloadPath": download_dir.to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", site.origin) }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "offline", "offline": true }),
+            &mut state,
+        )
+        .await,
+    );
+    let before = site.hits("/file.txt");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "4", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The click's own fetch proves offline emulation really is on.
+    let mut status = Value::Null;
+    for _ in 0..50 {
+        status = evaluate_value(&mut state, "document.getElementById('s').textContent").await;
+        if status == json!("fetch failed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, json!("fetch failed"), "offline mode is on");
+
+    assert!(
+        !download_dir.join("file.txt").exists(),
+        "an offline download must not be saved"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        site.hits("/file.txt"),
+        before,
+        "an offline download must never reach the server"
+    );
+    assert!(!download_dir.join("file.txt").exists());
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "offline", "offline": false }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "7", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let saved = download_dir.join("file.txt");
+    for _ in 0..50 {
+        if saved.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        saved.exists(),
+        "the download must be saved once offline is off"
+    );
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "secret-bytes\n");
+    assert!(
+        site.hits("/file.txt") > before,
+        "the server must see the download once offline is off"
+    );
+
+    execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    site.server.abort();
+}
+
+/// `set offline on` reaches every tab the session controls: both tabs lose
+/// `fetch` and `<a download>`, and one `set offline off` from the second tab
+/// restores both (#2882).
+#[tokio::test]
+#[ignore]
+async fn e2e_offline_applies_to_every_tab() {
+    let site = e2e_fixture_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let download_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1", "action": "launch", "headless": true,
+                "downloadPath": download_dir.to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", site.origin) }),
+            &mut state,
+        )
+        .await,
+    );
+    let opened = execute_command(
+        &json!({ "id": "3", "action": "tab_new", "url": format!("{}/", site.origin) }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+    assert_eq!(get_data(&opened)["tabId"], json!("t2"));
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "offline", "offline": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    for tab in ["t1", "t2"] {
+        assert_success(
+            &execute_command(
+                &json!({ "id": format!("switch-{tab}"), "action": "tab_switch", "tabId": tab }),
+                &mut state,
+            )
+            .await,
+        );
+        let before = site.hits("/file.txt");
+        let clicked = execute_command(
+            &json!({
+                "id": format!("click-{tab}"), "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await;
+        assert_success(&clicked);
+        let mut status = Value::Null;
+        for _ in 0..50 {
+            status = evaluate_value(&mut state, "document.getElementById('s').textContent").await;
+            if status == json!("fetch failed") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(status, json!("fetch failed"), "tab {tab} is offline");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            site.hits("/file.txt"),
+            before,
+            "tab {tab} must not download while offline"
+        );
+    }
+    assert!(
+        !download_dir.join("file.txt").exists(),
+        "neither tab may save a download while offline"
+    );
+
+    // Turning offline off from the second tab has to restore the first one too.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "back", "action": "tab_switch", "tabId": "t2" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "5", "action": "offline", "offline": false }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "tab_switch", "tabId": "t1" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let before = site.hits("/file.txt");
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "7", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let saved = download_dir.join("file.txt");
+    for _ in 0..50 {
+        if saved.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        saved.exists(),
+        "the first tab downloads again once both tabs are back online"
+    );
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "secret-bytes\n");
+    assert!(site.hits("/file.txt") > before);
+
+    execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    site.server.abort();
+}
+
+/// A mocked route answers a download before offline mode can fail it, so the
+/// mocked file still saves with no server hit, while an unmocked download on
+/// the same page fails (#2882).
+#[tokio::test]
+#[ignore]
+async fn e2e_offline_keeps_mocked_downloads_and_fails_unmocked_ones() {
+    let site = e2e_fixture_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let download_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1", "action": "launch", "headless": true,
+                "downloadPath": download_dir.to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", site.origin) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "3", "action": "route", "url": "*/file.txt",
+                "response": { "status": 200, "body": "mocked-file" }
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "offline", "offline": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "5", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let mocked = download_dir.join("file.txt");
+    for _ in 0..50 {
+        if mocked.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(mocked.exists(), "the mocked download still saves offline");
+    assert_eq!(std::fs::read_to_string(&mocked).unwrap(), "mocked-file");
+    assert_eq!(
+        site.hits("/file.txt"),
+        0,
+        "a mocked download never reaches the server"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "6", "action": "evaluate",
+                "script": "document.getElementById('u').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !download_dir.join("unmocked.txt").exists(),
+        "an unmocked download must fail offline"
+    );
+    assert_eq!(site.hits("/unmocked.txt"), 0);
+
+    execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    site.server.abort();
+}
+
+/// A popup the page opens while offline starts offline: it is its own tab, and
+/// its download is failed instead of reaching the server (#2882).
+#[tokio::test]
+#[ignore]
+async fn e2e_offline_blocks_a_page_opened_popup_download() {
+    let site = e2e_fixture_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let download_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1", "action": "launch", "headless": true,
+                "downloadPath": download_dir.to_string_lossy()
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": format!("{}/", site.origin) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "offline", "offline": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "4", "action": "evaluate",
+                "script": "document.getElementById('o').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The popup is a tab of its own. It opens blank because it opened offline.
+    let mut popup = String::new();
+    for _ in 0..50 {
+        let listed = execute_command(&json!({ "id": "5", "action": "tab_list" }), &mut state).await;
+        assert_success(&listed);
+        let tabs = get_data(&listed)["tabs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(other) = tabs
+            .iter()
+            .find(|tab| tab["tabId"] != json!("t1"))
+            .and_then(|tab| tab["tabId"].as_str())
+        {
+            popup = other.to_string();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!popup.is_empty(), "the page opened a second tab");
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "6", "action": "tab_switch", "tabId": &popup }),
+            &mut state,
+        )
+        .await,
+    );
+    let click = format!(
+        "document.body.innerHTML = '<a id=\"d\" href=\"{}/file.txt\" download=\"file.txt\">get</a>'; \
+         document.getElementById('d').click(); 'clicked'",
+        site.origin
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "7", "action": "evaluate", "script": click }),
+            &mut state,
+        )
+        .await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !download_dir.join("file.txt").exists(),
+        "the popup must not download while offline"
+    );
+    assert_eq!(
+        site.hits("/file.txt"),
+        0,
+        "the popup's offline download must never reach the server"
+    );
+
+    // The same click downloads once the session is back online.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "8", "action": "offline", "offline": false }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "9", "action": "evaluate",
+                "script": "document.getElementById('d').click()"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let saved = download_dir.join("file.txt");
+    for _ in 0..50 {
+        if saved.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(saved.exists(), "the popup downloads once online");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "secret-bytes\n");
+
+    execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    site.server.abort();
+}
+
+/// A PDF the allowlist permits opens in Chrome's viewer, both directly and from
+/// a link on an allowed page, and the list still blocks every other domain
+/// (#2715).
+#[tokio::test]
+#[ignore]
+async fn e2e_pdf_navigation_loads_under_allowed_domains() {
+    let site = e2e_fixture_site().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "1", "action": "launch", "headless": true,
+                "allowedDomains": ["127.0.0.1"],
+            }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // Direct navigation to the PDF.
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": format!("{}/cat.pdf", site.origin) }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let mut content_type = Value::Null;
+    for _ in 0..50 {
+        content_type = evaluate_value(&mut state, "document.contentType").await;
+        if content_type == json!("application/pdf") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        content_type,
+        json!("application/pdf"),
+        "the PDF viewer must load the document: {}",
+        serde_json::to_string_pretty(&resp).unwrap_or_default()
+    );
+    assert_eq!(
+        evaluate_value(&mut state, "location.pathname").await,
+        json!("/cat.pdf"),
+        "the tab must stay on the PDF instead of falling back to about:blank"
+    );
+    assert!(site.hits("/cat.pdf") > 0, "the browser fetched the PDF");
+
+    // Clicking a PDF link on an allowed page opens it too.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "navigate", "url": format!("{}/", site.origin) }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "click", "selector": "#p" }),
+            &mut state,
+        )
+        .await,
+    );
+    let mut content_type = Value::Null;
+    for _ in 0..50 {
+        content_type = evaluate_value(&mut state, "document.contentType").await;
+        if content_type == json!("application/pdf")
+            && evaluate_value(&mut state, "location.pathname").await == json!("/cat.pdf")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(content_type, json!("application/pdf"));
+    assert_eq!(
+        evaluate_value(&mut state, "location.pathname").await,
+        json!("/cat.pdf")
+    );
+
+    // The allowlist is still enforced: a host outside it cannot be navigated to.
+    let refused = execute_command(
+        &json!({ "id": "5", "action": "navigate", "url": "http://localhost:1/blocked" }),
+        &mut state,
+    )
+    .await;
+    let error = serde_json::to_string(&refused).unwrap_or_default();
+    assert_eq!(refused["success"], false, "{error}");
+    assert!(
+        error.contains("is not in the allowed domains list"),
+        "{error}"
+    );
+
+    // ... nor fetched from an allowed page.
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "6", "action": "evaluate",
+                "script": "window.__probe = 'pending'; fetch('http://localhost:1/x').then(\
+                           function () { window.__probe = 'allowed'; }, \
+                           function () { window.__probe = 'blocked'; });"
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    let mut probe = Value::Null;
+    for _ in 0..50 {
+        probe = evaluate_value(&mut state, "window.__probe").await;
+        if probe != json!("pending") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        probe,
+        json!("blocked"),
+        "the allowlist must block the fetch"
+    );
+
+    execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    site.server.abort();
+}
+
 async fn start_raw_http_server(response: String) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
