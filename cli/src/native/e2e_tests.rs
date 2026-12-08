@@ -14334,6 +14334,141 @@ async fn e2e_snapshot_keeps_the_page_for_modal_dialogs_that_are_not_on_screen() 
     assert_success(&resp);
 }
 
+/// A clip on an ancestor takes the dialog off screen with every other pixel it clips, while a
+/// dialog that still paints inside a clipped wrapper keeps hiding the page.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_keeps_the_page_for_a_dialog_clipped_by_an_ancestor() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The wrapper is clipped to nothing, so the dialog inside it paints no pixel although its
+    // own box is on screen and carries no clip style.
+    let clipped_wrapper = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="veil" style="position:fixed;inset:20px;background:#fff;clip-path:inset(50%)">
+          <div role="dialog" aria-modal="true" aria-label="Filters" style="position:absolute;inset:0">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "2", clipped_wrapper).await;
+    let snapshot = modal_scope_snapshot(&mut state, "3").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a dialog inside a clipped wrapper must not hide the page: {snapshot}"
+    );
+
+    // Lifting only that clip puts the same dialog back on screen, so the ancestor clip decided it.
+    assert_evaluate(
+        &mut state,
+        "3b",
+        "document.getElementById('veil').style.clipPath = 'none'; true",
+        json!(true),
+    )
+    .await;
+    let snapshot = modal_scope_snapshot(&mut state, "3c").await;
+    assert!(
+        !snapshot.contains("Page background"),
+        "without the ancestor clip the dialog must hide the page: {snapshot}"
+    );
+
+    // A wrapper with no box clips the absolutely positioned dialog it contains, whatever box the
+    // dialog itself has.
+    let zero_wrapper = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div style="position:absolute;top:0;left:0;width:0;height:0;overflow:hidden">
+          <div role="dialog" aria-modal="true" aria-label="Filters"
+               style="position:absolute;top:40px;left:40px;width:320px;height:400px;background:#fff">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "4", zero_wrapper).await;
+    let snapshot = modal_scope_snapshot(&mut state, "5").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a dialog clipped by a zero-sized overflow wrapper must not hide the page: {snapshot}"
+    );
+
+    // The same wrapper once it is big enough leaves the dialog visible, so the page stays hidden.
+    let roomy_wrapper = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div style="position:absolute;top:0;left:0;width:600px;height:600px;overflow:hidden">
+          <div role="dialog" aria-modal="true" aria-label="Filters"
+               style="position:absolute;top:40px;left:40px;width:320px;height:400px;background:#fff">
+            <button>Apply filters</button>
+          </div>
+        </div>"#;
+    modal_scope_navigate(&mut state, "6", roomy_wrapper).await;
+    let snapshot = modal_scope_snapshot(&mut state, "7").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Apply filters"),
+        "a dialog its wrapper only clips at the edges still scopes the snapshot: {snapshot}"
+    );
+    assert!(!snapshot.contains("Page background"), "{snapshot}");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// A clipped modal dialog inside a shadow root is recognized through its own tree's hit test,
+/// where document.elementsFromPoint stops at the shadow host.
+#[tokio::test]
+#[ignore]
+async fn e2e_snapshot_scopes_to_a_clipped_dialog_inside_a_shadow_root() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let html = r#"<!doctype html>
+        <main><button>Page background</button></main>
+        <div id="host"></div>
+        <script>
+          document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML =
+            '<div role="dialog" aria-modal="true" aria-label="Shadow filters" ' +
+            'style="position:fixed;inset:20px;background:#fff;clip-path:inset(0 round 8px)">' +
+            '<button>Shadow apply</button></div>';
+        </script>"#;
+    modal_scope_navigate(&mut state, "2", html).await;
+    let snapshot = modal_scope_snapshot(&mut state, "3").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Shadow apply"),
+        "a clipped dialog inside a shadow root must scope the snapshot: {snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Page background"),
+        "a clipped dialog inside a shadow root must hide the page: {snapshot}"
+    );
+
+    // The same dialog clipped to nothing inside its shadow root leaves the page alone.
+    assert_evaluate(
+        &mut state,
+        "4",
+        "(() => { const dialog = document.getElementById('host').shadowRoot.querySelector('[role=dialog]'); \
+         dialog.style.clipPath = 'inset(50%)'; return true; })()",
+        json!(true),
+    )
+    .await;
+    let snapshot = modal_scope_snapshot(&mut state, "5").await;
+    assert!(
+        snapshot_line_has_ref(&snapshot, "Page background"),
+        "a dialog clipped to nothing inside a shadow root must not hide the page: {snapshot}"
+    );
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 /// Stacked modal dialogs scope to the one the browser paints last, not to the deepest one and
 /// not to the last one in DOM order.
 #[tokio::test]
