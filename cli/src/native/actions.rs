@@ -21,10 +21,8 @@ use super::a11y;
 use super::attach_record;
 use super::auth;
 use super::bidi;
-use super::bidi::attach::target_label;
-use super::browser::{
-    should_track_target, BrowserManager, PreparedCdp, TabKeep, WaitUntil, WedgeReport,
-};
+use super::bidi::session::BidiLink;
+use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
@@ -34,6 +32,7 @@ use super::cdp::types::{
     TargetInfoChangedEvent,
 };
 use super::command_spec::{self, Protocol};
+use super::connect::{self, Probe};
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
@@ -370,7 +369,7 @@ const LOCAL_ONLY_LAUNCH_FIELDS: &[&str] = &[
 enum AttachedTarget {
     CdpUrl(String),
     CdpPort(u64),
-    Firefox(String),
+    BiDi(String),
     AutoConnect,
     Provider(String),
 }
@@ -406,10 +405,10 @@ impl AttachedTarget {
             .filter(|target| !matches!(target, Self::Provider(p) if is_webdriver_provider(p)))
     }
 
-    fn from_successful_launch(cmd: &Value, engine: &str) -> Option<Self> {
+    fn from_successful_launch(cmd: &Value, is_bidi: bool) -> Option<Self> {
         Some(match Self::from_launch_command(cmd)? {
-            Self::CdpUrl(url) if engine == "firefox" => Self::Firefox(url),
-            Self::CdpPort(port) if engine == "firefox" => Self::Firefox(port.to_string()),
+            Self::CdpUrl(url) if is_bidi => Self::BiDi(url),
+            Self::CdpPort(port) if is_bidi => Self::BiDi(port.to_string()),
             target => target,
         })
     }
@@ -420,7 +419,7 @@ impl AttachedTarget {
         match self {
             Self::Provider(_) => true,
             Self::CdpPort(_) | Self::AutoConnect => false,
-            Self::CdpUrl(url) | Self::Firefox(url) => {
+            Self::CdpUrl(url) | Self::BiDi(url) => {
                 let authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
                 let authority = authority.split(['/', '?']).next().unwrap_or("");
                 let authority = authority.rsplit('@').next().unwrap_or("");
@@ -442,7 +441,7 @@ impl AttachedTarget {
         let (key, value) = match self {
             Self::CdpUrl(url) => ("cdpUrl", json!(url)),
             Self::CdpPort(port) => ("cdpPort", json!(port)),
-            Self::Firefox(target) => ("cdpUrl", json!(target)),
+            Self::BiDi(target) => ("cdpUrl", json!(target)),
             Self::AutoConnect => ("autoConnect", json!(true)),
             Self::Provider(provider) => ("provider", json!(provider)),
         };
@@ -452,7 +451,7 @@ impl AttachedTarget {
 
 /// Points a launch that names no connection target at the browser the session is
 /// attached to, without the fields only a local launch honors, so it runs exactly
-/// like the original attach. A Firefox attachment supplies the endpoint without
+/// like the original attach. A BiDi attachment supplies the endpoint without
 /// becoming an engine setting. Returns `None` when the launch needs no rewrite.
 fn resolve_launch_target(cmd: &Value, attached: Option<&AttachedTarget>) -> Option<Value> {
     let attached = attached?;
@@ -464,7 +463,7 @@ fn resolve_launch_target(cmd: &Value, attached: Option<&AttachedTarget>) -> Opti
         resolved.remove(*field);
     }
     attached.insert_into(&mut resolved);
-    if matches!(attached, AttachedTarget::Firefox(_)) {
+    if matches!(attached, AttachedTarget::BiDi(_)) {
         if let Some(engine) = cmd.get("engine").and_then(Value::as_str) {
             resolved.insert("engine".to_string(), json!(engine));
         }
@@ -748,8 +747,8 @@ const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
     pub webdriver: Option<WebDriverSession>,
-    pub firefox: Option<bidi::session::FirefoxSession>,
-    pub firefox_poller: Option<bidi::stream::Poller>,
+    pub bidi: Option<bidi::session::BidiSession>,
+    pub bidi_poller: Option<bidi::stream::Poller>,
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
@@ -986,7 +985,7 @@ fn record_har_entry_into(
 
 impl DaemonState {
     pub fn protocol(&self) -> Option<Protocol> {
-        if self.firefox.is_some() {
+        if self.bidi.is_some() {
             Some(Protocol::Bidi)
         } else if self.webdriver.is_some() {
             Some(Protocol::WebDriver)
@@ -1057,7 +1056,7 @@ impl DaemonState {
     pub(super) fn require_owned_browser(&self) -> Result<(), String> {
         // Only Chrome has a process tree the daemon can kill and confirm dead,
         // which a failed join depends on.
-        let other_backend = self.firefox.is_some() || self.webdriver.is_some();
+        let other_backend = self.bidi.is_some() || self.webdriver.is_some();
         if self.attached_target.is_some()
             || !matches!(self.settings.connection(), Connection::Local)
             || other_backend
@@ -1146,8 +1145,8 @@ impl DaemonState {
         Self {
             browser: None,
             webdriver: None,
-            firefox: None,
-            firefox_poller: None,
+            bidi: None,
+            bidi_poller: None,
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
@@ -1282,9 +1281,9 @@ impl DaemonState {
                 .as_ref()
                 .is_some_and(BrowserManager::blocks_default_idle_shutdown)
                 || self
-                    .firefox
+                    .bidi
                     .as_ref()
-                    .is_some_and(bidi::session::FirefoxSession::blocks_default_idle_shutdown),
+                    .is_some_and(bidi::session::BidiSession::blocks_default_idle_shutdown),
         )
     }
 
@@ -1766,14 +1765,14 @@ impl DaemonState {
     /// dialogs so they never block the agent. `confirm` and `prompt` dialogs
     /// are left for the agent to handle explicitly.
     fn start_dialog_handler(&mut self) {
-        if self.firefox.is_some() && self.dialog_handler_task.is_some() {
+        if self.bidi.is_some() && self.dialog_handler_task.is_some() {
             return;
         }
         if let Some(task) = self.dialog_handler_task.take() {
             task.abort();
         }
 
-        if let Some(ff) = self.firefox.as_ref() {
+        if let Some(ff) = self.bidi.as_ref() {
             self.dialog_handler_task = Some(ff.spawn_auto_dismiss());
             return;
         }
@@ -1830,8 +1829,8 @@ impl DaemonState {
     }
 
     /// Point the dashboard poller at the Firefox tabs the session has now.
-    fn notify_firefox_tabs(&self) {
-        let (Some(poller), Some(live)) = (self.firefox_poller.as_ref(), self.firefox_live()) else {
+    fn notify_bidi_tabs(&self) {
+        let (Some(poller), Some(live)) = (self.bidi_poller.as_ref(), self.bidi_live()) else {
             return;
         };
         if poller.serves(&live.bidi) {
@@ -1840,8 +1839,8 @@ impl DaemonState {
     }
 
     /// The Firefox tab the dashboard shows and the tabs the session has now.
-    fn firefox_live(&self) -> Option<bidi::stream::FirefoxLive> {
-        self.firefox.as_ref().map(|ff| bidi::stream::FirefoxLive {
+    fn bidi_live(&self) -> Option<bidi::stream::FirefoxLive> {
+        self.bidi.as_ref().map(|ff| bidi::stream::FirefoxLive {
             bidi: Arc::clone(&ff.bidi),
             context: ff.contexts.active_tab().to_string(),
             contexts: ff.contexts.clone(),
@@ -1863,26 +1862,26 @@ impl DaemonState {
             .browser
             .as_ref()
             .and_then(|m| m.active_session_id().ok().map(|s| s.to_string()));
-        let connected = self.browser.is_some() || self.firefox.is_some();
-        let live = self.firefox_live();
+        let connected = self.browser.is_some() || self.bidi.is_some();
+        let live = self.bidi_live();
         let (vw, vh) = server.viewport().await;
         let sc = server.is_screencasting().await;
         server
             .broadcast_status(connected, sc, vw, vh, &self.engine)
             .await;
         server.set_firefox_live(live.clone()).await;
-        match (live, self.firefox_poller.as_ref()) {
+        match (live, self.bidi_poller.as_ref()) {
             (Some(live), Some(poller)) if poller.serves(&live.bidi) => poller.show(live),
             (Some(live), _) => {
-                self.firefox_poller = Some(bidi::stream::spawn_poller(live, Arc::clone(&server)));
+                self.bidi_poller = Some(bidi::stream::spawn_poller(live, Arc::clone(&server)));
             }
-            (None, _) => self.firefox_poller = None,
+            (None, _) => self.bidi_poller = None,
         }
         if let Some(ref mgr) = self.browser {
             server
                 .bind_cdp_session_and_broadcast_tabs(session_id, &mgr.tab_list())
                 .await;
-        } else if self.firefox.is_none() {
+        } else if self.bidi.is_none() {
             server
                 .bind_cdp_session_and_broadcast_tabs(session_id, &[])
                 .await;
@@ -1895,13 +1894,13 @@ impl DaemonState {
         let Some(server) = self.stream_server.as_ref() else {
             return;
         };
-        let in_sync = match self.firefox.as_ref() {
+        let in_sync = match self.bidi.as_ref() {
             Some(ff) => {
                 server
                     .firefox_live_serves(&ff.bidi, ff.contexts.active_tab())
                     .await
                     && self
-                        .firefox_poller
+                        .bidi_poller
                         .as_ref()
                         .is_some_and(|poller| poller.serves(&ff.bidi))
             }
@@ -2010,7 +2009,7 @@ impl DaemonState {
 
     fn set_follow_opened_tabs(&mut self, follow: bool) {
         self.follow_opened_tabs = follow;
-        if let Some(ff) = self.firefox.as_mut() {
+        if let Some(ff) = self.bidi.as_mut() {
             ff.contexts.set_follow_opened_tabs(follow);
         }
     }
@@ -2020,7 +2019,7 @@ impl DaemonState {
             .as_ref()
             .and_then(|mgr| mgr.active_tab_id())
             .or_else(|| {
-                self.firefox
+                self.bidi
                     .as_ref()
                     .and_then(|ff| ff.contexts.active_tab_id())
             })
@@ -2031,13 +2030,13 @@ impl DaemonState {
             .as_ref()
             .is_some_and(|mgr| mgr.target_id_for_tab(tab_id).is_some())
             || self
-                .firefox
+                .bidi
                 .as_ref()
                 .is_some_and(|ff| ff.contexts.has_tab_id(tab_id))
     }
 
-    fn collect_firefox_tab_notices(&mut self, previous_tab: Option<u32>, active_tab_changed: bool) {
-        let Some(ff) = self.firefox.as_mut() else {
+    fn collect_bidi_tab_notices(&mut self, previous_tab: Option<u32>, active_tab_changed: bool) {
+        let Some(ff) = self.bidi.as_mut() else {
             return;
         };
         let background = ff.contexts.take_background_tabs();
@@ -2052,29 +2051,29 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn drain_firefox_events(&mut self) -> bool {
+    pub(crate) fn drain_bidi_events(&mut self) -> bool {
         let previous_tab = self.active_tab_id();
         let held = self
             .pending_pointer_release
             .as_ref()
             .and_then(|release| release.button);
         let outcome = {
-            let (firefox, dialog, hold) = (
-                &mut self.firefox,
+            let (bidi_session, dialog, hold) = (
+                &mut self.bidi,
                 &mut self.pending_dialog,
                 &mut self.pending_pointer_release,
             );
-            firefox
+            bidi_session
                 .as_mut()
                 .map(|ff| ff.drain_events_with(dialog, hold))
                 .unwrap_or_default()
         };
-        self.collect_firefox_tab_notices(previous_tab, outcome.active_tab_changed);
+        self.collect_bidi_tab_notices(previous_tab, outcome.active_tab_changed);
         if outcome.active_changed {
             self.ref_map.invalidate_all_documents();
             self.active_iframe_sessions.clear();
             self.active_frame_id = None;
-            if let Some(ff) = self.firefox.as_mut() {
+            if let Some(ff) = self.bidi.as_mut() {
                 ff.forget_refs();
             }
         }
@@ -2086,7 +2085,7 @@ impl DaemonState {
 
     pub async fn drain_cdp_events_background(&mut self) -> Result<(), String> {
         let previous_firefox_context = self
-            .firefox
+            .bidi
             .as_ref()
             .map(|ff| ff.contexts.active_tab().to_string());
         let previous_firefox_tab = self.active_tab_id();
@@ -2095,7 +2094,7 @@ impl DaemonState {
             .pending_pointer_release
             .as_ref()
             .and_then(|release| release.button);
-        if let Some(ff) = self.firefox.as_mut() {
+        if let Some(ff) = self.bidi.as_mut() {
             let reconciled = ff
                 .reconcile_event_loss(&mut self.pending_dialog, &mut self.pending_pointer_release)
                 .await?;
@@ -2104,10 +2103,10 @@ impl DaemonState {
                 bidi::daemon::reset_page(self);
             }
         }
-        self.collect_firefox_tab_notices(previous_firefox_tab, false);
+        self.collect_bidi_tab_notices(previous_firefox_tab, false);
         if previous_firefox_context
             != self
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string())
         {
@@ -2116,7 +2115,7 @@ impl DaemonState {
         } else {
             self.sync_firefox_live().await;
             if firefox_tabs_changed {
-                self.notify_firefox_tabs();
+                self.notify_bidi_tabs();
             }
         }
         if let Some(button) = held.filter(|_| self.pending_pointer_release.is_none()) {
@@ -2131,13 +2130,13 @@ impl DaemonState {
     /// Releases the button a Firefox dialog left held once the browser reports the prompt that
     /// opened mid-press is gone, and drops a hold whose tab is gone instead.
     pub(crate) async fn reconcile_pending_release(&mut self) {
-        let (firefox, dialog, hold, buttons) = (
-            &self.firefox,
+        let (bidi_session, dialog, hold, buttons) = (
+            &self.bidi,
             self.pending_dialog.as_ref(),
             &mut self.pending_pointer_release,
             &mut self.mouse_state.buttons,
         );
-        if let Some(ff) = firefox.as_ref() {
+        if let Some(ff) = bidi_session.as_ref() {
             bidi::interact::release_pending(ff, dialog, hold, buttons).await;
         }
     }
@@ -3782,7 +3781,7 @@ fn apply_restore_settings(state: &mut DaemonState, rows: &[Key]) {
 /// session, or a WebDriver session (Safari, iOS).
 fn has_active_browser_session(state: &DaemonState) -> bool {
     state.browser.is_some()
-        || state.firefox.is_some()
+        || state.bidi.is_some()
         || state.active_provider_session.is_some()
         || state.webdriver.is_some()
 }
@@ -3827,7 +3826,8 @@ async fn attach_provider_cdp(
     }
     let attach = async {
         if conn.direct_page {
-            BrowserManager::connect_cdp_direct_with_tls(&conn.ws_url, &trust).await
+            BrowserManager::connect_cdp_direct_with_headers_and_tls(&conn.ws_url, None, &trust)
+                .await
         } else if ws_headers.is_some() {
             BrowserManager::connect_cdp_with_headers_and_tls(&conn.ws_url, ws_headers, &trust).await
         } else {
@@ -3936,8 +3936,8 @@ pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
 
 pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
     stop_poppy_proxies(state).await;
-    if let Some(ff) = state.firefox.take() {
-        state.firefox_poller = None;
+    if let Some(ff) = state.bidi.take() {
+        state.bidi_poller = None;
         state.pending_dialog = None;
         ff.close().await;
     }
@@ -4567,7 +4567,7 @@ fn append_launch_policy_actions(
 pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState) -> Option<String> {
     let dialog = state.pending_dialog.as_ref()?;
     let active = state
-        .firefox
+        .bidi
         .as_ref()
         .map(|ff| ff.contexts.active_tab())
         .or_else(|| {
@@ -4859,7 +4859,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // The settings the browser will be launched with, when the patch changes them.
     let launch_plan = launch_patch
         .as_ref()
-        .map(|patch| state.settings.plan(patch))
+        .map(|patch| {
+            state
+                .settings
+                .plan_live(patch, state.protocol() == Some(Protocol::Bidi))
+        })
         .filter(|plan| plan.relaunch);
     let skip_launch = skip_launch_action(action);
     let needs_launch = if !skip_launch && !auth_login_no_navigate {
@@ -4870,7 +4874,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             true
         } else {
             match state.protocol() {
-                Some(Protocol::Bidi) => state.firefox.as_mut().is_some_and(|ff| ff.has_exited()),
+                Some(Protocol::Bidi) => state.bidi.as_mut().is_some_and(|ff| ff.has_exited()),
                 Some(Protocol::Cdp) => {
                     let mgr = state
                         .browser
@@ -5261,12 +5265,12 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
         _ if firefox_routed => {
             let before = state
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string());
             let result = Box::pin(bidi::actions::execute(action, cmd, state)).await;
             if state
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string())
                 != before
@@ -5494,18 +5498,15 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await;
         }
     }
-    state.notify_firefox_tabs();
+    state.notify_bidi_tabs();
 
     resp
 }
 
 /// The label a failed implicit launch reports, named for the browser it tried to reach.
 fn auto_launch_error_context(connection: &Connection, engine: Option<&str>) -> &'static str {
-    let firefox = engine == Some("firefox")
-        || matches!(connection, Connection::Cdp(target)
-            if bidi::attach::parse_attach_url(target).is_ok_and(|target| target.is_some()));
     match connection {
-        Connection::Cdp(_) if firefox => "Firefox attach failed",
+        Connection::Cdp(_) if engine == Some("firefox") => "Firefox attach failed",
         Connection::Cdp(_) => "CDP connection failed",
         _ => "Auto-launch failed",
     }
@@ -6727,7 +6728,7 @@ async fn auto_launch_with(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     let resumed = state.attached_target.is_some() && cmd.is_null();
     let result = Box::pin(auto_launch_with_settings(
@@ -6777,7 +6778,7 @@ fn attached_target_for(connection: &Connection, engine: &str) -> Option<Attached
         Connection::AutoConnect => json!({ "autoConnect": true }),
         Connection::Provider(provider) => json!({ "provider": provider }),
     };
-    AttachedTarget::from_successful_launch(&named, engine)
+    AttachedTarget::from_successful_launch(&named, engine == "firefox" || engine == "bidi")
 }
 
 async fn auto_launch_with_settings(
@@ -6785,7 +6786,7 @@ async fn auto_launch_with_settings(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     if state.attached_target.is_some() && cmd.is_null() {
         let launch = json!({ "action": "launch", "plugins": plugins });
@@ -6838,15 +6839,11 @@ async fn auto_launch_with_settings(
     result
 }
 
-/// Whether the session settings, endpoint, or current attachment select Firefox.
-fn launch_targets_firefox(
-    engine: Option<&str>,
-    firefox_target: bool,
-    attached: Option<&AttachedTarget>,
-) -> bool {
+/// Whether the settings select a Firefox the daemon launches itself, with no
+/// endpoint probe to name the protocol.
+fn launch_targets_bidi(engine: Option<&str>, attached: Option<&AttachedTarget>) -> bool {
     engine == Some("firefox")
-        || firefox_target
-        || (engine.is_none() && matches!(attached, Some(AttachedTarget::Firefox(_))))
+        || (engine.is_none() && matches!(attached, Some(AttachedTarget::BiDi(_))))
 }
 
 async fn auto_launch_inner(
@@ -6854,7 +6851,7 @@ async fn auto_launch_inner(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     // Only a browser agent-browser launches itself keeps its session setup
     // across a relaunch; an attached or provider browser starts without one,
@@ -6878,7 +6875,7 @@ async fn launch_browser_from_settings(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     let mut options = state.settings.launch_options();
     let effective_ca_cert = state.effective_ca_cert.clone();
@@ -6926,27 +6923,69 @@ async fn launch_browser_from_settings(
     let enable_features = state.settings.enable_features();
     let init_script_paths = state.settings.init_scripts();
     let contained = state.domain_filter.read().await.is_some();
-    let (prepared_firefox, mut prepared_cdp) = match prepared {
-        Some(AttachConnection::Firefox(target)) => (Some(target), None),
-        Some(AttachConnection::Cdp(prepared)) => (None, Some(prepared)),
-        None => (None, None),
+    let local = matches!(connection, Connection::Local);
+    store_proxy_credentials(state, &options, local).await;
+    if let Connection::Cdp(target) = &connection {
+        if let Err(error) =
+            ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+                contained,
+                cdp_url: Some(target.as_str()),
+                cdp_port: None,
+                auto_connect: false,
+                profile: options.profile.as_deref(),
+                provider_name: None,
+                args: &options.args,
+                restore_key: state.session_name.as_deref(),
+                storage_state: None,
+            })
+        {
+            close_prepared(prepared).await;
+            return Err(error);
+        }
+    }
+    let mut prepared = prepared;
+    if prepared.is_none() {
+        if let Connection::Cdp(target) = &connection {
+            prepared = Some(
+                probe_endpoint(
+                    target,
+                    cdp_headers_for(state, target)
+                        .or_else(|| cdp_headers_from_settings(&state.settings)),
+                    state.trust.clone(),
+                    engine.as_deref() == Some("firefox"),
+                )
+                .await?,
+            );
+        }
+    }
+    let prepared_cdp = match prepared.take() {
+        Some(Probe::Bidi { client, bound, .. }) => {
+            return Box::pin(launch_bidi_session(
+                state,
+                options,
+                plugins,
+                connection,
+                contained,
+                strict_state,
+                Some(BidiAttach { client, bound }),
+            ))
+            .await;
+        }
+        Some(Probe::WebDriver) => return Err(WEBDRIVER_ATTACH_UNSUPPORTED.to_string()),
+        Some(Probe::Cdp(cdp)) => Some(cdp),
+        None => None,
     };
-    let firefox_target = cdp
-        .as_deref()
-        .and_then(|target| bidi::attach::parse_attach_url(target).ok().flatten());
-    if launch_targets_firefox(
-        engine.as_deref(),
-        firefox_target.is_some() || prepared_firefox.is_some(),
-        state.attached_target.as_ref(),
-    ) {
-        return Box::pin(launch_firefox_prepared(
+    if prepared_cdp.is_none()
+        && launch_targets_bidi(engine.as_deref(), state.attached_target.as_ref())
+    {
+        return Box::pin(launch_bidi_session(
             state,
             options,
             plugins,
             connection,
             contained,
             strict_state,
-            prepared_firefox,
+            None,
         ))
         .await;
     }
@@ -6995,34 +7034,17 @@ async fn launch_browser_from_settings(
         {
             // The preflight already dialed the candidate transport; close it
             // here instead of leaving the socket to the Drop fallback.
-            if let Some(prepared) = prepared_cdp.take() {
+            if let Some(prepared) = prepared_cdp {
                 prepared.close().await;
             }
             return Err(error);
         }
         let headers =
             cdp_headers_for(state, &cdp).or_else(|| cdp_headers_from_settings(&state.settings));
-        let target = match prepared_cdp {
-            Some(prepared) => AttachConnection::Cdp(prepared),
-            None => detect_attach_connection(&cdp, headers.clone(), &state.trust).await?,
+        let Some(prepared) = prepared_cdp else {
+            return Err(format!("No CDP endpoint at {cdp}"));
         };
-        let mgr = match target {
-            AttachConnection::Cdp(prepared) => {
-                BrowserManager::connect_cdp_prepared(prepared).await?
-            }
-            AttachConnection::Firefox(target) => {
-                return Box::pin(launch_firefox_prepared(
-                    state,
-                    options,
-                    plugins,
-                    connection,
-                    contained,
-                    strict_state,
-                    Some(target),
-                ))
-                .await;
-            }
-        };
+        let mgr = BrowserManager::connect_cdp_prepared(prepared).await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -7431,7 +7453,7 @@ async fn load_state_path_for_engine(
     state: &mut DaemonState,
     path: &str,
 ) -> Option<Result<Vec<String>, String>> {
-    if state.firefox.is_some() {
+    if state.bidi.is_some() {
         return Some(bidi::storage::load_state_path(state, path).await);
     }
     if let Some(mgr) = state.browser.as_mut() {
@@ -7507,9 +7529,9 @@ async fn validate_restore_if_pending(state: &mut DaemonState) {
     if !state.restore_validation_pending {
         return;
     }
-    state.drain_firefox_events();
+    state.drain_bidi_events();
     if state
-        .firefox
+        .bidi
         .as_ref()
         .is_some_and(|ff| ff.contexts.pinned_gone().is_some())
     {
@@ -7533,7 +7555,7 @@ async fn validate_restore_if_pending(state: &mut DaemonState) {
 
 async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
     let timeout_ms = state.default_timeout_ms.min(2_000);
-    if let Some(ref ff) = state.firefox {
+    if let Some(ref ff) = state.bidi {
         return bidi::storage::validate_restore(
             ff,
             state.restore_check_url.as_deref(),
@@ -7633,7 +7655,7 @@ pub(crate) async fn maybe_autosave_restore_state(state: &mut DaemonState, interv
         return;
     }
     // No browser means nothing to collect from.
-    if state.browser.is_none() && state.firefox.is_none() {
+    if state.browser.is_none() && state.bidi.is_none() {
         return;
     }
     state.last_autosave_attempt = Some(std::time::Instant::now());
@@ -7681,7 +7703,7 @@ pub(crate) async fn auto_save_restore_state(
 
     let session_id = state.session_id.clone();
     bidi::network::drain(state).await;
-    if let Some(ff) = state.firefox.as_mut() {
+    if let Some(ff) = state.bidi.as_mut() {
         return match bidi::storage::save_auto_state(ff, &session_name, &session_id).await {
             Ok(path) => {
                 state.restore_save_status = "saved".to_string();
@@ -7884,7 +7906,9 @@ async fn handle_launch_with_deadline_prepared(
     let cmd = resolved.as_ref().unwrap_or(cmd);
     let result = handle_launch_for_target(cmd, state, deadline, request).await;
     if result.is_ok() {
-        if let Some(target) = AttachedTarget::from_successful_launch(cmd, &state.engine) {
+        if let Some(target) =
+            AttachedTarget::from_successful_launch(cmd, state.protocol() == Some(Protocol::Bidi))
+        {
             state.attached_target = Some(target);
         } else if AttachedTarget::named_by(cmd).is_some() {
             state.attached_target = None;
@@ -7975,99 +7999,71 @@ async fn handle_launch_for_target(
     result
 }
 
-fn combine_cdp_and_firefox_attach_errors(
-    cdp_error: &str,
+/// Probes a connection target with the session's CDP headers and TLS trust.
+///
+/// `require_bidi` makes a target the settings select for Firefox fail when it
+/// answers another protocol, instead of silently driving it over that protocol.
+async fn probe_endpoint(
     target: &str,
-    bidi_error: &str,
-) -> String {
-    format!(
-        "{cdp_error}; WebDriver BiDi: no Firefox remote agent for {} ({bidi_error})",
-        target_label(target)
-    )
+    headers: Option<Vec<(String, String)>>,
+    trust: crate::tls::TrustOptions,
+    require_bidi: bool,
+) -> Result<Probe, String> {
+    let endpoint = connect::Endpoint::parse(target, headers.unwrap_or_default(), trust)?;
+    let probe = connect::probe(&endpoint).await.map_err(|reason| {
+        if require_bidi {
+            format!(
+                "No WebDriver BiDi endpoint at {}; {reason}",
+                endpoint.label()
+            )
+        } else {
+            reason
+        }
+    })?;
+    if require_bidi && matches!(&probe, Probe::Cdp(_)) {
+        probe.close().await;
+        return Err(format!(
+            "No WebDriver BiDi endpoint at {}",
+            endpoint.label()
+        ));
+    }
+    if require_bidi && matches!(&probe, Probe::Bidi { bound: true, .. }) {
+        probe.close().await;
+        return Err("The attached BiDi endpoint is already bound to a session, so its browser cannot be verified as Firefox without session.new capabilities. End that session and attach again, or omit the Firefox engine requirement.".to_string());
+    }
+    Ok(probe)
 }
 
-/// Where an attach lands: a probed CDP transport, or a Firefox BiDi target.
-/// `PreparedCdp` owns a live socket, so it prints nothing about it.
-enum AttachConnection {
-    Cdp(PreparedCdp),
-    Firefox(bidi::attach::AttachTarget),
-}
-
-/// Closes a preflighted CDP transport the command will not use, instead of
-/// leaving the socket to the `Drop` fallback.
-async fn close_prepared(prepared: Option<AttachConnection>) {
-    if let Some(AttachConnection::Cdp(prepared)) = prepared {
-        prepared.close().await;
+/// Closes a probe's live socket when the command will not use it, instead of
+/// leaving it to the `Drop` fallback.
+async fn close_prepared(prepared: Option<Probe>) {
+    if let Some(probe) = prepared {
+        probe.close().await;
     }
 }
+
 enum LaunchRequest {
     Planned {
-        prepared: Option<AttachConnection>,
+        prepared: Option<Probe>,
         relaunched: bool,
     },
     #[cfg(test)]
     Unplanned,
 }
 
-async fn detect_attach_connection(
-    target: &str,
-    headers: Option<Vec<(String, String)>>,
-    trust: &crate::tls::TrustOptions,
-) -> Result<AttachConnection, String> {
-    let parsed = bidi::attach::parse_attach_url(target);
-    if let Ok(Some(target)) = &parsed {
-        return Ok(AttachConnection::Firefox(target.clone()));
-    }
-    let cdp_error = match BrowserManager::resolve_cdp_target_with_tls(target, headers, trust).await
-    {
-        Ok(prepared) => return Ok(AttachConnection::Cdp(prepared)),
-        Err(error) => error,
-    };
-    let bidi = match parsed {
-        Err(error) => Err(error),
-        Ok(_) if bidi::attach::can_probe_attach_target(target) => {
-            bidi::attach::probe_attach_target(target).await
-        }
-        Ok(_) => return Err(cdp_error),
-    };
-    match bidi {
-        Ok(target) => Ok(AttachConnection::Firefox(target)),
-        Err(error) => Err(combine_cdp_and_firefox_attach_errors(
-            &cdp_error, target, &error,
-        )),
-    }
-}
-
-async fn resolve_firefox_attach_target(target: &str) -> Result<bidi::attach::AttachTarget, String> {
-    if let Some(parsed) = bidi::attach::parse_attach_url(target)? {
-        return Ok(parsed);
-    }
-    bidi::attach::probe_attach_target(target)
-        .await
-        .map_err(|reason| {
-            format!(
-                "No Firefox WebDriver BiDi endpoint at {}; {}",
-                target_label(target),
-                reason
-            )
-        })
-}
-
 async fn prepare_transition(
     state: &DaemonState,
     patch: &Patch,
     cmd: &Value,
-) -> Result<(Option<AttachConnection>, Option<Engine>), String> {
+) -> Result<(Option<Probe>, Option<Engine>), String> {
     let provisional = state.settings.plan(patch);
     let connection = provisional.next.connection();
     let contained = state.settings.security().allowed_domains.is_some()
         || provisional.next.security().allowed_domains.is_some()
         || state.domain_filter.read().await.is_some();
+    let require_bidi = provisional.next.engine().as_deref() == Some("firefox");
     if let Connection::Cdp(target) = &connection {
-        if provisional.next.pin_tab()
-            && (provisional.next.engine().as_deref() == Some("firefox")
-                || matches!(bidi::attach::parse_attach_url(target), Ok(Some(_))))
-        {
+        if provisional.next.pin_tab() && (require_bidi || connect::is_bidi_session_url(target)) {
             return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
         }
         ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
@@ -8090,20 +8086,21 @@ async fn prepare_transition(
         validate_ca_cert_launch_mode(&options, provisional.next.engine().as_deref(), true)?;
     }
     let prepared = match &connection {
-        Connection::Cdp(target) => {
-            let headers = cdp_headers_from_settings(&provisional.next);
-            let target = if provisional.next.engine().as_deref() == Some("firefox") {
-                AttachConnection::Firefox(resolve_firefox_attach_target(target).await?)
-            } else {
-                detect_attach_connection(target, headers, &state.trust).await?
-            };
-            Some(target)
-        }
+        Connection::Cdp(target) => Some(
+            probe_endpoint(
+                target,
+                cdp_headers_from_settings(&provisional.next),
+                state.trust.clone(),
+                require_bidi,
+            )
+            .await?,
+        ),
         _ => None,
     };
     let engine = match prepared.as_ref() {
-        Some(AttachConnection::Firefox(_)) => Some(Engine::Bidi),
-        Some(AttachConnection::Cdp(_)) => Some(Engine::Other),
+        Some(Probe::Bidi { .. }) => Some(Engine::Bidi),
+        Some(Probe::Cdp(_)) => Some(Engine::Other),
+        Some(Probe::WebDriver) => return Err(WEBDRIVER_ATTACH_UNSUPPORTED.to_string()),
         None => None,
     };
     let plan = match engine {
@@ -8129,9 +8126,9 @@ async fn prepare_transition(
             !matches!(&connection, Connection::Local),
         )?;
     }
-    let firefox = matches!(engine, Some(Engine::Bidi))
+    let bidi = matches!(engine, Some(Engine::Bidi))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
-    if firefox {
+    if bidi {
         let plugins = plan
             .next
             .get(Key::Plugins)
@@ -8241,6 +8238,16 @@ async fn validate_firefox_launch(
     })
 }
 
+/// A probed BiDi endpoint a launch attaches to, reusing the probe's live socket.
+struct BidiAttach {
+    client: bidi::client::BidiClient,
+    bound: bool,
+}
+
+/// Why a bare W3C WebDriver endpoint cannot carry a launch yet: opening that
+/// session belongs to the WebDriver provider path.
+const WEBDRIVER_ATTACH_UNSUPPORTED: &str = "Remote WebDriver connection is not wired yet";
+
 /// Starts or attaches to Firefox with the session's resolved settings.
 #[cfg(test)]
 async fn launch_firefox(
@@ -8251,7 +8258,7 @@ async fn launch_firefox(
     contained: bool,
     strict_state: bool,
 ) -> Result<Value, String> {
-    launch_firefox_prepared(
+    launch_bidi_session(
         state,
         options,
         plugins,
@@ -8263,14 +8270,16 @@ async fn launch_firefox(
     .await
 }
 
-async fn launch_firefox_prepared(
+/// Starts Firefox itself, or opens a BiDi session on a probed endpoint. An
+/// attached browser keeps the socket the probe opened instead of dialing again.
+async fn launch_bidi_session(
     state: &mut DaemonState,
     mut options: LaunchOptions,
     plugins: Vec<crate::plugins::PluginConfig>,
     connection: Connection,
     contained: bool,
     strict_state: bool,
-    prepared: Option<bidi::attach::AttachTarget>,
+    attach: Option<BidiAttach>,
 ) -> Result<Value, String> {
     validate_firefox_launch(state, &options, &plugins, &connection).await?;
     let cdp = match connection {
@@ -8278,11 +8287,6 @@ async fn launch_firefox_prepared(
         _ => None,
     };
     let attached = cdp.is_some();
-    let attach_target = match (prepared, cdp.as_deref()) {
-        (Some(target), _) => Some(target),
-        (None, Some(target)) => Some(resolve_firefox_attach_target(target).await?),
-        (None, None) => None,
-    };
     options.restrict_webrtc = contained;
     if attached {
         options.proxy = None;
@@ -8295,20 +8299,31 @@ async fn launch_firefox_prepared(
     let storage_state = options.storage_state.clone();
     state.ref_map.invalidate_all_documents();
     state.reset_input_state();
-    let setup = match attach_target.as_ref() {
-        Some(_) => SessionSetup::default(),
-        None => state.session_setup.for_owned_firefox_launch(&options),
+    let setup = if attach.is_some() {
+        SessionSetup::default()
+    } else {
+        state.session_setup.for_owned_firefox_launch(&options)
     };
     let net = bidi::network::NetContext::from_state(
         state,
         setup.extra_headers.clone().unwrap_or_default(),
     );
-    let mut session = match attach_target.as_ref() {
-        Some(target) => {
-            bidi::session::FirefoxSession::attach(target, &options, net, state.auto_dialog).await?
+    let require_firefox = state.settings.engine().as_deref() == Some("firefox");
+    let mut session = match attach {
+        Some(BidiAttach { client, bound }) => {
+            bidi::session::BidiSession::open(
+                BidiLink::probed(client, bound),
+                None,
+                &options,
+                net,
+                state.auto_dialog,
+                bidi::emulation::Settings::default(),
+                require_firefox,
+            )
+            .await?
         }
         None => {
-            bidi::session::FirefoxSession::launch(&options, net, state.auto_dialog, (&setup).into())
+            bidi::session::BidiSession::launch(&options, net, state.auto_dialog, (&setup).into())
                 .await?
         }
     };
@@ -8322,14 +8337,18 @@ async fn launch_firefox_prepared(
             return Err(error);
         }
     }
-    state.engine = "firefox".to_string();
-    state.settings.set(Key::Engine, Value::from("firefox"));
+    state.engine = if attached {
+        session.browser_name.to_ascii_lowercase()
+    } else {
+        state.settings.set(Key::Engine, Value::from("firefox"));
+        "firefox".to_string()
+    };
     if let Some(target) = cdp {
-        state.attached_target = Some(AttachedTarget::Firefox(target));
+        state.attached_target = Some(AttachedTarget::BiDi(target));
     }
     write_engine_file(&state.session_id, &state.engine);
     state.launch_identity = Some(state.settings.launch_identity());
-    state.firefox = Some(session);
+    state.bidi = Some(session);
     set_session_pin(state, state.pin_tab);
     state.start_dialog_handler();
     state.update_stream_client().await;
@@ -8351,7 +8370,7 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
     let list = |field: &str| string_array_from_command(cmd, field).map(Value::from);
 
     match AttachedTarget::named_by(cmd) {
-        Some(AttachedTarget::CdpUrl(url) | AttachedTarget::Firefox(url)) => {
+        Some(AttachedTarget::CdpUrl(url) | AttachedTarget::BiDi(url)) => {
             set(Key::Cdp, Value::from(url))
         }
         Some(AttachedTarget::CdpPort(port)) => set(Key::Cdp, Value::from(port.to_string())),
@@ -8632,7 +8651,7 @@ async fn rollback_launch_settings(
 /// Firefox took them; for any other browser they are put back and reported as ignored.
 fn settle_awaited_settings(state: &mut DaemonState, outcome: &mut SettingsOutcome) {
     let awaited = std::mem::take(&mut outcome.awaiting_engine);
-    if awaited.is_empty() || state.firefox.is_some() {
+    if awaited.is_empty() || state.bidi.is_some() {
         return;
     }
     for change in awaited {
@@ -8842,7 +8861,9 @@ async fn apply_settings_patch_with_engine(
         Some(engine) => state
             .settings
             .plan_with_transition(&patch, engine, Transition::Replace),
-        None => state.settings.plan(&patch),
+        None => state
+            .settings
+            .plan_live(&patch, state.protocol() == Some(Protocol::Bidi)),
     };
     if full.is_empty() && full.ignored.is_empty() {
         // After a daemon restart the stored settings are already local, so an
@@ -8887,7 +8908,10 @@ async fn apply_settings_patch_with_engine(
             {
                 live
             } else {
-                state.settings.plan(&live_patch).live_only(&state.settings)
+                state
+                    .settings
+                    .plan_live(&live_patch, state.protocol() == Some(Protocol::Bidi))
+                    .live_only(&state.settings)
             };
             (plan, deferred)
         }
@@ -8905,7 +8929,7 @@ async fn apply_settings_patch_with_engine(
     // browser at all (`close`, `read`) cannot fall back into one, so it asks
     // the record nothing and its restore unit applies (#2857).
     let had_browser = has_active_browser_session(state);
-    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
+    let browser_is_live = state.bidi.as_mut().is_some_and(|ff| !ff.has_exited())
         || state
             .browser
             .as_mut()
@@ -8940,9 +8964,9 @@ async fn apply_settings_patch_with_engine(
     if plan.next.pin_tab()
         && !changes_destination
         && state
-            .firefox
+            .bidi
             .as_ref()
-            .is_some_and(bidi::session::FirefoxSession::is_attached)
+            .is_some_and(bidi::session::BidiSession::is_attached)
     {
         return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
     }
@@ -9034,7 +9058,7 @@ async fn apply_settings_patch_with_engine(
     let (next, relaunch) = (plan.next, plan.relaunch);
 
     if !will_launch {
-        if let Some(ff) = state.firefox.as_mut() {
+        if let Some(ff) = state.bidi.as_mut() {
             if !ff.has_exited() {
                 ff.apply_attached_settings(&next.launch_options(), &touched)
                     .await?;
@@ -9057,7 +9081,7 @@ async fn apply_settings_patch_with_engine(
     }
     if was(Key::NoAutoDialog) {
         state.auto_dialog = !next.no_auto_dialog();
-        if let Some(ff) = state.firefox.as_mut() {
+        if let Some(ff) = state.bidi.as_mut() {
             ff.auto_dialog
                 .store(state.auto_dialog, std::sync::atomic::Ordering::Release);
             ff.auto_dialog_changed.notify_one();
@@ -9112,7 +9136,7 @@ async fn apply_settings_patch_with_engine(
     if connection_changed {
         state.attached_target = None;
     } else if changed(Key::Engine) {
-        if let Some(AttachedTarget::Firefox(target)) = state.attached_target.as_ref() {
+        if let Some(AttachedTarget::BiDi(target)) = state.attached_target.as_ref() {
             state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
         }
     }
@@ -9254,7 +9278,7 @@ async fn handle_launch_inner_prepared(
         && match (state.browser.as_mut(), state.webdriver.as_ref()) {
             (Some(mgr), _) => !mgr.has_process_exited() && mgr.is_connection_alive().await,
             (None, Some(webdriver)) => webdriver.is_connection_alive().await,
-            (None, None) => match state.firefox.as_mut() {
+            (None, None) => match state.bidi.as_mut() {
                 Some(ff) => !ff.has_exited(),
                 None => false,
             },
@@ -9519,7 +9543,7 @@ async fn navigate_active_page(
 }
 
 async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
-    if state.firefox.is_some() {
+    if state.bidi.is_some() {
         return bidi::page::url(state).await;
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -9631,7 +9655,7 @@ async fn handle_title(state: &DaemonState) -> Result<Value, String> {
 }
 
 async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
-    if state.firefox.is_some() {
+    if state.bidi.is_some() {
         return bidi::page::content(state).await;
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -12124,7 +12148,7 @@ pub(crate) async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Resul
 async fn handle_session_info(state: &DaemonState) -> Result<Value, String> {
     let page_count = if let Some(browser) = state.browser.as_ref() {
         browser.page_count()
-    } else if let Some(ff) = state.firefox.as_ref() {
+    } else if let Some(ff) = state.bidi.as_ref() {
         bidi::tabs::tab_count(ff).await?
     } else {
         0
@@ -14858,7 +14882,7 @@ async fn current_stream_status(state: &DaemonState) -> Value {
 
     let connected = match state.browser.as_ref() {
         Some(mgr) => mgr.is_connection_alive().await,
-        None => state.firefox.is_some(),
+        None => state.bidi.is_some(),
     };
     let runtime_screencasting = match state.stream_server.as_ref() {
         Some(server) => server.is_screencasting().await,
@@ -14940,7 +14964,7 @@ async fn handle_stream_disable(state: &mut DaemonState) -> Result<Value, String>
     server.shutdown().await;
     state.stream_server = None;
     state.stream_client = None;
-    state.firefox_poller = None;
+    state.bidi_poller = None;
     remove_stream_file(&state.session_id)?;
     remove_engine_file(&state.session_id);
     remove_provider_file(&state.session_id);
@@ -18406,8 +18430,8 @@ fn unix_timestamp_millis() -> u128 {
 }
 
 async fn har_browser_metadata(state: &DaemonState) -> Option<Value> {
-    if let Some(ff) = state.firefox.as_ref() {
-        return Some(json!({ "name": "Firefox", "version": ff.browser_version }));
+    if let Some(ff) = state.bidi.as_ref() {
+        return Some(json!({ "name": ff.browser_name, "version": ff.browser_version }));
     }
     let mgr = state.browser.as_ref()?;
     if !mgr.is_connection_alive().await {
@@ -21169,7 +21193,7 @@ fn set_session_pin(state: &mut DaemonState, pin: bool) {
     if let Some(ref mut mgr) = state.browser {
         mgr.set_pin_tab(pin);
     }
-    if let Some(ref mut ff) = state.firefox {
+    if let Some(ref mut ff) = state.bidi {
         ff.set_pin(pin);
     }
     if pin {
@@ -21200,12 +21224,7 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
         .browser
         .as_ref()
         .and_then(BrowserManager::bound_target_gone_details)
-        .or_else(|| {
-            state
-                .firefox
-                .as_ref()
-                .and_then(|ff| ff.contexts.pinned_gone())
-        })
+        .or_else(|| state.bidi.as_ref().and_then(|ff| ff.contexts.pinned_gone()))
     else {
         return;
     };
@@ -21446,12 +21465,12 @@ mod tests {
         let error = bidi::actions::execute("unknown_action", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`unknown_action` is not supported on Firefox");
+        assert_eq!(error, "`unknown_action` is not supported on BiDi");
         assert!(state.pending_confirmation.is_some());
         let error = bidi::actions::execute("confirm", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`confirm` is not supported on Firefox");
+        assert_eq!(error, "`confirm` is not supported on BiDi");
         assert!(state.pending_confirmation.is_some());
 
         let response = execute_command(
@@ -21462,7 +21481,7 @@ mod tests {
         assert_eq!(response["success"], false);
         assert_eq!(
             response["error"],
-            "`webmcp_result` requires Chrome (CDP) and is not supported on Firefox"
+            "`webmcp_result` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.pending_confirmation.is_some());
 
@@ -21478,7 +21497,7 @@ mod tests {
         assert_eq!(response["data"]["denied"], true);
         assert_eq!(response["data"]["action"], "session_info");
         assert!(state.pending_confirmation.is_none());
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     /// Serves `Browser.getVersion` on one fixed `ws://` address for any number
@@ -33170,7 +33189,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({ "action": "launch", "cdpPort": 9222, "allowedDomains": ["example.com"] }))
         );
-        let attached = AttachedTarget::Firefox("ws://127.0.0.1:9333/session".to_string());
+        let attached = AttachedTarget::BiDi("ws://127.0.0.1:9333/session".to_string());
         assert_eq!(
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({
@@ -33182,8 +33201,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[test]
-    fn test_firefox_attach_does_not_persist_an_inferred_engine() {
-        let attached = AttachedTarget::Firefox("9333".to_string());
+    fn test_bidi_attach_does_not_persist_an_inferred_engine() {
+        let attached = AttachedTarget::BiDi("9333".to_string());
         let reconnect =
             resolve_launch_target(&json!({ "action": "launch" }), Some(&attached)).unwrap();
         assert_eq!(reconnect, json!({ "action": "launch", "cdpUrl": "9333" }));
@@ -33193,17 +33212,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 .get(Key::Engine),
             None
         );
-        assert!(launch_targets_firefox(None, false, Some(&attached)));
-        assert!(launch_targets_firefox(
+        assert!(launch_targets_bidi(None, Some(&attached)));
+        assert!(launch_targets_bidi(
             Some("firefox"),
-            false,
             Some(&AttachedTarget::CdpPort(9333))
         ));
-        assert!(!launch_targets_firefox(
-            Some("chrome"),
-            false,
-            Some(&attached)
-        ));
+        assert!(!launch_targets_bidi(Some("chrome"), Some(&attached)));
         let configured =
             launch_envelope_patch(&json!({ "action": "launch", "engine": "firefox" }), None)
                 .unwrap();
@@ -33219,7 +33233,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let (_env, mut state) = isolated_state();
         state.settings = Running::defaults();
         state.settings.set(Key::Cdp, json!("9333"));
-        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+        state.attached_target = Some(AttachedTarget::BiDi("9333".to_string()));
         state.engine = "firefox".to_string();
         let reconnect = resolve_launch_target(
             &json!({ "action": "launch" }),
@@ -33248,27 +33262,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[test]
     fn test_firefox_attach_target_keeps_an_explicit_engine_switch() {
-        let target = AttachedTarget::Firefox("9333".to_string());
+        let target = AttachedTarget::BiDi("9333".to_string());
         let command = json!({ "action": "launch", "engine": "chrome" });
         assert_eq!(
             resolve_launch_target(&command, Some(&target)),
             Some(json!({ "action": "launch", "engine": "chrome", "cdpUrl": "9333" }))
         );
-    }
-
-    #[tokio::test]
-    async fn test_firefox_attach_detection_parses_firefox_session_endpoint() {
-        let parsed = detect_attach_connection(
-            "ws://127.0.0.1:9333/session",
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await
-        .unwrap();
-        let AttachConnection::Firefox(parsed) = parsed else {
-            panic!("expected a Firefox attach target");
-        };
-        assert_eq!(parsed.bidi_url, "ws://127.0.0.1:9333/session");
     }
 
     async fn bare_cdp_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -33305,62 +33304,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             }
         });
         (url, server)
-    }
-
-    #[tokio::test]
-    async fn bare_websocket_root_uses_cdp_before_firefox_detection() {
-        let (target, server) = bare_cdp_server().await;
-
-        let AttachConnection::Cdp(prepared) =
-            detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
-                .await
-                .unwrap()
-        else {
-            panic!("a local CDP server at a bare WebSocket root must win");
-        };
-
-        assert_eq!(prepared.ws_url(), target);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn detect_recognizes_a_bidi_session_url_without_cdp_probe() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = accepted.clone();
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-
-        let connection = detect_attach_connection(
-            &format!("ws://127.0.0.1:{port}/session"),
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await;
-        assert!(matches!(connection, Ok(AttachConnection::Firefox(_))));
-        assert!(!accepted.load(std::sync::atomic::Ordering::SeqCst));
-        server.abort();
-    }
-
-    #[test]
-    fn test_cdp_and_firefox_attach_failure_keeps_both_errors() {
-        assert_eq!(
-            combine_cdp_and_firefox_attach_errors(
-                "CDP discovery failed: connection refused",
-                "http://127.0.0.1:9333",
-                "handshake failed"
-            ),
-            "CDP discovery failed: connection refused; WebDriver BiDi: no Firefox remote agent for http://127.0.0.1:9333 (handshake failed)"
-        );
-        assert_eq!(
-            target_label("https://user:pass@[::1]:9333/session?token=secret"),
-            "https://[::1]:9333"
-        );
     }
 
     #[tokio::test]
@@ -34145,7 +34088,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 &Connection::Cdp("ws://127.0.0.1:9222/session".to_string()),
                 "firefox"
             ),
-            Some(AttachedTarget::Firefox(
+            Some(AttachedTarget::BiDi(
                 "ws://127.0.0.1:9222/session".to_string()
             ))
         );
@@ -35140,14 +35083,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             error,
             "--capture flow is not supported with --engine firefox"
         );
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
     async fn a_rejected_firefox_option_leaves_the_running_browser_open() {
         let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let rejected = Patch::from_entries([
             (Key::Engine, Requested::Set(json!("firefox"))),
             (Key::Capture, Requested::Set(json!(["flow"]))),
@@ -35162,7 +35105,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             error,
             "--capture flow is not supported with --engine firefox"
         );
-        assert!(state.firefox.is_some());
+        assert!(state.bidi.is_some());
     }
 
     #[tokio::test]
@@ -35384,10 +35327,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     #[test]
     fn test_auto_launch_error_context_names_a_firefox_attach() {
         assert_eq!(
-            auto_launch_error_context(&Connection::Cdp("ws://127.0.0.1:9333/session".into()), None),
-            "Firefox attach failed"
-        );
-        assert_eq!(
             auto_launch_error_context(&Connection::Cdp("9333".into()), Some("firefox")),
             "Firefox attach failed"
         );
@@ -35407,7 +35346,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(result["error"]
             .as_str()
             .unwrap()
-            .starts_with("CDP connection failed: Invalid CDP target:"));
+            .starts_with("CDP connection failed: Invalid endpoint."));
     }
 
     #[tokio::test]
@@ -37122,7 +37061,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .unwrap();
 
         let (ff, _tx, _calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         settle_awaited_settings(&mut state, &mut outcome);
 
         assert_eq!(state.settings.user_agent().as_deref(), Some("ProbeUA/5"));
@@ -37145,7 +37084,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings.set(Key::Cdp, json!("9333"));
         state.settings.set(Key::Engine, json!("firefox"));
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (env, state, calls)
     }
 
@@ -37312,7 +37251,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings = Running::defaults();
         state.settings.set(Key::Cdp, json!("9333"));
         state.settings.set(Key::Engine, json!("firefox"));
-        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+        state.attached_target = Some(AttachedTarget::BiDi("9333".to_string()));
         apply_settings_patch(
             &mut state,
             &patch_with(vec![(Key::Engine, Requested::Default)]),
@@ -39328,11 +39267,20 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
-                    let refusal = json!({
-                        "id": request["id"],
-                        "error": { "code": -32601, "message": "no CDP on this port" },
-                    });
-                    if ws.send(Message::Text(refusal.to_string())).await.is_err() {
+                    let reply = match request["method"].as_str() {
+                        Some("browsingContext.getTree") => json!({
+                            "type": "error",
+                            "id": request["id"],
+                            "error": "invalid session id",
+                            "message": "no BiDi session on this endpoint",
+                        }),
+                        _ => json!({
+                            "type": "success",
+                            "id": request["id"],
+                            "result": { "ready": true, "message": "ready" },
+                        }),
+                    };
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
                         break;
                     }
                 }
@@ -39438,7 +39386,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let direct = json!({
             "id": "1",
             "action": "launch",
-            "cdpUrl": "ws://127.0.0.1:9/session",
+            "cdpUrl": format!("ws://127.0.0.1:{port}/session"),
             "restoreKey": "next-session",
         });
         let probed =
@@ -39460,14 +39408,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 let previous = state.settings.clone();
                 let session_name = state.session_name.clone();
                 let (ff, _, calls) = bidi::session::tests::fake_session().await;
-                state.firefox = Some(ff);
+                state.bidi = Some(ff);
 
                 let resp = execute_command(cmd, &mut state).await;
 
                 assert_eq!(resp["success"], false, "{key:?} {resp}");
                 let error = resp["error"].as_str().unwrap_or("");
                 assert!(error.contains(expected), "{key:?} {resp}");
-                assert!(state.firefox.is_some(), "{key:?} {error}");
+                assert!(state.bidi.is_some(), "{key:?} {error}");
                 assert!(
                     !calls
                         .lock()
@@ -39487,36 +39435,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
-    async fn test_a_session_endpoint_is_parsed_while_a_port_is_detected_over_bidi() {
-        let parsed = detect_attach_connection(
-            "ws://127.0.0.1:9/session",
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await
-        .unwrap();
-        let AttachConnection::Firefox(target) = parsed else {
-            panic!("a /session endpoint is Firefox without a probe");
-        };
-        assert_eq!(target.bidi_url, "ws://127.0.0.1:9/session");
-
-        let (port, handshakes, server) = bidi_only_server().await;
-        let detected = detect_attach_connection(
-            &port.to_string(),
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await
-        .unwrap();
-        let AttachConnection::Firefox(target) = detected else {
-            panic!("a port that refuses CDP but answers the BiDi handshake is Firefox");
-        };
-        assert_eq!(target.bidi_url, format!("ws://127.0.0.1:{port}/session"));
-        assert!(handshakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn test_a_positional_attach_carries_the_user_agent_and_ignores_launch_only_flags() {
         use crate::native::bidi::session::tests::fake_bidi_with;
 
@@ -39532,7 +39450,9 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         let (bidi_url, _tx, _calls, messages) =
             fake_bidi_with(|v: &Value| match v["method"].as_str() {
-                Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
+                Some("session.new") => {
+                    json!({"capabilities": {"browserName": "firefox", "browserVersion": "150.0"}})
+                }
                 Some("browsingContext.getTree") => json!({"contexts": [
                     {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
                 ]}),
@@ -39648,7 +39568,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
             let (bidi_url, _tx, _calls, _messages) =
                 fake_bidi_with(|v: &Value| match v["method"].as_str() {
-                    Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
+                    Some("session.new") => json!({"capabilities": {"browserName": "firefox", "browserVersion": "150.0"}}),
                     Some("browsingContext.getTree") => json!({"contexts": [
                         {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
                     ]}),
@@ -39672,8 +39592,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .await;
 
             assert_eq!(resp["success"], true, "{named} {resp}");
-            assert!(state.firefox.is_some(), "{named} {resp}");
-            assert_eq!(state.attached_target, Some(AttachedTarget::Firefox(target)));
+            assert!(state.bidi.is_some(), "{named} {resp}");
+            assert_eq!(state.attached_target, Some(AttachedTarget::BiDi(target)));
             let reported = |option: &str| -> Value {
                 resp["data"]["lifecycle"]["settings"]["changes"]
                     .as_array()
@@ -39923,7 +39843,7 @@ mod firefox_routing_tests {
         let mut state = DaemonState::new();
         let (ff, tx, calls) = fake_session().await;
         std::mem::forget(tx);
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (state, calls)
     }
 
@@ -39955,7 +39875,7 @@ mod firefox_routing_tests {
             json!({"contexts": []}),
             json!({}),
         ]).await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         assert_eq!(handle_session_info(&state).await.unwrap()["pageCount"], 2);
         assert_eq!(handle_session_info(&state).await.unwrap()["pageCount"], 0);
         assert!(handle_session_info(&state)
@@ -39972,7 +39892,7 @@ mod firefox_routing_tests {
         state.settings.set(Key::NoAutoDialog, json!(true));
         state.auto_dialog = false;
         let (ff, events, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.start_dialog_handler();
         let task_id = state.dialog_handler_task.as_ref().unwrap().id();
         let accepts = || {
@@ -40006,7 +39926,7 @@ mod firefox_routing_tests {
         events.send(prompt("confirm")).unwrap();
         for _ in 0..3 {
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .auto_dialog_changed
@@ -40034,7 +39954,7 @@ mod firefox_routing_tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(accepts(), 1);
         assert_eq!(state.dialog_handler_task.as_ref().unwrap().id(), task_id);
-        let client = Arc::downgrade(&state.firefox.as_ref().unwrap().bidi);
+        let client = Arc::downgrade(&state.bidi.as_ref().unwrap().bidi);
         close_all_browser_backends(&mut state).await.unwrap();
         assert!(state.dialog_handler_task.is_none());
         assert!(client.upgrade().is_none());
@@ -40051,18 +39971,15 @@ mod firefox_routing_tests {
         .await;
         assert_eq!(resp["success"], false);
         let error = resp["error"].as_str().unwrap();
-        assert!(
-            error.contains("No Firefox WebDriver BiDi endpoint"),
-            "{error}"
-        );
-        assert!(state.firefox.is_none());
+        assert!(error.contains("No WebDriver BiDi endpoint"), "{error}");
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
     async fn pin_tab_is_refused_for_an_attached_firefox_before_anything_changes() {
         let _guard = clean_env();
         let (mut state, _calls) = firefox_state().await;
-        assert!(state.firefox.as_ref().unwrap().is_attached());
+        assert!(state.bidi.as_ref().unwrap().is_attached());
         let before = state.settings.clone();
         let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
 
@@ -40091,7 +40008,7 @@ mod firefox_routing_tests {
             error.contains("--allowed-domains") && error.contains("--restore"),
             "{error}"
         );
-        assert!(state.firefox.is_some(), "the running Firefox was closed");
+        assert!(state.bidi.is_some(), "the running Firefox was closed");
     }
 
     #[tokio::test]
@@ -40129,7 +40046,7 @@ mod firefox_routing_tests {
             e.contains("--allowed-domains") && e.contains("--restore"),
             "{e}"
         );
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
@@ -40303,7 +40220,7 @@ mod firefox_routing_tests {
         let resp = execute_command(&json!({"id":"1","action":"trace_start"}), &mut state).await;
         let error = resp["error"].as_str().unwrap();
         assert!(
-            error.contains("`trace_start` requires Chrome (CDP) and is not supported on Firefox"),
+            error.contains("`trace_start` requires Chrome (CDP) and is not supported on BiDi"),
             "{error}"
         );
         assert!(!error.contains("WebDriver backend"), "{error}");
@@ -40311,7 +40228,7 @@ mod firefox_routing_tests {
         assert!(resp["error"]
             .as_str()
             .unwrap()
-            .contains("not supported on Firefox"));
+            .contains("not supported on BiDi"));
         assert!(calls.lock().unwrap().is_empty());
     }
 
@@ -40324,16 +40241,16 @@ mod firefox_routing_tests {
         let resp = execute_command(&json!({"id":"1","action":"vitals"}), &mut state).await;
         assert_eq!(
             resp["error"],
-            "`vitals` requires Chrome (CDP) and is not supported on Firefox"
+            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
         );
-        assert!(state.firefox.is_none(), "no browser was launched");
+        assert!(state.bidi.is_none(), "no browser was launched");
     }
 
     #[tokio::test]
     async fn dialog_on_a_background_tab_does_not_block_the_active_tab() {
         let _guard = clean_env();
         let (mut state, calls) = firefox_state().await;
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         ff.contexts.record(&json!({"context": "ctx-background"}));
         state.pending_dialog = Some(PendingDialog {
             dialog_type: "confirm".into(),
@@ -40387,13 +40304,19 @@ mod firefox_routing_tests {
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
         let mut state = DaemonState::new();
         *state.domain_filter.write().await = Some(DomainFilter::new("blocked.test"));
+        let (bidi_url, _tx, _calls, _messages) =
+            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
+                Some("browsingContext.getTree") => json!({ "contexts": [] }),
+                _ => json!({}),
+            })
+            .await;
 
         let resp = execute_command(
             &json!({
                 "id": "1",
                 "action": "launch",
                 "settings": { "pin-tab": true },
-                "cdpUrl": "ws://127.0.0.1:9333/session"
+                "cdpUrl": format!("{bidi_url}/session")
             }),
             &mut state,
         )
@@ -40420,20 +40343,41 @@ mod firefox_routing_tests {
     #[tokio::test]
     async fn dead_attached_firefox_reattaches_when_in_place_settings_change() {
         let _guard = clean_env();
+        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created_in_mock = created.clone();
         let (bidi_url, _tx, _calls, messages) =
-            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
-                Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
-                Some("browsingContext.getTree") => json!({"contexts": [
-                    {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
-                    {"context": "ctx-2", "url": "https://b.example/", "userContext": "default"},
-                ]}),
-                Some("script.callFunction") => {
-                    json!({"type": "success", "result": {"type": "number", "value": 7}})
+            bidi::session::tests::fake_bidi_with_replies(move |v: &Value| {
+                match v["method"].as_str() {
+                    Some("session.status") => {
+                        bidi::session::tests::FakeReply::Result(json!({"ready": true, "message": ""}))
+                    }
+                    Some("session.new") => {
+                        created_in_mock.store(true, std::sync::atomic::Ordering::SeqCst);
+                        bidi::session::tests::FakeReply::Result(
+                            json!({"capabilities": {"browserName": "firefox", "browserVersion": "150.0"}}),
+                        )
+                    }
+                    Some("browsingContext.getTree") => {
+                        if !created_in_mock.load(std::sync::atomic::Ordering::SeqCst) {
+                            bidi::session::tests::FakeReply::Error {
+                                error: "invalid session id",
+                                message: "no session",
+                            }
+                        } else {
+                            bidi::session::tests::FakeReply::Result(json!({"contexts": [
+                                {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
+                                {"context": "ctx-2", "url": "https://b.example/", "userContext": "default"},
+                            ]}))
+                        }
+                    }
+                    Some("script.callFunction") => bidi::session::tests::FakeReply::Result(
+                        json!({"type": "success", "result": {"type": "number", "value": 7}}),
+                    ),
+                    Some("script.evaluate") => bidi::session::tests::FakeReply::Result(
+                        json!({"type": "success", "result": {"type": "string", "value": "Reattached"}}),
+                    ),
+                    _ => bidi::session::tests::FakeReply::Result(json!({})),
                 }
-                Some("script.evaluate") => {
-                    json!({"type": "success", "result": {"type": "string", "value": "Reattached"}})
-                }
-                _ => json!({}),
             })
             .await;
         let target = format!("{bidi_url}/session");
@@ -40445,8 +40389,8 @@ mod firefox_routing_tests {
         state
             .settings
             .set(Key::UserAgent, json!("ReattachedAgent/1.0"));
-        state.attached_target = Some(AttachedTarget::Firefox(target));
-        state.firefox = Some(bidi::session::tests::fake_session_dead().await);
+        state.attached_target = Some(AttachedTarget::BiDi(target));
+        state.bidi = Some(bidi::session::tests::fake_session_dead().await);
 
         let resp = execute_command(
             &json!({
@@ -40497,8 +40441,8 @@ mod firefox_routing_tests {
             format!("ws://127.0.0.1:{port}/session")
         };
         state.settings.set(Key::Cdp, json!(unreachable.clone()));
-        state.attached_target = Some(AttachedTarget::Firefox(unreachable));
-        state.firefox = Some(bidi::session::tests::fake_session_dead().await);
+        state.attached_target = Some(AttachedTarget::BiDi(unreachable));
+        state.bidi = Some(bidi::session::tests::fake_session_dead().await);
 
         let failed = execute_command(
             &json!({
@@ -40532,7 +40476,7 @@ mod firefox_routing_tests {
     async fn pin_tab_propagates_to_firefox_and_reports_structured_tab_gone() {
         let _guard = clean_env();
         let (mut state, calls) = firefox_state().await;
-        state.firefox.as_mut().unwrap().mark_owned();
+        state.bidi.as_mut().unwrap().mark_owned();
         let activity = Arc::new(IdleActivity::new());
         let (server, slot) =
             StreamServer::start_without_client(0, "firefox-pin-test".into(), true, activity)
@@ -40554,10 +40498,10 @@ mod firefox_routing_tests {
         .await;
         assert_eq!(resp["success"], true, "{resp}");
         assert!(state.pin_tab);
-        assert!(state.firefox.as_ref().unwrap().contexts.pinned());
+        assert!(state.bidi.as_ref().unwrap().contexts.pinned());
 
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts
                 .set_url("ctx-active", "https://u:p@app.test/timeout?secret=1");
             assert!(!ff.contexts.record(&json!({
@@ -40597,11 +40541,8 @@ mod firefox_routing_tests {
         .await;
         assert_eq!(resp["success"], true, "{resp}");
         assert!(!state.pin_tab);
-        assert!(!state.firefox.as_ref().unwrap().contexts.pinned());
-        assert_eq!(
-            state.firefox.as_ref().unwrap().contexts.active(),
-            "ctx-popup"
-        );
+        assert!(!state.bidi.as_ref().unwrap().contexts.pinned());
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), "ctx-popup");
         assert_eq!(
             server.firefox_live_context().await.as_deref(),
             Some("ctx-popup")

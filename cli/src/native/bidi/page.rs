@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::daemon::session;
 use super::navigation::{self, Load, Wait};
 use super::network;
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use super::target::resolve_target;
 use crate::native::actions::{
     eval_data, ref_state_function, route_url_matches, selector_probe_expression, DaemonState,
@@ -149,7 +149,7 @@ where
 
 /// Polls `expression` until truthy, failing with `timeout_error` when the deadline passes.
 async fn poll_expression(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     expression: &str,
     timeout_ms: u64,
     timeout_error: &str,
@@ -162,7 +162,7 @@ async fn poll_expression(
 
 /// Polls `expression` in the active context until it is truthy or the timeout expires.
 pub(super) async fn poll_until_true(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     expression: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
@@ -171,7 +171,7 @@ pub(super) async fn poll_until_true(
 }
 
 /// Polls the active URL until it matches a glob, with Chrome's `route_url_matches` semantics.
-async fn poll_url(ff: &FirefoxSession, pattern: &str, timeout_ms: u64) -> Result<(), String> {
+async fn poll_url(ff: &BidiSession, pattern: &str, timeout_ms: u64) -> Result<(), String> {
     let error = format!("Wait timed out after {timeout_ms}ms");
     poll_until(timeout_ms, &error, || async {
         Ok(route_url_matches(pattern, &ff.url().await?))
@@ -396,7 +396,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         *state.domain_filter.write().await =
             Some(crate::native::network::DomainFilter::new("allowed.example"));
         let result = navigate(&json!({ "url": "about:blank" }), &mut state)
@@ -423,7 +423,7 @@ mod tests {
             }
         })
         .await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let error = navigate(&json!({"url": "http://blocked.test/"}), &mut state)
             .await
             .unwrap_err();
@@ -444,7 +444,7 @@ mod tests {
             }
         })
         .await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let error = navigate(
             &json!({"url": "http://blocked.test/blocked.html"}),
             &mut state,
@@ -458,7 +458,7 @@ mod tests {
     async fn bare_wait_sleeps_and_returns_the_timeout_shape() {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = wait(&json!({"timeout": 5}), &mut state).await.unwrap();
         assert_eq!(result, json!({ "waited": "timeout", "ms": 5 }));
     }
@@ -476,7 +476,7 @@ mod tests {
             .record(&json!({"context": "ctx-frame", "parent": "ctx-active"}));
         ff.contexts.activate("ctx-frame");
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         assert_eq!(
             title(&mut state).await.unwrap(),
@@ -492,7 +492,7 @@ mod tests {
     async fn wait_variants_poll_then_report_the_timeout() {
         let mut state = DaemonState::new();
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let err = wait(&json!({"text": "Missing", "timeout": 50}), &mut state)
             .await
             .unwrap_err();
@@ -518,7 +518,7 @@ mod tests {
     async fn url_wait_resolves_when_the_current_url_already_matches() {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = wait(&json!({"url": "*", "timeout": 50}), &mut state)
             .await
             .unwrap();
@@ -529,7 +529,7 @@ mod tests {
     async fn load_state_none_returns_without_polling() {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = wait(&json!({"loadState": "none", "timeout": 50}), &mut state)
             .await
             .unwrap();
@@ -540,7 +540,7 @@ mod tests {
     async fn waitforurl_resolves_when_the_current_url_already_matches() {
         let mut state = DaemonState::new();
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = waitforurl(&json!({"url": "*", "timeout": 50}), &mut state)
             .await
             .unwrap();
@@ -555,7 +555,7 @@ mod tests {
     async fn waitforloadstate_none_returns_without_touching_the_page() {
         let mut state = DaemonState::new();
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = waitforloadstate(&json!({"state": "none", "timeout": 50}), &mut state)
             .await
             .unwrap();
@@ -567,7 +567,7 @@ mod tests {
     async fn waitforloadstate_defaults_to_load_and_reports_chrome_timeout_wording() {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let err = waitforloadstate(&json!({"timeout": 30}), &mut state)
             .await
             .unwrap_err();
@@ -578,7 +578,7 @@ mod tests {
     async fn waitforfunction_polls_then_reports_the_timeout() {
         let mut state = DaemonState::new();
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let err = waitforfunction(&json!({"expression": "true", "timeout": 30}), &mut state)
             .await
             .unwrap_err();
@@ -590,7 +590,7 @@ mod tests {
     async fn waitforfunction_requires_an_expression() {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let err = waitforfunction(&json!({}), &mut state).await.unwrap_err();
         assert_eq!(err, "Missing 'expression' parameter");
     }
@@ -613,7 +613,7 @@ mod tests {
                 _ => FakeReply::Result(json!({})),
             })
             .await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         assert_eq!(
             back(&json!({}), &mut state).await.unwrap(),
@@ -646,7 +646,7 @@ mod tests {
     async fn content_returns_html_and_origin() {
         let mut state = DaemonState::new();
         let (ff, _tx, _) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         assert_eq!(
             content(&mut state).await.unwrap(),
             json!({ "html": "", "origin": "" })
@@ -685,7 +685,7 @@ mod tests {
             }
         })
         .await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let started = std::time::Instant::now();
         let error = wait(
@@ -724,7 +724,7 @@ mod tests {
             }
         })
         .await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = wait(
             &json!({"selector": "#missing", "state": "visible", "timeout": 40}),
@@ -751,7 +751,7 @@ mod tests {
         .await;
         ff.refs
             .insert(("ctx-active".into(), "sid".into(), "doc".into()), 7);
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
             .ref_map
             .add_with_frame("e1".into(), Some(7), "button", "OK", None, None);
@@ -773,7 +773,7 @@ mod tests {
     async fn test_wait_ref_fails_fast_on_an_unknown_ref() {
         let mut state = DaemonState::new();
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = wait(&json!({"selector": "@e9", "timeout": 5000}), &mut state)
             .await
@@ -788,7 +788,7 @@ mod tests {
     async fn test_wait_ref_detached_resolves_when_the_element_is_gone() {
         let mut state = DaemonState::new();
         let (ff, _tx, _calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state
             .ref_map
             .add_with_frame("e1".into(), Some(7), "button", "OK", None, None);

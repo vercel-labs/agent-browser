@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use super::client::SANDBOX;
 use super::daemon::session;
 use super::navigation::{self, Load, Wait};
-use super::session::FirefoxSession;
+use super::session::BidiSession;
 use crate::native::actions::DaemonState;
 use crate::native::cookies::Cookie;
 use crate::native::state::{self, OriginStorage, StorageState};
@@ -209,7 +209,7 @@ fn append_context_urls(contexts: &[Value], urls: &mut Vec<url::Url>) {
     }
 }
 
-async fn cookie_urls(ff: &FirefoxSession, tab: &str) -> Result<Vec<url::Url>, String> {
+async fn cookie_urls(ff: &BidiSession, tab: &str) -> Result<Vec<url::Url>, String> {
     let tree = ff
         .bidi
         .send("browsingContext.getTree", json!({"root": tab}))
@@ -222,7 +222,7 @@ async fn cookie_urls(ff: &FirefoxSession, tab: &str) -> Result<Vec<url::Url>, St
     Ok(urls)
 }
 
-async fn get_all_cookies(ff: &FirefoxSession, tab: &str) -> Result<Vec<Cookie>, String> {
+async fn get_all_cookies(ff: &BidiSession, tab: &str) -> Result<Vec<Cookie>, String> {
     let params = json!({ "partition": ff.contexts.partition(tab) });
     let result = ff.bidi.send("storage.getCookies", params).await?;
     Ok(result["cookies"]
@@ -357,7 +357,7 @@ pub async fn storage_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value
 /// Reads the storage the browser attributes to `expected_origin` in a sandbox realm, so page
 /// scripts cannot alter the result and a reply claiming another origin is dropped.
 async fn read_origin_storage(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     context: &str,
     expected_origin: &str,
 ) -> Result<Option<OriginStorage>, String> {
@@ -400,7 +400,7 @@ fn collect_context_origins(
 }
 
 async fn collect_origins(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     tab: &str,
 ) -> Result<(Vec<OriginStorage>, HashSet<String>, HashSet<String>), String> {
     let tree = ff.bidi.send("browsingContext.getTree", json!({})).await?;
@@ -455,7 +455,7 @@ async fn collect_origins(
 }
 
 async fn collect_via_temp_context(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     tab: &str,
     origins: &[String],
 ) -> Result<Vec<OriginStorage>, String> {
@@ -534,7 +534,7 @@ fn merge_previous_origins(
 }
 
 async fn write_state_to(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     path: &str,
     previous_path: Option<&str>,
 ) -> Result<String, String> {
@@ -556,7 +556,7 @@ async fn write_state_to(
 }
 
 pub async fn validate_restore(
-    ff: &FirefoxSession,
+    ff: &BidiSession,
     url_pattern: Option<&str>,
     text: Option<&str>,
     expression: Option<&str>,
@@ -610,7 +610,7 @@ pub async fn state_save(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
 /// Saves the `--session-name` state file used by restore-on-close/autosave.
 pub async fn save_auto_state(
-    ff: &mut FirefoxSession,
+    ff: &mut BidiSession,
     session_name: &str,
     session_id: &str,
 ) -> Result<String, String> {
@@ -720,7 +720,7 @@ mod tests {
 
     /// A session whose BiDi socket reports `tree` for `browsingContext.getTree` and
     /// `script_result` for `script.callFunction`, recording every request it received.
-    async fn fake_storage_session(tree: Value, script_result: Value) -> (FirefoxSession, Requests) {
+    async fn fake_storage_session(tree: Value, script_result: Value) -> (BidiSession, Requests) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -947,7 +947,7 @@ mod tests {
         std::fs::write(&path, r#"{"cookies":[],"origins":[]}"#).unwrap();
         let mut state = DaemonState::new();
         let (ff, _tx, _) = super::super::session::tests::fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.session_name = Some("test".into());
         state.restore_load_failed = true;
         state.restore_status = "failed".into();
@@ -1023,14 +1023,14 @@ mod tests {
         .unwrap();
 
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let skipped = load_state_path(&mut state, path.to_str().unwrap())
             .await
             .unwrap();
 
         assert_eq!(skipped, vec!["https://unreachable.example".to_string()]);
         assert!(state
-            .firefox
+            .bidi
             .as_ref()
             .unwrap()
             .visited_origins
@@ -1069,7 +1069,7 @@ mod tests {
         .unwrap();
 
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let skipped = load_state_path(&mut state, path.to_str().unwrap())
             .await
             .unwrap();

@@ -1,7 +1,6 @@
-//! WebDriver BiDi engine support. Firefox is the implemented engine.
+//! WebDriver BiDi engine support.
 
 pub mod actions;
-pub mod attach;
 pub mod capture;
 pub mod client;
 pub mod contexts;
