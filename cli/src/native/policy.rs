@@ -430,32 +430,118 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
-    /// The action names `execute_command` dispatches, read from the match arms
-    /// so a new action cannot skip classification.
+    /// The action names a command can dispatch: the `command_spec` table, which
+    /// decides which shared command an action runs, plus the arms of each
+    /// protocol dispatch match, so a new action cannot skip classification. The
+    /// BiDi dispatch is a macro invocation, so its literal arms are read there.
     fn dispatched_actions() -> Vec<String> {
-        let source = include_str!("actions.rs");
+        let mut actions: Vec<String> = include_str!("command_spec.rs")
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("command!(\""))
+            .filter_map(|rest| rest.split('"').next())
+            .map(str::to_string)
+            .collect();
+        for (source, function, scrutinee) in [
+            (
+                include_str!("actions.rs"),
+                "fn dispatch_cdp_action",
+                "match action {",
+            ),
+            (
+                include_str!("webdriver/actions.rs"),
+                "fn execute(",
+                "match action {",
+            ),
+        ] {
+            let start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("the {function} dispatch moved"));
+            actions.extend(match_arm_patterns(source, start, scrutinee));
+        }
+        actions.extend(bidi_dispatch_actions(include_str!("bidi/actions.rs")));
+        actions.sort();
+        actions.dedup();
+        actions
+    }
+
+    /// The action names a `firefox_actions! { ... }` invocation lists. Its macro
+    /// body dispatches through `match $action`, which names no literals, so the
+    /// invocation's literal arms are the BiDi dispatch table.
+    fn bidi_dispatch_actions(source: &str) -> Vec<String> {
         let start = source
-            .find("let mut result = match action {")
-            .expect("the action dispatch match moved");
-        let end = start
-            + source[start..]
-                .find("Not yet implemented")
-                .expect("the action dispatch match lost its fallback arm");
+            .find("firefox_actions! {")
+            .unwrap_or_else(|| panic!("the BiDi firefox_actions! dispatch moved"));
         let mut actions = Vec::new();
-        // A long arm may name its patterns across several lines, so a pattern
-        // line is complete only once a later line carries the `=>`.
         let mut arm = String::new();
-        for line in source[start..end].lines() {
-            let trimmed = line.trim_start();
-            if arm.is_empty() && (line.len() - trimmed.len() != 8 || !trimmed.starts_with('"')) {
-                continue;
+        let mut depth = 0usize;
+        let mut previous = '\0';
+        for ch in source[start..].chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    arm.clear();
+                }
+                '}' => {
+                    if depth <= 1 {
+                        break;
+                    }
+                    depth -= 1;
+                    arm.clear();
+                }
+                ',' if depth == 1 => arm.clear(),
+                '>' if previous == '=' && depth == 1 => {
+                    actions.extend(arm.split('"').skip(1).step_by(2).map(str::to_string));
+                    arm.clear();
+                }
+                _ => {
+                    if depth == 1 {
+                        arm.push(ch);
+                    }
+                }
             }
-            arm.push_str(trimmed);
-            let Some((patterns, _)) = arm.split_once("=>") else {
-                continue;
-            };
-            actions.extend(patterns.split('"').skip(1).step_by(2).map(str::to_string));
-            arm.clear();
+            previous = ch;
+        }
+        actions
+    }
+
+    /// The action names the dispatch `match` after `start` names in its arms,
+    /// read at arm level so a nested `matches!` inside an arm body adds nothing.
+    fn match_arm_patterns(source: &str, start: usize, scrutinee: &str) -> Vec<String> {
+        let mut actions = Vec::new();
+        let mut pattern = String::new();
+        let mut depth = 0usize;
+        let mut previous = '\0';
+        let rest = &source[start..];
+        let Some(open) = rest.find(scrutinee) else {
+            panic!("the {scrutinee} dispatch moved");
+        };
+        for ch in rest[open..].chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    pattern.clear();
+                }
+                '}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    pattern.clear();
+                }
+                ',' if depth == 1 => pattern.clear(),
+                '>' if previous == '=' && depth == 1 => {
+                    // An arm may guard its pattern; the guard is not a name.
+                    let arm = pattern.split(" if ").next().unwrap_or_default();
+                    actions.extend(arm.split('"').skip(1).step_by(2).map(str::to_string));
+                    pattern.clear();
+                }
+                _ => {
+                    if depth == 1 {
+                        pattern.push(ch);
+                    }
+                }
+            }
+            previous = ch;
         }
         actions
     }
@@ -491,6 +577,28 @@ mod tests {
                     "{action} does not resolve to {category}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bidi_dispatch_lists_its_actions() {
+        let actions = bidi_dispatch_actions(include_str!("bidi/actions.rs"));
+        assert!(
+            actions.len() > 70,
+            "only {} BiDi actions parsed from the invocation",
+            actions.len()
+        );
+        for action in [
+            "navigate",
+            "evaluate",
+            "snapshot",
+            "waitfordownload",
+            "useragent",
+        ] {
+            assert!(
+                actions.iter().any(|name| name == action),
+                "{action} missing from the BiDi dispatch"
+            );
         }
     }
 

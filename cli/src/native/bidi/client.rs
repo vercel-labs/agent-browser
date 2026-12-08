@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ERROR_MESSAGE_CHARS: usize = 512;
+const MAX_ERROR_CODE_CHARS: usize = 64;
+const PROTOCOL_ERROR_CODE: &str = "protocol error";
 
 const BUFFERED_EVENT_CAPACITY: usize = 65_536;
 const BUFFERED_EVENT_BYTES: [usize; 2] = [64 << 20, 8 << 20];
@@ -35,12 +37,92 @@ impl From<String> for BidiError {
     }
 }
 
+impl BidiError {
+    /// Renders the error without any server-supplied text: the validated protocol code, or the
+    /// daemon's own transport message.
+    pub(crate) fn redacted(&self) -> String {
+        match &self.code {
+            Some(code) => code.clone(),
+            None => self.message.clone(),
+        }
+    }
+}
+
 impl fmt::Display for BidiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.code {
+            Some(code) if self.message.is_empty() => f.write_str(code),
             Some(code) => write!(f, "{code}: {}", self.message),
             None => f.write_str(&self.message),
         }
+    }
+}
+
+/// Normalizes an untrusted W3C BiDi error code to a short lowercase ASCII token, or
+/// `"protocol error"` when it is missing or malformed.
+pub(crate) fn safe_error_code(raw: Option<&str>) -> String {
+    let code = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    let well_formed = !code.is_empty()
+        && code.len() <= MAX_ERROR_CODE_CHARS
+        && code
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == ' ' || c == '-');
+    if well_formed {
+        code
+    } else {
+        PROTOCOL_ERROR_CODE.to_string()
+    }
+}
+
+/// Removes secrets a browser may echo in a protocol error: URL credentials and query strings, and
+/// authorization tokens. The text is capped so a noisy endpoint cannot flood the daemon's output.
+fn sanitize_error_message(message: &str) -> String {
+    let mut words = Vec::new();
+    let mut redact_next = false;
+    for token in message.split_whitespace() {
+        let token = scrub_token(token);
+        if redact_next {
+            words.push("[redacted]".to_string());
+            redact_next = is_auth_scheme(&token);
+            continue;
+        }
+        redact_next = is_auth_scheme(&token)
+            || token.eq_ignore_ascii_case("authorization:")
+            || token.eq_ignore_ascii_case("authorization");
+        words.push(token);
+    }
+    let joined = words.join(" ");
+    if joined.chars().count() > MAX_ERROR_MESSAGE_CHARS {
+        let mut capped: String = joined.chars().take(MAX_ERROR_MESSAGE_CHARS - 3).collect();
+        capped.push_str("...");
+        return capped;
+    }
+    joined
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    let token = token.trim_end_matches(':');
+    token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic")
+}
+
+/// Drops userinfo, query and fragment from a URL token, and any query from a path token.
+fn scrub_token(token: &str) -> String {
+    match token.split_once("://") {
+        Some((scheme, tail)) => {
+            let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+            let (authority, path) = tail.split_at(end);
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            let path = path.split(['?', '#']).next().unwrap_or_default();
+            format!("{scheme}://{host}{path}")
+        }
+        None if token.contains('/') => token
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+        None => token.to_string(),
     }
 }
 
@@ -148,14 +230,45 @@ pub struct BidiClient {
 impl BidiClient {
     /// Connects to a BiDi WebSocket URL and starts the reader task.
     pub async fn connect(url: &str) -> Result<Self, String> {
-        let config = WebSocketConfig {
-            max_message_size: Some(MAX_MESSAGE_SIZE),
-            max_frame_size: Some(MAX_MESSAGE_SIZE),
-            ..Default::default()
+        Self::connect_with_options(url, &[], &crate::tls::TrustOptions::default()).await
+    }
+
+    /// Connects with the supplied headers and TLS trust settings, waiting at most ten seconds for
+    /// the handshake so a stalled endpoint cannot hang the daemon.
+    pub async fn connect_with_options(
+        url: &str,
+        headers: &[(String, String)],
+        trust: &crate::tls::TrustOptions,
+    ) -> Result<Self, String> {
+        let config = crate::native::connect::websocket_config();
+        let request = crate::native::connect::Endpoint::websocket_request(url, headers)?;
+        let connector = if url::Url::parse(url).is_ok_and(|url| url.scheme() == "wss") {
+            crate::tls::tungstenite_connector(trust)?
+        } else {
+            None
         };
-        let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
-            .await
-            .map_err(|e| format!("BiDi connect failed: {e}"))?;
+        let ws = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            crate::native::cdp::proxy::connect(request, Some(config), connector),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "BiDi connect timed out after {} seconds",
+                CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|error| format!("BiDi connect failed: {error}"))?;
+        Ok(Self::from_stream(ws, 1))
+    }
+
+    /// Starts a client on an existing socket with the specified first command ID.
+    pub fn from_stream(
+        ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        first_id: u64,
+    ) -> Self {
         let (sink, mut stream) = ws.split();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let buffered_events = Arc::new(Mutex::new(Vec::<Subscriber>::new()));
@@ -216,15 +329,11 @@ impl BidiClient {
                         let _ = tx.send(if kind == "success" {
                             Ok(v["result"].clone())
                         } else {
-                            let code = v["error"].as_str().map(str::to_string);
-                            let message = v["message"].as_str().unwrap_or("");
                             Err(BidiError {
-                                message: if code.is_some() {
-                                    message.to_string()
-                                } else {
-                                    format!("unknown error: {message}")
-                                },
-                                code,
+                                code: Some(safe_error_code(v["error"].as_str())),
+                                message: sanitize_error_message(
+                                    v["message"].as_str().unwrap_or(""),
+                                ),
                             })
                         });
                     }
@@ -235,15 +344,15 @@ impl BidiClient {
             p.lock().unwrap().clear();
             subscribers.lock().unwrap().clear();
         });
-        Ok(Self {
+        Self {
             sink: tokio::sync::Mutex::new(sink),
             pending,
             buffered_events,
             lost_events,
             closed,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_id),
             reader: AbortOnDrop(reader),
-        })
+        }
     }
 
     pub fn take_event_loss(&self) -> bool {
@@ -298,6 +407,18 @@ impl BidiClient {
     #[cfg(test)]
     pub(crate) fn stop_reader(&self) {
         self.reader.0.abort();
+    }
+
+    /// Closes the WebSocket and wakes pending commands even if handles remain.
+    pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.reader.0.abort();
+        self.pending.lock().unwrap().clear();
+        self.buffered_events.lock().unwrap().clear();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = self.sink.lock().await.close().await;
+        })
+        .await;
     }
 
     /// Returns whether the BiDi WebSocket reader has stopped.
@@ -478,6 +599,26 @@ impl BidiClient {
         .await
     }
 
+    /// Runs a function in a named sandbox and requests serialized walker output.
+    pub(crate) async fn call_function_in_sandbox_serialized(
+        &self,
+        context: &str,
+        sandbox: &str,
+        js: &str,
+        args: Vec<Value>,
+        serialization_options: Value,
+    ) -> Result<Value, String> {
+        self.call_function_target_serialized(
+            json!({"context": context, "sandbox": sandbox}),
+            js,
+            None,
+            args,
+            serialization_options,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
     /// Runs a function in a named sandbox with `this` set to a remote object reference.
     pub(crate) async fn call_function_on_in_sandbox(
         &self,
@@ -498,8 +639,15 @@ impl BidiClient {
         js: &str,
         args: Vec<Value>,
     ) -> Result<Script, BidiError> {
-        self.script_call(json!({"context": context}), js, None, args, DEFAULT_TIMEOUT)
-            .await
+        self.script_call(
+            json!({"context": context}),
+            js,
+            None,
+            args,
+            None,
+            DEFAULT_TIMEOUT,
+        )
+        .await
     }
 
     /// Runs a function in `context` with `this` set to a remote object
@@ -516,6 +664,7 @@ impl BidiClient {
             js,
             Some(this),
             args,
+            None,
             DEFAULT_TIMEOUT,
         )
         .await
@@ -530,7 +679,26 @@ impl BidiClient {
         timeout: Duration,
     ) -> Result<Value, String> {
         match self
-            .script_call(target, js, this, args, timeout)
+            .script_call(target, js, this, args, None, timeout)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Script::Returned(value) => Ok(value),
+            Script::Threw(text) => Err(text),
+        }
+    }
+
+    async fn call_function_target_serialized(
+        &self,
+        target: Value,
+        js: &str,
+        this: Option<Value>,
+        args: Vec<Value>,
+        serialization_options: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        match self
+            .script_call(target, js, this, args, Some(serialization_options), timeout)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -545,6 +713,7 @@ impl BidiClient {
         js: &str,
         this: Option<Value>,
         args: Vec<Value>,
+        serialization_options: Option<Value>,
         timeout: Duration,
     ) -> Result<Script, BidiError> {
         let mut params = json!({
@@ -554,6 +723,9 @@ impl BidiClient {
             "awaitPromise": true,
             "resultOwnership": "none",
         });
+        if let Some(options) = serialization_options {
+            params["serializationOptions"] = options;
+        }
         if let Some(t) = this {
             params["this"] = t;
         }
@@ -634,6 +806,47 @@ mod tests {
         assert_eq!(c.send("a.b", json!({})).await.unwrap(), json!({"ok":true}));
         let e = c.send("a.c", json!({})).await.unwrap_err();
         assert_eq!(e, "no such frame: gone");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redacted_errors_keep_only_the_validated_code() {
+        let (url, listener) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let replies = [
+                ("Bad Code!", "user=admin password=hunter2"),
+                ("session not created", "user=admin password=hunter2"),
+                ("session not created", ""),
+            ];
+            for (code, message) in replies {
+                let request: Value = serde_json::from_str(
+                    &websocket
+                        .next()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_text()
+                        .unwrap(),
+                )
+                .unwrap();
+                let reply =
+                    json!({"type":"error","id":request["id"],"error":code,"message":message});
+                websocket
+                    .send(Message::Text(reply.to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = BidiClient::connect(&url).await.unwrap();
+        let invalid = client.send_raw("session.new", json!({})).await.unwrap_err();
+        assert_eq!(invalid.code.as_deref(), Some("protocol error"));
+        assert_eq!(invalid.redacted(), "protocol error");
+        let valid = client.send_raw("session.new", json!({})).await.unwrap_err();
+        assert_eq!(valid.redacted(), "session not created");
+        let bare = client.send_raw("session.new", json!({})).await.unwrap_err();
+        assert_eq!(bare.to_string(), "session not created");
         server.await.unwrap();
     }
 
@@ -766,8 +979,11 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let limit = crate::native::connect::websocket_config()
+                .max_message_size
+                .unwrap() as u64;
             let mut frame = vec![0x81, 0x7f];
-            frame.extend_from_slice(&(MAX_MESSAGE_SIZE as u64 + 1).to_be_bytes());
+            frame.extend_from_slice(&(limit + 1).to_be_bytes());
             websocket.get_mut().write_all(&frame).await.unwrap();
             std::future::pending::<()>().await;
             drop(websocket);
@@ -842,6 +1058,205 @@ mod tests {
         assert_eq!(
             remote_to_json(&non_json),
             json!([null, null, null, null, null, {"nested": null}])
+        );
+    }
+
+    #[tokio::test]
+    async fn serialized_sandbox_call_sets_walker_limits_only_for_the_serialized_path() {
+        let (url, listener) = mock().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let request: Value = serde_json::from_str(
+                &websocket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(request["method"], "script.callFunction");
+            assert_eq!(
+                request["params"]["serializationOptions"],
+                json!({"maxDomDepth": 0, "maxObjectDepth": null})
+            );
+            websocket
+                .send(Message::Text(
+                    json!({"type":"success","id":request["id"],"result":{"type":"success","result":{"type":"object","value":[]}}})
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+        });
+        let client = BidiClient::connect(&url).await.unwrap();
+        let result = client
+            .call_function_in_sandbox_serialized(
+                "ctx-1",
+                "agent-browser",
+                "() => 1",
+                vec![],
+                json!({"maxDomDepth": 0, "maxObjectDepth": null}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, json!({}));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn server_errors_hide_url_credentials_queries_and_authorization_tokens() {
+        let message = sanitize_error_message(
+            "Failed to open wss://user:secret@example.com:9222/session/abc?token=xyz \
+             with Bearer abc.def Authorization: Basic dXNlcjpwYXNz",
+        );
+        assert_eq!(
+            message,
+            "Failed to open wss://example.com:9222/session/abc with Bearer [redacted] Authorization: [redacted] [redacted]"
+        );
+        assert!(!message.contains("secret"));
+        assert!(!message.contains("token=xyz"));
+        assert!(!message.contains("abc.def"));
+        assert!(!message.contains("dXNlcjpwYXNz"));
+    }
+
+    #[test]
+    fn server_errors_are_capped() {
+        let message = sanitize_error_message(&"x".repeat(4000));
+        assert_eq!(message.chars().count(), MAX_ERROR_MESSAGE_CHARS);
+        assert!(message.ends_with("..."));
+    }
+
+    #[test]
+    fn untrusted_error_codes_become_short_ascii_tokens() {
+        for code in [
+            "no such frame",
+            "invalid session id",
+            "unknown command",
+            "no such request",
+            "session not created",
+        ] {
+            assert_eq!(safe_error_code(Some(code)), code);
+        }
+        assert_eq!(safe_error_code(Some("  No Such Frame ")), "no such frame");
+        assert_eq!(safe_error_code(None), "protocol error");
+        assert_eq!(safe_error_code(Some("")), "protocol error");
+        let boundary = "a".repeat(MAX_ERROR_CODE_CHARS);
+        assert_eq!(safe_error_code(Some(&boundary)), boundary);
+        let oversized = "a".repeat(MAX_ERROR_CODE_CHARS + 1);
+        for malformed in [
+            oversized.as_str(),
+            "token=abc",
+            "<b>",
+            "no\nsuch frame",
+            "no such främe",
+            "no_such_frame",
+        ] {
+            assert_eq!(safe_error_code(Some(malformed)), "protocol error");
+        }
+    }
+
+    #[test]
+    fn scrub_token_keeps_the_host_and_path() {
+        assert_eq!(
+            scrub_token("https://user:pw@host.test:81/a/b?q=1#frag"),
+            "https://host.test:81/a/b"
+        );
+        assert_eq!(scrub_token("/session/abc?token=x"), "/session/abc");
+        assert_eq!(scrub_token("plain"), "plain");
+    }
+
+    /// A CONNECT proxy in front of `upstream`, recording each request line so a
+    /// client that dials the destination directly cannot reach the server.
+    async fn tunnel_proxy(upstream: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(read) = client.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&chunk[..read]);
+                    }
+                    recorded.lock().unwrap().push(
+                        String::from_utf8_lossy(&head)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    let Ok(mut upstream) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await
+                    else {
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn the_negotiated_websocket_upgrade_routes_through_the_environment_proxy() {
+        let server = crate::native::test_wire::spawn_ws(|message: Value| {
+            let id = message.get("id").cloned()?;
+            Some(json!({"type": "success", "id": id, "result": {}}))
+        })
+        .await;
+        let (proxy_port, seen) = tunnel_proxy(server.port).await;
+        const VARS: [&str; 8] = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let guard = crate::test_utils::EnvGuard::new(&VARS);
+        for name in VARS {
+            guard.remove(name);
+        }
+        // An empty uppercase variable falls through to the lowercase one.
+        guard.set("HTTP_PROXY", "");
+        guard.set("http_proxy", &format!("http://127.0.0.1:{proxy_port}"));
+
+        let client = BidiClient::connect("ws://bidi.proxy.test:9222/session")
+            .await
+            .expect("the upgrade must tunnel through the proxy");
+        client
+            .send("session.status", json!({}))
+            .await
+            .expect("the tunneled session answers");
+        drop(client);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("CONNECT bidi.proxy.test:9222 "),
+            "{seen:?}"
         );
     }
 }

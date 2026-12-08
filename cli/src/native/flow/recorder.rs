@@ -914,3 +914,75 @@ fn now() -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_never_reach_a_recorded_step_or_a_saved_flow() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_capture(Some("https://app.example/".to_string()));
+        let cmd = json!({
+            "id": "1",
+            "action": "navigate",
+            "url": "https://app.example/",
+            "headers": { "X-Trace": "ordinary-arg" },
+            "capabilities": {
+                "vendor:options": {
+                    "deviceToken": "vendor-private-token",
+                    "nested": { "signingKey": "vendor-private-key" }
+                }
+            }
+        });
+        assert_eq!(
+            recorder.begin("navigate", &cmd, &RefMap::new(), None, None, 0),
+            Some(1)
+        );
+        let recorded = &recorder.commands[0].1;
+        assert_eq!(recorded["url"], json!("https://app.example/"));
+        assert_eq!(recorded["headers"]["X-Trace"], json!("ordinary-arg"));
+        assert!(recorded.get("capabilities").is_none());
+        assert!(!recorded.to_string().contains("vendor-private"));
+
+        recorder.tag_now("api");
+        recorder.end(
+            1,
+            true,
+            Some("https://app.example/".to_string()),
+            None,
+            None,
+        );
+        let entry = HarEntry {
+            request_id: "api".to_string(),
+            method: "GET".to_string(),
+            url: "https://app.example/api/items".to_string(),
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            mime_type: "application/json".to_string(),
+            response_body: Some(r#"{"items":[{"id":"one"}]}"#.to_string()),
+            ..HarEntry::default()
+        };
+        let (flow, _) = build_flow(SaveInput {
+            name: "t",
+            recorder: &recorder,
+            commands: &recorder.commands,
+            description: None,
+            entries: &[entry],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let persisted = serde_json::to_string(&flow).unwrap();
+        assert!(!persisted.contains("vendor-private"), "{persisted}");
+        assert!(flow.steps[0].command.get("capabilities").is_none());
+        assert_eq!(flow.steps[0].command["url"], json!("https://app.example/"));
+        assert_eq!(
+            flow.steps[0].command["headers"]["X-Trace"],
+            json!("ordinary-arg")
+        );
+    }
+}

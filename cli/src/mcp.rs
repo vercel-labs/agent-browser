@@ -783,7 +783,7 @@ fn initialize_result(params: Option<&Value>, config: &McpConfig) -> Value {
             "version": env!("CARGO_PKG_VERSION")
         },
         "instructions": format!(
-            "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {}",
+            "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {} If a tool fails with type session_limit, close a session you no longer need with agent_browser_close (session argument) or reuse a running one, then retry.",
             config.profile_names().join(", "),
             SHARED_ARGUMENTS_INSTRUCTIONS
         )
@@ -975,12 +975,12 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SNAPSHOT,
             "Snapshot page",
-            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid, while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+            "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
             json!({
                 "interactive": { "type": "boolean", "default": true, "description": "Only include interactive elements." },
                 "compact": { "type": "boolean", "default": false, "description": "Remove empty structural elements, retaining only matching content and its direct ancestors. With interactive:false, retain visible text." },
                 "depth": { "type": "integer", "minimum": 0, "description": "Limit tree depth." },
-                "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector." },
+                "selector": { "type": "string", "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors." },
                 "includeUrls": { "type": "boolean", "default": false, "description": "Include href URLs on links." },
                 "delta": { "type": "boolean", "default": false, "description": "Return full state once, then unchanged or bounded structural deltas. Apply changes to refs and treeChange (zero-based startLine, deleteCount, lines) to the previous tree." },
                 "full": { "type": "boolean", "default": false, "description": "Force full state while updating the delta baseline." }
@@ -990,7 +990,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_CLICK,
             "Click element",
-            "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys.",
+            "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. On WebDriver Classic, click is a plain left click without button, modifiers, or new-tab.",
             json!({
                 "selector": selector_schema(),
                 "button": mouse_button_schema(),
@@ -1038,7 +1038,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SELECT,
             "Select options",
-            "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted).",
+            "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted). On WebDriver Classic, select drives only a native <select>.",
             json!({
                 "selector": selector_schema(),
                 "values": {
@@ -1058,7 +1058,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_SCROLL,
             "Scroll page",
-            "Scroll the page or an element.",
+            "Scroll the page or an element. On WebDriver Classic, scroll reports the active frame position.",
             json!({
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "default": "down" },
                 "amount": { "type": "integer", "default": 300, "description": "Pixels to scroll." },
@@ -1078,7 +1078,7 @@ fn tools() -> Vec<Value> {
         }), &["selector"]),
         wait_tool(TOOL_WAIT_FOR_TEXT, "Wait for text", "Wait for text to appear.", json!({ "text": { "type": "string" } }), &["text"]),
         wait_tool(TOOL_WAIT_FOR_URL, "Wait for URL", "Wait for the current URL to match a pattern.", json!({ "url": { "type": "string", "description": "URL glob or pattern." } }), &["url"]),
-        wait_tool(TOOL_WAIT_FOR_LOAD, "Wait for load state", "Wait for a page load state. Uses the full wait timeout and returns an error when it expires.", json!({ "state": { "type": "string", "enum": ["load", "domcontentloaded", "networkidle"] } }), &["state"]),
+        wait_tool(TOOL_WAIT_FOR_LOAD, "Wait for load state", "Wait for a page load state. Uses the full wait timeout and returns an error when it expires. networkidle is not supported on WebDriver Classic.", json!({ "state": { "type": "string", "enum": ["load", "domcontentloaded", "networkidle"] } }), &["state"]),
         wait_tool(TOOL_WAIT_FOR_FUNCTION, "Wait for function", "Wait for a JavaScript expression to become truthy.", json!({ "expression": { "type": "string" } }), &["expression"]),
         tool(
             TOOL_SCREENSHOT,
@@ -1134,8 +1134,8 @@ fn tools() -> Vec<Value> {
 
 fn parity_tools() -> Vec<Value> {
     vec![
-        tool(TOOL_BACK, "Back", "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
-        tool(TOOL_FORWARD, "Forward", "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation.", json!({}), &[]),
+        tool(TOOL_BACK, "Back", "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.", json!({}), &[]),
+        tool(TOOL_FORWARD, "Forward", "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.", json!({}), &[]),
         tool(TOOL_RELOAD, "Reload", "Reload the page.", json!({}), &[]),
         tool(
             TOOL_DBLCLICK,
@@ -1356,7 +1356,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_SET_MEDIA,
             "Set media",
-            "Set media emulation. Firefox does not support reduced motion.",
+            "Set media emulation. BiDi supports color scheme and reduced motion; Firefox supports color scheme and rejects reduced motion, and print media is not supported over BiDi.",
             json!({ "colorScheme": { "type": "string", "enum": ["dark", "light", "no-preference"] }, "reducedMotion": { "type": "string", "enum": ["reduce", "no-preference"] } }),
             &[],
         ),
@@ -1783,7 +1783,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DEVICE,
             "Device",
-            "List available iOS simulators.",
+            "List iOS simulators and connected devices.",
             json!({ "action": { "type": "string", "enum": ["list"], "default": "list" } }),
             &[],
         ),
@@ -1899,11 +1899,12 @@ fn parity_tools() -> Vec<Value> {
         ),
         tool(
             TOOL_CONNECT,
-            "Connect to browser via CDP or Firefox WebDriver BiDi",
-            "Connect to a browser over CDP or to a running Firefox over WebDriver BiDi. A ws:// URL whose path is /session attaches to Firefox directly; an http(s):// URL or bare port falls back to BiDi when CDP discovery finds nothing. Add ?devtools=<port> to point at the Firefox DevTools server (default 6000). Firefox's RDP companion is unencrypted, so remote Firefox ports must be forwarded through an encrypted tunnel and the connection must use 127.0.0.1. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are CDP-only; Firefox attach rejects pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
+            "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint",
+            "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
             json!({
-                "target": { "type": "string", "description": "CDP port or URL, or a Firefox WebDriver BiDi endpoint such as ws://127.0.0.1:9333/session or http://127.0.0.1:9333?devtools=6080." },
-                "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; CDP only, rejected for Firefox attach). Explicit false disables a sticky pin; omitted leaves it unchanged." }
+                "target": { "type": "string", "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444." },
+                "pinTab": { "type": "boolean", "description": "Strict session-to-tab binding (sticky for the session; enforced on CDP and on owned launches, rejected on attached BiDi and WebDriver sessions). Explicit false disables a sticky pin; omitted leaves it unchanged." },
+                "headers": { "type": ["object", "string"], "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers." }
             }),
             &["target"],
         ),
@@ -2242,7 +2243,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches are disabled on Windows because DevTools cannot isolate local accounts; use Chrome or launch Firefox on macOS or Linux.";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches work on macOS, Linux, and Windows.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2853,12 +2854,17 @@ fn call_cli_tool_at(
 }
 
 /// What the MCP server resolved once from its own environment and config: the
-/// session it is pinned to, and the page-output safeguards for tool text.
+/// session it is pinned to, the page-output safeguards for tool text, and the
+/// ceiling it enforces on the CLI subprocesses it starts.
 #[derive(Debug, Clone)]
 struct ServerSettings {
     content_boundaries: bool,
     max_output: Option<usize>,
     pinned_session: Option<String>,
+    /// The ceiling every tool subprocess is started with: `Some(n)` with
+    /// `n > 0` caps, `Some(0)` is the explicit unlimited override, and `None`
+    /// leaves the subprocess to its own environment and config.
+    max_sessions: Option<usize>,
 }
 
 static SERVER_SETTINGS: std::sync::OnceLock<ServerSettings> = std::sync::OnceLock::new();
@@ -2876,6 +2882,12 @@ impl ServerSettings {
             content_boundaries: flags.content_boundaries,
             max_output: flags.max_output,
             pinned_session: (flags.session_source != "default").then(|| flags.session.clone()),
+            // The server's own ceiling applies to every tool call it runs, the
+            // same way a flag on the CLI command line would. `0` is kept: it is
+            // the explicit unlimited override, and dropping it would let a
+            // positive cap in the server's environment or config reach the
+            // subprocess after the server's command line said otherwise.
+            max_sessions: flags.max_sessions,
         }
     }
 
@@ -2887,6 +2899,11 @@ impl ServerSettings {
             content_boundaries: false,
             max_output: None,
             pinned_session: env::var("AGENT_BROWSER_SESSION").ok(),
+            // `0` is kept here too, so the override means the same thing with
+            // and without a started server.
+            max_sessions: env::var(crate::admission::MAX_SESSIONS_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok()),
         }
     }
 
@@ -2989,8 +3006,8 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
 ];
 
 /// Global flags that tools set from their own typed arguments (screenshot's
-/// screenshotDir, doctor's fix, chat's model).
-const MCP_TOOL_GLOBALS: &[&str] = &["--screenshot-dir", "--fix", "--model"];
+/// screenshotDir, doctor's fix, chat's model, connect's headers).
+const MCP_TOOL_GLOBALS: &[&str] = &["--screenshot-dir", "--fix", "--model", "--cdp-headers"];
 
 #[cfg(test)]
 fn cli_tool_args(
@@ -3023,6 +3040,20 @@ fn cli_tool_args_at(
     session: Option<&str>,
 ) -> Result<Vec<String>, ProtocolError> {
     let extra_args = optional_string_array(arguments, "extraArgs")?.unwrap_or_default();
+    // A namespace has its own socket directory and its own sessions, so a
+    // caller that picked one would put its daemon outside this server's
+    // ceiling. Refuse the typed argument here and `--namespace` in extraArgs
+    // below, so a capped server's cap cannot be escaped.
+    let capped = server_settings()
+        .max_sessions
+        .is_some_and(|limit| limit > 0);
+    if capped && optional_string(arguments, "namespace")?.is_some() {
+        return Err(ProtocolError::invalid_params(
+            "Tool arguments may not set namespace when this MCP server enforces --max-sessions: \
+             a namespace keeps its own sessions, so it would escape the ceiling; configure it in \
+             the MCP server's environment or config",
+        ));
+    }
     let mut args = vec!["--json".to_string()];
     append_common_global_args(&mut args, arguments, session)?;
     let mut caller_values = Vec::new();
@@ -3067,6 +3098,13 @@ fn cli_tool_args_at(
         let name = global_flag_name(token);
         if wait_selector_state.is_some() && command_index == wait_selector_state {
             continue;
+        }
+        if capped && name == "--namespace" {
+            return Err(ProtocolError::invalid_params(
+                "Tool arguments may not set --namespace when this MCP server enforces --max-sessions: \
+                 a namespace keeps its own sessions, so it would escape the ceiling; configure it \
+                 in the MCP server's environment or config",
+            ));
         }
         if command_index.is_some()
             && (crate::flags::is_global_flag(token) || crate::flags::is_global_flag(name))
@@ -3292,7 +3330,48 @@ fn connect_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
         Some(false) => args.push("--no-pin-tab".to_string()),
         None => {}
     }
+    if let Some(value) = json_object_argument(arguments, "headers")? {
+        reject_mcp_authority_headers(&value)?;
+        args.push("--cdp-headers".to_string());
+        args.push(value);
+    }
     Ok(args)
+}
+
+/// Rejects `Host` and pseudo-header overrides in MCP-supplied transport headers so callers
+/// cannot redirect requests on a shared Host-routed ingress.
+fn reject_mcp_authority_headers(raw: &str) -> Result<(), ProtocolError> {
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| ProtocolError::invalid_params(format!("headers must be valid JSON: {e}")))?;
+    let Some(map) = parsed.as_object() else {
+        return Err(ProtocolError::invalid_params(
+            "headers must be a JSON object",
+        ));
+    };
+    for key in map.keys() {
+        let lower = key.trim().to_ascii_lowercase();
+        if lower == "host" || lower.starts_with(':') {
+            return Err(ProtocolError::invalid_params(format!(
+                "MCP transport headers cannot override '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reads an argument that may be a JSON object or a JSON object string.
+fn json_object_argument(arguments: &Value, key: &str) -> Result<Option<String>, ProtocolError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => Ok(Some(raw.clone())),
+        Value::Object(_) => Ok(Some(serde_json::to_string(value).unwrap_or_default())),
+        _ => Err(ProtocolError::invalid_params(format!(
+            "{key} must be a JSON object or string"
+        ))),
+    }
 }
 
 fn call_optional_one(arguments: &Value, parts: &[&str], key: &str) -> Result<Value, ProtocolError> {
@@ -5175,6 +5254,15 @@ fn run_cli(args: &[String], stdin_body: Option<String>, timeout_ms: u64) -> Resu
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
     command.args(args);
+    // The server's ceiling is resolved once from its own flags, environment, or
+    // config, so every tool call it starts carries the same one. Without this,
+    // `agent-browser --max-sessions 1 mcp ...` would accept the flag and only
+    // the server's own daemonless work would obey it. An explicit `0` travels
+    // as well, so it overrides a positive cap the subprocess would otherwise
+    // inherit or read from config, instead of the override stopping here.
+    if let Some(limit) = server_settings().max_sessions {
+        command.env(crate::admission::MAX_SESSIONS_ENV, limit.to_string());
+    }
     run_command(command, stdin_body, timeout_ms)
 }
 
@@ -5267,11 +5355,15 @@ fn tool_text(
                     .collect()
             };
 
-            let nonce = response_nonce(&primary);
-            let mut text = match primary.as_array() {
+            // Taken before the primary rendering so a reply without a dedicated
+            // formatter cannot fall back to raw JSON for its observation; the
+            // observation's own text is guarded and appended below.
+            let observation = take_observation(&mut primary);
+            let nonce = response_nonce(&primary).to_string();
+            let mut text = match primary.as_array_mut() {
                 // `batch` keeps each command's data under `result`; guard the
                 // page content of every item while its identity stays plain.
-                Some(items) => batch_text(items, opts, nonce),
+                Some(items) => batch_text(items, opts, &nonce),
                 None => response_body_text(
                     &primary,
                     || {
@@ -5279,7 +5371,7 @@ fn tool_text(
                             .unwrap_or_else(|_| stdout.trim().to_string())
                     },
                     opts,
-                    nonce,
+                    &nonce,
                 ),
             };
             // Most hosts put text content in the model context; preserving
@@ -5287,7 +5379,14 @@ fn tool_text(
             // can quote page text, so it is guarded like a CLI diagnostic.
             if let Some(warning) = primary.get("warning").and_then(Value::as_str) {
                 text.push_str("\n\nwarning: ");
-                text.push_str(&guard_page_text(warning, &primary, opts, nonce));
+                text.push_str(&guard_page_text(warning, &primary, opts, &nonce));
+            }
+            if let Some(observation) = observation {
+                let rendered = observation_text(&observation, opts, &nonce);
+                if !rendered.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&rendered);
+                }
             }
             for context in contexts.into_iter().chain(flow_hint) {
                 text.push_str("\n\n");
@@ -5439,12 +5538,12 @@ fn dialog_status_text(
 
 /// Text for a `batch` response: each item's identity and status stay plain and
 /// its own page content is guarded, instead of wrapping the whole JSON body.
-fn batch_text(items: &[Value], opts: &crate::output::OutputOptions, nonce: &str) -> String {
+fn batch_text(items: &mut [Value], opts: &crate::output::OutputOptions, nonce: &str) -> String {
     if items.is_empty() {
         return "[]".to_string();
     }
     items
-        .iter()
+        .iter_mut()
         .enumerate()
         .map(|(position, item)| batch_item_text(position, item, opts, nonce))
         .collect::<Vec<_>>()
@@ -5453,10 +5552,11 @@ fn batch_text(items: &[Value], opts: &crate::output::OutputOptions, nonce: &str)
 
 fn batch_item_text(
     position: usize,
-    item: &Value,
+    item: &mut Value,
     opts: &crate::output::OutputOptions,
     nonce: &str,
 ) -> String {
+    let observation = take_batch_observation(item);
     let index = item
         .get("index")
         .and_then(Value::as_u64)
@@ -5483,6 +5583,13 @@ fn batch_item_text(
         text.push('\n');
         text.push_str(&body);
     }
+    if let Some(observation) = observation {
+        let rendered = observation_text(&observation, opts, nonce);
+        if !rendered.is_empty() {
+            text.push('\n');
+            text.push_str(&rendered);
+        }
+    }
     // A batch item's error and warning can quote page text too.
     for key in ["error", "warning"] {
         if let Some(message) = item.get(key).and_then(Value::as_str) {
@@ -5493,6 +5600,37 @@ fn batch_item_text(
         }
     }
     text
+}
+
+/// Removes `data.observation` from a reply, returning it for separate rendering.
+fn take_observation(response: &mut Value) -> Option<Value> {
+    response
+        .get_mut("data")?
+        .as_object_mut()?
+        .remove("observation")
+}
+
+/// Removes the observation a `batch` item keeps under its `result`.
+fn take_batch_observation(item: &mut Value) -> Option<Value> {
+    item.get_mut("result")?
+        .as_object_mut()?
+        .remove("observation")
+}
+
+/// The observation's text, truncated and bounded with the response's own nonce so
+/// it matches the `_boundary` metadata in `structuredContent`.
+fn observation_text(
+    observation: &Value,
+    opts: &crate::output::OutputOptions,
+    nonce: &str,
+) -> String {
+    let text = crate::output::format_observation_with_nonce(observation, opts, nonce);
+    match (text.stdout, text.stderr) {
+        (Some(stdout), Some(stderr)) => format!("{stdout}\n\n{stderr}"),
+        (Some(stdout), None) => stdout,
+        (None, Some(stderr)) => stderr,
+        (None, None) => String::new(),
+    }
 }
 
 fn take_webmcp_context(data: &mut Value) -> Option<String> {
@@ -5521,6 +5659,30 @@ fn response_text(value: &Value) -> Option<String> {
         if let Some(data) = obj.get("data") {
             if let Some(token) = data.get("unserializable").and_then(Value::as_str) {
                 return Some(token.to_string());
+            }
+            // Snapshot responses render as the same readable text as the CLI,
+            // while `structuredContent.response` keeps the full JSON patch.
+            if let Some(snapshot) = data.get("snapshot").and_then(Value::as_object) {
+                match snapshot.get("kind").and_then(Value::as_str) {
+                    Some("full") => {
+                        if let Some(tree) = snapshot.get("tree").and_then(Value::as_str) {
+                            return Some(crate::output::escape_multiline(tree));
+                        }
+                    }
+                    Some("unchanged") => {
+                        return Some(format!(
+                            "Unchanged (revision {})",
+                            snapshot
+                                .get("revision")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        ));
+                    }
+                    Some("delta") => {
+                        return Some(crate::output::format_snapshot_delta_body(snapshot));
+                    }
+                    _ => {}
+                }
             }
             // Accessibility reports carry a URL alongside their findings. Use
             // the same report formatter as the CLI before the generic string
@@ -5566,6 +5728,14 @@ fn response_text(value: &Value) -> Option<String> {
                         .unwrap_or_default(),
                     origins.join(", ")
                 ));
+            }
+            // `get attr` is the reply that pairs a value with the page origin. A
+            // missing attribute arrives as null, which the string field list
+            // below skips, so the tool text would fall back to the whole JSON
+            // body; an empty result matches the CLI, which prints an empty line
+            // for a missing attribute.
+            if data.get("value").is_some_and(Value::is_null) && data.get("origin").is_some() {
+                return Some(String::new());
             }
             for key in [
                 "snapshot", "text", "html", "report", "value", "content", "title", "url", "path",
@@ -5692,6 +5862,271 @@ mod tests {
         );
     }
 
+    fn observation_response(data: Value) -> Value {
+        json!({
+            "id": "1",
+            "success": true,
+            "data": data,
+            "_boundary": { "nonce": "abc123", "origin": "https://hostile.example/" },
+        })
+    }
+
+    #[test]
+    fn tool_text_guards_a_click_observation() {
+        let value = observation_response(json!({
+            "clicked": "#go",
+            "observation": {
+                "origin": "https://hostile.example/",
+                "snapshot": {
+                    "kind": "full",
+                    "revision": 1,
+                    "tree": "- button \"\u{1b}[31mowned\u{1b}[0m\"",
+                },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("observation r1 full"), "{text}");
+        assert!(
+            text.contains(
+                "--- AGENT_BROWSER_PAGE_CONTENT nonce=abc123 origin=https://hostile.example ---"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.trim_end()
+                .ends_with("--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1b}'), "controls survive: {text}");
+        assert!(!text.contains("\"observation\""), "raw JSON leaked: {text}");
+        assert!(!text.contains("\"kind\""), "raw JSON leaked: {text}");
+    }
+
+    #[test]
+    fn tool_text_guards_a_delta_observation() {
+        let value = observation_response(json!({
+            "clicked": "#go",
+            "observation": {
+                "origin": "https://hostile.example/",
+                "snapshot": {
+                    "kind": "delta",
+                    "baseRevision": 1,
+                    "revision": 2,
+                    "changes": [{
+                        "op": "add",
+                        "ref": "@e2",
+                        "node": { "role": "button", "name": "Save" },
+                    }],
+                    "treeChange": { "startLine": 1, "deleteCount": 0, "lines": ["- button \"Save\""] },
+                },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("observation r2 delta (base r1)"), "{text}");
+        assert!(text.contains("nonce=abc123"), "{text}");
+        assert!(
+            text.trim_end()
+                .ends_with("--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tool_text_truncates_an_observation_tree() {
+        let value = observation_response(json!({
+            "clicked": "#go",
+            "observation": {
+                "origin": "https://hostile.example/",
+                "snapshot": { "kind": "full", "revision": 3, "tree": "x".repeat(300) },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(Some(32)));
+
+        assert!(text.contains("observation r3 full"), "{text}");
+        assert!(text.contains("[truncated: showing 32 of"), "{text}");
+        assert!(!text.contains(&"x".repeat(33)), "{text}");
+    }
+
+    #[test]
+    fn tool_text_renders_a_navigate_observation_after_the_page_text() {
+        let value = observation_response(json!({
+            "url": "https://example.com/",
+            "title": "Example Domain",
+            "observation": {
+                "origin": "https://example.com/",
+                "snapshot": { "kind": "full", "revision": 1, "tree": "- heading \"Example Domain\"" },
+            },
+        }));
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("Example Domain"), "{text}");
+        assert!(text.contains("observation r1 full"), "{text}");
+        assert!(
+            text.contains("nonce=abc123 origin=https://example.com"),
+            "{text}"
+        );
+        assert!(
+            text.find("Example Domain") < text.find("observation r1 full"),
+            "the primary reply comes first: {text}"
+        );
+    }
+
+    #[test]
+    fn tool_text_guards_a_batch_item_observation() {
+        let value = json!([{
+            "index": 0,
+            "success": true,
+            "result": {
+                "clicked": "#go",
+                "observation": {
+                    "origin": "https://hostile.example/",
+                    "snapshot": { "kind": "full", "revision": 1, "tree": "x\u{1b}[31my" },
+                },
+            },
+        }]);
+        let text = tool_text(Some(&value), "", "", &page_content_options(None));
+
+        assert!(text.contains("observation r1 full"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(!text.contains("\"observation\""), "{text}");
+    }
+
+    #[test]
+    fn structured_content_keeps_the_observation_untouched() {
+        let stdout = json!({
+            "success": true,
+            "data": {
+                "clicked": "#go",
+                "observation": {
+                    "origin": "https://hostile.example/",
+                    "snapshot": { "kind": "full", "revision": 1, "tree": "- button \"Save\"" },
+                },
+            },
+            "_boundary": { "nonce": "abc123", "origin": "https://hostile.example/" },
+        })
+        .to_string();
+        let expected: Value = serde_json::from_str(&stdout).unwrap();
+        let result = tool_result_from_run_with_options(
+            CliRun {
+                exit_code: Some(0),
+                stdout,
+                stderr: String::new(),
+            },
+            &page_content_options(None),
+        );
+
+        assert_eq!(result["structuredContent"]["response"], expected);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("observation r1 full"), "{text}");
+    }
+
+    #[test]
+    fn tool_text_renders_snapshot_delta_hunks_once_with_boundaries() {
+        let snapshot = json!({
+            "kind": "delta",
+            "baseRevision": 1,
+            "revision": 2,
+            "changes": [],
+            "treeChange": { "startLine": 0, "deleteCount": 1, "lines": ["new"] },
+            "hunks": [
+                { "startLine": 0, "deleteCount": 1, "removed": ["old"], "added": ["new"] }
+            ],
+        });
+        let run = CliRun {
+            exit_code: Some(0),
+            stdout: json!({
+                "success": true,
+                "data": {
+                    "snapshot": snapshot.clone(),
+                    "origin": "https://example.com",
+                },
+            })
+            .to_string(),
+            stderr: String::new(),
+        };
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        assert!(text.starts_with("--- AGENT_BROWSER_PAGE_CONTENT"), "{text}");
+        assert!(text.contains("origin=https://example.com"), "{text}");
+        assert!(
+            text.contains(&crate::output::format_snapshot_delta_body(
+                snapshot.as_object().unwrap()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("delta r1→r2"), "{text}");
+        assert!(text.contains("- old"), "{text}");
+        assert!(text.contains("+ new"), "{text}");
+        assert!(!text.contains("treeChange"), "{text}");
+        assert!(!text.contains("startLine"), "{text}");
+        assert_eq!(
+            text.matches("--- AGENT_BROWSER_PAGE_CONTENT").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("--- END_AGENT_BROWSER_PAGE_CONTENT").count(),
+            1,
+            "{text}"
+        );
+
+        let structured = &result["structuredContent"]["response"]["data"]["snapshot"];
+        assert_eq!(structured["kind"], "delta");
+        assert_eq!(structured["hunks"], snapshot["hunks"]);
+        assert_eq!(structured["treeChange"], snapshot["treeChange"]);
+    }
+
+    #[test]
+    fn tool_text_escapes_full_snapshot_tree_for_terminal() {
+        let tree = "row one\rrow two\n\u{1b}[31mred\n\u{202e}txet\nsep\u{2028}line";
+        let run = page_content_run(json!({
+            "snapshot": { "kind": "full", "revision": 3, "tree": tree },
+            "origin": "https://example.com",
+        }));
+
+        let result = tool_result_from_run_with_options(run, &page_content_options(None));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\\u{000d}"), "{text}");
+        assert!(text.contains("\\u{001b}[31mred"), "{text}");
+        assert!(text.contains("\\u{202e}"), "{text}");
+        assert!(text.contains("\\u{2028}"), "{text}");
+        assert!(!text.contains('\r'), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(!text.contains('\u{2028}'), "{text}");
+
+        // The machine-readable patch keeps the page bytes untouched.
+        assert_eq!(
+            result["structuredContent"]["response"]["data"]["snapshot"]["tree"],
+            tree
+        );
+    }
+
+    #[test]
+    fn tool_text_renders_full_and_unchanged_snapshots() {
+        let full = tool_result_from_run_with_options(
+            page_content_run(
+                json!({ "snapshot": { "kind": "full", "revision": 3, "tree": "tree text" } }),
+            ),
+            &page_content_options(None),
+        );
+        let text = full["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("tree text"), "{text}");
+        assert!(!text.contains("\"kind\""), "{text}");
+
+        let unchanged = tool_result_from_run_with_options(
+            page_content_run(
+                json!({ "snapshot": { "kind": "unchanged", "baseRevision": 3, "revision": 4 } }),
+            ),
+            &page_content_options(None),
+        );
+        let text = unchanged["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Unchanged (revision 4)"), "{text}");
+    }
+
     #[test]
     fn tool_text_leaves_page_content_alone_without_the_settings() {
         let result = tool_result_from_run_with_options(
@@ -5714,9 +6149,26 @@ mod tests {
     }
 
     #[test]
+    fn get_attr_tool_text_reads_a_missing_attribute_as_an_empty_result() {
+        for (value, expected) in [
+            (json!(null), "(no output)"),
+            (json!(""), "(no output)"),
+            (json!("null"), "null"),
+            (json!("save"), "save"),
+        ] {
+            let result = tool_result_from_run_with_options(
+                page_content_run(json!({ "value": value, "origin": "https://example.com/" })),
+                &Default::default(),
+            );
+            assert_eq!(result["content"][0]["text"], expected);
+        }
+    }
+
+    #[test]
     fn page_content_covers_the_documented_response_types() {
         for data in [
             json!({ "snapshot": "" }),
+            json!({ "snapshot": { "kind": "delta", "baseRevision": 1, "revision": 2, "hunks": [] } }),
             json!({ "text": "" }),
             json!({ "html": "" }),
             json!({ "result": 1 }),
@@ -6054,6 +6506,66 @@ mod tests {
                 assert_eq!(command["cdpUrl"], target);
             }
         }
+    }
+
+    #[test]
+    fn connect_forwards_headers_and_rejects_capabilities_through_mcp() {
+        let args = connect_args(&json!({
+            "target": "ws://127.0.0.1:9333/session",
+            "headers": { "Authorization": "Bearer t" }
+        }))
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "connect",
+                "ws://127.0.0.1:9333/session",
+                "--cdp-headers",
+                r#"{"Authorization":"Bearer t"}"#,
+            ]
+        );
+        let flags = crate::flags::parse_flags(&args);
+        let command = crate::commands::parse_command(&args, &flags).unwrap();
+        assert_eq!(command["action"], "launch");
+        assert_eq!(command["cdpUrl"], "ws://127.0.0.1:9333/session");
+        assert_eq!(command["cdpHeaders"]["Authorization"], "Bearer t");
+
+        let strings = connect_args(&json!({
+            "target": "4444",
+            "headers": r#"{"Authorization":"Bearer s"}"#
+        }))
+        .unwrap();
+        assert_eq!(
+            strings,
+            vec![
+                "connect",
+                "4444",
+                "--cdp-headers",
+                r#"{"Authorization":"Bearer s"}"#
+            ]
+        );
+        assert!(connect_args(&json!({ "target": "4444", "headers": [1] })).is_err());
+        assert!(
+            connect_args(&json!({ "target": "4444", "headers": { "Host": "evil.test" } })).is_err()
+        );
+        assert!(cli_tool_args(
+            &json!({ "extraArgs": ["--cdp-headers", r#"{"Host":"evil.test"}"#] }),
+            vec!["open".into(), "https://example.com".into()],
+            None,
+        )
+        .is_err());
+
+        let extra_err = cli_tool_args(
+            &json!({ "extraArgs": ["--capabilities", r#"{"goog:chromeOptions":{"binary":"/bin/sh"}}"#] }),
+            vec!["open".into(), "https://example.com".into()],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            extra_err.message.contains("--capabilities"),
+            "{}",
+            extra_err.message
+        );
     }
 
     #[test]
@@ -7697,6 +8209,8 @@ mod tests {
             vec!["--args", "--foo"],
             vec!["--config", "/c.json"],
             vec!["--allowed-domains=x"],
+            vec!["--max-sessions", "9"],
+            vec!["--max-sessions=9"],
         ] {
             let arguments = json!({ "extraArgs": bad });
             let error = cli_tool_args(&arguments, vec!["open".to_string()], None).unwrap_err();
@@ -9279,7 +9793,93 @@ mod flag_shaped_values {
             content_boundaries: false,
             max_output: None,
             pinned_session: pinned_session.map(str::to_string),
+            max_sessions: None,
         }
+    }
+
+    fn pinned_capped(pinned_session: Option<&str>, max_sessions: usize) -> ServerSettings {
+        ServerSettings {
+            max_sessions: Some(max_sessions),
+            ..pinned(pinned_session)
+        }
+    }
+
+    /// `--max-sessions 0` is the explicit unlimited override and stays in the
+    /// settings, so tool subprocesses get it too; an omitted flag stays `None`,
+    /// which leaves the subprocess to its own environment and config.
+    #[test]
+    fn server_settings_keep_an_explicit_unlimited_max_sessions() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            crate::admission::MAX_SESSIONS_ENV,
+            "AGENT_BROWSER_CONFIG",
+        ]);
+        guard.remove(crate::admission::MAX_SESSIONS_ENV);
+        guard.remove("AGENT_BROWSER_CONFIG");
+        let settings = |extra: &[&str]| {
+            let args: Vec<String> = extra
+                .iter()
+                .chain(["mcp", "--tools", "state"].iter())
+                .map(|arg| arg.to_string())
+                .collect();
+            ServerSettings::from_flags(&crate::flags::parse_flags(&args)).max_sessions
+        };
+
+        assert_eq!(settings(&[]), None);
+        assert_eq!(settings(&["--max-sessions", "0"]), Some(0));
+        assert_eq!(settings(&["--max-sessions", "3"]), Some(3));
+    }
+
+    /// A capped server refuses a caller-supplied namespace: its sessions live
+    /// in another socket directory, so the cap would not cover them.
+    #[test]
+    fn capped_server_refuses_a_caller_namespace() {
+        let command = || vec!["open".to_string(), "https://example.com".to_string()];
+        let (typed, via_extra) = with_server_settings(pinned_capped(Some("server"), 1), || {
+            (
+                cli_tool_args(
+                    &json!({ "url": "https://example.com", "namespace": "elsewhere" }),
+                    command(),
+                    None,
+                ),
+                cli_tool_args(
+                    &json!({
+                        "url": "https://example.com",
+                        "extraArgs": ["--namespace", "elsewhere"],
+                    }),
+                    command(),
+                    None,
+                ),
+            )
+        });
+
+        for error in [typed.unwrap_err(), via_extra.unwrap_err()] {
+            assert_eq!(error.code, -32602);
+            assert!(
+                error.message.contains("--max-sessions"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("namespace"), "{}", error.message);
+        }
+    }
+
+    /// Without a cap the namespace argument still isolates a tool's session.
+    #[test]
+    fn uncapped_server_passes_a_caller_namespace_through() {
+        let runs = with_server_settings(pinned(None), || {
+            record_call(
+                TOOL_OPEN,
+                json!({ "url": "https://example.com", "namespace": "elsewhere" }),
+            )
+            .1
+        });
+        assert!(
+            runs[0]
+                .windows(2)
+                .any(|pair| pair[0] == "--namespace" && pair[1] == "elsewhere"),
+            "{:?}",
+            runs[0]
+        );
     }
 
     #[test]

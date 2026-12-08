@@ -2,6 +2,14 @@
   "pages": {
     "/commands": [
       {
+        "from": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--max-output <chars>     # Truncate page output to N characters",
+        "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
+      },
+      {
+        "from": "--max-output <chars>     # Truncate page output to N characters\n--allowed-domains <list>",
+        "to": "--max-output <chars>     # Truncate page output to N characters\n--max-sessions <n>       # Refuse a new session daemon when n are running (0 = unlimited)\n--allowed-domains <list>"
+      },
+      {
         "from": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key)",
         "to": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key); dialogOpened: true if a dialog interrupts it"
       },
@@ -63,15 +71,15 @@
       },
       {
         "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--auto-connect",
-        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for --cdp discovery and WebSocket handshake (or AGENT_BROWSER_CDP_HEADERS env)\n--auto-connect"
+        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for CDP discovery, WebSocket handshakes, and WebDriver HTTP requests; never cross-origin (or AGENT_BROWSER_CDP_HEADERS env)\n--capabilities <json>    # W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium\n--auto-connect"
       },
       {
         "from": "agent-browser connect <port|url>      # Connect to browser via CDP",
-        "to": "agent-browser connect <port|url>      # Connect to a browser via CDP or Firefox BiDi"
+        "to": "agent-browser connect <port|url>      # Connect via CDP, WebDriver BiDi, or WebDriver Classic"
       },
       {
         "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional",
-        "to": "--cdp <port|url>         # Connect via CDP or Firefox WebDriver BiDi; Firefox accepts ?devtools=<port>"
+        "to": "--cdp <port|url>         # Connect via CDP, WebDriver BiDi, or WebDriver Classic"
       },
       {
         "from": "agent-browser network route <url> --body <json>  # Mock response",
@@ -140,6 +148,30 @@
       {
         "from": "screenshots, JavaScript eval, close, tab basics, and profile discovery",
         "to": "screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery"
+      },
+      {
+        "from": "agent-browser set offline [on|off]    # Toggle offline mode",
+        "to": "agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe"
+      },
+      {
+        "from": "agent-browser set media [dark|light]  # Emulate color scheme (persists for session)",
+        "to": "agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or reduced motion (persists for session)"
+      },
+      {
+        "from": "- `browser.provider`: use the plugin with `--provider <name>` to return a CDP WebSocket URL",
+        "to": "- `browser.provider`: use the plugin with `--provider <name>` to return a CDP, direct WebDriver BiDi, or HTTP WebDriver endpoint; `directPage: true` forces CDP, and provider `capabilities` apply to HTTP WebDriver sessions"
+      },
+      {
+        "from": "browser.provider: use the plugin with --provider <name> to return a CDP WebSocket URL",
+        "to": "browser.provider: use the plugin with --provider <name> to return a CDP, direct WebDriver BiDi, or HTTP WebDriver endpoint; directPage: true forces CDP, and provider capabilities apply to HTTP WebDriver sessions"
+      },
+      {
+        "from": "- `launch.mutate`: append local launch args, extensions, or init scripts before Chrome starts",
+        "to": "- `launch.mutate`: append local launch args, extensions, or init scripts before a local Chrome launch starts"
+      },
+      {
+        "from": "launch.mutate: append local launch args, extensions, or init scripts before Chrome starts",
+        "to": "launch.mutate: append local launch args, extensions, or init scripts before a local Chrome launch starts"
       }
     ],
     "/configuration": [
@@ -286,6 +318,26 @@
       {
         "from": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). Requires",
         "to": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). An empty value is rejected; unset the variable to run unrestricted. Requires"
+      },
+      {
+        "from": "    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP port or WebSocket URL.</td><td>(none)</td></tr>",
+        "to": "    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP, WebDriver BiDi, or WebDriver Classic endpoint given as a port, HTTP(S) URL, or WebSocket URL. A bare port maps to <code>{\"http://127.0.0.1:{port}/\"}</code>.</td><td>(none)</td></tr>"
+      },
+      {
+        "from": "Connect the daemon to a CDP port or WebSocket URL.",
+        "to": "Connect the daemon to a CDP, WebDriver BiDi, or WebDriver Classic endpoint given as a port, HTTP(S) URL, or WebSocket URL. A bare port maps to http://127.0.0.1:{port}/."
+      },
+      {
+        "from": "    <tr><td><code>AGENT_BROWSER_IOS_UDID</code></td><td>Default iOS device UDID for the <code>ios</code> provider.</td><td>(none)</td></tr>\n",
+        "to": ""
+      },
+      {
+        "from": "AGENT_BROWSER_IOS_UDID",
+        "to": "AGENT_BROWSER_IOS_DEVICE"
+      },
+      {
+        "from": "Default iOS device UDID for the ios provider.",
+        "to": "Default iOS device name for the ios provider."
       }
     ],
     "/plugins": [
@@ -304,6 +356,14 @@
       {
         "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic plugin run keeps plugin error text because it is a developer-facing command.",
         "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers success: false may opt in to one public message with userMessage: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw error text and plugin stderr stay redacted. Generic plugin run keeps plugin error text because it is a developer-facing command."
+      },
+      {
+        "from": "A browser provider plugin receives `browser.launch` and returns a CDP URL:",
+        "to": "A browser provider plugin receives `browser.launch` and returns a browser endpoint:"
+      },
+      {
+        "from": "A browser provider plugin receives browser.launch and returns a CDP URL:",
+        "to": "A browser provider plugin receives browser.launch and returns a browser endpoint:"
       }
     ],
     "/security": [
@@ -393,15 +453,39 @@
       },
       {
         "from": "    <tr><td><code>{\"--cdp <port|url>\"}</code></td><td>CDP connection (port or WebSocket URL)</td></tr>",
-        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts <code>?devtools=&lt;port&gt;</code>)</td></tr>"
+        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP, WebDriver BiDi, or WebDriver Classic connection (port, <code>http(s)</code> URL, or WebSocket URL)</td></tr>"
       },
       {
         "from": "CDP connection (port or WebSocket URL)",
-        "to": "CDP or Firefox WebDriver BiDi connection (port or WebSocket URL; Firefox accepts ?devtools=<port>)"
+        "to": "CDP, WebDriver BiDi, or WebDriver Classic connection (port, http(s) URL, or WebSocket URL)"
       },
       {
         "from": "Pin the session to its bound tab (strict tab binding)",
-        "to": "Pin the session to its bound tab (CDP only; Firefox attach rejects it)"
+        "to": "Pin the session to its bound tab (CDP, owned Firefox/BiDi and local Classic launches; rejected on attached external BiDi or WebDriver sessions)"
+      },
+      {
+        "from": "The `--cdp` flag accepts either:",
+        "to": "The `--cdp` flag and `connect` accept:"
+      },
+      {
+        "from": "The --cdp flag accepts either:",
+        "to": "The --cdp flag and connect accept:"
+      },
+      {
+        "from": "- A port number (e.g., `9222`) for local connections via `http://localhost:{port}`",
+        "to": "- A port number (e.g., `9222`), which maps to `http://127.0.0.1:{port}/`"
+      },
+      {
+        "from": "A port number (e.g., 9222) for local connections via http://localhost:{port}",
+        "to": "A port number (e.g., 9222), which maps to http://127.0.0.1:{port}/"
+      },
+      {
+        "from": "- A full WebSocket URL (e.g., `wss://...` or `ws://...`) for remote browser services",
+        "to": "- An `http://` or `https://` URL\n- A WebSocket URL (`ws://` or `wss://`) for remote browser services"
+      },
+      {
+        "from": "A full WebSocket URL (e.g., wss://... or ws://...) for remote browser services",
+        "to": "A WebSocket URL (ws:// or wss://) for remote browser services"
       }
     ],
     "/engines/chrome": [
@@ -521,11 +605,11 @@
     "/streaming": [
       {
         "from": "Browser clients must load from `localhost`, `127.0.0.1`, `::1` or `file://`. Any other origin gets a 403 on the upgrade and needs a proxy.",
-        "to": "Browser clients must load over HTTP or HTTPS from the same loopback host and port as the stream socket (`localhost`, `127.0.0.1` or `::1`). Any other origin, including `file://`, gets a 403 on the upgrade and needs a proxy. A client that sends no Origin header, such as a server-side bridge, can connect."
+        "to": "Browser clients are checked by the `Origin` and `Host` headers of the upgrade. The `Origin` must have the same host and port as the `Host` the client connected to, and that host must be `localhost`, `127.0.0.1` or `[::1]` (the server itself listens on 127.0.0.1). A page on another port, a `file://` page (browsers send `Origin: null`) and any other origin get a 403 on the upgrade. A custom viewer works when its page and the WebSocket share one authority, for example behind a reverse proxy that forwards the original `Host`; a proxy that rewrites `Host` to the stream address fails the check. Clients that send no `Origin` header, such as a server-side WebSocket client, are not restricted."
       },
       {
         "from": "Browser clients must load from localhost, 127.0.0.1, ::1 or file://. Any other origin gets a 403 on the upgrade and needs a proxy.",
-        "to": "Browser clients must load over HTTP or HTTPS from the same loopback host and port as the stream socket (localhost, 127.0.0.1 or ::1). Any other origin, including file://, gets a 403 on the upgrade and needs a proxy. A client that sends no Origin header, such as a server-side bridge, can connect."
+        "to": "Browser clients are checked by the Origin and Host headers of the upgrade. The Origin must have the same host and port as the Host the client connected to, and that host must be localhost, 127.0.0.1 or [::1] (the server itself listens on 127.0.0.1). A page on another port, a file:// page (browsers send Origin: null) and any other origin get a 403 on the upgrade. A custom viewer works when its page and the WebSocket share one authority, for example behind a reverse proxy that forwards the original Host; a proxy that rewrites Host to the stream address fails the check. Clients that send no Origin header, such as a server-side WebSocket client, are not restricted."
       }
     ],
     "/webgpu": [
@@ -630,16 +714,6 @@
         "to": "Nested iframes are expanded up to 4 levels deep. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted."
       }
     ],
-    "/streaming": [
-      {
-        "from": "Browser clients must load from `localhost`, `127.0.0.1`, `::1` or `file://`. Any other origin gets a 403 on the upgrade and needs a proxy.",
-        "to": "Browser clients are checked by the `Origin` and `Host` headers of the upgrade. The `Origin` must have the same host and port as the `Host` the client connected to, and that host must be `localhost`, `127.0.0.1` or `[::1]` (the server itself listens on 127.0.0.1). A page on another port, a `file://` page (browsers send `Origin: null`) and any other origin get a 403 on the upgrade. A custom viewer works when its page and the WebSocket share one authority, for example behind a reverse proxy that forwards the original `Host`; a proxy that rewrites `Host` to the stream address fails the check. Clients that send no `Origin` header, such as a server-side WebSocket client, are not restricted."
-      },
-      {
-        "from": "Browser clients must load from localhost, 127.0.0.1, ::1 or file://. Any other origin gets a 403 on the upgrade and needs a proxy.",
-        "to": "Browser clients are checked by the Origin and Host headers of the upgrade. The Origin must have the same host and port as the Host the client connected to, and that host must be localhost, 127.0.0.1 or [::1] (the server itself listens on 127.0.0.1). A page on another port, a file:// page (browsers send Origin: null) and any other origin get a 403 on the upgrade. A custom viewer works when its page and the WebSocket share one authority, for example behind a reverse proxy that forwards the original Host; a proxy that rewrites Host to the stream address fails the check. Clients that send no Origin header, such as a server-side WebSocket client, are not restricted."
-      }
-    ],
     "/diffing": [
       {
         "from": "Without `--baseline`, the command automatically compares against the most recent snapshot taken in the current session.",
@@ -659,12 +733,50 @@
         "from": "record stop reports frames written to the file and distinct capturedFrames received from Chrome.",
         "to": "record stop reports frames written to the file, distinct capturedFrames received from Chrome, and lateFrames. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and lateFrames counts the frames written more than 500 ms after their slot."
       }
+    ],
+    "/ios": [
+      {
+        "from": "See all iOS simulators available on your system:",
+        "to": "See all iOS simulators and connected real devices available on your system:"
+      },
+      {
+        "from": "# Available iOS Simulators:",
+        "to": "# Connected Devices:\n#\n#   ● John's iPhone (iOS 18.0)\n#     00008120-001A2C3E0E91801E\n#\n# Simulators:"
+      },
+      {
+        "from": "# Close session (shuts down simulator)",
+        "to": "# Close session (deletes the WebDriver session)"
+      },
+      {
+        "from": "    <tr><td><code>AGENT_BROWSER_IOS_UDID</code></td><td>Device UDID (alternative to device name)</td></tr>\n",
+        "to": ""
+      },
+      {
+        "from": "AGENT_BROWSER_IOS_UDID",
+        "to": "AGENT_BROWSER_IOS_DEVICE"
+      },
+      {
+        "from": "Device UDID (alternative to device name)",
+        "to": "Device name (e.g., \"iPhone 16 Pro\")"
+      },
+      {
+        "from": "# Connect device via USB, then use the UDID\nagent-browser -p ios --device \"<DEVICE_UDID>\" open https://example.com\n\n# Or use the device name if unique",
+        "to": "# Connect device via USB, then use its name from `agent-browser device list`"
+      },
+      {
+        "from": "- **Close command:** Shuts down simulator and Appium server",
+        "to": "- **Close command:** Deletes the WebDriver session and stops Appium only when agent-browser started it; it does not shut down the simulator"
+      },
+      {
+        "from": "Close command: Shuts down simulator and Appium server",
+        "to": "Close command: Deletes the WebDriver session and stops Appium only when agent-browser started it; it does not shut down the simulator"
+      }
     ]
   },
   "resources": {
     "/schema.json": {
-      "size": 10051,
-      "sha256": "f3703c5a6ffe352fd91ab801d1fd1c98867c8f912c9078d947fa0deee97738d0"
+      "size": 10264,
+      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
     }
   }
 }

@@ -13,6 +13,7 @@ use tokio::sync::{
     broadcast, mpsc, oneshot, watch, Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
 };
 use tokio::task::JoinHandle;
+#[cfg(test)]
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -677,6 +678,28 @@ impl Drop for PendingGuard {
     }
 }
 
+fn cdp_websocket_connect_error(error: tokio_tungstenite::tungstenite::Error) -> String {
+    if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return format!(
+                "CDP authentication failed (HTTP {})",
+                response.status().as_u16()
+            );
+        }
+    }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
+            return format!("CDP TLS error: {tls}");
+        }
+        if current.is::<tokio_tungstenite::tungstenite::error::TlsError>() {
+            return format!("CDP TLS error: {error}");
+        }
+        cause = current.source();
+    }
+    format!("CDP WebSocket connect failed: {error}")
+}
+
 impl CdpClient {
     pub async fn connect(url: &str) -> Result<Self, String> {
         Self::connect_with_headers(url, None).await
@@ -695,28 +718,12 @@ impl CdpClient {
         trust: &crate::tls::TrustOptions,
     ) -> Result<Self, String> {
         let normalized_url = normalize_websocket_root_path(url);
-        let mut request = normalized_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| format!("Invalid WebSocket URL: {}", e))?;
+        let request = crate::native::connect::Endpoint::websocket_request(
+            &normalized_url,
+            headers.as_deref().unwrap_or_default(),
+        )?;
 
-        if let Some(hdrs) = headers {
-            let req_headers = request.headers_mut();
-            for (key, value) in hdrs {
-                if let (Ok(name), Ok(val)) = (
-                    key.parse::<tokio_tungstenite::tungstenite::http::header::HeaderName>(),
-                    value.parse::<tokio_tungstenite::tungstenite::http::header::HeaderValue>(),
-                ) {
-                    req_headers.insert(name, val);
-                }
-            }
-        }
-
-        let ws_config = WebSocketConfig {
-            max_message_size: None,
-            max_frame_size: None,
-            ..Default::default()
-        };
+        let ws_config = crate::native::connect::websocket_config();
 
         let connector = if url::Url::parse(&normalized_url)
             .is_ok_and(|parsed| parsed.scheme().eq_ignore_ascii_case("wss"))
@@ -734,15 +741,24 @@ impl CdpClient {
         ws_config: WebSocketConfig,
         connector: Option<Connector>,
     ) -> Result<Self, String> {
-        let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            Some(ws_config),
-            false,
-            connector,
-        )
-        .await
-        .map_err(|e| format!("CDP WebSocket connect failed: {}", e))?;
+        let ws_stream = super::proxy::connect(request, Some(ws_config), connector)
+            .await
+            .map_err(|error| match error {
+                super::proxy::ConnectError::Routing(message) => {
+                    format!("CDP WebSocket connect failed: {message}")
+                }
+                super::proxy::ConnectError::Handshake(error) => cdp_websocket_connect_error(*error),
+            })?;
 
+        Self::from_stream(ws_stream)
+    }
+
+    /// Creates a client from an already connected WebSocket.
+    pub fn from_stream(
+        ws_stream: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Result<Self, String> {
         enable_tcp_keepalive(ws_stream.get_ref());
         let tcp_stream = underlying_tcp_stream(ws_stream.get_ref())
             .ok_or_else(|| "Unsupported CDP stream type".to_string())?;
