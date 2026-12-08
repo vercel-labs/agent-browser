@@ -211,6 +211,10 @@ fn observation_command(state: &DaemonState, framed: bool) -> Value {
 
 /// The page session key `snapshot_response` records revisions under.
 fn active_session_key(state: &DaemonState) -> Option<String> {
+    #[cfg(test)]
+    if let Some(key) = state.session_key_override.as_deref() {
+        return Some(key.to_string());
+    }
     if state.engine == "firefox" {
         return state
             .firefox
@@ -242,8 +246,12 @@ fn baseline_snapshot_command(baseline: Option<&str>, framed: bool) -> Value {
         .filter(Value::is_object);
     match stored {
         Some(stored) => {
-            if let Some(selector) = stored.get("selector").and_then(Value::as_str) {
-                cmd.insert("selector".to_string(), json!(selector));
+            // A tab-level CSS selector belongs to the parent document and must
+            // not be replayed inside a selected child frame.
+            if !framed {
+                if let Some(selector) = stored.get("selector").and_then(Value::as_str) {
+                    cmd.insert("selector".to_string(), json!(selector));
+                }
             }
             for flag in ["interactive", "compact", "cursor", "urls"] {
                 if stored.get(flag).and_then(Value::as_bool) == Some(true) {
@@ -513,6 +521,93 @@ mod tests {
             assert!(cmd.get("full").is_none(), "{cmd}");
         }
         assert_eq!(baseline_snapshot_command(None, false)["delta"], true);
+    }
+
+    #[test]
+    fn a_frame_scoped_observation_drops_the_tab_baseline_selector() {
+        let stored = json!({
+            "selector": "#app",
+            "interactive": true,
+            "compact": true,
+            "depth": 4,
+            "urls": true,
+        })
+        .to_string();
+        assert_eq!(
+            baseline_snapshot_command(Some(&stored), true),
+            json!({
+                "action": "snapshot",
+                "delta": false,
+                "interactive": true,
+                "compact": true,
+                "maxDepth": 4,
+                "urls": true,
+            })
+        );
+        assert_eq!(
+            baseline_snapshot_command(Some(&stored), false)["selector"],
+            "#app"
+        );
+    }
+
+    /// ctate's selector case: a tab baseline taken with `-s "#app"` continues on
+    /// the main frame and must not be replayed inside a selected child frame.
+    #[tokio::test]
+    async fn a_frame_observation_does_not_replay_the_tab_baseline_selector() {
+        use crate::native::actions::{snapshot_options, snapshot_response};
+        use crate::native::snapshot::SnapshotOutput;
+
+        let session = "tab-session".to_string();
+        let mut state = DaemonState::new();
+        let tab_command = json!({ "action": "snapshot", "delta": true, "selector": "#app" });
+        snapshot_response(
+            &tab_command,
+            &mut state,
+            session.clone(),
+            &snapshot_options(&tab_command),
+            Default::default(),
+            SnapshotOutput {
+                tree: "- main tab tree".to_string(),
+                refs: Vec::new(),
+            },
+            "https://example.test/".to_string(),
+        )
+        .expect("tab snapshot");
+        state.session_key_override = Some(session);
+
+        let main = observation_command(&state, false);
+        assert_eq!(main["selector"], "#app", "{main}");
+        assert_eq!(main["delta"], true, "{main}");
+
+        state.active_frame_id = Some("frame-1".to_string());
+        let framed = observation_command(&state, true);
+        assert!(framed.get("selector").is_none(), "{framed}");
+        assert_eq!(framed["delta"], false, "{framed}");
+
+        let mut resp = json!({ "success": true, "data": { "clicked": "#go" } });
+        attach_with(
+            &commands("click"),
+            &mut state,
+            &mut resp,
+            OBSERVE_TIMEOUT,
+            selector_free_frame_runner,
+        )
+        .await;
+        assert_eq!(
+            resp["data"]["observation"]["snapshot"],
+            json!("- frame tree"),
+            "{resp}"
+        );
+    }
+
+    fn selector_free_frame_runner<'a>(
+        cmd: &'a Value,
+        _state: &'a mut DaemonState,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            assert!(cmd.get("selector").is_none(), "{cmd}");
+            Ok(json!({ "snapshot": "- frame tree" }))
+        })
     }
 
     fn frame_snapshot_runner<'a>(
