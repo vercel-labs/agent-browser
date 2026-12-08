@@ -8463,32 +8463,58 @@ async fn e2e_drag_keeps_the_chosen_drop_node_when_its_selector_changes() {
         <div id="src" draggable="true">Card</div><div id="dest" class="available">Drop here</div>
         <script>
             window.events = [];
+            const [phase, mode] = location.hash.slice(1).split('-');
+            const src = document.querySelector('#src');
             const dest = document.querySelector('#dest');
-            src.ondragstart = e => e.dataTransfer.setData('text/plain', 'card');
+            if (phase !== 'dragenter') dest.style.top = '200vh';
+            src.ondragstart = e => {
+                window.targetOffscreenAtDragStart = dest.getBoundingClientRect().top >= innerHeight;
+                e.dataTransfer.setData('text/plain', 'card');
+            };
             document.ondragover = e => e.preventDefault();
             document.ondrop = e => {
                 e.preventDefault();
-                events.push('drop ' + e.target.id + ' ' + e.dataTransfer.getData('text/plain'));
+                const receiver = e.target === dest ? 'original' : 'other';
+                events.push('drop ' + receiver + ' ' + e.dataTransfer.getData('text/plain'));
             };
-            dest.addEventListener('dragenter', () => {
-                events.push('enter');
-                if (location.hash === '#replace') dest.replaceWith(dest.cloneNode(true));
+            const trigger = phase === 'dragenter' ? dest : src;
+            trigger.addEventListener(phase, () => {
+                events.push(phase);
+                if (mode === 'replace') dest.replaceWith(dest.cloneNode(true));
                 else dest.className = 'over';
             }, {once:true});
         </script>"#;
     let mut state = launch_headless().await;
-    for mode in ["rename", "replace"] {
-        let url = format!("data:text/html;base64,{}#{mode}", STANDARD.encode(html));
-        navigate_to(&mut state, "about:blank").await;
-        navigate_to(&mut state, &url).await;
-        let result = drag(&mut state, "#src", ".available").await;
-        assert_eq!(result["success"], mode == "rename", "{mode}: {result}");
-        let expected = if mode == "rename" {
-            json!(["enter", "drop dest card"])
-        } else {
-            json!(["enter"])
-        };
-        assert_evaluate(&mut state, "events", "window.events", expected).await;
+    for phase in ["mousedown", "dragstart", "dragenter"] {
+        for mode in ["rename", "replace"] {
+            let url = format!(
+                "data:text/html;base64,{}#{phase}-{mode}",
+                STANDARD.encode(html)
+            );
+            navigate_to(&mut state, "about:blank").await;
+            navigate_to(&mut state, &url).await;
+            let result = drag(&mut state, "#src", ".available").await;
+            assert_eq!(
+                result["success"],
+                mode == "rename",
+                "{phase}-{mode}: {result}"
+            );
+            let expected = if mode == "rename" {
+                json!([phase, "drop original card"])
+            } else {
+                json!([phase])
+            };
+            assert_evaluate(&mut state, "events", "window.events", expected).await;
+            if mode == "rename" && phase != "dragenter" {
+                assert_evaluate(
+                    &mut state,
+                    "offscreen",
+                    "window.targetOffscreenAtDragStart",
+                    json!(true),
+                )
+                .await;
+            }
+        }
     }
     close_browser(&mut state).await;
 }

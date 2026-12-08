@@ -1521,12 +1521,34 @@ impl ElementCenter {
         &self,
         client: &CdpClient,
         target: &str,
+        iframe_sessions: &HashMap<String, String>,
     ) -> Result<ClickPoint, String> {
-        if self.point.x.fract() == 0.0 && self.point.y.fract() == 0.0 {
-            return Ok(self.point);
+        // Page handlers can restyle or move the target as soon as the button is pressed.
+        let mut center = self
+            .measure_drop_point(client, target, PressCheck::DropTarget)
+            .await?;
+        let same_process_frame = self
+            .frame_id
+            .as_ref()
+            .is_some_and(|id| iframe_sessions.get(id) != Some(&self.session_id));
+        if parse_ref(target).is_some() || same_process_frame {
+            place_with_relation(
+                client,
+                &self.session_id,
+                self.frame_id.as_deref(),
+                self.backend_node_id,
+                &mut center,
+                target,
+                Relation::Element,
+                PressCheck::DropTarget,
+            )
+            .await?;
+        }
+        if center.x.fract() == 0.0 && center.y.fract() == 0.0 {
+            return Ok(center);
         }
         let mut rejection = None;
-        for point in whole_pixel_candidates(self.point) {
+        for point in whole_pixel_candidates(center) {
             match self.validate_drop_release(client, target, point).await {
                 Ok(()) => return Ok(point),
                 Err(reason) => {
@@ -1556,18 +1578,22 @@ impl ElementCenter {
             point,
         )
         .await?;
+        self.measure_drop_point(client, target, PressCheck::ReleaseDrop(point))
+            .await
+            .map(|_| ())
+    }
+
+    async fn measure_drop_point(
+        &self,
+        client: &CdpClient,
+        target: &str,
+        check: PressCheck,
+    ) -> Result<ClickPoint, String> {
         let missing = || format!("Element not found: {target}");
         let object_id = resolve_node_object_id(client, &self.session_id, self.backend_node_id)
             .await
             .ok_or_else(missing)?;
-        let result = node_click_point(
-            client,
-            &self.session_id,
-            &object_id,
-            target,
-            PressCheck::ReleaseDrop(point),
-        )
-        .await;
+        let result = node_click_point(client, &self.session_id, &object_id, target, check).await;
         let _ = client
             .send_command(
                 "Runtime.releaseObject",
@@ -1575,7 +1601,7 @@ impl ElementCenter {
                 Some(&self.session_id),
             )
             .await;
-        result?.map(|_| ()).ok_or_else(missing)
+        result?.ok_or_else(missing)
     }
 }
 
@@ -1591,20 +1617,13 @@ pub(super) struct DragTargetGeometry {
 
 pub(super) async fn measure_drag_target(
     client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
+    center: &ElementCenter,
     target: &str,
-    iframe_sessions: &HashMap<String, String>,
-    source_session_id: &str,
 ) -> Option<DragTargetGeometry> {
-    let (object_id, target_session_id) =
-        resolve_element_object_id(client, session_id, ref_map, target, iframe_sessions)
-            .await
-            .ok()?;
+    let target_session_id = &center.session_id;
+    let object_id =
+        resolve_node_object_id(client, target_session_id, center.backend_node_id).await?;
     let geometry = async {
-        if target_session_id != source_session_id {
-            return None;
-        }
         let function = format!(
             r#"async function() {{
                 if (!this.isConnected) return null;
@@ -1626,23 +1645,23 @@ pub(super) async fn measure_drag_target(
                     return_by_value: Some(true),
                     await_promise: Some(true),
                 },
-                Some(&target_session_id),
+                Some(target_session_id),
             )
             .await;
         let mut geometry: DragTargetGeometry =
             serde_json::from_value(result.ok()?.result.value?).ok()?;
-        if parse_ref(target).is_some() || target_frame_id(ref_map, target).is_some() {
+        if parse_ref(target).is_some() || center.frame_id.is_some() {
             // Refs and frame selectors are pressed in the CDP viewport. A
             // page-script frame walk can stop at a cross-origin ancestor.
             let point = content_quad_center(
                 client,
-                &target_session_id,
+                target_session_id,
                 serde_json::json!({ "objectId": object_id }),
             )
             .await
             .ok()??;
             let metrics = client
-                .send_command_no_params("Page.getLayoutMetrics", Some(&target_session_id))
+                .send_command_no_params("Page.getLayoutMetrics", Some(target_session_id))
                 .await
                 .ok()?;
             let viewport = metrics
@@ -1664,7 +1683,7 @@ pub(super) async fn measure_drag_target(
         .send_command(
             "Runtime.releaseObject",
             Some(serde_json::json!({ "objectId": object_id })),
-            Some(&target_session_id),
+            Some(target_session_id),
         )
         .await;
     geometry

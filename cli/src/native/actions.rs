@@ -16912,7 +16912,7 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     };
     // Scrolling to the source can cause the page to render the drop target.
     resolve(source, PressCheck::Drag).await?;
-    let checked_target = resolve(target, PressCheck::DragTarget).await?;
+    let target_center = resolve(target, PressCheck::DragTarget).await?;
     let source_center = resolve(source, PressCheck::Drag).await?;
 
     let options = PointerMoveOptions::from_cmd(cmd, state);
@@ -17007,16 +17007,8 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .await
     };
     let held_result: Result<(), String> = async {
-        let target_geometry = if source_session_id == checked_target.session_id {
-            super::element::measure_drag_target(
-                &mgr.client,
-                &session_id,
-                &state.ref_map,
-                target,
-                &state.iframe_sessions,
-                &source_session_id,
-            )
-            .await
+        let target_geometry = if source_session_id == target_center.session_id {
+            super::element::measure_drag_target(&mgr.client, &target_center, target).await
         } else {
             None
         };
@@ -17028,8 +17020,9 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
             move_held(waypoint, &start_options).await?;
         }
 
-        let target_center = resolve(target, PressCheck::DropTarget).await?;
-        let target_local = target_center.drop_position(&mgr.client, target).await?;
+        let target_local = target_center
+            .drop_position(&mgr.client, target, &state.iframe_sessions)
+            .await?;
         let target_page = page_point(&target_center.session_id, target_local, None, target).await?;
 
         // Scrolling both ends to the center of the viewport can leave zero
