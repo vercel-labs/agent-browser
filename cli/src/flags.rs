@@ -24,6 +24,8 @@ pub(crate) const PROJECT_CONFIG_ALLOWED_KEYS: &[&str] = &[
 
 const MISSING_ALLOWED_DOMAINS_VALUE: &str = "--allowed-domains needs a value";
 
+const INVALID_OBSERVE_VALUE: &str = "Invalid --observe value: use --observe or --observe=false";
+
 /// Config keys that carry containment. A file that sets one must load whole or
 /// fail; dropping the file would run the session without it.
 const SECURITY_CONFIG_KEYS: &[&str] = &["allowedDomains", "actionPolicy", "confirmActions"];
@@ -257,6 +259,50 @@ fn parse_max_output_value(value: &str, source: &str) -> Option<usize> {
     }
 }
 
+/// Parse a max-sessions value with usize's syntax and warn when it is invalid.
+/// `0` is kept: it is an explicit "unlimited" that overrides a config ceiling.
+fn parse_max_sessions_value(value: &str, source: &str) -> Option<usize> {
+    match value.trim().parse::<usize>() {
+        Ok(limit) => Some(limit),
+        Err(_) => {
+            eprintln!(
+                "{} Invalid {} value: {}",
+                color::warning_indicator(),
+                source,
+                value
+            );
+            None
+        }
+    }
+}
+
+/// Reads `maxSessions` leniently: an unusable value warns and is dropped, so
+/// the rest of the config still loads, like every other config value.
+fn deserialize_max_sessions<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let invalid = |value: &serde_json::Value| {
+        eprintln!(
+            "{} Invalid config maxSessions value: {}",
+            color::warning_indicator(),
+            value
+        );
+        None
+    };
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(number) => {
+            match number.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(limit) => Some(limit),
+                None => invalid(&serde_json::Value::Number(number)),
+            }
+        }
+        serde_json::Value::String(raw) => parse_max_sessions_value(&raw, "config maxSessions"),
+        other => invalid(&other),
+    })
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -285,6 +331,7 @@ pub struct Config {
     pub device: Option<String>,
     pub hide_scrollbars: Option<bool>,
     pub webgpu: Option<bool>,
+    pub smooth_scrolling: Option<bool>,
     pub no_webmcp: Option<bool>,
     pub ignore_https_errors: Option<bool>,
     pub ca_cert: Option<String>,
@@ -293,6 +340,7 @@ pub struct Config {
     pub allow_file_access: Option<bool>,
     pub cdp: Option<String>,
     pub cdp_headers: Option<String>,
+    pub capabilities: Option<String>,
     pub auto_connect: Option<bool>,
     pub pin_tab: Option<bool>,
     pub headers: Option<String>,
@@ -300,7 +348,12 @@ pub struct Config {
     pub color_scheme: Option<String>,
     pub download_path: Option<String>,
     pub content_boundaries: Option<bool>,
+    pub observe: Option<bool>,
     pub max_output: Option<usize>,
+    /// Machine-wide ceiling on live session daemons; `0` or absent is
+    /// unlimited. Ignored in the automatic project config.
+    #[serde(default, deserialize_with = "deserialize_max_sessions")]
+    pub max_sessions: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
     pub action_policy: Option<String>,
@@ -371,6 +424,7 @@ impl Config {
             device: other.device.or(self.device),
             hide_scrollbars: other.hide_scrollbars.or(self.hide_scrollbars),
             webgpu: other.webgpu.or(self.webgpu),
+            smooth_scrolling: other.smooth_scrolling.or(self.smooth_scrolling),
             no_webmcp: other.no_webmcp.or(self.no_webmcp),
             ignore_https_errors: other.ignore_https_errors.or(self.ignore_https_errors),
             ca_cert,
@@ -379,6 +433,7 @@ impl Config {
             allow_file_access: other.allow_file_access.or(self.allow_file_access),
             cdp: other.cdp.or(self.cdp),
             cdp_headers: other.cdp_headers.or(self.cdp_headers),
+            capabilities: other.capabilities.or(self.capabilities),
             auto_connect: other.auto_connect.or(self.auto_connect),
             pin_tab: other.pin_tab.or(self.pin_tab),
             headers: other.headers.or(self.headers),
@@ -386,7 +441,9 @@ impl Config {
             color_scheme: other.color_scheme.or(self.color_scheme),
             download_path: other.download_path.or(self.download_path),
             content_boundaries: other.content_boundaries.or(self.content_boundaries),
+            observe: other.observe.or(self.observe),
             max_output: other.max_output.or(self.max_output),
+            max_sessions: other.max_sessions.or(self.max_sessions),
             allowed_domains: other.allowed_domains.or(self.allowed_domains),
             capture: other.capture.or(self.capture),
             action_policy: other.action_policy.or(self.action_policy),
@@ -503,6 +560,18 @@ fn resolve_ca_cert(
     }
 }
 
+/// Resolve TLS trust environment variables using the same parsing rules as CLI flags.
+pub fn tls_env_flags() -> (Option<String>, bool, bool) {
+    let (ca_cert, clear_ca_cert) = resolve_ca_cert(
+        None,
+        None,
+        env::var("AGENT_BROWSER_CA_CERT").ok(),
+        env_var_bool("AGENT_BROWSER_CLEAR_CA_CERT"),
+    );
+    let use_system_ca = env_var_bool("AGENT_BROWSER_USE_SYSTEM_CA").unwrap_or(false);
+    (ca_cert, clear_ca_cert, use_system_ca)
+}
+
 /// Parse an optional boolean value after a flag. Returns (value, consumed_next_arg).
 /// Recognizes "true" as true, "false" as false. Bare flag defaults to true.
 fn parse_bool_arg(args: &[String], i: usize) -> (bool, bool) {
@@ -537,6 +606,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--executable-path",
         "--cdp",
         "--cdp-headers",
+        "--capabilities",
         "--extension",
         "--init-script",
         "--enable",
@@ -553,6 +623,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--color-scheme",
         "--download-path",
         "--max-output",
+        "--max-sessions",
         "--allowed-domains",
         "--capture",
         "--action-policy",
@@ -639,12 +710,14 @@ pub struct Flags {
     /// JSON object of WebSocket headers for `--cdp` connect (e.g. Authorization).
     /// Distinct from page/origin `--headers`.
     pub cdp_headers: Option<String>,
+    /// JSON object of protocol capabilities for an attached endpoint.
+    pub capabilities: Option<String>,
     pub extensions: Vec<String>,
     pub init_scripts: Vec<String>,
     pub enable: Vec<String>,
     pub profile: Option<String>,
     pub state: Option<String>,
-    pub proxy: Option<String>,
+    pub proxy: Option<crate::session_settings::ParsedProxy>,
     pub proxy_bypass: Option<String>,
     pub args: Option<String>,
     pub user_agent: Option<String>,
@@ -656,6 +729,7 @@ pub struct Flags {
     pub allow_file_access: bool,
     pub hide_scrollbars: bool,
     pub webgpu: bool,
+    pub smooth_scrolling: bool,
     pub no_webmcp: bool,
     /// Env-only (AGENT_BROWSER_NO_XVFB): disable automatic Xvfb for headed
     /// launches on displayless Linux hosts.
@@ -670,7 +744,11 @@ pub struct Flags {
     pub color_scheme: Option<String>,
     pub download_path: Option<String>,
     pub content_boundaries: bool,
+    pub observe: bool,
     pub max_output: Option<usize>,
+    /// Resolved ceiling for this invocation: flag over env over config.
+    /// `Some(0)` means explicitly unlimited, `None` means unset.
+    pub max_sessions: Option<usize>,
     pub allowed_domains: Option<Vec<String>>,
     pub capture: Option<Vec<String>>,
     pub action_policy: Option<String>,
@@ -696,14 +774,9 @@ pub struct Flags {
     // (as opposed to being set only via environment variables)
     pub cli_executable_path: bool,
     pub cli_extensions: bool,
-    pub cli_init_scripts: bool,
-    pub cli_enable: bool,
     pub cli_profile: bool,
     pub cli_state: bool,
-    pub cli_args: bool,
-    pub cli_user_agent: bool,
     pub cli_proxy: bool,
-    pub cli_proxy_bypass: bool,
     pub cli_ca_cert: bool,
     pub cli_use_system_ca: bool,
     pub cli_allow_file_access: bool,
@@ -712,6 +785,7 @@ pub struct Flags {
     pub cli_download_path: bool,
     pub cli_headed: bool,
     pub cli_webgpu: bool,
+    pub cli_smooth_scrolling: bool,
     pub cli_no_webmcp: bool,
     /// True when `--auto-connect` was passed on the command line.
     pub cli_auto_connect: bool,
@@ -720,15 +794,19 @@ pub struct Flags {
     /// session default.
     pub cli_cdp: bool,
     pub cli_cdp_headers: bool,
+    /// True when `--capabilities` was passed on the command line.
+    pub cli_capabilities: bool,
     /// The endpoint the environment or config names, kept when `--cdp`
     /// replaces `cdp`. Headers from the same sources belong to it.
     pub default_cdp: Option<String>,
+    /// The provider the environment or config names, kept when `-p`/`--provider`
+    /// replaces `provider`. Ambient capabilities belong to it.
+    pub default_provider: Option<String>,
     pub cli_provider: bool,
     /// True when `--no-auto-connect` (or `--auto-connect false`) was passed:
     /// the session returns to a local launch, unless an env or config target
     /// then applies to it as the session default.
     pub no_auto_connect: bool,
-    pub cli_restore: bool,
     /// True when --pin-tab / --no-pin-tab was passed on the command line, so
     /// an explicit disable can be sent to the daemon (a bare `pin_tab: false`
     /// just means "absent" and must not override a sticky pin).
@@ -756,6 +834,92 @@ impl Flags {
         self.default_endpoint()
             .is_none_or(|default| default == endpoint.trim())
     }
+
+    /// Whether explicit CLI `--cdp-headers` overrides the HTTP `Host` header,
+    /// which could route ambient credentials to a different virtual host.
+    pub fn cli_headers_override_host(&self) -> bool {
+        if !self.cli_cdp_headers {
+            return false;
+        }
+        let Some(raw) = self.cdp_headers.as_deref() else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.as_object()
+                    .map(|map| map.keys().any(|k| k.eq_ignore_ascii_case("host")))
+            })
+            .unwrap_or(false)
+    }
+
+    /// The provider the environment or config names, whether or not `-p`/`--provider`
+    /// replaced it.
+    pub fn default_provider(&self) -> Option<&str> {
+        let value = if self.cli_provider {
+            self.default_provider.as_deref()
+        } else {
+            self.provider.as_deref()
+        };
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// Whether ambient `--capabilities` from the environment or config may go
+    /// to `provider`. Ambient values bind only when that provider is the effective
+    /// default destination (no default `--cdp` endpoint takes precedence) and
+    /// caller-supplied `--cdp-headers` does not override `Host`.
+    pub fn default_provider_capabilities_fit(&self, provider: &str) -> bool {
+        self.default_endpoint().is_none()
+            && !self.cli_headers_override_host()
+            && self
+                .default_provider()
+                .is_some_and(|default| default == provider.trim())
+    }
+
+    /// Whether ambient `--capabilities` from the environment or config may go
+    /// to `endpoint`. Capabilities can carry vendor credentials, so ambient
+    /// values only bind to the configured default endpoint and are withheld
+    /// when caller-supplied `--cdp-headers` overrides `Host`.
+    pub fn default_capabilities_fit(&self, endpoint: &str) -> bool {
+        !self.cli_headers_override_host()
+            && self
+                .default_endpoint()
+                .is_some_and(|default| default == endpoint.trim())
+    }
+}
+
+fn resolve_proxy(
+    explicit: Option<&str>,
+    configured: Option<&str>,
+) -> Option<crate::session_settings::ParsedProxy> {
+    use crate::session_settings::parse_proxy;
+
+    let configured = configured.map(parse_proxy);
+    let explicit = explicit.map(parse_proxy);
+    let accepts_separate_credentials = configured.as_ref().is_some_and(|default| {
+        explicit
+            .as_ref()
+            .is_none_or(|proxy| proxy.server == default.server)
+    });
+    let mut proxy = explicit.or(configured).or_else(|| {
+        [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .as_deref()
+        .map(parse_proxy)
+    })?;
+    if accepts_separate_credentials && proxy.username.is_none() && proxy.password.is_none() {
+        proxy.username = env::var("AGENT_BROWSER_PROXY_USERNAME").ok();
+        proxy.password = env::var("AGENT_BROWSER_PROXY_PASSWORD").ok();
+    }
+    Some(proxy)
 }
 
 pub fn parse_flags(args: &[String]) -> Flags {
@@ -849,6 +1013,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
     } else {
         "default"
     };
+    let configured_proxy = env::var("AGENT_BROWSER_PROXY").ok().or(config.proxy);
+    let mut explicit_proxy = None;
     let mut flags = Flags {
         json: env_var_is_truthy("AGENT_BROWSER_JSON") || config.json.unwrap_or(false),
         headed: env_var_is_truthy("AGENT_BROWSER_HEADED") || config.headed.unwrap_or(false),
@@ -882,20 +1048,15 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cdp_headers: env::var("AGENT_BROWSER_CDP_HEADERS")
             .ok()
             .or(config.cdp_headers),
+        capabilities: env::var("AGENT_BROWSER_CAPABILITIES")
+            .ok()
+            .or(config.capabilities),
         extensions,
         init_scripts,
         enable,
         profile: env::var("AGENT_BROWSER_PROFILE").ok().or(config.profile),
         state: env::var("AGENT_BROWSER_STATE").ok().or(config.state),
-        proxy: env::var("AGENT_BROWSER_PROXY")
-            .ok()
-            .or(config.proxy)
-            .or_else(|| env::var("HTTP_PROXY").ok())
-            .or_else(|| env::var("http_proxy").ok())
-            .or_else(|| env::var("HTTPS_PROXY").ok())
-            .or_else(|| env::var("https_proxy").ok())
-            .or_else(|| env::var("ALL_PROXY").ok())
-            .or_else(|| env::var("all_proxy").ok()),
+        proxy: None,
         proxy_bypass: env::var("AGENT_BROWSER_PROXY_BYPASS")
             .ok()
             .or(config.proxy_bypass)
@@ -919,6 +1080,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .or(config.hide_scrollbars)
             .unwrap_or(true),
         webgpu: env_var_is_truthy("AGENT_BROWSER_WEBGPU") || config.webgpu.unwrap_or(false),
+        smooth_scrolling: env_var_bool("AGENT_BROWSER_SMOOTH_SCROLLING")
+            .or(config.smooth_scrolling)
+            .unwrap_or(false),
         no_webmcp: env_var_is_truthy("AGENT_BROWSER_NO_WEBMCP")
             || config.no_webmcp.unwrap_or(false),
         no_xvfb: env_var_is_truthy("AGENT_BROWSER_NO_XVFB"),
@@ -939,10 +1103,15 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             .or(config.download_path),
         content_boundaries: env_var_is_truthy("AGENT_BROWSER_CONTENT_BOUNDARIES")
             || config.content_boundaries.unwrap_or(false),
+        observe: env_var_is_truthy("AGENT_BROWSER_OBSERVE") || config.observe.unwrap_or(false),
         max_output: env::var("AGENT_BROWSER_MAX_OUTPUT")
             .ok()
             .and_then(|value| parse_max_output_value(&value, "AGENT_BROWSER_MAX_OUTPUT"))
             .or(config.max_output),
+        max_sessions: env::var(crate::admission::MAX_SESSIONS_ENV)
+            .ok()
+            .and_then(|value| parse_max_sessions_value(&value, crate::admission::MAX_SESSIONS_ENV))
+            .or(config.max_sessions),
         allowed_domains: env::var("AGENT_BROWSER_ALLOWED_DOMAINS")
             .ok()
             .map(|s| {
@@ -994,14 +1163,9 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         input_mode: "instant".to_string(),
         cli_executable_path: false,
         cli_extensions: false,
-        cli_init_scripts: false,
-        cli_enable: false,
         cli_profile: false,
         cli_state: false,
-        cli_args: false,
-        cli_user_agent: false,
         cli_proxy: false,
-        cli_proxy_bypass: false,
         cli_ca_cert: false,
         cli_use_system_ca: false,
         cli_allow_file_access: false,
@@ -1010,14 +1174,16 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_download_path: false,
         cli_headed: false,
         cli_webgpu: false,
+        cli_smooth_scrolling: false,
         cli_no_webmcp: false,
         cli_auto_connect: false,
         cli_cdp: false,
         cli_cdp_headers: false,
+        cli_capabilities: false,
         default_cdp: None,
+        default_provider: None,
         cli_provider: false,
         no_auto_connect: false,
-        cli_restore: false,
         cli_pin_tab: false,
         cli_input_mode: false,
     };
@@ -1038,7 +1204,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         match arg {
             s if s.starts_with("--restore=") => {
-                flags.cli_restore = true;
                 let value = s.strip_prefix("--restore=").unwrap_or(s);
                 if value.is_empty() {
                     flags.restore_uses_session = true;
@@ -1070,6 +1235,14 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--smooth-scrolling" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.smooth_scrolling = val;
+                flags.cli_smooth_scrolling = true;
+                if consumed {
+                    i += 1;
+                }
+            }
             "--no-webmcp" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.no_webmcp = val;
@@ -1093,7 +1266,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                 }
             }
             "--restore" => {
-                flags.cli_restore = true;
                 let next = args.get(i + 1);
                 if seen_command {
                     flags.restore_uses_session = true;
@@ -1175,7 +1347,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--init-script" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.init_scripts.push(s.clone());
-                    flags.cli_init_scripts = true;
                     i += 1;
                 }
             }
@@ -1189,7 +1360,6 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                             flags.enable.push(trimmed.to_string());
                         }
                     }
-                    flags.cli_enable = true;
                     i += 1;
                 }
             }
@@ -1210,6 +1380,25 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            s if s.starts_with("--cdp-headers=") => {
+                if let Some(h) = s.strip_prefix("--cdp-headers=") {
+                    flags.cdp_headers = Some(h.to_string());
+                    flags.cli_cdp_headers = true;
+                }
+            }
+            "--capabilities" => {
+                if let Some(c) = args.get(i + 1) {
+                    flags.capabilities = Some(c.clone());
+                    flags.cli_capabilities = true;
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--capabilities=") => {
+                if let Some(c) = s.strip_prefix("--capabilities=") {
+                    flags.capabilities = Some(c.to_string());
+                    flags.cli_capabilities = true;
+                }
+            }
             "--profile" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.profile = Some(s.clone());
@@ -1228,7 +1417,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--proxy" => {
                 if let Some(p) = args.get(i + 1) {
-                    flags.proxy = Some(p.clone());
+                    explicit_proxy = Some(p.clone());
                     flags.cli_proxy = true;
                     i += 1;
                 }
@@ -1236,26 +1425,26 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             "--proxy-bypass" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.proxy_bypass = Some(s.clone());
-                    flags.cli_proxy_bypass = true;
                     i += 1;
                 }
             }
             "--args" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.args = Some(s.clone());
-                    flags.cli_args = true;
                     i += 1;
                 }
             }
             "--user-agent" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.user_agent = Some(s.clone());
-                    flags.cli_user_agent = true;
                     i += 1;
                 }
             }
             "-p" | "--provider" => {
                 if let Some(p) = args.get(i + 1) {
+                    if !flags.cli_provider {
+                        flags.default_provider = flags.provider.clone();
+                    }
                     flags.provider = Some(p.clone());
                     flags.cli_provider = true;
                     i += 1;
@@ -1389,10 +1578,32 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     i += 1;
                 }
             }
+            "--observe" => {
+                let (val, consumed) = parse_bool_arg(args, i);
+                flags.observe = val;
+                if consumed {
+                    i += 1;
+                }
+            }
+            s if s.starts_with("--observe=") => {
+                flags.observe = match s.strip_prefix("--observe=").unwrap_or_default() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(INVALID_OBSERVE_VALUE.to_string()),
+                };
+            }
             "--max-output" => {
                 if let Some(s) = args.get(i + 1) {
                     if let Some(n) = parse_max_output_value(s, "--max-output") {
                         flags.max_output = Some(n);
+                    }
+                    i += 1;
+                }
+            }
+            "--max-sessions" => {
+                if let Some(s) = args.get(i + 1) {
+                    if let Some(n) = parse_max_sessions_value(s, "--max-sessions") {
+                        flags.max_sessions = Some(n);
                     }
                     i += 1;
                 }
@@ -1521,6 +1732,8 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         i += 1;
     }
+    flags.proxy = resolve_proxy(explicit_proxy.as_deref(), configured_proxy.as_deref());
+
     // The policy is stored with the session and read again by later daemons,
     // which start in whatever directory their command ran from.
     if let (Some(path), Ok(cwd)) = (flags.action_policy.as_mut(), env::current_dir()) {
@@ -1562,6 +1775,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--json",
     "--headed",
     "--webgpu",
+    "--smooth-scrolling",
     "--no-webmcp",
     "--debug",
     "--ignore-https-errors",
@@ -1575,6 +1789,7 @@ pub(crate) const GLOBAL_BOOL_FLAGS: &[&str] = &[
     "--use-system-ca",
     "--annotate",
     "--content-boundaries",
+    "--observe",
     "--confirm-interactive",
     "--no-auto-dialog",
     "--relaunch",
@@ -1600,6 +1815,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--executable-path",
     "--cdp",
     "--cdp-headers",
+    "--capabilities",
     "--extension",
     "--init-script",
     "--enable",
@@ -1616,6 +1832,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--color-scheme",
     "--download-path",
     "--max-output",
+    "--max-sessions",
     "--allowed-domains",
     "--capture",
     "--action-policy",
@@ -1649,7 +1866,15 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             result.extend_from_slice(&args[i..]);
             break;
         }
-        if arg.starts_with("--restore=") {
+        if arg.starts_with("--restore=")
+            || arg.starts_with("--capabilities=")
+            || arg.starts_with("--cdp-headers=")
+        {
+            i += 1;
+            continue;
+        }
+        // The `=` form of a global boolean names the same flag, not an operand.
+        if arg.starts_with("--observe=") {
             i += 1;
             continue;
         }
@@ -1697,7 +1922,17 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
 
 /// Reports whether a token is a global or top-level control flag.
 pub fn is_global_flag(arg: &str) -> bool {
-    matches!(arg, "--help" | "-h" | "--version" | "-V") || clean_args(&[arg.to_string()]).is_empty()
+    if matches!(arg, "--help" | "-h" | "--version" | "-V") {
+        return true;
+    }
+    // `--flag=value` names the same global flag as the space-separated form, so
+    // a batch item carrying one is rejected without echoing the payload.
+    if let Some((name, _)) = arg.split_once('=') {
+        if GLOBAL_FLAGS_WITH_VALUE.contains(&name) || GLOBAL_BOOL_FLAGS.contains(&name) {
+            return true;
+        }
+    }
+    clean_args(&[arg.to_string()]).is_empty()
 }
 
 #[cfg(test)]
@@ -1875,6 +2110,48 @@ mod tests {
         assert_eq!(
             flags.cdp_headers.as_deref(),
             Some(r#"{"Authorization":"Bearer t"}"#)
+        );
+    }
+
+    #[test]
+    fn test_parse_capabilities_flag() {
+        let flags = parse_flags(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            "--capabilities".to_string(),
+            r#"{"browserName":"firefox"}"#.to_string(),
+        ]);
+        assert_eq!(
+            flags.capabilities.as_deref(),
+            Some(r#"{"browserName":"firefox"}"#)
+        );
+        assert!(flags.cli_capabilities);
+
+        let eq_args = vec![
+            r#"--capabilities={"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
+            r#"--cdp-headers={"Authorization":"Bearer tok"}"#.to_string(),
+            "connect".to_string(),
+            "4444".to_string(),
+        ];
+        let eq_flags = parse_flags(&eq_args);
+        assert_eq!(
+            eq_flags.capabilities.as_deref(),
+            Some(r#"{"vendor:options":{"accessKey":"secret-token"}}"#)
+        );
+        assert!(eq_flags.cli_capabilities);
+        assert_eq!(
+            eq_flags.cdp_headers.as_deref(),
+            Some(r#"{"Authorization":"Bearer tok"}"#)
+        );
+        assert!(eq_flags.cli_cdp_headers);
+        assert_eq!(clean_args(&eq_args), vec!["connect", "4444"]);
+        assert_eq!(
+            extract_config_path(&[
+                "--capabilities".to_string(),
+                "--config".to_string(),
+                "connect".to_string(),
+            ]),
+            None
         );
     }
 
@@ -2102,6 +2379,98 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_max_sessions_value_keeps_zero_and_rejects_invalid() {
+        assert_eq!(parse_max_sessions_value("0", "source"), Some(0));
+        assert_eq!(parse_max_sessions_value(" 4 ", "source"), Some(4));
+        for invalid in ["", "-1", "abc", "1.5", "9999999999999999999999"] {
+            assert_eq!(
+                parse_max_sessions_value(invalid, "source"),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_max_sessions_precedence_is_flag_then_env_then_config() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_MAX_SESSIONS"]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"maxSessions": 1}"#).unwrap();
+        guard.set("AGENT_BROWSER_CONFIG", config.to_str().unwrap());
+        guard.remove("AGENT_BROWSER_MAX_SESSIONS");
+
+        assert_eq!(parse_flags(&args("open example.com")).max_sessions, Some(1));
+
+        guard.set("AGENT_BROWSER_MAX_SESSIONS", "2");
+        assert_eq!(parse_flags(&args("open example.com")).max_sessions, Some(2));
+
+        assert_eq!(
+            parse_flags(&args("--max-sessions 3 open example.com")).max_sessions,
+            Some(3)
+        );
+
+        // 0 is an explicit unlimited that overrides the config ceiling.
+        guard.set("AGENT_BROWSER_MAX_SESSIONS", "0");
+        assert_eq!(parse_flags(&args("open example.com")).max_sessions, Some(0));
+        assert_eq!(
+            parse_flags(&args("--max-sessions 0 open example.com")).max_sessions,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_clean_args_removes_max_sessions_before_command() {
+        assert_eq!(
+            clean_args(&args("--max-sessions 3 open example.com")),
+            vec!["open", "example.com"]
+        );
+    }
+
+    #[test]
+    fn test_extract_config_path_skips_max_sessions_value() {
+        assert_eq!(
+            extract_config_path(&args("--max-sessions 3 --config ./x.json open example.com")),
+            Some(Some("./x.json".to_string()))
+        );
+        assert_eq!(extract_config_path(&args("--max-sessions --config")), None);
+    }
+
+    #[test]
+    fn test_config_reads_max_sessions_and_ignores_an_invalid_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        fs::write(&path, r#"{"maxSessions": 3, "maxOutput": 10}"#).unwrap();
+        let config = read_config_file(&path, false).unwrap();
+        assert_eq!(config.max_sessions, Some(3));
+
+        fs::write(&path, r#"{"maxSessions": "abc", "maxOutput": 10}"#).unwrap();
+        let config = read_config_file(&path, false).unwrap();
+        assert_eq!(config.max_sessions, None);
+        assert_eq!(
+            config.max_output,
+            Some(10),
+            "an invalid ceiling leaves the rest of the config usable"
+        );
+
+        fs::write(&path, r#"{"maxSessions": -1}"#).unwrap();
+        assert_eq!(read_config_file(&path, false).unwrap().max_sessions, None);
+    }
+
+    #[test]
+    fn test_project_config_ignores_max_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROJECT_CONFIG_FILENAME);
+        fs::write(&path, r#"{"maxSessions": 2, "maxOutput": 100}"#).unwrap();
+
+        let project = read_config_file(&path, true).unwrap();
+
+        assert_eq!(project.max_sessions, None);
+        assert_eq!(project.max_output, Some(100));
+    }
+
+    #[test]
     fn test_clean_args_keeps_record_fps() {
         // --fps belongs to `record`, so it must reach the command parser even
         // when global flags are mixed in.
@@ -2325,6 +2694,7 @@ mod tests {
                 "screenshotQuality": 80,
                 "screenshotFormat": "jpeg",
                 "idleTimeout": "10s",
+                "observe": true,
                 "session": "test-session",
                 "executablePath": "/test/chrome",
                 "args": "test-argument",
@@ -2351,6 +2721,8 @@ mod tests {
         assert_eq!(project.screenshot_quality, Some(80));
         assert_eq!(project.screenshot_format.as_deref(), Some("jpeg"));
         assert_eq!(project.idle_timeout.as_deref(), Some("10000"));
+        // Untrusted project config cannot turn on an observation.
+        assert!(project.observe.is_none());
         assert!(project.session.is_none());
         assert!(project.executable_path.is_none());
         assert!(project.args.is_none());
@@ -2366,6 +2738,7 @@ mod tests {
         assert_eq!(user.extensions, Some(vec!["/test/extension".to_string()]));
         assert_eq!(user.profile.as_deref(), Some("/test/profile"));
         assert_eq!(user.idle_timeout.as_deref(), Some("10000"));
+        assert_eq!(user.observe, Some(true));
         user.headed = Some(true);
         let merged = user.merge(project);
         assert_eq!(merged.headed, Some(false));
@@ -2378,6 +2751,8 @@ mod tests {
             Some(vec!["example.com".to_string()])
         );
         assert_eq!(merged.clear_ca_cert, Some(true));
+        // The trusted file keeps its value; the project file cannot override it.
+        assert_eq!(merged.observe, Some(true));
     }
 
     #[test]
@@ -2697,6 +3072,69 @@ mod tests {
     }
 
     #[test]
+    fn test_smooth_scrolling_default_false() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_bare_defaults_true() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("--smooth-scrolling open example.com"));
+        assert!(flags.smooth_scrolling);
+        assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_false_explicit() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        let flags = parse_flags(&args("--smooth-scrolling false open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_env_var() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING"]);
+        guard.set("AGENT_BROWSER_SMOOTH_SCROLLING", "1");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+
+        guard.set("AGENT_BROWSER_SMOOTH_SCROLLING", "0");
+        let flags = parse_flags(&args("open example.com"));
+        assert!(!flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+    }
+
+    #[test]
+    fn test_smooth_scrolling_config_key_reaches_flags() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_SMOOTH_SCROLLING", "AGENT_BROWSER_CONFIG"]);
+        guard.remove("AGENT_BROWSER_SMOOTH_SCROLLING");
+        guard.remove("AGENT_BROWSER_CONFIG");
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"smoothScrolling": true}"#).unwrap();
+        let flags = parse_flags(&[
+            "--config".to_string(),
+            config.to_string_lossy().into_owned(),
+            "open".to_string(),
+            "example.com".to_string(),
+        ]);
+        assert!(flags.smooth_scrolling);
+        assert!(!flags.cli_smooth_scrolling);
+
+        let parsed: Config = serde_json::from_str(r#"{"smoothScrolling": true}"#).unwrap();
+        assert_eq!(parsed.smooth_scrolling, Some(true));
+        assert_eq!(Config::default().merge(parsed).smooth_scrolling, Some(true));
+    }
+
+    #[test]
     fn test_debug_false() {
         let flags = parse_flags(&args("--debug false open example.com"));
         assert!(!flags.debug);
@@ -2757,7 +3195,7 @@ mod tests {
     #[test]
     fn test_clean_args_removes_bool_flag_with_value() {
         let cleaned = clean_args(&args(
-            "--headed false --debug true --hide-scrollbars false open example.com",
+            "--headed false --debug true --hide-scrollbars false --smooth-scrolling true open example.com",
         ));
         assert_eq!(cleaned, vec!["open", "example.com"]);
     }
@@ -3014,6 +3452,61 @@ mod tests {
     fn test_no_auto_dialog_default_false() {
         let flags = parse_flags(&args("open example.com"));
         assert!(!flags.no_auto_dialog);
+    }
+
+    #[test]
+    fn test_observe_flag_takes_bare_and_explicit_values() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.remove("AGENT_BROWSER_OBSERVE");
+        assert!(parse_flags(&args("click @e1 --observe")).observe);
+        assert!(!parse_flags(&args("click @e1 --observe false")).observe);
+        assert!(parse_flags(&args("--observe true click @e1")).observe);
+        assert!(parse_flags(&args("click @e1 --observe=true")).observe);
+        assert!(!parse_flags(&args("click @e1 --observe=false")).observe);
+    }
+
+    #[test]
+    fn test_observe_defaults_to_off() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.remove("AGENT_BROWSER_OBSERVE");
+        assert!(!parse_flags(&args("click @e1")).observe);
+    }
+
+    #[test]
+    fn test_observe_rejects_a_non_boolean_value() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.remove("AGENT_BROWSER_OBSERVE");
+        let error = try_parse_flags(&args("click @e1 --observe=maybe")).unwrap_err();
+        assert!(error.contains("--observe"), "{error}");
+    }
+
+    #[test]
+    fn test_observe_is_read_from_the_environment() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        for (value, expected) in [
+            ("1", true),
+            ("true", true),
+            ("0", false),
+            ("false", false),
+            ("", false),
+        ] {
+            guard.set("AGENT_BROWSER_OBSERVE", value);
+            assert_eq!(
+                parse_flags(&args("click @e1")).observe,
+                expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_observe_is_a_global_flag_not_an_operand() {
+        let expected = vec!["click".to_string(), "@e1".to_string()];
+        assert_eq!(clean_args(&args("click @e1 --observe")), expected);
+        assert_eq!(clean_args(&args("click @e1 --observe false")), expected);
+        assert_eq!(clean_args(&args("click @e1 --observe=false")), expected);
+        assert!(is_global_flag("--observe"));
+        assert!(is_global_flag("--observe=false"));
     }
 
     #[test]
