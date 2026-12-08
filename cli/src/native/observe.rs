@@ -149,7 +149,10 @@ async fn attach_with(
         return;
     }
 
-    let snapshot = observation_command(state);
+    // A frame-scoped observation renders another frame's tree, which must not
+    // replace the tab's implicit `diff snapshot` baseline.
+    let framed = state.active_frame_id.is_some();
+    let snapshot = observation_command(state, framed);
     let checkpoint = state.checkpoint_observation();
     // The primary reply already carries its own warning and no staged failure
     // data, so anything the snapshot queues belongs to the observation.
@@ -162,6 +165,10 @@ async fn attach_with(
         // A snapshot that failed or ran out of time leaves no trace: refs and
         // the delta baseline must match what the successful action left behind.
         state.restore_observation(checkpoint);
+    } else if framed {
+        // The tab keeps the baseline its earlier full-tab snapshot set, so a
+        // bare `diff snapshot` after `mainframe` still diffs against that tree.
+        state.restore_snapshot_baseline(checkpoint);
     }
     let warning = state.take_action_warning();
     state.discard_error_data();
@@ -197,9 +204,9 @@ fn snapshot_future<'a>(
 }
 
 /// The snapshot command that continues the session's delta series.
-fn observation_command(state: &DaemonState) -> Value {
+fn observation_command(state: &DaemonState, framed: bool) -> Value {
     let baseline = active_session_key(state).and_then(|key| state.delta_baseline_options(&key));
-    baseline_snapshot_command(baseline.as_deref(), state.active_frame_id.is_some())
+    baseline_snapshot_command(baseline.as_deref(), framed)
 }
 
 /// The page session key `snapshot_response` records revisions under.
@@ -499,13 +506,134 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_scoped_observation_leaves_the_tab_baseline_alone() {
+    fn a_frame_scoped_observation_asks_for_a_full_snapshot() {
         for baseline in [None, Some("not json")] {
             let cmd = baseline_snapshot_command(baseline, true);
             assert_eq!(cmd["delta"], false, "{cmd}");
             assert!(cmd.get("full").is_none(), "{cmd}");
         }
         assert_eq!(baseline_snapshot_command(None, false)["delta"], true);
+    }
+
+    fn frame_snapshot_runner<'a>(
+        cmd: &'a Value,
+        state: &'a mut DaemonState,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let options = crate::native::actions::snapshot_options(cmd);
+            crate::native::actions::snapshot_response(
+                cmd,
+                state,
+                "tab-session".to_string(),
+                &options,
+                Default::default(),
+                crate::native::snapshot::SnapshotOutput {
+                    tree: "- nested frame tree".to_string(),
+                    refs: Vec::new(),
+                },
+                "https://example.test/".to_string(),
+            )
+        })
+    }
+
+    /// ctate's sequence: a full-tab snapshot, a frame-scoped observation, then a
+    /// bare `diff snapshot` after returning to the main frame.
+    #[tokio::test]
+    async fn a_frame_scoped_observation_keeps_the_tab_diff_snapshot_baseline() {
+        use crate::native::actions::{
+            diff_snapshot_response, diff_snapshot_scope, snapshot_options, snapshot_response,
+        };
+        use crate::native::element::RefMap;
+        use crate::native::snapshot::SnapshotOutput;
+
+        let session = "tab-session".to_string();
+        let mut state = DaemonState::new();
+
+        // 1. A full-tab snapshot becomes the tab's implicit `diff snapshot` baseline.
+        let tab_command = json!({ "action": "snapshot", "delta": true });
+        let tab_options = snapshot_options(&tab_command);
+        let tab_snapshot = snapshot_response(
+            &tab_command,
+            &mut state,
+            session.clone(),
+            &tab_options,
+            Default::default(),
+            SnapshotOutput {
+                tree: "- main tab tree".to_string(),
+                refs: Vec::new(),
+            },
+            "https://example.test/".to_string(),
+        )
+        .expect("tab snapshot");
+        assert_eq!(tab_snapshot["snapshot"]["kind"], "full", "{tab_snapshot}");
+
+        // 2. Entering a frame and observing there captures a full frame tree.
+        state.active_frame_id = Some("frame-1".to_string());
+        let mut resp = json!({ "success": true, "data": { "clicked": "#go" } });
+        attach_with(
+            &commands("click"),
+            &mut state,
+            &mut resp,
+            OBSERVE_TIMEOUT,
+            frame_snapshot_runner,
+        )
+        .await;
+        assert_eq!(
+            resp["data"]["observation"]["snapshot"],
+            json!("- nested frame tree"),
+            "{resp}"
+        );
+
+        // 3. Back on the main frame, a bare `diff snapshot` uses the tab baseline
+        // instead of failing with `baseline_mismatch`.
+        state.active_frame_id = None;
+        let scope = diff_snapshot_scope(&json!({}), &state, &session).expect("tab baseline");
+        assert_eq!(scope.options().interactive, tab_options.interactive);
+        let diff = diff_snapshot_response(
+            &json!({}),
+            &mut state,
+            session.clone(),
+            scope,
+            SnapshotOutput {
+                tree: "- main tab tree".to_string(),
+                refs: Vec::new(),
+            },
+            RefMap::new(),
+        )
+        .expect("bare diff snapshot");
+        assert_eq!(diff["changed"], false, "{diff}");
+        assert_eq!(diff["additions"], 0, "{diff}");
+        assert_eq!(diff["removals"], 0, "{diff}");
+
+        // 4. The baseline is state a request cannot name: an explicit `snapshot`
+        // carrying `preserveBaseline` still becomes the tab's new baseline.
+        snapshot_response(
+            &json!({ "action": "snapshot", "delta": true, "preserveBaseline": true }),
+            &mut state,
+            session.clone(),
+            &snapshot_options(&json!({})),
+            Default::default(),
+            SnapshotOutput {
+                tree: "- tab after reload".to_string(),
+                refs: Vec::new(),
+            },
+            "https://example.test/".to_string(),
+        )
+        .expect("explicit snapshot");
+        let scope = diff_snapshot_scope(&json!({}), &state, &session).expect("explicit baseline");
+        let moved = diff_snapshot_response(
+            &json!({}),
+            &mut state,
+            session,
+            scope,
+            SnapshotOutput {
+                tree: "- tab after reload".to_string(),
+                refs: Vec::new(),
+            },
+            RefMap::new(),
+        )
+        .expect("diff after explicit snapshot");
+        assert_eq!(moved["changed"], false, "{moved}");
     }
 
     fn policy(value: serde_json::Value) -> crate::native::policy::ActionPolicy {

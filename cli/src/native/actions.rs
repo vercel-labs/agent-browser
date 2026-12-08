@@ -1160,6 +1160,14 @@ impl DaemonState {
         }
     }
 
+    /// Restores only the implicit `diff snapshot` baseline a checkpoint captured,
+    /// keeping the refs and revisions an observation committed. A frame-scoped
+    /// observation renders another frame's tree, which must not replace the tab's
+    /// baseline.
+    pub(crate) fn restore_snapshot_baseline(&mut self, checkpoint: ObservationCheckpoint) {
+        self.last_snapshots = checkpoint.last_snapshots;
+    }
+
     /// Mutates every piece of state a checkpoint covers, so a rollback test can
     /// tell a restore apart from an untouched session.
     #[cfg(test)]
