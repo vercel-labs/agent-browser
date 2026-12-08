@@ -2,6 +2,10 @@
   "pages": {
     "/commands": [
       {
+        "from": "--max-output <chars>     # Truncate page output to N characters\n--allowed-domains <list>",
+        "to": "--max-output <chars>     # Truncate page output to N characters\n--max-sessions <n>       # Refuse a new session daemon when n are running (0 = unlimited)\n--allowed-domains <list>"
+      },
+      {
         "from": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key)",
         "to": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key); dialogOpened: true if a dialog interrupts it"
       },
@@ -663,8 +667,8 @@
   },
   "resources": {
     "/schema.json": {
-      "size": 10051,
-      "sha256": "f3703c5a6ffe352fd91ab801d1fd1c98867c8f912c9078d947fa0deee97738d0"
+      "size": 10264,
+      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
     }
   }
 }
