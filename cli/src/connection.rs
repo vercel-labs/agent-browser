@@ -495,7 +495,6 @@ pub struct DaemonOptions<'a> {
     pub smooth_scrolling: bool,
     pub profile: Option<&'a str>,
     pub state: Option<&'a str>,
-    pub provider: Option<&'a str>,
     pub device: Option<&'a str>,
     pub session_name: Option<&'a str>,
     pub restore_save: Option<&'a str>,
@@ -507,12 +506,9 @@ pub struct DaemonOptions<'a> {
     pub action_policy: Option<&'a str>,
     pub confirm_actions: Option<&'a str>,
     pub engine: Option<&'a str>,
-    pub auto_connect: bool,
     pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
     pub default_timeout: Option<u64>,
-    pub cdp: Option<&'a str>,
-    pub cdp_headers: Option<&'a str>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
 }
@@ -540,7 +536,6 @@ impl DaemonOptions<'static> {
             smooth_scrolling: false,
             profile: None,
             state: None,
-            provider: None,
             device: None,
             session_name: None,
             restore_save: None,
@@ -552,12 +547,9 @@ impl DaemonOptions<'static> {
             action_policy: None,
             confirm_actions: None,
             engine: None,
-            auto_connect: false,
             pin_tab: false,
             idle_timeout: None,
             default_timeout: None,
-            cdp: None,
-            cdp_headers: None,
             no_auto_dialog: false,
             plugins: None,
         }
@@ -630,9 +622,6 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(st) = opts.state {
         cmd.env("AGENT_BROWSER_STATE", st);
     }
-    if let Some(p) = opts.provider {
-        cmd.env("AGENT_BROWSER_PROVIDER", p);
-    }
     if let Some(d) = opts.device {
         cmd.env("AGENT_BROWSER_IOS_DEVICE", d);
     }
@@ -671,9 +660,6 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(engine) = opts.engine {
         cmd.env("AGENT_BROWSER_ENGINE", engine);
     }
-    if opts.auto_connect {
-        cmd.env("AGENT_BROWSER_AUTO_CONNECT", "1");
-    }
     if opts.pin_tab {
         cmd.env("AGENT_BROWSER_PIN_TAB", "1");
     }
@@ -682,12 +668,6 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     }
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
-    }
-    if let Some(cdp) = opts.cdp {
-        cmd.env("AGENT_BROWSER_CDP", cdp);
-    }
-    if let Some(headers) = opts.cdp_headers {
-        cmd.env("AGENT_BROWSER_CDP_HEADERS", headers);
     }
     if opts.no_auto_dialog {
         cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
@@ -1899,7 +1879,6 @@ mod tests {
             smooth_scrolling: false,
             profile: None,
             state: None,
-            provider: None,
             device: None,
             session_name: None,
             restore_save: None,
@@ -1911,12 +1890,9 @@ mod tests {
             action_policy: None,
             confirm_actions: None,
             engine: None,
-            auto_connect: false,
             pin_tab: false,
             idle_timeout,
             default_timeout: None,
-            cdp: None,
-            cdp_headers: None,
             no_auto_dialog,
             plugins: None,
         }

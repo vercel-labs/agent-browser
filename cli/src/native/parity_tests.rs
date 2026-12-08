@@ -186,6 +186,70 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "mouseup",
 ];
 
+#[test]
+fn command_specs_cover_documented_actions_and_protocol_handlers() {
+    use super::command_spec::{self, Protocol};
+
+    for action in DOCUMENTED_ACTIONS {
+        assert!(
+            command_spec::spec(action).is_some(),
+            "missing spec for {action}"
+        );
+    }
+    let mut actions = std::collections::HashSet::new();
+    for entry in command_spec::SPECS {
+        assert!(
+            actions.insert(entry.action),
+            "duplicate spec for {}",
+            entry.action
+        );
+        assert!(
+            entry.on.contains(Protocol::Cdp),
+            "{} has no CDP handler",
+            entry.action
+        );
+        let direct = !entry.launches || matches!(entry.action, "launch" | "poppy_join");
+        if entry.on.contains(Protocol::Bidi) {
+            assert!(
+                direct || super::bidi::actions::handles(entry.action),
+                "{} has no BiDi handler",
+                entry.action
+            );
+        }
+        if super::bidi::actions::handles(entry.action) {
+            assert!(
+                entry.on.contains(Protocol::Bidi),
+                "{} is missing BiDi support",
+                entry.action
+            );
+        }
+    }
+}
+
+/// Every action a Classic session dispatches reaches a real handler instead of the unsupported
+/// error, so a spec entry cannot claim a handler that is not there.
+#[tokio::test]
+async fn webdriver_dispatched_actions_all_have_a_handler() {
+    use super::command_spec;
+
+    for entry in command_spec::SPECS {
+        if !command_spec::webdriver_dispatched(entry.action) {
+            continue;
+        }
+        let mut state = DaemonState::new();
+        let error =
+            match super::webdriver::actions::execute(entry.action, &json!({}), &mut state).await {
+                Ok(_) => continue,
+                Err(error) => error,
+            };
+        assert!(
+            !error.contains("is not supported on the WebDriver backend"),
+            "{} has no WebDriver handler: {error}",
+            entry.action
+        );
+    }
+}
+
 fn minimal_command(action: &str, id: &str) -> Value {
     let mut cmd = json!({ "action": action, "id": id });
     let obj = cmd.as_object_mut().unwrap();
@@ -559,7 +623,7 @@ async fn test_daemon_state_new_defaults() {
     assert!(state.active_frame_id.is_none());
     assert!(state.iframe_sessions.is_empty());
     assert!(state.active_iframe_sessions.is_empty());
-    assert!(state.webdriver_backend.is_none());
+    assert!(state.webdriver.is_none());
     assert!(state.stream_client.is_none());
 }
 

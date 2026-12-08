@@ -20,10 +20,10 @@ pub enum Where {
     Launch,
     /// In any attached browser, once the session attaches again.
     Attach,
-    /// In place in an attached Firefox; ignored in any other attached browser.
-    FirefoxOnly,
-    /// In place in an attached Firefox; otherwise once the session attaches again.
-    FirefoxOrAttach,
+    /// In place in an attached browser driven over BiDi; ignored in any other attached browser.
+    BidiOnly,
+    /// In place in an attached browser driven over BiDi; otherwise once the session attaches again.
+    BidiOrAttach,
     /// The engine selector, which an attach that drives Firefox has to record.
     Engine,
 }
@@ -34,8 +34,8 @@ pub fn placement(key: Key) -> Where {
         return Where::Attach;
     }
     match key {
-        Key::UserAgent => Where::FirefoxOnly,
-        Key::DownloadPath => Where::FirefoxOrAttach,
+        Key::UserAgent => Where::BidiOnly,
+        Key::DownloadPath => Where::BidiOrAttach,
         Key::Engine => Where::Engine,
         Key::SmoothScrolling => Where::AttachInPlace,
         Key::AllowFileAccess
@@ -85,11 +85,11 @@ pub fn placement(key: Key) -> Where {
 /// What a plan knows about the engine of the browser the session attaches to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
-    /// Firefox, which agent-browser drives over WebDriver BiDi.
-    Firefox,
+    /// A browser agent-browser drives over WebDriver BiDi, which is Firefox.
+    Bidi,
     /// Any other browser, attached over CDP.
     Other,
-    /// A `cdp` target the session has not attached to yet, which may turn out to be Firefox.
+    /// A `cdp` target the session has not attached to yet, which may turn out to be BiDi.
     Undetected,
 }
 
@@ -107,23 +107,23 @@ pub enum Reach {
     Awaiting,
 }
 
-/// How the browser this session attaches to takes `key`, where `selects_firefox` says
-/// whether the session records Firefox as its engine or the request names it.
-pub fn reach(key: Key, engine: Engine, selects_firefox: bool) -> Reach {
+/// How the browser this session attaches to takes `key`, where `selects_bidi` says
+/// whether the session records the BiDi engine as its engine or the request names it.
+pub fn reach(key: Key, engine: Engine, selects_bidi: bool) -> Reach {
     match placement(key) {
         Where::Launch => Reach::Ignored,
         Where::AttachInPlace => Reach::InPlace,
         Where::Attach => Reach::Launch,
-        Where::FirefoxOnly => match engine {
-            Engine::Firefox => Reach::InPlace,
+        Where::BidiOnly => match engine {
+            Engine::Bidi => Reach::InPlace,
             Engine::Other => Reach::Ignored,
             Engine::Undetected => Reach::Awaiting,
         },
-        Where::FirefoxOrAttach => match engine {
-            Engine::Firefox => Reach::InPlace,
+        Where::BidiOrAttach => match engine {
+            Engine::Bidi => Reach::InPlace,
             Engine::Other | Engine::Undetected => Reach::Launch,
         },
-        Where::Engine if selects_firefox => Reach::Launch,
+        Where::Engine if selects_bidi => Reach::Launch,
         Where::Engine => Reach::Ignored,
     }
 }
@@ -144,7 +144,7 @@ pub struct Destination {
     pub transition: Transition,
     pub to: Connection,
     pub engine: Engine,
-    pub selects_firefox: bool,
+    pub selects_bidi: bool,
     pub ambient_targets: bool,
 }
 
@@ -164,14 +164,14 @@ impl Destination {
         if self.to == Connection::Local {
             return Reach::Launch;
         }
-        reach(key, self.engine, self.selects_firefox)
+        reach(key, self.engine, self.selects_bidi)
     }
 
     /// The destination with the engine an attach or a preflight found.
     pub fn with_engine(&self, engine: Engine) -> Destination {
         Destination {
             engine,
-            selects_firefox: self.selects_firefox || engine == Engine::Firefox,
+            selects_bidi: self.selects_bidi || engine == Engine::Bidi,
             ..self.clone()
         }
     }

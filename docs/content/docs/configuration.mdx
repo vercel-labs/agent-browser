@@ -96,6 +96,7 @@ Global options can be set in a trusted config file using their camelCase equival
     <tr><td><code>useSystemCa</code></td><td><code>--use-system-ca</code></td><td>boolean</td></tr>
     <tr><td><code>allowFileAccess</code></td><td><code>--allow-file-access</code></td><td>boolean</td></tr>
     <tr><td><code>cdp</code></td><td><code>--cdp</code></td><td>string</td></tr>
+    <tr><td><code>capabilities</code></td><td><code>--capabilities</code></td><td>string (JSON object)</td></tr>
     <tr><td><code>autoConnect</code></td><td><code>--auto-connect</code></td><td>boolean</td></tr>
     <tr><td><code>pinTab</code></td><td><code>--pin-tab</code></td><td>boolean</td></tr>
     <tr><td><code>annotate</code></td><td><code>--annotate</code></td><td>boolean</td></tr>
@@ -312,8 +313,9 @@ These environment variables configure additional daemon and runtime behavior:
     <tr><td><code>AGENT_BROWSER_USE_SYSTEM_CA</code></td><td>Use the operating system trust store for the CLI's own HTTPS requests (<code>1</code> to enable).</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_JSON</code></td><td>Use JSON output by default.</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_ANNOTATE</code></td><td>Enable annotated screenshots by default.</td><td>(disabled)</td></tr>
-    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP port or WebSocket URL.</td><td>(none)</td></tr>
-    <tr><td><code>AGENT_BROWSER_CDP_HEADERS</code></td><td>JSON object of headers sent on CDP discovery and the WebSocket handshake, such as <code>Authorization</code>.</td><td>(none)</td></tr>
+    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP, WebDriver BiDi, or WebDriver Classic endpoint given as a port, HTTP(S) URL, or WebSocket URL. A bare port maps to <code>{"http://127.0.0.1:{port}/"}</code>.</td><td>(none)</td></tr>
+    <tr><td><code>AGENT_BROWSER_CDP_HEADERS</code></td><td>JSON object of headers sent on CDP discovery and WebSocket handshakes and on WebDriver <code>/status</code> and session requests, such as <code>Authorization</code>. Headers are never sent cross-origin.</td><td>(none)</td></tr>
+    <tr><td><code>AGENT_BROWSER_CAPABILITIES</code></td><td>W3C WebDriver capabilities JSON object. Applies only to the configured default <code>--cdp</code> or <code>--provider</code> endpoint; an ad hoc <code>connect &lt;target&gt;</code> requires an explicit <code>--capabilities</code>.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_STREAM_PORT</code></td><td>Override the WebSocket streaming port. By default, an OS-assigned port is used. Set this to bind to a specific port (e.g., <code>9223</code>).</td><td>OS-assigned</td></tr>
     <tr><td><code>AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS</code></td><td>Comma-separated exact HTTPS origins allowed for a reverse-proxied dashboard. Every entry must be valid or dashboard startup fails. Without this setting, only loopback origins are accepted. Loopback access does not require the external dashboard token.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_STREAM_QUALITY</code></td><td>JPEG quality for streamed frames, 0 to 100. Lower values cut bandwidth: quality 20 costs about half the bytes of the default on a busy page.</td><td><code>80</code></td></tr>
@@ -321,7 +323,6 @@ These environment variables configure additional daemon and runtime behavior:
     <tr><td><code>AGENT_BROWSER_STREAM_MAX_HEIGHT</code></td><td>Cap the encoded frame height in pixels.</td><td>the viewport</td></tr>
     <tr><td><code>AGENT_BROWSER_IDLE_TIMEOUT_MS</code></td><td>Auto-shutdown the daemon after N ms without commands or dashboard input. Set <code>0</code> to disable. Headed browsers, Safari and iOS WebDriver sessions, and user-attached browsers are exempt from the default. Provider-owned cloud browsers are eligible for cleanup, and an explicit value applies to every browser.</td><td><code>3600000</code> (1 hour)</td></tr>
     <tr><td><code>AGENT_BROWSER_IOS_DEVICE</code></td><td>Default iOS device name for the <code>ios</code> provider.</td><td>(none)</td></tr>
-    <tr><td><code>AGENT_BROWSER_IOS_UDID</code></td><td>Default iOS device UDID for the <code>ios</code> provider.</td><td>(none)</td></tr>
     <tr><td><code>AGENT_BROWSER_DEBUG</code></td><td>Enable debug output (<code>1</code> to enable).</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_CONTENT_BOUNDARIES</code></td><td>Wrap page output in boundary markers for LLM safety.</td><td>(disabled)</td></tr>
     <tr><td><code>AGENT_BROWSER_OBSERVE</code></td><td>Attach a delta snapshot to the reply of a command that changes the page.</td><td>(disabled)</td></tr>

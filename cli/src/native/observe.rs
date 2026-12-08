@@ -141,7 +141,7 @@ async fn attach_with(
 
     // Classic WebDriver sessions hold a stateful driver-side frame cursor that
     // cannot be rolled back atomically if an observation times out mid-walk.
-    if state.webdriver_backend.is_some() {
+    if state.webdriver.is_some() {
         data_slot(resp).insert(
             "observation".to_string(),
             json!({ "skipped": "unsupported_engine" }),
@@ -196,7 +196,7 @@ fn snapshot_future<'a>(
     cmd: &'a Value,
     state: &'a mut DaemonState,
 ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
-    if state.engine == "firefox" {
+    if state.protocol() == Some(super::command_spec::Protocol::Bidi) {
         Box::pin(super::bidi::snapshot::snapshot(cmd, state))
     } else {
         Box::pin(super::actions::handle_snapshot(cmd, state))
@@ -215,18 +215,18 @@ fn active_session_key(state: &DaemonState) -> Option<String> {
     if let Some(key) = state.session_key_override.as_deref() {
         return Some(key.to_string());
     }
-    if state.engine == "firefox" {
+    if state.protocol() == Some(super::command_spec::Protocol::Bidi) {
         return state
-            .firefox
+            .bidi
             .as_ref()
-            .map(|firefox| firefox.active_tab().to_string())
+            .map(|ff| ff.active_tab().to_string())
             .filter(|tab| !tab.is_empty());
     }
     if state.browser.is_none() {
         return state
-            .webdriver_backend
+            .webdriver
             .as_ref()
-            .and_then(|backend| backend.session_key().ok());
+            .and_then(|webdriver| webdriver.session_key().ok());
     }
     state
         .browser
@@ -905,8 +905,8 @@ mod tests {
     #[tokio::test]
     async fn a_webdriver_session_skips_observation_without_touching_backend() {
         let mut state = DaemonState::new();
-        state.webdriver_backend = Some(super::super::webdriver::backend::WebDriverBackend::new(
-            super::super::webdriver::client::WebDriverClient::new_with_session(
+        state.webdriver = Some(super::super::webdriver::backend::WebDriverSession::new(
+            super::super::webdriver::client::WebDriverClient::new_stub_with_session(
                 9,
                 "obs-wd".to_string(),
             ),
