@@ -960,13 +960,12 @@ fn matches_glob_pattern(pattern: &str, value: &str) -> bool {
         } else if pattern[pi] == '*' {
             let is_double_star = pi + 1 < pattern.len() && pattern[pi + 1] == '*';
             if is_double_star {
-                // Skip ** and optional trailing /
-                let skip = if pi + 2 < pattern.len() && pattern[pi + 2] == '/' {
-                    3
-                } else {
-                    2
-                };
-                rec(pi + skip, vi, pattern, value, memo)
+                // `**/` may also match zero segments, but only at a segment
+                // boundary, so `**/dashboard` does not match `notdashboard`.
+                let has_slash = pi + 2 < pattern.len() && pattern[pi + 2] == '/';
+                let at_boundary = vi == 0 || value[vi - 1] == '/';
+                rec(pi + 2, vi, pattern, value, memo)
+                    || (has_slash && at_boundary && rec(pi + 3, vi, pattern, value, memo))
                     || (vi < value.len() && rec(pi, vi + 1, pattern, value, memo))
             } else {
                 rec(pi + 1, vi, pattern, value, memo)
@@ -4438,6 +4437,22 @@ mod tests {
         assert!(matches_glob_pattern("**/dashboard", "app/admin/dashboard"));
         assert!(matches_glob_pattern("**/dashboard", "dashboard"));
         assert!(!matches_glob_pattern("**/dashboard", "app/admin/settings"));
+    }
+
+    #[test]
+    fn test_matches_glob_pattern_double_star_segment_boundary() {
+        assert!(matches_glob_pattern(
+            "**/dashboard",
+            "https://example.com/dashboard"
+        ));
+        assert!(!matches_glob_pattern(
+            "**/dashboard",
+            "https://example.com/notdashboard"
+        ));
+        assert!(!matches_glob_pattern("**/dashboard", "notdashboard"));
+        assert!(matches_glob_pattern("https://**/a", "https://x.com/a"));
+        assert!(matches_glob_pattern("**", "anything/at/all"));
+        assert!(matches_glob_pattern("**.html", "a/b/c.html"));
     }
 
     fn batch_argv(items: &[&str]) -> Vec<Vec<String>> {
