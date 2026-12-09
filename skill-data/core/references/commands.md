@@ -487,6 +487,8 @@ Other capabilities use the same protocol:
 
 A `browser.provider` plugin that returns `directPage: true` connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page.
 
+Engine and driver failures report a JSON `code`: `engine_not_installed`, `engine_unsupported_version`, `driver_not_installed`, `driver_failed_to_start`, `remote_automation_disabled`, `unknown_engine`, `unknown_provider`, or `action_unsupported`.
+
 `plugin run` is for `command.run` and custom capabilities. Core capabilities and protocol request types use their dedicated command paths.
 
 ## State Management

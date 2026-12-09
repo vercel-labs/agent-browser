@@ -13,6 +13,7 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub struct DriverProcess {
     child: Child,
     output: ChildOutput,
+    pub(crate) driver: LocalDriver,
     /// True when the browser was launched without a window.
     pub headless: bool,
 }
@@ -29,7 +30,12 @@ impl DriverProcess {
 
     /// Stops a driver that could not serve the launch and says why.
     async fn failed(&mut self, message: String) -> LaunchFailure {
-        browser_process::exited(message, &mut self.child, &self.output).await
+        browser_process::exited(
+            format!("driver_failed_to_start: {message}"),
+            &mut self.child,
+            &self.output,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -38,6 +44,7 @@ impl DriverProcess {
         Self {
             child,
             output,
+            driver: LocalDriver::Safari,
             headless: false,
         }
     }
@@ -88,7 +95,7 @@ impl LocalDriver {
         self == Self::Safari
     }
 
-    fn find(self) -> Option<PathBuf> {
+    pub(crate) fn find(self) -> Option<PathBuf> {
         let candidates: &[&str] = match self {
             Self::Safari => &["/usr/bin/safaridriver"],
             Self::Ladybird => &[
@@ -131,10 +138,10 @@ impl LocalDriver {
         let driver_path = self.find().ok_or_else(|| {
             LaunchFailure::Fatal(match self {
                 Self::Safari => {
-                    "safaridriver not found. Safari WebDriver requires macOS with Safari.".to_string()
+                    "driver_not_installed: safaridriver not found. Safari WebDriver requires macOS with Safari.".to_string()
                 }
                 Self::Ladybird => {
-                    "Ladybird WebDriver not found. Install Ladybird from https://ladybird.org/download/"
+                    "driver_not_installed: Ladybird WebDriver not found. Install Ladybird from https://ladybird.org/download/"
                         .to_string()
                 }
             })
@@ -153,14 +160,23 @@ impl LocalDriver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         browser_process::own_process_group(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|error| browser_process::spawn_failure(self.label(), &driver_path, error))?;
+        let mut child = command.spawn().map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => LaunchFailure::Fatal(format!(
+                "driver_not_installed: {} not found at {}",
+                self.label(),
+                driver_path.display()
+            )),
+            _ => LaunchFailure::Fatal(format!(
+                "driver_failed_to_start: Failed to launch {} WebDriver: {error}",
+                self.label()
+            )),
+        })?;
 
         let output = ChildOutput::capture(&mut child);
         let mut process = DriverProcess {
             child,
             output,
+            driver: self,
             headless,
         };
         wait_until_ready(self, &mut process, &endpoint).await?;

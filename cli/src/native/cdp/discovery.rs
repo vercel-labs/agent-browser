@@ -557,7 +557,7 @@ pub(crate) async fn wait_for_cdp(
 
         if Instant::now() >= deadline {
             let message = format!(
-                "Timed out after {}ms waiting for {label} CDP endpoint on port {port}{}{}",
+                "driver_failed_to_start: Timed out after {}ms waiting for {label} CDP endpoint on port {port}{}{}",
                 startup_timeout.as_millis(),
                 probe_detail(last_probe.as_deref()),
                 output.detail()
@@ -586,7 +586,7 @@ async fn exited(
         .unwrap_or_default();
     browser_process::exited(
         format!(
-            "{label} exited before CDP became ready{status}{}",
+            "driver_failed_to_start: {label} exited before CDP became ready{status}{}",
             probe_detail(last_probe)
         ),
         child,

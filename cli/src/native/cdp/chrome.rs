@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
+use crate::native::error_code;
 
 pub struct ChromeProcess {
     child: Child,
@@ -1034,7 +1035,7 @@ pub fn launch_chrome(
         None => find_chrome().ok_or_else(|| {
             let cache_dir = crate::install::get_browsers_dir();
             format!(
-                "Chrome not found. Checked:\n  \
+                "engine_not_installed: Chrome not found. Checked:\n  \
                  - agent-browser cache: {}\n  \
                  - System Chrome installations\n  \
                  - Puppeteer browser cache\n  \
@@ -1099,7 +1100,11 @@ pub fn launch_chrome(
                 return Ok(process);
             }
             Err(e) => {
+                let missing = error_code::declared_code(&e) == Some("engine_not_installed");
                 last_err = e;
+                if missing {
+                    break;
+                }
                 if attempt + 1 < max_attempts {
                     // Use write! instead of eprintln! to avoid panicking
                     // if the daemon's stderr pipe is broken (parent dropped it).
@@ -1122,9 +1127,9 @@ pub fn launch_chrome(
     }
 
     if last_err.is_empty() {
-        return Err("Chrome launch timed out before starting".to_string());
+        last_err = "Chrome launch timed out before starting".to_string();
     }
-    Err(last_err)
+    Err(error_code::ensure_code(last_err, "driver_failed_to_start"))
 }
 
 fn try_launch_chrome(
@@ -1237,7 +1242,14 @@ fn try_launch_chrome_with_seed(
     let spawned = Child::spawn(chrome_path, &args, options.effectively_headless());
     let mut child = spawned.map_err(|e| {
         cleanup_temp_dir(&temp_user_data_dir);
-        format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "engine_not_installed: Chrome not found at {:?}: {}",
+                chrome_path, e
+            )
+        } else {
+            format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
+        }
     })?;
 
     let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));

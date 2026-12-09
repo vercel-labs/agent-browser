@@ -5775,6 +5775,7 @@ Options:
   -p, --provider <name>      Browser provider: ios, safari, ladybird, browserbase, kernel, browseruse, browserless, agentcore, or plugin name
                              A plugin provider that returns directPage: true connects to a page socket;
                              console messages, network requests, HAR recording, tracing, and profiling apply to that page
+                             An unknown name reports code=unknown_provider
   --device <name>            iOS device name (e.g., "iPhone 15 Pro")
   --json                     JSON output
   --annotate                 Annotated screenshot with numbered labels and legend
@@ -5830,6 +5831,10 @@ Options:
                              Values too large to convert to milliseconds produce a warning and are ignored
   --engine <name>            Browser engine: chrome (default), lightpanda, obscura, firefox
                              (or AGENT_BROWSER_ENGINE)
+                             Engine and driver failures report a code: engine_not_installed,
+                             engine_unsupported_version, driver_not_installed, driver_failed_to_start,
+                             remote_automation_disabled, or unknown_engine. A command the backend
+                             cannot run reports action_unsupported
                              Obscura rejects --proxy-bypass,
                              proxyBypass config, AGENT_BROWSER_PROXY_BYPASS, NO_PROXY/no_proxy,
                              --webgpu, --ca-cert, --args, profiles, state, extensions,

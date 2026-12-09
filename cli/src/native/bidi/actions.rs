@@ -59,7 +59,7 @@ macro_rules! firefox_actions {
         /// The reason Firefox cannot run the action, when it cannot. Also asked before a launch.
         pub fn unsupported_error(action: &str) -> Option<String> {
             command_spec::unsupported_error(action, command_spec::Protocol::Bidi)
-                .or_else(|| (!handles(action)).then(|| format!("`{action}` is not supported on BiDi")))
+                .or_else(|| (!handles(action)).then(|| format!("action_unsupported: `{action}` is not supported on BiDi")))
         }
 
         /// Runs a Firefox command after capability, pin, and dialog checks.
@@ -212,7 +212,7 @@ mod tests {
         let e = execute("vitals", &json!({}), &mut state).await.unwrap_err();
         assert_eq!(
             e,
-            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
+            "action_unsupported: `vitals` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.bidi.is_none());
     }
@@ -474,7 +474,7 @@ mod tests {
                     .await
                     .unwrap_err(),
                 format!(
-                    "`{}` requires Chrome (CDP) and is not supported on BiDi",
+                    "action_unsupported: `{}` requires Chrome (CDP) and is not supported on BiDi",
                     spec.action
                 )
             );
@@ -483,7 +483,7 @@ mod tests {
             execute("unknown_action", &json!({}), &mut state)
                 .await
                 .unwrap_err(),
-            "`unknown_action` is not supported on BiDi"
+            "action_unsupported: `unknown_action` is not supported on BiDi"
         );
         assert!(calls.lock().unwrap().is_empty());
         assert!(dialog_guard("tab_list", &state).is_ok());

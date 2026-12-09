@@ -27,6 +27,7 @@ pub mod dom_walk;
 pub mod downloads;
 #[allow(dead_code)]
 pub mod element;
+pub(crate) mod error_code;
 
 pub mod bidi;
 #[allow(dead_code)]

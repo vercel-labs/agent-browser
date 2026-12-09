@@ -102,7 +102,7 @@ pub async fn launch_lightpanda(
     let binary_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_lightpanda().ok_or(
-            "Lightpanda not found. Install it from https://lightpanda.io/docs/open-source/installation or use --executable-path.",
+            "engine_not_installed: Lightpanda not found. Install it from https://lightpanda.io/docs/open-source/installation or use --executable-path.",
         )?,
     };
 

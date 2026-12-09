@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::native::error_code;
+
 pub(crate) const MAX_ATTEMPTS: usize = 3;
 
 const OUTPUT_BYTES: usize = 8 * 1024;
@@ -99,10 +101,15 @@ where
 
 /// The failure for a child that could not be started at all.
 pub(crate) fn spawn_failure(label: &str, path: &Path, error: std::io::Error) -> LaunchFailure {
-    LaunchFailure::Fatal(format!(
-        "Failed to launch {label} at {}: {error}",
-        path.display()
-    ))
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            LaunchFailure::Fatal(error_code::engine_not_installed(label, path))
+        }
+        _ => LaunchFailure::Fatal(format!(
+            "driver_failed_to_start: Failed to launch {label} at {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 /// The failure for a child that exited before it was ready, classified from the
