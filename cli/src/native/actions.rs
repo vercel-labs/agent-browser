@@ -19485,6 +19485,7 @@ pub(crate) async fn handle_request_detail(
 }
 
 async fn handle_network_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let timeout_ms = state.timeout_ms(cmd);
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
     let url_pattern = cmd
@@ -19493,7 +19494,6 @@ async fn handle_network_wait(cmd: &Value, state: &mut DaemonState) -> Result<Val
         .ok_or("Missing 'urlPattern' parameter")?;
     let status_filter = cmd.get("status").and_then(|v| v.as_u64()).map(|v| v as i64);
     let method_filter = cmd.get("method").and_then(|v| v.as_str());
-    let timeout_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30000);
 
     // Enable network tracking if not already active
     if !state.request_tracking {
@@ -26420,6 +26420,37 @@ pub(crate) mod tests {
             result.unwrap(),
             json!({"url":"https://page.test/api/items", "method":"POST", "status":201, "resourceType":"Fetch"})
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn network_wait_without_timeout_uses_session_default() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let response = json!({"id":cmd["id"], "result":{}});
+                ws.send(response.to_string().into()).await.unwrap();
+            }
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::connect_cdp_direct(&url).await.unwrap());
+        state.request_tracking = true;
+        state.default_timeout_ms = 200;
+        let cmd = json!({"urlPattern":"/never"});
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_network_wait(&cmd, &mut state),
+        )
+        .await
+        .expect("network wait should stop at the session default timeout");
+        assert!(result.unwrap_err().starts_with("Timeout waiting"));
         server.abort();
     }
 
