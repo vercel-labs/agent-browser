@@ -23,6 +23,7 @@ use super::auth;
 use super::bidi;
 use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
 use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
+use super::browser_process;
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
@@ -10390,33 +10391,31 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     }))
 }
 
+/// The port a caller asked a local driver to use, when it asked for a usable one.
+fn requested_driver_port(cmd: &Value) -> Result<Option<u16>, String> {
+    let Some(value) = cmd.get("port") else {
+        return Ok(None);
+    };
+    match value.as_u64().and_then(|raw| u16::try_from(raw).ok()) {
+        Some(0) => Ok(None),
+        Some(port) => Ok(Some(port)),
+        None => Err(format!(
+            "Invalid port '{value}': expected an integer between 0 and 65535"
+        )),
+    }
+}
+
 async fn launch_local_driver(
     cmd: &Value,
     state: &mut DaemonState,
     local: LocalDriver,
     headless: bool,
 ) -> Result<Value, String> {
-    let port: u16 = cmd
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .map(|p| p as u16)
-        .unwrap_or(0);
-    let driver_port = if port > 0 { port } else { 0 };
-
-    // Find a free port if none specified
-    let actual_port = if driver_port > 0 {
-        driver_port
-    } else {
-        // Use any available high port
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Failed to find free port: {}", e))?;
-        listener
-            .local_addr()
-            .map_err(|e| format!("Failed to get local address: {}", e))?
-            .port()
-    };
-
-    let (driver, endpoint) = local.launch(actual_port, headless).await?;
+    let ((driver, endpoint), actual_port) =
+        browser_process::launch_with_fresh_port(requested_driver_port(cmd)?, |port| {
+            local.launch(port, headless)
+        })
+        .await?;
     let capabilities = requested_capabilities(state, cmd);
     let opened = open_webdriver(
         &endpoint,
@@ -42594,5 +42593,27 @@ mod firefox_routing_tests {
         assert!(!js.contains("el.getAttribute("));
         assert!(!js.contains("root.getElementById("));
         assert!(!js.contains("el.textContent"));
+    }
+}
+
+#[cfg(test)]
+mod port_selection_tests {
+    use super::*;
+
+    #[test]
+    fn a_requested_port_is_parsed_or_refused() {
+        assert_eq!(requested_driver_port(&json!({})), Ok(None));
+        assert_eq!(requested_driver_port(&json!({ "port": 0 })), Ok(None));
+        assert_eq!(
+            requested_driver_port(&json!({ "port": 9222 })),
+            Ok(Some(9222))
+        );
+        for refused in [
+            json!({ "port": 70_000 }),
+            json!({ "port": "9222" }),
+            json!({ "port": -1 }),
+        ] {
+            assert!(requested_driver_port(&refused).is_err(), "{refused}");
+        }
     }
 }
