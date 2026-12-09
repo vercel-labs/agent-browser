@@ -4,46 +4,73 @@ use super::client::{BidiClient, SANDBOX};
 use super::daemon::session;
 use super::target::{resolve_target, target_document_id, Target};
 use crate::native::actions::{self as chrome, DaemonState};
-use crate::native::element::{parse_ref, ELEMENT_BOUNDING_BOX_JS, ELEMENT_TEXT_JS};
+use crate::native::dom_walk::DOM_ACCESS_JS;
+use crate::native::element::{element_text_js, parse_ref, ELEMENT_BOUNDING_BOX_JS};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 const TEMP_NODE_ID: i64 = -1;
 
-const SHADOW_ROOTS_JS: &str = r#"function() {
+fn shadow_roots_js() -> String {
+    [
+        "function() {\n",
+        DOM_ACCESS_JS,
+        r#"
     const out = [];
     const walk = (root) => {
-        for (const el of root.querySelectorAll('*')) {
-            if (el.shadowRoot) { out.push(el.shadowRoot); walk(el.shadowRoot); }
+        for (const el of call(root, 'querySelectorAll', '*')) {
+            const shadow = get(el, 'shadowRoot');
+            if (shadow) { out.push(shadow); walk(shadow); }
         }
     };
     walk(document);
     return out;
-}"#;
+"#,
+        "\n}",
+    ]
+    .concat()
+}
 
-const FIND_TEXT_JS: &str = r#"function(value, exact) {
-    for (const el of document.querySelectorAll('*')) {
-        if (el.children.length === 0 && (exact ? el.textContent.trim() === value : el.textContent.includes(value))) return el;
+fn find_text_js() -> String {
+    [
+        "function(value, exact) {\n",
+        DOM_ACCESS_JS,
+        r#"
+    for (const el of call(document, 'querySelectorAll', '*')) {
+        const text = get(el, 'textContent');
+        if (get(el, 'children').length === 0 && (exact ? text.trim() === value : text.includes(value))) return el;
     }
     return null;
-}"#;
+"#,
+        "\n}",
+    ]
+    .concat()
+}
 
-const FIND_LABEL_JS: &str = r#"function(value, exact) {
+fn find_label_js() -> String {
+    [
+        "function(value, exact) {\n",
+        DOM_ACCESS_JS,
+        r#"
     const matches = (s) => !!s && (exact ? s.trim() === value : s.includes(value));
-    const label = Array.from(document.querySelectorAll('label')).find(el => matches(el.textContent));
+    const label = Array.from(call(document, 'querySelectorAll', 'label')).find(el => matches(get(el, 'textContent')));
     if (label) {
-        const forId = label.getAttribute('for');
-        const target = forId ? document.getElementById(forId) : label.querySelector('input,select,textarea');
+        const forId = call(label, 'getAttribute', 'for');
+        const target = forId ? call(document, 'getElementById', forId) : call(label, 'querySelector', 'input,select,textarea');
         if (target) return target;
     }
-    const aria = Array.from(document.querySelectorAll('[aria-label]')).find(el => matches(el.getAttribute('aria-label')));
+    const aria = Array.from(call(document, 'querySelectorAll', '[aria-label]')).find(el => matches(call(el, 'getAttribute', 'aria-label')));
     if (aria) return aria;
-    return Array.from(document.querySelectorAll('[aria-labelledby]')).find(el => matches(
-        el.getAttribute('aria-labelledby').split(/\s+/)
-            .map(id => { const r = document.getElementById(id); return r ? r.textContent : ''; })
+    return Array.from(call(document, 'querySelectorAll', '[aria-labelledby]')).find(el => matches(
+        call(el, 'getAttribute', 'aria-labelledby').split(/\s+/)
+            .map(id => { const r = call(document, 'getElementById', id); return r ? get(r, 'textContent') : ''; })
             .join(' ')
     )) || null;
-}"#;
+"#,
+        "\n}",
+    ]
+    .concat()
+}
 
 fn selector(cmd: &Value) -> Result<&str, String> {
     cmd.get("selector")
@@ -82,12 +109,13 @@ pub async fn find(cmd: &Value, state: &mut DaemonState) -> Result<Value, String>
     let sel = selector(cmd)?;
     let js = format!(
         r#"(() => {{
-            const els = document.querySelectorAll({});
+            {DOM_ACCESS_JS}
+            const els = call(document, 'querySelectorAll', {});
             return Array.from(els).map((el, i) => ({{
                 index: i,
-                tagName: el.tagName.toLowerCase(),
-                text: el.textContent?.trim().substring(0, 100) || '',
-                visible: el.offsetWidth > 0 && el.offsetHeight > 0,
+                tagName: get(el, 'tagName').toLowerCase(),
+                text: (get(el, 'textContent') || '').trim().substring(0, 100),
+                visible: get(el, 'offsetWidth') > 0 && get(el, 'offsetHeight') > 0,
             }}));
         }})()"#,
         serde_json::to_string(sel).unwrap_or_default()
@@ -143,7 +171,7 @@ async fn locate_deep(
         return Ok(Some(node));
     }
     let roots = bidi
-        .call_function(context, SHADOW_ROOTS_JS, None, vec![])
+        .call_function(context, &shadow_roots_js(), None, vec![])
         .await?;
     let roots = roots.as_array().cloned().unwrap_or_default();
     if roots.is_empty() {
@@ -181,13 +209,13 @@ async fn semantic_target(
     let context = ff.contexts.active().to_string();
     let node = if matches!(strategy, "text" | "label") {
         let js = if strategy == "text" {
-            FIND_TEXT_JS
+            find_text_js()
         } else {
-            FIND_LABEL_JS
+            find_label_js()
         };
         let found = ff
             .bidi
-            .call_function(&context, js, None, vec![json!(value), json!(exact)])
+            .call_function(&context, &js, None, vec![json!(value), json!(exact)])
             .await?;
         found["sharedId"].is_string().then_some(found)
     } else {
@@ -212,7 +240,7 @@ async fn run_subaction(
         .unwrap_or("click");
     if subaction == "text" {
         let ff = session(state)?;
-        let text = call_on_target(&ff.bidi, target, ELEMENT_TEXT_JS).await?;
+        let text = call_on_target(&ff.bidi, target, &element_text_js()).await?;
         return Ok(json!({ "text": text.as_str().unwrap_or("") }));
     }
     let ref_num = state.ref_map.next_ref_num();
@@ -331,7 +359,8 @@ pub async fn getbytestid(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 fn nth_js(selector: &str, index: i64) -> String {
     format!(
         r#"(() => {{
-            const els = document.querySelectorAll({sel});
+            {DOM_ACCESS_JS}
+            const els = call(document, 'querySelectorAll', {sel});
             const idx = {index} < 0 ? els.length + {index} : {index};
             if (idx < 0 || idx >= els.length) return null;
             return els[idx];

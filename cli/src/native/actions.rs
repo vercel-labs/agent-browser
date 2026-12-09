@@ -35,6 +35,7 @@ use super::command_spec::{self, Protocol};
 use super::connect::{self, Probe};
 use super::cookies;
 use super::diff;
+use super::dom_walk::DOM_ACCESS_JS;
 use super::downloads::{DownloadLedger, DownloadState};
 use super::element::RefMap;
 use super::forms;
@@ -16316,35 +16317,36 @@ pub(crate) fn build_presentational_role_locator_js(
     // top document or a selected frame's document, not just the global one.
     format!(
         r#"(root) => {{
+{DOM_ACCESS_JS}
             const VALID_ROLES = new Set(['alert','alertdialog','application','article','banner','blockquote','button','caption','cell','checkbox','code','columnheader','combobox','complementary','contentinfo','definition','deletion','dialog','directory','document','emphasis','feed','figure','form','generic','grid','gridcell','group','heading','img','insertion','link','list','listbox','listitem','log','main','mark','marquee','math','meter','menu','menubar','menuitem','menuitemcheckbox','menuitemradio','navigation','none','note','option','paragraph','presentation','progressbar','radio','radiogroup','region','row','rowgroup','rowheader','scrollbar','search','searchbox','separator','slider','spinbutton','status','strong','subscript','superscript','switch','tab','table','tablist','tabpanel','term','textbox','time','timer','toolbar','tooltip','tree','treegrid','treeitem']);
             const norm = s => (s || '').replace(/\s+/g, ' ').trim();
             const nameOf = el => {{
-                const lb = el.getAttribute('aria-labelledby');
+                const lb = call(el, 'getAttribute', 'aria-labelledby');
                 if (lb) {{
                     const t = lb.trim().split(/\s+/)
-                        .map(id => {{ const r = root.getElementById(id); return r ? r.textContent : ''; }})
+                        .map(id => {{ const r = call(root, 'getElementById', id); return r ? get(r, 'textContent') : ''; }})
                         .join(' ');
                     if (norm(t)) return t;
                 }}
-                const al = el.getAttribute('aria-label');
+                const al = call(el, 'getAttribute', 'aria-label');
                 if (al !== null && norm(al)) return al;
-                return el.textContent || '';
+                return get(el, 'textContent') || '';
             }};
             const role = {role_json};
             const isPresentational = role === 'none' || role === 'presentation';
             // Global ARIA states/properties (WAI-ARIA 1.2); their presence, not any
             // aria-* attribute, triggers presentational-roles conflict resolution.
             const GLOBAL_ARIA = new Set(['aria-atomic','aria-busy','aria-controls','aria-current','aria-describedby','aria-description','aria-details','aria-disabled','aria-dropeffect','aria-errormessage','aria-flowto','aria-grabbed','aria-haspopup','aria-hidden','aria-invalid','aria-keyshortcuts','aria-label','aria-labelledby','aria-live','aria-owns','aria-relevant','aria-roledescription']);
-            const isFocusable = el => el.tabIndex >= 0 || el.hasAttribute('tabindex');
-            for (const el of root.querySelectorAll('[role]')) {{
-                const tokens = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/);
+            const isFocusable = el => get(el, 'tabIndex') >= 0 || call(el, 'hasAttribute', 'tabindex');
+            for (const el of call(root, 'querySelectorAll', '[role]')) {{
+                const tokens = (call(el, 'getAttribute', 'role') || '').trim().toLowerCase().split(/\s+/);
                 const operative = tokens.find(t => VALID_ROLES.has(t));
                 if (operative !== role) continue;
                 // ARIA presentational-roles conflict resolution: none/presentation
                 // is ignored on a focusable element or one carrying global ARIA
                 // states/properties, so it keeps its implicit role and must not
                 // answer a query for none/presentation.
-                if (isPresentational && (isFocusable(el) || el.getAttributeNames().some(a => GLOBAL_ARIA.has(a)))) continue;
+                if (isPresentational && (isFocusable(el) || call(el, 'getAttributeNames').some(a => GLOBAL_ARIA.has(a)))) continue;
                 {name_check}
                 return el;
             }}
@@ -16651,23 +16653,23 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "label" => r#"
             for (const el of all) {
                 if (el.localName !== 'label') continue;
-                if (!matches(el.textContent)) continue;
-                const own = el.getRootNode ? el.getRootNode() : root;
-                const target = el.control || (el.htmlFor && own && own.getElementById
-                    ? own.getElementById(el.htmlFor)
+                if (!matches(get(el, 'textContent'))) continue;
+                const own = call(el, 'getRootNode') || root;
+                const target = get(el, 'control') || (get(el, 'htmlFor') && own
+                    ? call(own, 'getElementById', get(el, 'htmlFor'))
                     : null);
                 if (target) return target;
             }
             for (const el of all) {
-                if (matches(el.getAttribute && el.getAttribute('aria-label'))) return el;
+                if (matches(call(el, 'getAttribute', 'aria-label'))) return el;
             }
             for (const el of all) {
-                const ids = el.getAttribute && el.getAttribute('aria-labelledby');
+                const ids = call(el, 'getAttribute', 'aria-labelledby');
                 if (!ids) continue;
-                const own = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+                const own = call(el, 'getRootNode') || get(el, 'ownerDocument');
                 const text = ids.split(/\s+/).map((id) => {
-                    const referenced = own && own.getElementById ? own.getElementById(id) : null;
-                    return referenced ? referenced.textContent : '';
+                    const referenced = call(own, 'getElementById', id);
+                    return referenced ? get(referenced, 'textContent') : '';
                 }).join(' ');
                 if (matches(text)) return el;
             }
@@ -16677,9 +16679,9 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "placeholder" => format!(
             r#"
             for (const el of all) {{
-                const tag = el.localName;
+                const tag = get(el, 'localName');
                 if (tag !== 'input' && tag !== 'textarea') continue;
-                if (el.getAttribute('placeholder') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'placeholder') === {value_json}) return el;
             }}
             return null;
             "#
@@ -16687,7 +16689,7 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "alttext" => format!(
             r#"
             for (const el of all) {{
-                if (el.getAttribute('alt') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'alt') === {value_json}) return el;
             }}
             return null;
             "#
@@ -16695,7 +16697,7 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "title" => format!(
             r#"
             for (const el of all) {{
-                if (el.getAttribute('title') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'title') === {value_json}) return el;
             }}
             return null;
             "#
@@ -16703,15 +16705,15 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "testid" => format!(
             r#"
             for (const el of all) {{
-                if (el.getAttribute('data-testid') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'data-testid') === {value_json}) return el;
             }}
             return null;
             "#
         ),
         _ => r#"
             for (const el of all) {
-                if (el.children.length !== 0) continue;
-                if (matches(el.textContent)) return el;
+                if (get(el, 'children').length !== 0) continue;
+                if (matches(get(el, 'textContent'))) return el;
             }
             return null;
             "#
@@ -16719,15 +16721,16 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
     };
     format!(
         r#"(root) => {{
+{DOM_ACCESS_JS}
             const matches = {matches};
             const all = [];
             const stack = [root];
             while (stack.length) {{
                 const node = stack.pop();
-                if (node.nodeType === 1) all.push(node);
-                const children = node.children || [];
+                if (get(node, 'nodeType') === 1) all.push(node);
+                const children = get(node, 'children') || [];
                 for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
-                if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);
+                if (get(node, 'nodeType') === 1 && get(node, 'shadowRoot')) stack.push(get(node, 'shadowRoot'));
             }}
             {check}
         }}"#
@@ -17019,12 +17022,13 @@ async fn handle_find(cmd: &Value, state: &DaemonState) -> Result<Value, String> 
 
     let js = format!(
         r#"(() => {{
-            const els = document.querySelectorAll({});
+            {DOM_ACCESS_JS}
+            const els = call(document, 'querySelectorAll', {});
             return Array.from(els).map((el, i) => ({{
                 index: i,
-                tagName: el.tagName.toLowerCase(),
-                text: el.textContent?.trim().substring(0, 100) || '',
-                visible: el.offsetWidth > 0 && el.offsetHeight > 0,
+                tagName: get(el, 'tagName').toLowerCase(),
+                text: (get(el, 'textContent') || '').trim().substring(0, 100),
+                visible: get(el, 'offsetWidth') > 0 && get(el, 'offsetHeight') > 0,
             }}));
         }})()"#,
         serde_json::to_string(selector).unwrap_or_default()
@@ -37256,7 +37260,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         use super::selector_state_expression;
 
         let xpath = selector_state_expression("xpath=//a[@href]", "attached");
-        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("call(document, 'evaluate'"), "{xpath}");
         assert!(xpath.contains("//a[@href]"), "{xpath}");
         assert!(!xpath.contains("querySelector"), "{xpath}");
 
@@ -37265,7 +37269,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(!text.contains("querySelector(\"text="), "{text}");
 
         let css = selector_state_expression("#ready", "attached");
-        assert!(css.contains("querySelector(\"#ready\")"), "{css}");
+        assert!(
+            css.contains("call(document, 'querySelector', \"#ready\")"),
+            "{css}"
+        );
     }
 
     // Only a lookup the browser rejects as invalid syntax ends a wait at once.
@@ -37278,7 +37285,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let probe = selector_probe_expression("@invalid[", "visible");
         assert!(probe.contains("let waitElement;"), "{probe}");
         assert!(
-            probe.contains("document.querySelector(\"@invalid[\")"),
+            probe.contains("call(document, 'querySelector', \"@invalid[\")"),
             "{probe}"
         );
         // The predicate binds its own `el` from the probe's local, so the
@@ -37305,7 +37312,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         // XPath lookups get the same split, so a predicate throw cannot pass as
         // a bad expression.
         let xpath = selector_probe_expression("xpath=//a[", "hidden");
-        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("call(document, 'evaluate'"), "{xpath}");
         assert!(xpath.contains("InvalidExpressionError"), "{xpath}");
         assert!(xpath.contains("{ matched: false }"), "{xpath}");
     }
@@ -41296,14 +41303,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                         "id": id,
                         "result": { "object": { "type": "object", "objectId": "OBJ-PRESSED" } },
                     })),
-                    "Runtime.callFunctionOn" if function.contains("this.isConnected") => {
-                        Some(json!({
-                            "id": id,
-                            "result": { "result": { "type": "object", "value": {
-                                "connected": true, "x": 10, "y": 10, "reason": null
-                            } } },
-                        }))
-                    }
+                    "Runtime.callFunctionOn" if function.contains("isConnected") => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "value": {
+                            "connected": true, "x": 10, "y": 10, "reason": null
+                        } } },
+                    })),
                     "Runtime.callFunctionOn" => Some(json!({
                         "id": id,
                         "result": { "result": { "type": "boolean", "value": false } },
@@ -42231,18 +42236,19 @@ mod firefox_routing_tests {
         assert!(body.starts_with("(root) => {"));
         assert!(body.contains("const stack = [root];"));
         assert!(body.contains("while (stack.length)"));
-        assert!(body.contains("if (node.nodeType === 1) all.push(node);"));
+        assert!(body.contains("if (get(node, 'nodeType') === 1) all.push(node);"));
         assert!(body
             .contains("for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);"));
-        assert!(body
-            .contains("if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);"));
+        assert!(body.contains(
+            "if (get(node, 'nodeType') === 1 && get(node, 'shadowRoot')) stack.push(get(node, 'shadowRoot'));"
+        ));
         // A shadow root is pushed after the light children, so the stack pops
         // it first: the shadow subtree is visited before the host's light
         // children and before later siblings.
         let children = body.find("stack.push(children[i])").unwrap();
-        let shadow = body.find("stack.push(node.shadowRoot)").unwrap();
+        let shadow = body.find("stack.push(get(node, 'shadowRoot'))").unwrap();
         assert!(children < shadow, "shadow root must be popped first");
-        assert!(body.contains("el.children.length !== 0"));
+        assert!(body.contains("get(el, 'children').length !== 0"));
         assert!(body.contains("s.includes"));
     }
 
@@ -42265,11 +42271,11 @@ mod firefox_routing_tests {
     fn campaign_semantic_locator_label_uses_control_and_root_local_ids() {
         let body = semantic_locator_body("label", "Name", false);
         assert!(body.contains("if (el.localName !== 'label') continue;"));
-        assert!(body.contains("const target = el.control || (el.htmlFor"));
-        assert!(body.contains("own.getElementById(el.htmlFor)"));
+        assert!(body.contains("const target = get(el, 'control') || (get(el, 'htmlFor')"));
+        assert!(body.contains("call(own, 'getElementById', get(el, 'htmlFor'))"));
         assert!(body.contains("if (target) return target;"));
-        assert!(body.contains("el.getRootNode ? el.getRootNode() : el.ownerDocument"));
-        assert!(body.contains("own.getElementById"));
+        assert!(body.contains("call(el, 'getRootNode') || get(el, 'ownerDocument')"));
+        assert!(body.contains("call(own, 'getElementById'"));
         assert!(
             !body.contains("root.getElementById"),
             "label and ARIA ID references must stay root-local"
@@ -42291,7 +42297,7 @@ mod firefox_routing_tests {
         let detached = selector_state_expression("text=Sign in", "detached");
         assert!(detached.starts_with("!("));
         let css = selector_state_expression("#go", "visible");
-        assert!(css.contains("document.querySelector(\"#go\")"));
+        assert!(css.contains("call(document, 'querySelector', \"#go\")"));
     }
 
     #[test]
@@ -42304,5 +42310,14 @@ mod firefox_routing_tests {
             );
         }
         assert_eq!(selector_state_expression("text=", "attached"), "!!(null)");
+    }
+
+    #[test]
+    fn role_locator_reads_dom_through_prototype_accessors() {
+        let js = build_presentational_role_locator_js("dialog", Some("Filters"), false);
+        assert!(js.contains(crate::native::dom_walk::DOM_ACCESS_JS));
+        assert!(!js.contains("el.getAttribute("));
+        assert!(!js.contains("root.getElementById("));
+        assert!(!js.contains("el.textContent"));
     }
 }

@@ -12,8 +12,9 @@ use super::driver::DriverProcess;
 use crate::native::browser::format_tab_id;
 use crate::native::connect::{is_loopback_url, Endpoint};
 use crate::native::cookies::Cookie;
+use crate::native::dom_walk::DOM_ACCESS_JS;
 use crate::native::element::{
-    intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
+    actionability_js, blocker_at_js, intercepted_error, not_actionable_error, parse_ref, RefMap,
 };
 use crate::native::state::StorageEntry;
 
@@ -1440,28 +1441,32 @@ fn bidi_target(
 
 /// Scrolls the target element into view and checks actionability and hit-test blockers.
 fn click_preflight_js() -> String {
+    let blocker = blocker_at_js();
+    let actionability = actionability_js();
     format!(
         r#"
+{DOM_ACCESS_JS}
 const el = arguments[0];
-if (el.localName === 'option') return {{ elementClick: true }};
-el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-const rect = el.getClientRects()[0] || el.getBoundingClientRect();
-const vw = window.innerWidth || document.documentElement.clientWidth;
-const vh = window.innerHeight || document.documentElement.clientHeight;
+if (get(el, 'localName') === 'option') return {{ elementClick: true }};
+call(el, 'scrollIntoView', {{ block: 'center', inline: 'center', behavior: 'instant' }});
+const rect = call(el, 'getClientRects')[0] || call(el, 'getBoundingClientRect');
+const docEl = get(document, 'documentElement');
+const vw = window.innerWidth || get(docEl, 'clientWidth');
+const vh = window.innerHeight || get(docEl, 'clientHeight');
 const left = Math.max(0, Math.min(rect.left, rect.right));
 const right = Math.min(vw, Math.max(rect.left, rect.right));
 const top = Math.max(0, Math.min(rect.top, rect.bottom));
 const bottom = Math.min(vh, Math.max(rect.top, rect.bottom));
 const inView = rect.width > 0 && rect.height > 0 && right > left && bottom > top;
-const notActionable = {ACTIONABILITY_JS};
+const notActionable = {actionability};
 const reason = notActionable(el, inView);
 if (reason) return {{ reason }};
 const x = Math.floor((left + right) / 2);
 const y = Math.floor((top + bottom) / 2);
-const blockerAt = {BLOCKER_AT_JS};
-const root = el.getRootNode && el.getRootNode();
+const blockerAt = {blocker};
+const root = call(el, 'getRootNode');
 const blocker = blockerAt(document, el, x, y, false)
-    || (root && root !== document && root.elementFromPoint ? blockerAt(root, el, x, y, false) : null);
+    || (root && root !== document && get(root, 'elementFromPoint') ? blockerAt(root, el, x, y, false) : null);
 return {{ blocker, x, y, vw, vh }};
 "#
     )
@@ -1469,6 +1474,7 @@ return {{ blocker, x, y, vw, vh }};
 
 /// Maps a point from a child frame into the parent frame containing `arguments[0]` and checks blockers.
 fn ancestor_blocker_js() -> String {
+    let blocker = blocker_at_js();
     format!(
         r#"
 const [fe, x, y, vw, vh] = arguments;
@@ -1492,7 +1498,7 @@ const px = Math.floor(contentLeft + (vw > 0 ? x * (renderedWidth / vw) : 0));
 const py = Math.floor(contentTop + (vh > 0 ? y * (renderedHeight / vh) : 0));
 const pvw = window.innerWidth || document.documentElement.clientWidth;
 const pvh = window.innerHeight || document.documentElement.clientHeight;
-const blockerAt = {BLOCKER_AT_JS};
+const blockerAt = {blocker};
 const root = fe.getRootNode && fe.getRootNode();
 const blocker = blockerAt(document, fe, px, py, false)
     || (root && root !== document && root.elementFromPoint ? blockerAt(root, fe, px, py, false) : null);
