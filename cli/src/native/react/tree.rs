@@ -18,36 +18,28 @@ const HEADER: &str = "# React component tree\n# Columns: depth id parent name [k
 /// whose parent is 0).
 ///
 /// The node list comes from the page, so it is not trusted to be a tree. The
-/// walk keeps its own stack instead of recursing, and prints each node at most
-/// once. Duplicate ids, cycles, and very deep chains therefore cannot exhaust
-/// the call stack or repeat output: the work is bounded by the node count.
+/// walk keeps its own stack instead of recursing, and takes each parent's
+/// child list out of the map when it is first used. Every node is in exactly
+/// one child list, so it is queued and printed at most once. Duplicate ids,
+/// cycles, and very deep chains therefore cannot exhaust the call stack,
+/// repeat output, or grow the queue past the node count.
 pub fn format_tree(nodes: &[TreeNode]) -> String {
     use std::collections::HashMap;
-    let mut children: HashMap<i64, Vec<usize>> = HashMap::new();
-    for (index, n) in nodes.iter().enumerate() {
-        children.entry(n.parent).or_default().push(index);
+    let mut children: HashMap<i64, Vec<&TreeNode>> = HashMap::new();
+    for n in nodes {
+        children.entry(n.parent).or_default().push(n);
     }
 
     let mut lines: Vec<String> = vec![HEADER.to_string()];
-    let mut printed = vec![false; nodes.len()];
-    // Pending (node index, depth), pushed in reverse so siblings pop in order.
-    let mut pending: Vec<(usize, usize)> = children
-        .get(&0)
-        .map(|roots| roots.iter().rev().map(|&index| (index, 0)).collect())
+    // Pending (node, depth), pushed in reverse so siblings pop in order.
+    let mut pending: Vec<(&TreeNode, usize)> = children
+        .remove(&0)
+        .map(|roots| roots.into_iter().rev().map(|root| (root, 0)).collect())
         .unwrap_or_default();
-    while let Some((index, depth)) = pending.pop() {
-        if std::mem::replace(&mut printed[index], true) {
-            continue;
-        }
-        let node = &nodes[index];
+    while let Some((node, depth)) = pending.pop() {
         lines.push(format_node(node, depth));
-        if let Some(cs) = children.get(&node.id) {
-            pending.extend(
-                cs.iter()
-                    .rev()
-                    .filter(|&&child| !printed[child])
-                    .map(|&child| (child, depth + 1)),
-            );
+        if let Some(cs) = children.remove(&node.id) {
+            pending.extend(cs.into_iter().rev().map(|child| (child, depth + 1)));
         }
     }
     lines.join("\n")
@@ -137,6 +129,16 @@ mod tests {
         // A cycle that no root reaches is never walked.
         let unreachable = [node(1, 0, "App"), node(2, 3, "A"), node(3, 2, "B")];
         assert_eq!(body(&unreachable), ["0 1 - App"]);
+    }
+
+    /// Many nodes that share one id are all children of each other. Each is
+    /// queued once, so the work stays linear in the node count.
+    #[test]
+    fn many_nodes_sharing_an_id_are_each_printed_once() {
+        let count = 50_000;
+        let mut nodes = vec![node(1, 0, "App")];
+        nodes.extend((0..count).map(|_| node(1, 1, "Dup")));
+        assert_eq!(body(&nodes).len(), count + 1);
     }
 
     #[test]
