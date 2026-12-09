@@ -59,13 +59,14 @@ const call = (o, prop, ...args) => {
 "#;
 
 /// Walks the composed tree of the current frame, including open and closed shadow roots, and
-/// returns `{nodes, doc, scoped}`. Each node is
+/// returns `{nodes, doc, scoped, modal}`. Each node is
 /// `[parent, role, name, element, properties, value, cursor, href, inShadow, window]`, and
 /// `arguments` are the selector, the URL flag, the ref roles, the content roles, the closed shadow
-/// roots, whether iframe nodes return their window, the nodes a non-CSS selector matched, and
-/// whether every visible node keeps its element instead of only the nodes that can take a ref.
+/// roots, whether iframe nodes return their window, the nodes a non-CSS selector matched, whether
+/// every visible node keeps its element instead of only the nodes that can take a ref, and whether
+/// to scope the frame to an open modal dialog.
 const WALKER_BODY: &str = r#"
-const [selector, withUrls, refRoles, contentRoles, closedPairs, withWindows, scopeNodes, keepAllElements] = arguments;
+const [selector, withUrls, refRoles, contentRoles, closedPairs, withWindows, scopeNodes, keepAllElements, modalScope] = arguments;
 const closedRoots = new Map(closedPairs || []);
 const REF = new Set(refRoles), CONTENT = new Set(contentRoles);
 const FROM_CONTENT = new Set(['button', 'link', 'heading', 'cell', 'gridcell', 'columnheader', 'rowheader', 'option', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch', 'treeitem', 'DisclosureTriangle', 'tooltip']);
@@ -75,10 +76,68 @@ const NATIVE = new Set(['a', 'button', 'input', 'select', 'textarea', 'details',
 const MOUSE_BUTTON_EVENTS = ['click', 'mousedown', 'mouseup'];
 const hasMouseButtonListener = (el) => MOUSE_BUTTON_EVENTS.some((type) => call(el, 'hasAttribute', 'on' + type) || get(el, 'on' + type) != null);
 const ARIA_INTERACTIVE = new Set(['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab', 'treeitem']);
+const MODAL_ROLES = new Set(['dialog', 'alertdialog']);
+const modalCandidates = [];
 const MARKERS = { disc: '• ', circle: '◦ ', square: '▪ ' };
 const styles = new Map();
 const style = (el) => { let s = styles.get(el); if (!s) { s = getComputedStyle(el); styles.set(el, s); } return s; };
 const ws = (s) => (typeof s === 'string' ? s : '').replace(/\s+/g, ' ').trim();
+const modalOpen = (el) => { try { return call(el, 'matches', ':modal'); } catch (error) { return false; } };
+const modalBox = (el) => {
+  const rect = call(el, 'getBoundingClientRect');
+  const doc = get(document, 'documentElement');
+  const viewWidth = get(doc, 'clientWidth') || window.innerWidth;
+  const viewHeight = get(doc, 'clientHeight') || window.innerHeight;
+  return {
+    left: Math.max(rect.left, 0), top: Math.max(rect.top, 0),
+    right: Math.min(rect.right, viewWidth), bottom: Math.min(rect.bottom, viewHeight),
+  };
+};
+const modalContains = (el, node) => {
+  for (let n = node; n; n = get(n, 'parentNode') || get(n, 'host')) if (n === el) return true;
+  return false;
+};
+const modalHitOrder = (a, b) => {
+  const root = call(a.el, 'getRootNode');
+  if (root !== call(b.el, 'getRootNode')) return null;
+  const one = modalBox(a.el), two = modalBox(b.el);
+  const left = Math.max(one.left, two.left), right = Math.min(one.right, two.right);
+  const top = Math.max(one.top, two.top), bottom = Math.min(one.bottom, two.bottom);
+  if (!(right > left) || !(bottom > top)) return null;
+  if (typeof get(root, 'elementsFromPoint') !== 'function') return null;
+  const hits = call(root, 'elementsFromPoint', (left + right) / 2, (top + bottom) / 2);
+  const ia = hits.findIndex((hit) => modalContains(a.el, hit));
+  const ib = hits.findIndex((hit) => modalContains(b.el, hit));
+  return ia >= 0 && ib >= 0 && ia !== ib ? ia - ib : null;
+};
+const modalReachable = (el) => {
+  const root = call(el, 'getRootNode');
+  const active = get(root, 'activeElement');
+  if (active && modalContains(el, active)) return true;
+  const box = modalBox(el);
+  if (typeof get(root, 'elementsFromPoint') !== 'function') return null;
+  const hits = call(root, 'elementsFromPoint', (box.left + box.right) / 2, (box.top + box.bottom) / 2);
+  return hits.some((hit) => modalContains(el, hit));
+};
+const modalZIndex = (el) => {
+  const value = parseInt(getComputedStyle(el).zIndex, 10);
+  return Number.isNaN(value) ? 0 : value;
+};
+const modalAbove = (a, b) => {
+  if (a.native !== b.native) return a.native;
+  if (call(a.el, 'contains', b.el)) return false;
+  if (call(b.el, 'contains', a.el)) return true;
+  const order = modalHitOrder(a, b);
+  if (order !== null) return order < 0;
+  if (a.native) {
+    const shownA = modalReachable(a.el), shownB = modalReachable(b.el);
+    if (shownA !== null && shownA !== shownB) return shownA;
+    return null;
+  }
+  const za = modalZIndex(a.el), zb = modalZIndex(b.el);
+  if (za !== zb) return za > zb;
+  return a.idx > b.idx;
+};
 const shadowRootOf = (n) => {
   const type = get(n, 'nodeType');
   if (type === 1) return get(n, 'shadowRoot') || closedRoots.get(n);
@@ -332,6 +391,11 @@ const visit = (el, parent, depth, domDepth, inShadow) => {
   const win = withWindows && r === 'Iframe' ? get(el, 'contentWindow') : null;
   const idx = push(parent, r, n, keepAllElements || wantsRef ? el : null, properties(el, r, depth), value(el, r), c, href, inShadow, win);
   if (idx < 0) return;
+  if (modalScope && MODAL_ROLES.has(r)) {
+    const native = get(el, 'localName') === 'dialog' && get(el, 'open') && modalOpen(el);
+    const declared = call(el, 'getAttribute', 'aria-modal') === 'true';
+    if (native || declared) modalCandidates.push({ el: el, idx: idx, native: native });
+  }
   if (matched && matched.has(el) && !withinMatch(el)) scoped.push(idx);
   if (r === 'listitem') {
     const type = s.listStyleType;
@@ -367,14 +431,39 @@ if (selector) {
   }
 }
 walk(rootEl, root, 0, 1);
-return { nodes, doc: withWindows ? document : get(document, 'documentElement'), scoped };
+let modal = null;
+if (modalScope && modalCandidates.length) {
+  const shown = modalCandidates.filter((candidate) => candidate.native || modalVisible.call(candidate.el));
+  if (shown.length === 1) {
+    modal = shown[0].idx;
+  } else if (shown.length > 1) {
+    let best = shown[0];
+    let ambiguous = false;
+    for (let i = 1; i < shown.length; i++) {
+      const cmp = modalAbove(shown[i], best);
+      if (cmp === null) {
+        ambiguous = true;
+      } else if (cmp) {
+        best = shown[i];
+        ambiguous = false;
+      }
+    }
+    if (!ambiguous) modal = best.idx;
+  }
+}
+return { nodes, doc: withWindows ? document : get(document, 'documentElement'), scoped, modal };
 
 "#;
 
 static WALKER_SCRIPT: OnceLock<String> = OnceLock::new();
 
 fn walker_script() -> &'static str {
-    WALKER_SCRIPT.get_or_init(|| format!("{DOM_ACCESS_JS}{WALKER_BODY}"))
+    WALKER_SCRIPT.get_or_init(|| {
+        format!(
+            "{DOM_ACCESS_JS}const modalVisible = function() {{\n{}}};\n{WALKER_BODY}",
+            crate::native::snapshot::MODAL_VISIBLE_BODY
+        )
+    })
 }
 
 /// Returns the walker body, which WebDriver Classic runs directly through `execute/sync`.
@@ -419,12 +508,14 @@ impl<E: fmt::Debug> fmt::Debug for WalkedNode<E> {
     }
 }
 
-/// One walked frame: its nodes, the document element id, and the nodes the selector matched.
+/// One walked frame: its nodes, the document element id, the nodes the selector matched, and the
+/// topmost visible modal dialog when the walk did not use a selector.
 #[derive(Debug)]
 pub struct WalkedFrame<E> {
     pub nodes: Vec<WalkedNode<E>>,
     pub document_id: Option<String>,
     pub scoped: Option<Vec<usize>>,
+    pub modal: Option<usize>,
 }
 
 /// Decodes and validates the walker output for one frame.
@@ -502,10 +593,24 @@ pub fn decode_walked_frame<E>(
             .map(|index| index as usize)
             .collect()
     });
+    let modal = match raw.get("modal") {
+        Some(value) if !value.is_null() => {
+            let index = value
+                .as_u64()
+                .ok_or("The snapshot returned an invalid modal node")?
+                as usize;
+            if index >= nodes.len() {
+                return Err("The snapshot returned an invalid modal node".to_string());
+            }
+            Some(index)
+        }
+        _ => None,
+    };
     Ok(WalkedFrame {
         nodes,
         document_id,
         scoped,
+        modal,
     })
 }
 
@@ -565,6 +670,37 @@ pub fn validate_walked_graph<E>(walked: &[WalkedNode<E>]) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Keeps the subtree rooted at `root` as the frame's tree and rebases its parent indices.
+pub fn retain_modal_subtree<E>(nodes: &mut Vec<WalkedNode<E>>, root: usize) {
+    if root >= nodes.len() {
+        return;
+    }
+    let mut end = root + 1;
+    while end < nodes.len() && has_ancestor(nodes, end, root) {
+        end += 1;
+    }
+    nodes.drain(..root);
+    nodes.truncate(end - root);
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        node.parent = if idx == 0 {
+            -1
+        } else {
+            (node.parent as usize).saturating_sub(root) as i64
+        };
+    }
+}
+
+fn has_ancestor<E>(nodes: &[WalkedNode<E>], idx: usize, ancestor: usize) -> bool {
+    let mut current = parent_index(&nodes[idx]);
+    while let Some(parent) = current {
+        if parent == ancestor {
+            return true;
+        }
+        current = parent_index(&nodes[parent]);
+    }
+    false
 }
 
 /// Converts walked nodes to accessibility nodes for the shared snapshot pipeline.
@@ -704,5 +840,34 @@ mod tests {
         assert_eq!(ax[0].backend_d_o_m_node_id, Some(7));
         assert_eq!(ax[1].backend_d_o_m_node_id, Some(9));
         assert_eq!(ax[1].properties.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn test_decode_walked_frame_reads_the_modal_root() {
+        let raw = json!({
+            "nodes": [[-1, "RootWebArea", "Page"], [0, "dialog", "Filters"], [1, "button", "Apply"]],
+            "doc": { (ELEMENT_KEY): "doc-1" },
+            "modal": 1,
+        });
+        let frame = decode_walked_frame(&raw, |_| None::<String>, |_| None).unwrap();
+        assert_eq!(frame.modal, Some(1));
+    }
+
+    #[test]
+    fn test_retain_modal_subtree_keeps_the_dialog_and_rebases_parents() {
+        let raw = vec![
+            json!([-1, "RootWebArea", "Page"]),
+            json!([0, "generic", ""]),
+            json!([1, "dialog", "Filters"]),
+            json!([2, "button", "Apply"]),
+            json!([0, "button", "Behind"]),
+        ];
+        let mut frame = decode(&raw).unwrap();
+        retain_modal_subtree(&mut frame.nodes, 2);
+        assert_eq!(frame.nodes.len(), 2);
+        assert_eq!(frame.nodes[0].role, "dialog");
+        assert_eq!(frame.nodes[0].parent, -1);
+        assert_eq!(frame.nodes[1].role, "button");
+        assert_eq!(frame.nodes[1].parent, 0);
     }
 }

@@ -26622,6 +26622,106 @@ async fn e2e_firefox_snapshot_refs_cursor_interactive() {
     firefox_close(&mut state).await;
 }
 
+/// Snapshots the Firefox session, merging `extra` into the request.
+async fn firefox_snapshot(state: &mut DaemonState, id: &str, extra: Value) -> String {
+    let mut request = json!({ "id": id, "action": "snapshot" });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let resp = firefox_command(state, request).await;
+    assert_success(&resp);
+    get_data(&resp)["snapshot"].as_str().unwrap().to_string()
+}
+
+/// A BiDi snapshot scopes to an open modal dialog: an author `aria-modal` dialog, a native
+/// `showModal()` dialog, the top of a reversed z-index stack including one whose paint order comes
+/// from an ancestor stacking context, and the most recently shown of two disjoint native dialogs.
+/// A selector opts out, and a form with a control named `parentElement` cannot trap the visibility
+/// walk.
+#[tokio::test]
+#[ignore = "requires FIREFOX_BIN; run serially"]
+async fn e2e_firefox_snapshot_scopes_modal_dialogs() {
+    required_firefox_binary();
+    let tmp = tempfile::tempdir().unwrap();
+    let _env = firefox_test_environment(tmp.path());
+    let fixture = firefox_fixture().await;
+    let mut state = DaemonState::new();
+    launch_firefox(&mut state, json!({})).await;
+    firefox_open(&mut state, &fixture.url).await;
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<div role="dialog" aria-modal="true" aria-label="Filters" style="position:fixed;inset:20px;background:#fff"><button>Apply filters</button></div>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "aria", json!({})).await;
+    assert!(tree.contains("Apply filters"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+    let tree = firefox_snapshot(&mut state, "opt", json!({ "selector": "main" })).await;
+    assert!(tree.contains("Page background"), "{tree}");
+    assert!(!tree.contains("Apply filters"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<div role="dialog" aria-modal="true" aria-label="First" style="position:fixed;inset:20px;background:#fff;z-index:10"><button>First action</button></div>'
+          + '<div role="dialog" aria-modal="true" aria-label="Second" style="position:fixed;inset:40px;background:#fff;z-index:1"><button>Second action</button></div>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "stack", json!({})).await;
+    assert!(tree.contains("First action"), "{tree}");
+    assert!(!tree.contains("Second action"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<div style="position:fixed;inset:0;z-index:100"><div role="dialog" aria-modal="true" aria-label="High context" style="position:fixed;inset:20px;background:#fff;z-index:1"><button>High context action</button></div></div>'
+          + '<div style="position:fixed;inset:0;z-index:1"><div role="dialog" aria-modal="true" aria-label="Low context" style="position:fixed;inset:40px;background:#fff;z-index:99"><button>Low context action</button></div></div>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "context", json!({})).await;
+    assert!(tree.contains("High context action"), "{tree}");
+    assert!(!tree.contains("Low context action"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<dialog id="first" aria-label="First" style="position:fixed;margin:0;inset:20px auto auto 20px;width:200px;height:120px"><button>First action</button></dialog>'
+          + '<dialog id="second" aria-label="Second" style="position:fixed;margin:0;inset:20px 20px auto auto;width:200px;height:120px"><button>Second action</button></dialog>';
+          document.getElementById('second').showModal(); document.getElementById('first').showModal(); 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "disjoint", json!({})).await;
+    assert!(tree.contains("First action"), "{tree}");
+    assert!(!tree.contains("Second action"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main><dialog id="native" aria-label="Native"><button>Native action</button></dialog>';
+          document.getElementById('native').showModal(); 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "native", json!({})).await;
+    assert!(tree.contains("Native action"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_eval(
+        &mut state,
+        r#"document.body.innerHTML = '<main><button>Page background</button></main>'
+          + '<form><input name="parentElement"><div role="dialog" aria-modal="true" aria-label="Form filters" style="position:fixed;inset:20px;background:#fff"><button>Form apply</button></div></form>'; 0"#,
+    )
+    .await;
+    let tree = firefox_snapshot(&mut state, "parent", json!({})).await;
+    assert!(tree.contains("Form apply"), "{tree}");
+    assert!(!tree.contains("Page background"), "{tree}");
+
+    firefox_close(&mut state).await;
+}
+
 async fn firefox_log(state: &mut DaemonState) -> Vec<String> {
     firefox_eval(state, "window.__log")
         .await

@@ -11,8 +11,8 @@ use super::target::current_document_id;
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::cdp::types::AXNode;
 use crate::native::dom_walk::{
-    bidi_function, build_ax_nodes, decode_walked_frame, validate_walked_graph, WalkedFrame,
-    WalkedNode, DOM_ACCESS_JS, MAX_WALKED_NODES,
+    bidi_function, build_ax_nodes, decode_walked_frame, retain_modal_subtree,
+    validate_walked_graph, WalkedFrame, WalkedNode, DOM_ACCESS_JS, MAX_WALKED_NODES,
 };
 use crate::native::element::{
     build_find_element_js, split_text_selector, text_matcher_js, text_selector_needle, RefMap,
@@ -147,6 +147,7 @@ fn walker_args(
     with_urls: bool,
     closed: &[(String, String)],
     keep_all_elements: bool,
+    modal_scope: bool,
 ) -> Vec<Value> {
     vec![
         selector.map(Value::from).unwrap_or(Value::Null),
@@ -157,6 +158,7 @@ fn walker_args(
         json!(true),
         scope_nodes.map(scope_nodes_arg).unwrap_or(Value::Null),
         json!(keep_all_elements),
+        json!(modal_scope),
     ]
 }
 
@@ -268,6 +270,7 @@ fn capture_frame_tree_recursive<'a>(
     scope_nodes: Option<&'a [String]>,
     with_urls: bool,
     keep_all_elements: bool,
+    modal_scope: bool,
     depth: usize,
     visited: &'a mut HashSet<String>,
     budget: &'a mut usize,
@@ -289,6 +292,7 @@ fn capture_frame_tree_recursive<'a>(
                     with_urls,
                     &closed,
                     keep_all_elements,
+                    modal_scope,
                 ),
                 json!({"maxDomDepth": 0, "maxObjectDepth": null}),
             )
@@ -300,14 +304,20 @@ fn capture_frame_tree_recursive<'a>(
             });
         }
         let WalkedFrame {
-            nodes,
+            mut nodes,
             document_id,
             scoped,
+            modal,
         } = decode_walked_frame::<String>(
             &raw,
             |value| value["sharedId"].as_str().map(str::to_string),
             |value| value.as_str().map(str::to_string),
         )?;
+        if modal_scope {
+            if let Some(root) = modal {
+                retain_modal_subtree(&mut nodes, root);
+            }
+        }
         validate_walked_graph(&nodes)?;
         let document_id =
             document_id.ok_or_else(|| "The snapshot returned no document id".to_string())?;
@@ -349,6 +359,7 @@ fn capture_frame_tree_recursive<'a>(
                 None,
                 with_urls,
                 keep_all_elements,
+                modal_scope,
                 depth + 1,
                 visited,
                 budget,
@@ -381,6 +392,7 @@ async fn capture_frame_tree(
     selector: Option<&str>,
     with_urls: bool,
     keep_all_elements: bool,
+    modal_scope: bool,
 ) -> Result<WalkCapture, String> {
     prepare_snapshot(ff, context).await?;
     let scope_nodes = match selector {
@@ -396,6 +408,7 @@ async fn capture_frame_tree(
         scope_nodes.as_deref(),
         with_urls,
         keep_all_elements,
+        modal_scope,
         0,
         &mut visited,
         &mut budget,
@@ -429,7 +442,7 @@ pub(crate) async fn role_nodes(
     ff: &mut BidiSession,
     context: &str,
 ) -> Result<(Vec<AXNode>, Vec<(String, String)>), String> {
-    let capture = capture_frame_tree(ff, context, None, false, true).await?;
+    let capture = capture_frame_tree(ff, context, None, false, true, false).await?;
     Ok(backend_ids_and_metadata(capture))
 }
 /// Ref tracking captured before a snapshot so it can be rolled back.
@@ -474,6 +487,7 @@ pub async fn take_snapshot(
             options.selector.as_deref(),
             options.urls,
             false,
+            options.selector.is_none(),
         )
         .await?;
         let root_document = capture.root_document_id.clone().ok_or_else(|| {
@@ -733,16 +747,19 @@ mod tests {
             false,
             &[],
             true,
+            true,
         );
-        assert_eq!(args.len(), 8);
+        assert_eq!(args.len(), 9);
         assert_eq!(
             args[6],
             json!({"type": "array", "value": [{"sharedId": "n1"}]})
         );
         assert_eq!(args[7], json!(true));
-        let plain = walker_args(None, None, true, &[], false);
+        assert_eq!(args[8], json!(true));
+        let plain = walker_args(None, None, true, &[], false, false);
         assert!(plain[6].is_null());
         assert_eq!(plain[7], json!(false));
+        assert_eq!(plain[8], json!(false));
     }
 
     /// A walker reply with a named root and an unnamed landmark, keeping the landmark's element
