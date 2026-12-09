@@ -35723,6 +35723,18 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[test]
+    fn unsupported_event_group_is_a_precondition_code() {
+        let error = "unsupported_event_group: the browser did not accept a subscription to log.entryAdded; console messages cannot be captured";
+        assert_eq!(
+            super::super::browser::precondition_code(error),
+            Some("unsupported_event_group")
+        );
+        let response = error_response("1", error);
+        assert_eq!(response["success"], false);
+        assert_eq!(response["code"], "unsupported_event_group");
+    }
+
+    #[test]
     fn test_check_upload_files_by_browser_location() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.txt");
