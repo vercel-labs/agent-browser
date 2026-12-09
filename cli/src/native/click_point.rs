@@ -714,7 +714,9 @@ const MAX_PRESS_CHAIN: usize = 512;
 
 /// The path a press bubbles along: the hit-tested node and every ancestor up to
 /// its document, shadow hosts included. Page script can replace `parentNode`,
-/// `contains` and `getRootNode`, so the walk runs in the isolated world.
+/// `contains` and `getRootNode`, so the walk runs in the isolated world. The
+/// document's window, the last stop of the press, is not a node, so
+/// [`press_chain_handlers`] reads it from the document the walk ends on.
 const PRESS_CHAIN_JS: &str = r#"function() {
     let node = this;
     if (typeof CSSPseudoElement !== 'undefined' && node instanceof CSSPseudoElement) node = node.element;
@@ -726,7 +728,9 @@ const PRESS_CHAIN_JS: &str = r#"function() {
 }"#;
 
 /// Whether a press delivered to `object_id` runs press handlers of its own, on
-/// the node or anywhere on the path the press bubbles along up to its document.
+/// the node or anywhere on the path the press bubbles along: up to its document,
+/// and the document's window, where a press listener sees every press in the
+/// page and can cancel or redirect it.
 ///
 /// The path is enumerated in the isolated world, so page-overridable tree
 /// accessors cannot hide an ancestor. Each node it names is then resolved into
@@ -770,7 +774,10 @@ async fn press_chain(client: &CdpClient, session: &str, object_id: &str) -> Opti
 }
 
 /// Reads the press handlers of every node on `chain`, stopping at the first
-/// press handler and remembering an unanswered step otherwise.
+/// press handler and remembering an unanswered step otherwise. When the walk
+/// ends on a document, that document's window is read too: the press bubbles on
+/// to it, so a window listener runs on the press exactly as one on the document
+/// does.
 async fn press_chain_handlers(client: &CdpClient, session: &str, chain: &str) -> PressHandlers {
     let Some(length) = press_chain_length(client, session, chain).await else {
         return PressHandlers::Unknown;
@@ -783,7 +790,11 @@ async fn press_chain_handlers(client: &CdpClient, session: &str, chain: &str) ->
         let Some(node) = press_chain_node(client, session, chain, index).await else {
             return PressHandlers::Unknown;
         };
-        let handlers = isolated_node_press_handlers(client, session, &node).await;
+        let handlers = if index + 1 == length {
+            isolated_node_and_window_press_handlers(client, session, &node).await
+        } else {
+            isolated_node_press_handlers(client, session, &node).await
+        };
         release_object(client, session, &node).await;
         match handlers {
             PressHandlers::Present => return PressHandlers::Present,
@@ -793,6 +804,19 @@ async fn press_chain_handlers(client: &CdpClient, session: &str, chain: &str) ->
     }
     verdict
 }
+
+/// The `nodeType` the browser reports for a document.
+const DOCUMENT_NODE: i64 = 9;
+
+/// The window of the document `this` names, read in the page's own world. The
+/// function is not strict, so a call without a receiver sees the realm's global
+/// object, which page script cannot replace; `document` on that global is
+/// unforgeable, so comparing it with `this` confirms the window belongs to this
+/// document without trusting a page-overridable `defaultView` getter.
+const DOCUMENT_WINDOW_JS: &str = r#"function() {
+    const global = (function() { return this; })();
+    return global && global.document === this ? global : null;
+}"#;
 
 async fn press_chain_length(client: &CdpClient, session: &str, chain: &str) -> Option<usize> {
     let response = client
@@ -844,41 +868,105 @@ async fn isolated_node_press_handlers(
     session: &str,
     isolated_object: &str,
 ) -> PressHandlers {
-    let Ok(described) = client
+    let Some((main_object, _)) = page_world_node(client, session, isolated_object).await else {
+        return PressHandlers::Unknown;
+    };
+    let handlers = overlay_press_handlers(client, session, &main_object).await;
+    release_object(client, session, &main_object).await;
+    handlers
+}
+
+/// [`isolated_node_press_handlers`] for the last node on a press path, which
+/// also reads the window when that node is a document. The browser's own
+/// `nodeType` decides, so page script cannot make its document look like
+/// something else and skip the window.
+async fn isolated_node_and_window_press_handlers(
+    client: &CdpClient,
+    session: &str,
+    isolated_object: &str,
+) -> PressHandlers {
+    let Some((main_object, node_type)) = page_world_node(client, session, isolated_object).await
+    else {
+        return PressHandlers::Unknown;
+    };
+    let mut handlers = overlay_press_handlers(client, session, &main_object).await;
+    if handlers != PressHandlers::Present && node_type == Some(DOCUMENT_NODE) {
+        match document_window_press_handlers(client, session, &main_object).await {
+            PressHandlers::None => {}
+            other => handlers = other,
+        }
+    }
+    release_object(client, session, &main_object).await;
+    handlers
+}
+
+/// The page-world handle of a node found in the isolated world, with the
+/// `nodeType` the browser reports for it.
+async fn page_world_node(
+    client: &CdpClient,
+    session: &str,
+    isolated_object: &str,
+) -> Option<(String, Option<i64>)> {
+    let described = client
         .send_command(
             "DOM.describeNode",
             Some(serde_json::json!({ "objectId": isolated_object })),
             Some(session),
         )
         .await
-    else {
-        return PressHandlers::Unknown;
-    };
-    let Some(backend_node_id) = described
+        .ok()?;
+    let backend_node_id = described
         .pointer("/node/backendNodeId")
-        .and_then(Value::as_i64)
-    else {
-        return PressHandlers::Unknown;
-    };
-    let Ok(resolved) = client
+        .and_then(Value::as_i64)?;
+    let node_type = described.pointer("/node/nodeType").and_then(Value::as_i64);
+    let resolved = client
         .send_command(
             "DOM.resolveNode",
             Some(serde_json::json!({ "backendNodeId": backend_node_id })),
             Some(session),
         )
         .await
+        .ok()?;
+    let main_object = resolved
+        .pointer("/object/objectId")
+        .and_then(Value::as_str)
+        .map(String::from)?;
+    Some((main_object, node_type))
+}
+
+/// The press handlers of the window that holds `document_object`, a page-world
+/// document handle. A window the browser cannot name is `Unknown`.
+async fn document_window_press_handlers(
+    client: &CdpClient,
+    session: &str,
+    document_object: &str,
+) -> PressHandlers {
+    let Ok(response) = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": document_object,
+                "functionDeclaration": DOCUMENT_WINDOW_JS,
+                "returnByValue": false,
+            })),
+            Some(session),
+        )
+        .await
     else {
         return PressHandlers::Unknown;
     };
-    let Some(main_object) = resolved
-        .pointer("/object/objectId")
+    if response.get("exceptionDetails").is_some() {
+        return PressHandlers::Unknown;
+    }
+    let Some(window_object) = response
+        .pointer("/result/objectId")
         .and_then(Value::as_str)
         .map(String::from)
     else {
         return PressHandlers::Unknown;
     };
-    let handlers = overlay_press_handlers(client, session, &main_object).await;
-    release_object(client, session, &main_object).await;
+    let handlers = overlay_press_handlers(client, session, &window_object).await;
+    release_object(client, session, &window_object).await;
     handlers
 }
 
@@ -1867,8 +1955,23 @@ if (failures > 0) process.exitCode = 1;
         Result<Option<Delivery>, String>,
         std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     ) {
+        press_chain_check_with_window(verdict, listeners, None).await
+    }
+
+    /// [`press_chain_check`] where the path ends on a document, whose window
+    /// the page world names with `window.0` and whose listeners answer with
+    /// `window.1`. Without `window`, the last node is not a document.
+    async fn press_chain_check_with_window(
+        verdict: Value,
+        listeners: Vec<Result<Value, String>>,
+        window: Option<(Value, Result<Value, String>)>,
+    ) -> (
+        Result<Option<Delivery>, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
         let count = listeners.len();
         let listeners = std::sync::Arc::new(listeners);
+        let window = std::sync::Arc::new(window);
         let (client, calls) = crate::native::test_support::mock_cdp(move |request| {
             let params = &request["params"];
             match request["method"].as_str().unwrap_or_default() {
@@ -1891,6 +1994,12 @@ if (failures > 0) process.exitCode = 1;
                         .contains("allowOverlay")
                     {
                         return Ok(serde_json::json!({ "result": verdict }));
+                    }
+                    if params["functionDeclaration"] == DOCUMENT_WINDOW_JS {
+                        return match window.as_ref() {
+                            Some((named, _)) => Ok(named.clone()),
+                            None => Err("the window was read for a non-document".to_string()),
+                        };
                     }
                     if params["returnByValue"] == true {
                         return Ok(
@@ -1917,10 +2026,21 @@ if (failures > 0) process.exitCode = 1;
                 "DOM.describeNode" => {
                     let object = params["objectId"].as_str().unwrap_or_default();
                     let index: i64 = object.trim_start_matches("isolated-").parse().unwrap_or(-1);
+                    if window.is_some() && index + 1 == count as i64 {
+                        return Ok(serde_json::json!({
+                            "node": { "backendNodeId": 200 + index, "nodeType": DOCUMENT_NODE }
+                        }));
+                    }
                     Ok(serde_json::json!({ "node": { "backendNodeId": 200 + index } }))
                 }
                 "DOMDebugger.getEventListeners" => {
                     let object = params["objectId"].as_str().unwrap_or_default();
+                    if object == "page-window" {
+                        return match window.as_ref() {
+                            Some((_, answer)) => answer.clone(),
+                            None => Err("an unexpected window was inspected".to_string()),
+                        };
+                    }
                     let index = object
                         .trim_start_matches("main-")
                         .parse::<i64>()
@@ -2132,6 +2252,115 @@ if (failures > 0) process.exitCode = 1;
         assert_eq!(delivery, Ok(None));
     }
 
+    fn page_window() -> Value {
+        serde_json::json!({
+            "result": { "type": "object", "className": "Window", "objectId": "page-window" }
+        })
+    }
+
+    #[tokio::test]
+    async fn campaign_click_overlay_listener_check_reads_the_window_above_the_document() {
+        // The child, the link and the document are quiet, and so is the window
+        // the press bubbles on to: the covering link is the same press.
+        let quiet = || {
+            vec![
+                Ok(serde_json::json!({ "listeners": [] })),
+                Ok(serde_json::json!({ "listeners": [] })),
+                Ok(serde_json::json!({ "listeners": [] })),
+            ]
+        };
+        let (delivery, calls) = press_chain_check_with_window(
+            covering_link(),
+            quiet(),
+            Some((
+                page_window(),
+                Ok(serde_json::json!({ "listeners": [reported("keydown")] })),
+            )),
+        )
+        .await;
+        assert_eq!(delivery, Ok(Some(Delivery::Pointer)));
+        {
+            let calls = calls.lock().unwrap();
+            // The window is named from the document's page-world handle, and its
+            // listeners are read on that page-world window.
+            let named: Vec<&Value> = calls
+                .iter()
+                .filter(|call| call["params"]["functionDeclaration"] == DOCUMENT_WINDOW_JS)
+                .collect();
+            assert_eq!(named.len(), 1);
+            assert_eq!(named[0]["params"]["objectId"], "main-202");
+            assert!(calls.iter().any(|call| {
+                call["method"] == "DOMDebugger.getEventListeners"
+                    && call["params"]["objectId"] == "page-window"
+            }));
+        }
+
+        // A press handler on the window sees the press and can cancel or
+        // redirect it, so the covering link is a different press.
+        for press in PRESS_EVENTS {
+            let (delivery, _) = press_chain_check_with_window(
+                covering_link(),
+                quiet(),
+                Some((
+                    page_window(),
+                    Ok(serde_json::json!({ "listeners": [reported(press)] })),
+                )),
+            )
+            .await;
+            assert_eq!(
+                delivery,
+                Ok(None),
+                "a window {press} handler refuses the overlay"
+            );
+        }
+
+        // The face's keyboard path refuses a window click handler as well.
+        let (delivery, _) = press_chain_check_with_window(
+            serde_json::json!({ "type": "string", "value": "keyboard" }),
+            quiet(),
+            Some((
+                page_window(),
+                Ok(serde_json::json!({ "listeners": [reported("click")] })),
+            )),
+        )
+        .await;
+        assert_eq!(delivery, Ok(None));
+
+        // A window the browser cannot name, or whose listeners it does not
+        // report, leaves the path unverified.
+        for (named, answer) in [
+            (
+                serde_json::json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
+                Ok(serde_json::json!({ "listeners": [] })),
+            ),
+            (
+                serde_json::json!({
+                    "result": { "type": "object" },
+                    "exceptionDetails": { "text": "Uncaught" }
+                }),
+                Ok(serde_json::json!({ "listeners": [] })),
+            ),
+            (page_window(), Ok(serde_json::json!({}))),
+            (page_window(), Err("not supported".to_string())),
+        ] {
+            let (delivery, _) =
+                press_chain_check_with_window(covering_link(), quiet(), Some((named, answer)))
+                    .await;
+            let error = delivery.expect_err("an unverified window refuses the overlay");
+            assert!(error.contains("did not report"), "{error}");
+        }
+    }
+
+    #[test]
+    fn campaign_click_window_read_does_not_trust_page_getters() {
+        // The window comes from the realm's own global, not `defaultView`, and
+        // is checked against the document through the unforgeable `document`.
+        assert!(!DOCUMENT_WINDOW_JS.contains("defaultView"));
+        assert!(!DOCUMENT_WINDOW_JS.contains("use strict"));
+        assert!(DOCUMENT_WINDOW_JS.contains("(function() { return this; })()"));
+        assert!(DOCUMENT_WINDOW_JS.contains("global.document === this"));
+    }
+
     #[test]
     fn campaign_click_selector_path_shares_the_overlay_comparator() {
         // Both paths accept exactly the same overlay links, so the selector
@@ -2139,6 +2368,38 @@ if (failures > 0) process.exitCode = 1;
         let blocker = crate::native::element::blocker_at_js();
         assert!(blocker.contains(SAME_DESTINATION_JS.trim()));
         assert!(blocker.contains(OVERLAY_REACHES_JS.trim()));
+    }
+
+    #[test]
+    fn campaign_click_selector_path_treats_media_controls_as_interactive() {
+        // `overlayReaches` runs on each path's own interactive list. Media with
+        // native controls owns the press on the ref path, so the selector path's
+        // list names it too, and a covering link whose hit child is
+        // `<audio controls>` is refused on both paths instead of operating the
+        // player.
+        let list = |source: &str, name: &str| {
+            let start = source
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} is defined"));
+            let rest = &source[start..];
+            let open = rest.find('\'').unwrap() + 1;
+            let close = open + rest[open..].find('\'').unwrap();
+            rest[open..close]
+                .split(", ")
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let reference = list(RELATION_HELPERS_JS, "const INTERACTIVE =");
+        let blocker = crate::native::element::blocker_at_js();
+        let selector = list(&blocker, "const interactiveSel =");
+        for media in ["video[controls]", "audio[controls]"] {
+            assert!(reference.iter().any(|entry| entry == media), "{media}");
+            assert!(selector.iter().any(|entry| entry == media), "{media}");
+        }
+        // The overlay rules embedded in the blocker use that same list.
+        let reaches = blocker.find("const overlayReaches").unwrap();
+        let defined = blocker.find("const isInteractive").unwrap();
+        assert!(defined < reaches);
     }
 
     #[test]

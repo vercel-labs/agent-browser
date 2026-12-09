@@ -1904,7 +1904,9 @@ const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant, allo
         hit = d.elementFromPoint(lx, ly);
     }
     if (!hit || hit === el) return null;
-    const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
+    // Media with native controls owns the press, as in the ref path's list: a
+    // press on <audio controls> operates the audio, not a link around it.
+    const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, video[controls], audio[controls], [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
     const isInteractive = (n) => !!n && ((n.matches && n.matches(interactiveSel)) || typeof n.onclick === 'function');
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     for (let n = hit; n; n = up(n)) {

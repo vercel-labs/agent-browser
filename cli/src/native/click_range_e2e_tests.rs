@@ -354,15 +354,9 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         " onclick='window.__fragB=(window.__fragB||0)+1; return false'></a>",
         "</article>",
         "<script>",
-        // A window-level observer records which element took each press and
-        // stops the navigation, so the same page stays loaded. It sits above the
-        // document, outside the press path the guard inspects, so it does not
-        // itself make the overlay a different press.
-        "window.__pressed = [];",
-        "window.addEventListener('click', (e) => {",
-        "  window.__pressed.push(e.target.id || e.target.tagName.toLowerCase());",
-        "  e.preventDefault();",
-        "}, true);",
+        // No press listener sits on the document or the window: both are on
+        // the path the guard inspects, so either would make every overlay here
+        // a different press. Accepted presses are seen by where they navigate.
         // The hit-tested child of an overlay link running its own click handler
         // makes that overlay a different press, however passive the link is.
         "document.getElementById('scripted-face').addEventListener('click', () => {",
@@ -388,17 +382,10 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         })
         .map(|(reference, _)| reference.clone())
         .unwrap_or_else(|| panic!("no link ref named New bridge opens downtown: {snapshot}"));
-    let scripted_ref = refs
-        .iter()
-        .find(|(_, metadata)| {
-            metadata["role"].as_str() == Some("link")
-                && metadata["name"].as_str() == Some("Scripted story")
-        })
-        .map(|(reference, _)| reference.clone())
-        .unwrap_or_else(|| panic!("no link ref named Scripted story: {snapshot}"));
 
     // Both links open the same page, so the press lands on the overlay: the ref
     // path (CDP relation) and the selector path (page-script blocker) agree.
+    // Each accepted press opens the story, and the page is loaded again after.
     for (id, selector) in [
         ("headline-ref", format!("@{headline_ref}")),
         ("headline-selector", "#headline".to_string()),
@@ -410,15 +397,36 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
             )
             .await,
         );
+        assert_evaluate(
+            &mut state,
+            &format!("{id}-path"),
+            "location.pathname",
+            json!("/story/2"),
+        )
+        .await;
+        assert_success(
+            &execute_command(
+                &json!({"id": format!("{id}-back"), "action": "navigate", "url": url}),
+                &mut state,
+            )
+            .await,
+        );
     }
-    assert_evaluate(
-        &mut state,
-        "pressed",
-        "JSON.stringify(window.__pressed)",
-        json!("[\"overlay\",\"overlay\"]"),
-    )
-    .await;
     assert_evaluate(&mut state, "path", "location.pathname", json!("/")).await;
+
+    let snapshot =
+        execute_command(&json!({"id": "snap-2", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let scripted_ref = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object")
+        .iter()
+        .find(|(_, metadata)| {
+            metadata["role"].as_str() == Some("link")
+                && metadata["name"].as_str() == Some("Scripted story")
+        })
+        .map(|(reference, _)| reference.clone())
+        .unwrap_or_else(|| panic!("no link ref named Scripted story: {snapshot}"));
 
     // Only a plain left click may pass: a right click, a modified click and a
     // double click all press the overlay twice or with the wrong button, so
@@ -448,8 +456,8 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
     assert_evaluate(
         &mut state,
         "pressed-unchanged",
-        "window.__pressed.length",
-        json!(2),
+        "location.pathname",
+        json!("/"),
     )
     .await;
 
@@ -507,6 +515,155 @@ async fn e2e_campaign_click_link_under_same_destination_overlay() {
         json!(0),
     )
     .await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_click_overlay_refuses_window_handlers_and_media_controls() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        // A plain overlay link to the same page as the headline.
+        "<article style='position:relative;width:260px;height:60px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='headline' href='/story/2'>New bridge opens downtown</a></h3>",
+        "<a id='overlay' href='/story/2' tabindex='-1' style='position:absolute;inset:0'></a>",
+        "</article>",
+        // An overlay link to the same page whose hit child is an audio player
+        // with native controls: the press operates the player, not the link.
+        "<article style='position:relative;width:300px;height:60px;margin:20px'>",
+        "<h3 style='margin:4px'><a id='podcast' href='/story/7'>Podcast episode</a></h3>",
+        "<a id='player' href='/story/7' tabindex='-1' style='position:absolute;inset:0'>",
+        "<audio id='audio' controls style='display:block;width:100%;height:100%'></audio></a>",
+        "</article>",
+        "</body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let snapshot = execute_command(&json!({"id": "snap", "action": "snapshot"}), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs should be an object")
+        .clone();
+    let ref_named = |name: &str| {
+        refs.iter()
+            .find(|(_, metadata)| {
+                metadata["role"].as_str() == Some("link") && metadata["name"].as_str() == Some(name)
+            })
+            .map(|(reference, _)| format!("@{reference}"))
+            .unwrap_or_else(|| panic!("no link ref named {name}"))
+    };
+    let podcast_ref = ref_named("Podcast episode");
+
+    // Media with native controls inside the covering link owns the press, so
+    // the selector path refuses it exactly as the ref path does.
+    for (id, selector) in [
+        ("audio-selector", "#podcast".to_string()),
+        ("audio-ref", podcast_ref),
+    ] {
+        let refused = execute_command(
+            &json!({"id": id, "action": "click", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            refused["success"], false,
+            "expected {id} to be refused: {refused}"
+        );
+    }
+    assert_evaluate(&mut state, "audio-path", "location.pathname", json!("/")).await;
+
+    // A window click handler sees every press in the page and can cancel or
+    // redirect it, so a covering link no longer stands in for the headline.
+    assert_evaluate(
+        &mut state,
+        "arm",
+        "window.__redirected = 0; \
+         window.addEventListener('click', (e) => { window.__redirected += 1; e.preventDefault(); }); \
+         'armed'",
+        json!("armed"),
+    )
+    .await;
+    let headline_ref = ref_named("New bridge opens downtown");
+    for (id, selector) in [
+        ("window-ref", headline_ref),
+        ("window-selector", "#headline".to_string()),
+    ] {
+        let refused = execute_command(
+            &json!({"id": id, "action": "click", "selector": selector}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(
+            refused["success"], false,
+            "expected {id} to be refused: {refused}"
+        );
+    }
+    assert_evaluate(&mut state, "window-ran", "window.__redirected", json!(0)).await;
+    assert_evaluate(&mut state, "window-path", "location.pathname", json!("/")).await;
+
+    assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_campaign_fill_range_key_never_moves_a_sibling_that_takes_the_focus() {
+    let (url, server) = campaign_serve(concat!(
+        "<!doctype html><body style='margin:0'>",
+        "<input id='r' type='range' min='0' max='100' value='10' aria-label='Target'>",
+        "<input id='sibling' type='range' min='0' max='100' value='50' aria-label='Sibling'>",
+        "<script>",
+        "const r = document.getElementById('r');",
+        "const sibling = document.getElementById('sibling');",
+        // The page hands the focus on to the sibling just after the target takes
+        // it: the microtask runs once the fill's focus check has passed and
+        // before its key press arrives.
+        "r.addEventListener('focus', () => { queueMicrotask(() => sibling.focus()); });",
+        "window.__siblingEvents = 0;",
+        "for (const name of ['keydown', 'keyup', 'input', 'change']) sibling.addEventListener(name, () => { window.__siblingEvents += 1; });",
+        "</script></body>"
+    ))
+    .await;
+
+    let mut state = DaemonState::new();
+    campaign_open(&mut state, &url).await;
+
+    let fill = execute_command(
+        &json!({"id": "fill", "action": "fill", "selector": "#r", "value": "40"}),
+        &mut state,
+    )
+    .await;
+    // Whatever the fill reports, the key never moves the sibling.
+    assert_evaluate(
+        &mut state,
+        "sibling",
+        "document.getElementById('sibling').value",
+        json!("50"),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "sibling-events",
+        "window.__siblingEvents",
+        json!(0),
+    )
+    .await;
+    // A fill that succeeds left the target on the value asked for.
+    if fill["success"] == true {
+        assert_evaluate(
+            &mut state,
+            "value",
+            "document.getElementById('r').value",
+            json!("40"),
+        )
+        .await;
+    }
 
     assert_success(&execute_command(&json!({"id": "close", "action": "close"}), &mut state).await);
     server.abort();

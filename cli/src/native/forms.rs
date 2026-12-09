@@ -748,10 +748,25 @@ const RANGE_PLAN_JS: &str = r#"function(value) {
         };
     }"#;
 
+/// The property a staged range keeps its key guard under, so the release script
+/// finds the guard the staging script installed.
+const RANGE_KEY_GUARD: &str = "agent-browser.range-key-guard";
+
 /// Stages the control at `staged` without firing an event, and focuses it so the
 /// key press reaches it. Reports whether the control holds the staged value and
 /// the page focused it.
-const RANGE_STAGE_JS: &str = r#"function(staged) {
+///
+/// The focus check and the key press are separate browser calls, so a page can
+/// move the focus in between, and the key then lands on whatever holds it. A
+/// guard installed here, in the same call as the focus check, watches the key at
+/// the window before any element sees it: a press that reaches the control is
+/// recorded, and one that reaches any other element is cancelled, so it moves
+/// nothing. A cancelled keydown and a cancelled keyup are recorded apart: only
+/// a keydown the guard cancelled proves the press moved nothing. A keyup alone
+/// can follow a keydown the guard never saw, such as one delivered inside a
+/// frame that then moved the focus back out. [`RANGE_RELEASE_JS`] removes the
+/// guard and reports what it saw.
+const RANGE_STAGE_JS: &str = r#"function(staged, key, guardName) {
         /*RETARGET*/
         const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
         set.call(el, String(staged));
@@ -760,8 +775,111 @@ const RANGE_STAGE_JS: &str = r#"function(staged) {
         // A range input inside a shadow root focuses within that root, where
         // `document.activeElement` only names the host.
         const root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
-        return { staged: Boolean(root) && root.activeElement === el };
+        if (!root || root.activeElement !== el) return { staged: false };
+        const view = el.ownerDocument && el.ownerDocument.defaultView;
+        if (!view) return { staged: false };
+        const slot = Symbol.for(guardName);
+        const previous = el[slot];
+        if (previous && previous.release) previous.release();
+        const guard = { seen: false, misdirectedKeydown: false, strayKeyup: false };
+        const watch = (event) => {
+            if (!event.isTrusted || event.key !== key) return;
+            const path = event.composedPath ? event.composedPath() : [];
+            const origin = path.length ? path[0] : event.target;
+            if (origin === el) {
+                if (event.type === 'keydown') guard.seen = true;
+                return;
+            }
+            // Focus moved before the press: the key belongs to the fill, not
+            // to the element that now holds the focus.
+            if (event.type === 'keydown') guard.misdirectedKeydown = true;
+            else guard.strayKeyup = true;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        };
+        const done = (event) => {
+            if (event.isTrusted && event.key === key) guard.release();
+        };
+        view.addEventListener('keydown', watch, true);
+        view.addEventListener('keyup', watch, true);
+        // Registered after `watch`, so it runs once the release is judged.
+        view.addEventListener('keyup', done, true);
+        let timer = null;
+        guard.release = () => {
+            view.removeEventListener('keydown', watch, true);
+            view.removeEventListener('keyup', watch, true);
+            view.removeEventListener('keyup', done, true);
+            if (timer !== null) view.clearTimeout(timer);
+            timer = null;
+        };
+        timer = view.setTimeout(guard.release, 5000);
+        Object.defineProperty(el, slot, { value: guard, configurable: true });
+        return { staged: true };
     }"#;
+
+/// Removes the key guard [`RANGE_STAGE_JS`] installed and reports what it saw:
+/// whether the keydown reached the control, whether a keydown landed elsewhere
+/// and was cancelled, and whether only a keyup landed elsewhere. A guard that is
+/// gone reports `installed: false`.
+const RANGE_RELEASE_JS: &str = r#"function(guardName) {
+        /*RETARGET*/
+        const slot = Symbol.for(guardName);
+        const guard = el[slot];
+        if (!guard || !guard.release) return { installed: false };
+        guard.release();
+        delete el[slot];
+        return {
+            installed: true,
+            seen: guard.seen === true,
+            misdirectedKeydown: guard.misdirectedKeydown === true,
+            strayKeyup: guard.strayKeyup === true,
+        };
+    }"#;
+
+/// Where the guard saw the key a range fill pressed.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyLanding {
+    /// The control received the key.
+    Target,
+    /// The keydown reached another element in the control's window and the
+    /// guard cancelled it there, so the press moved nothing.
+    Elsewhere,
+    /// The guard never saw the keydown, or could not be read, so the key may
+    /// have changed something the guard cannot watch, such as an element in
+    /// another frame. A keyup cancelled elsewhere does not change this: the
+    /// keydown before it may have landed where the guard cannot see.
+    Unseen,
+}
+
+fn key_landing(released: &Value) -> KeyLanding {
+    let flag = |name: &str| released.get(name).and_then(Value::as_bool) == Some(true);
+    if !flag("installed") {
+        KeyLanding::Unseen
+    } else if flag("misdirectedKeydown") {
+        KeyLanding::Elsewhere
+    } else if flag("seen") {
+        KeyLanding::Target
+    } else {
+        KeyLanding::Unseen
+    }
+}
+
+/// The failure for a range fill whose key press may have reached another
+/// element. The text is fixed here; nothing the page returns reaches it.
+fn range_key_lost_error(target: &str) -> String {
+    format!(
+        "The arrow key that commits the fill of '{target}' did not reach it: the focus moved away while the fill was in progress, so the fill was stopped. The field may hold a value one step from the one requested; fill it again once the focus stays on it."
+    )
+}
+
+/// The failure for a range fill whose key press failed to send after it may
+/// have reached the page, when the guard did not see the keydown cancelled. The
+/// text is fixed here; nothing the page returns reaches it.
+fn range_key_unconfirmed_error(target: &str) -> String {
+    format!(
+        "The arrow key that commits the fill of '{target}' could not be sent in full, and it may already have reached the page, so the fill was stopped. The field may hold a value one step from the one requested; fill it again."
+    )
+}
 
 /// Whether ArrowUp lowers a range's value in a writing mode. Measured in
 /// Chromium: a horizontal range always raises the value with ArrowUp, whatever
@@ -827,33 +945,87 @@ async fn range_step(
     }))
 }
 
+/// How a range fill by key press ended.
+#[derive(Debug)]
+enum RangeFill {
+    /// The key committed the fill.
+    Filled(FormOutcome),
+    /// No key could commit the fill, and nothing but the control moved, so the
+    /// caller sets the value directly.
+    Direct,
+    /// The key may have reached another element, so the fill fails with this
+    /// message instead of setting the value and reporting success.
+    KeyLost(String),
+}
+
 /// Fills a range input the way a person's last change does: the control is
 /// staged one native step short of the value asked for, one arrow key press
-/// commits it, and the value the control holds afterwards is reported. `None`
-/// means the control cannot be moved by a key, so the caller sets it directly.
-async fn fill_range(
-    control: &mut impl FormControl,
-    value: &str,
-) -> Result<Option<FormOutcome>, CallError> {
+/// commits it, and the value the control holds afterwards is reported.
+/// [`RangeFill::Direct`] means the control cannot be moved by a key, so the
+/// caller sets it directly.
+/// A key the guard could not place on the control is a failure: it may have
+/// changed another element, so the fill does not report success.
+async fn fill_range(control: &mut impl FormControl, value: &str) -> Result<RangeFill, CallError> {
     let Some(step) = range_step(control, value).await? else {
-        return Ok(None);
+        return Ok(RangeFill::Direct);
     };
     let stage_js = RANGE_STAGE_JS.replace("/*RETARGET*/", RETARGET_JS);
-    let staged = match control.call(&stage_js, vec![json!(step.staged)]).await {
+    let staged = match control
+        .call(
+            &stage_js,
+            vec![json!(step.staged), json!(step.key), json!(RANGE_KEY_GUARD)],
+        )
+        .await
+    {
         Ok(staged) => staged,
-        Err(CallError::Threw) => return Ok(None),
+        Err(CallError::Threw) => return Ok(RangeFill::Direct),
         Err(error) => return Err(error),
     };
     if staged.get("staged").and_then(Value::as_bool) != Some(true) {
-        return Ok(None);
+        return Ok(RangeFill::Direct);
     }
-    match control.press_key(step.key).await {
+    let pressed = control.press_key(step.key).await;
+    // A dialog the key opened blocks every script until it closes; the guard
+    // takes itself off after the key's release or a short time, so it cancels
+    // none of the page's own later keys.
+    if matches!(pressed, Err(CallError::Dialog)) {
+        return Err(CallError::Dialog);
+    }
+    // Otherwise it comes off now, whatever the press did.
+    let release_js = RANGE_RELEASE_JS.replace("/*RETARGET*/", RETARGET_JS);
+    let released = control
+        .call(&release_js, vec![json!(RANGE_KEY_GUARD)])
+        .await;
+    match pressed {
         Ok(true) => {}
-        Ok(false) => return Ok(None),
+        Ok(false) => return Ok(RangeFill::Direct),
         Err(CallError::Dialog) => return Err(CallError::Dialog),
-        // The press failed after the control was staged; the direct set below
-        // still leaves the value asked for.
-        Err(_) => return Ok(None),
+        // The send started, so the key may have gone out. Only a keydown the
+        // guard cancelled on another element proves nothing moved, and then the
+        // caller sets the value directly; anything else stops the fill.
+        Err(_) => {
+            return Ok(match released.as_ref().map(key_landing) {
+                Ok(KeyLanding::Elsewhere) => RangeFill::Direct,
+                Err(CallError::Dialog) => return Err(CallError::Dialog),
+                _ => RangeFill::KeyLost(range_key_unconfirmed_error(control.target())),
+            })
+        }
+    }
+    match released {
+        Ok(released) => match key_landing(&released) {
+            KeyLanding::Target => {}
+            // The guard cancelled the keydown where it landed, so nothing else
+            // moved, and the caller sets the exact value directly. A keyup it
+            // cancelled alone is not enough and reads as `Unseen`.
+            KeyLanding::Elsewhere => return Ok(RangeFill::Direct),
+            KeyLanding::Unseen => {
+                return Ok(RangeFill::KeyLost(range_key_lost_error(control.target())))
+            }
+        },
+        Err(CallError::Dialog) => return Err(CallError::Dialog),
+        // The document is gone, so the read below reports the fill unverified.
+        Err(CallError::Gone) => {}
+        Err(_) => return Ok(RangeFill::KeyLost(range_key_lost_error(control.target()))),
     }
     let read = read_after(probe(control)).await?;
     // The key must have landed on the value asked for. A page that cancels the
@@ -866,7 +1038,7 @@ async fn fill_range(
             .as_deref()
             .is_some_and(|held| same_value(held, &step.target));
         if !landed {
-            return Ok(None);
+            return Ok(RangeFill::Direct);
         }
     }
     let warning = if step.snapped {
@@ -877,7 +1049,7 @@ async fn fill_range(
             other => unverified_warning(other),
         }
     };
-    Ok(Some(FormOutcome::warn(warning)))
+    Ok(RangeFill::Filled(FormOutcome::warn(warning)))
 }
 
 /// Whether a value the control reports is the one asked for, allowing only the
@@ -1018,10 +1190,11 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
     if before.value_input {
         if before.is_range() {
             match fill_range(control, value).await {
-                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(RangeFill::Filled(outcome)) => return Ok(outcome),
                 // A range with no step to take, or an engine that cannot press
                 // keys, is set directly below.
-                Ok(None) => {}
+                Ok(RangeFill::Direct) => {}
+                Ok(RangeFill::KeyLost(error)) => return Err(CallError::Failed(error)),
                 Err(CallError::Failed(error)) if form_error_code(&error).is_some() => {
                     return Err(CallError::Failed(error))
                 }
@@ -2164,6 +2337,27 @@ mod tests {
         pressing: bool,
         /// The value a key press leaves behind, when the page moves it.
         press_value: Option<String>,
+        /// The page moves the focus to a sibling range after the staging
+        /// script's focus check and before the key press.
+        focus_moves: bool,
+        /// The sibling range that takes the focus when `focus_moves` is set.
+        sibling: u32,
+        /// The key guard the staging script installed, and what it saw: the
+        /// keydown on the control, a keydown cancelled elsewhere, and a keyup
+        /// cancelled elsewhere.
+        guard: Option<(bool, bool, bool)>,
+        /// The page moves the focus into a range inside an iframe before the
+        /// press, so the keydown lands where the guard cannot see, and that
+        /// range moves the focus back to a parent sibling before the keyup.
+        iframe_keydown: bool,
+        /// The range inside the iframe that takes the keydown.
+        iframe_range: u32,
+        /// The key dispatch reports an error after the key went out.
+        press_fails: bool,
+        /// Overrides what the release script answers.
+        release: Option<Result<Value, CallError>>,
+        /// How many times the release script ran.
+        releases: usize,
     }
 
     impl RangeControl {
@@ -2174,6 +2368,14 @@ mod tests {
                 plan,
                 pressing: true,
                 press_value: None,
+                focus_moves: false,
+                sibling: 50,
+                guard: None,
+                iframe_keydown: false,
+                iframe_range: 50,
+                press_fails: false,
+                release: None,
+                releases: 0,
             }
         }
     }
@@ -2194,7 +2396,31 @@ mod tests {
                     .unwrap_or_default()
                     .to_string();
                 let staged = self.plan["staged"].as_str() == Some(self.value.as_str());
+                // The guard goes in with the focus check, in the same call.
+                if staged
+                    && js.contains("view.addEventListener('keydown', watch, true)")
+                    && args.get(1).and_then(Value::as_str).is_some()
+                    && args.get(2).and_then(Value::as_str) == Some(RANGE_KEY_GUARD)
+                {
+                    self.guard = Some((false, false, false));
+                }
                 return Ok(json!({ "staged": staged }));
+            }
+            if js.contains("delete el[slot]") {
+                self.releases += 1;
+                assert_eq!(args, vec![json!(RANGE_KEY_GUARD)]);
+                if let Some(answer) = self.release.take() {
+                    return answer;
+                }
+                return Ok(match self.guard.take() {
+                    Some((seen, misdirected_keydown, stray_keyup)) => json!({
+                        "installed": true,
+                        "seen": seen,
+                        "misdirectedKeydown": misdirected_keydown,
+                        "strayKeyup": stray_keyup,
+                    }),
+                    None => json!({ "installed": false }),
+                });
             }
             Ok(json!({
                 "tag": "input",
@@ -2226,13 +2452,46 @@ mod tests {
 
         async fn press_key(&mut self, key: &str) -> Result<bool, CallError> {
             self.keys.push(key.to_string());
+            let sent = if self.press_fails {
+                Err(CallError::Failed(
+                    "Input.dispatchKeyEvent failed".to_string(),
+                ))
+            } else {
+                Ok(true)
+            };
+            if self.pressing && self.iframe_keydown {
+                // The keydown steps the range in the iframe, out of the guard's
+                // window; the keyup reaches the parent sibling and is cancelled.
+                self.iframe_range += 1;
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.2 = true;
+                }
+                return sent;
+            }
+            if self.pressing && self.focus_moves {
+                // The key lands on the sibling that took the focus. The guard
+                // cancels both its keydown and keyup there; without one the
+                // sibling steps.
+                match self.guard.as_mut() {
+                    Some(guard) => {
+                        guard.1 = true;
+                        guard.2 = true;
+                    }
+                    None => self.sibling += 1,
+                }
+                return sent;
+            }
             if self.pressing {
+                if let Some(guard) = self.guard.as_mut() {
+                    guard.0 = true;
+                }
                 self.value = match &self.press_value {
                     Some(value) => value.clone(),
                     None => self.plan["stored"].as_str().unwrap_or_default().to_string(),
                 };
+                return sent;
             }
-            Ok(self.pressing)
+            Ok(false)
         }
     }
 
@@ -2242,10 +2501,9 @@ mod tests {
             "15000",
             json!({ "ok": true, "stored": "5000", "staged": "5100", "increases": true }),
         );
-        let outcome = fill_range(&mut control, "5000")
-            .await
-            .unwrap()
-            .expect("a slider ends its fill with a key press");
+        let RangeFill::Filled(outcome) = fill_range(&mut control, "5000").await.unwrap() else {
+            panic!("a slider ends its fill with a key press");
+        };
         // The staged value is one step short, and the key moves it to the value
         // asked for, so the page sees one real change.
         assert_eq!(control.keys, vec!["ArrowUp".to_string()]);
@@ -2259,7 +2517,9 @@ mod tests {
             "0",
             json!({ "ok": true, "stored": "50", "staged": "40", "increases": true, "snapped": true }),
         );
-        let outcome = fill_range(&mut control, "55").await.unwrap().unwrap();
+        let RangeFill::Filled(outcome) = fill_range(&mut control, "55").await.unwrap() else {
+            panic!("an off-step value still ends with a key press");
+        };
         assert_eq!(control.value, "50");
         assert_eq!(outcome.warning.as_deref(), Some(SNAPPED_WARNING));
     }
@@ -2273,14 +2533,285 @@ mod tests {
             json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
         );
         control.press_value = Some("45".to_string());
-        assert!(fill_range(&mut control, "50").await.unwrap().is_none());
+        assert!(matches!(
+            fill_range(&mut control, "50").await.unwrap(),
+            RangeFill::Direct
+        ));
         assert_eq!(control.keys, vec!["ArrowUp".to_string()]);
         // A filler that ends on the value asked for keeps the key press.
         let mut landing = RangeControl::new(
             "0",
             json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
         );
-        assert!(fill_range(&mut landing, "50").await.unwrap().is_some());
+        assert!(matches!(
+            fill_range(&mut landing, "50").await.unwrap(),
+            RangeFill::Filled(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn campaign_range_fill_guards_the_key_against_a_focus_move() {
+        // The page moves the focus to a sibling range between the staging
+        // script's focus check and the key press. The guard installed with the
+        // focus check cancels the key on the sibling, so the sibling keeps its
+        // value, and the caller sets the target directly instead.
+        let mut control = RangeControl::new(
+            "0",
+            json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+        );
+        control.focus_moves = true;
+        assert!(matches!(
+            fill_range(&mut control, "50").await.unwrap(),
+            RangeFill::Direct
+        ));
+        assert_eq!(control.keys, vec!["ArrowUp".to_string()]);
+        assert_eq!(control.sibling, 50, "the sibling range did not move");
+        assert_eq!(
+            control.releases, 1,
+            "the guard is taken off after the press"
+        );
+        assert!(control.guard.is_none());
+
+        // Through `fill`, the target still ends on the value asked for.
+        let mut control = RangeControl::new(
+            "0",
+            json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+        );
+        control.focus_moves = true;
+        let direct = fill_steps(&mut control, "50").await;
+        assert!(direct.is_ok(), "{direct:?}");
+        assert_eq!(control.sibling, 50);
+    }
+
+    #[tokio::test]
+    async fn campaign_range_fill_fails_when_the_key_is_not_seen_on_the_target() {
+        // The guard saw no key on the control: the key may have reached an
+        // element it cannot watch, such as one in another frame. The fill fails
+        // instead of setting the value and reporting success.
+        for release in [
+            Ok(json!({ "installed": true, "seen": false, "misdirectedKeydown": false })),
+            Ok(json!({ "installed": true, "seen": false, "strayKeyup": true })),
+            // The field a guard before this change reported is not evidence.
+            Ok(json!({ "installed": true, "seen": false, "misdirected": true })),
+            Ok(json!({ "installed": false })),
+            Ok(json!({})),
+            Err(CallError::Threw),
+            Err(CallError::Failed(
+                "Runtime.callFunctionOn failed".to_string(),
+            )),
+        ] {
+            let mut control = RangeControl::new(
+                "0",
+                json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+            );
+            control.release = Some(release);
+            let RangeFill::KeyLost(error) = fill_range(&mut control, "50").await.unwrap() else {
+                panic!("an unseen key press fails the fill");
+            };
+            assert!(error.contains("'#r'"), "{error}");
+            assert!(error.contains("focus moved away"), "{error}");
+
+            let mut control = RangeControl::new(
+                "0",
+                json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+            );
+            control.release = Some(Ok(json!({ "installed": true, "seen": false })));
+            let failed = fill_steps(&mut control, "50").await;
+            assert!(
+                matches!(&failed, Err(CallError::Failed(message)) if message.contains("did not reach it")),
+                "{failed:?}"
+            );
+        }
+
+        // A document the key navigated away keeps the earlier unverified read.
+        let mut control = RangeControl::new(
+            "0",
+            json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+        );
+        control.release = Some(Err(CallError::Gone));
+        assert!(matches!(
+            fill_range(&mut control, "50").await.unwrap(),
+            RangeFill::Filled(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn campaign_range_fill_fails_when_only_a_keyup_was_cancelled() {
+        // The keydown reaches a range inside an iframe, out of the guard's
+        // window, and that range moves the focus back to a parent sibling
+        // before the keyup. The guard cancels only the keyup, which does not
+        // authorize the direct fallback: the fill fails instead.
+        let mut control = RangeControl::new(
+            "0",
+            json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+        );
+        control.iframe_keydown = true;
+        let RangeFill::KeyLost(error) = fill_range(&mut control, "50").await.unwrap() else {
+            panic!("a keyup cancelled alone fails the fill");
+        };
+        assert!(error.contains("did not reach it"), "{error}");
+        assert_eq!(
+            control.iframe_range, 51,
+            "the iframe range took the keydown"
+        );
+        assert_eq!(control.value, "40", "the target was not set directly");
+
+        let mut control = RangeControl::new(
+            "0",
+            json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+        );
+        control.iframe_keydown = true;
+        let failed = fill_steps(&mut control, "50").await;
+        assert!(
+            matches!(&failed, Err(CallError::Failed(message)) if message.contains("did not reach it")),
+            "{failed:?}"
+        );
+        assert_eq!(control.value, "40");
+    }
+
+    #[tokio::test]
+    async fn campaign_range_fill_checks_the_guard_when_the_key_dispatch_fails() {
+        let plan = json!({ "ok": true, "stored": "50", "staged": "40", "increases": true });
+
+        // The keydown went out to a sibling in the same window and the guard
+        // cancelled it, so nothing moved and the direct set is safe.
+        let mut control = RangeControl::new("0", plan.clone());
+        control.focus_moves = true;
+        control.press_fails = true;
+        assert!(matches!(
+            fill_range(&mut control, "50").await.unwrap(),
+            RangeFill::Direct
+        ));
+        assert_eq!(control.sibling, 50);
+        assert_eq!(control.releases, 1);
+
+        // Only a keyup was cancelled: the keydown went where the guard cannot
+        // see, so the fill fails.
+        let mut control = RangeControl::new("0", plan.clone());
+        control.iframe_keydown = true;
+        control.press_fails = true;
+        let RangeFill::KeyLost(error) = fill_range(&mut control, "50").await.unwrap() else {
+            panic!("a failed dispatch with only a keyup cancelled fails the fill");
+        };
+        assert!(error.contains("could not be sent in full"), "{error}");
+        assert_eq!(control.value, "40", "the target was not set directly");
+
+        // The keydown reached the control before the dispatch failed, or the
+        // guard is unreadable: no fallback either.
+        for release in [
+            None,
+            Some(Ok(json!({ "installed": false }))),
+            Some(Err(CallError::Gone)),
+            Some(Err(CallError::Threw)),
+        ] {
+            let mut control = RangeControl::new("0", plan.clone());
+            control.press_fails = true;
+            control.release = release;
+            let RangeFill::KeyLost(error) = fill_range(&mut control, "50").await.unwrap() else {
+                panic!("a failed dispatch without a cancelled keydown fails the fill");
+            };
+            assert!(error.contains("'#r'"), "{error}");
+        }
+
+        // Through `fill`, that is an error, not a direct set with a warning.
+        let mut control = RangeControl::new("0", plan);
+        control.iframe_keydown = true;
+        control.press_fails = true;
+        let failed = fill_steps(&mut control, "50").await;
+        assert!(
+            matches!(&failed, Err(CallError::Failed(message)) if message.contains("could not be sent in full")),
+            "{failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_range_fill_skips_the_release_while_a_dialog_is_open() {
+        struct DialogRange(RangeControl);
+        impl FormControl for DialogRange {
+            fn target(&self) -> &str {
+                self.0.target()
+            }
+            async fn call(&mut self, js: &str, args: Vec<Value>) -> Result<Value, CallError> {
+                self.0.call(js, args).await
+            }
+            async fn bind(&mut self, js: &str) -> Result<(), CallError> {
+                self.0.bind(js).await
+            }
+            async fn rebind(&mut self) -> Result<(), CallError> {
+                self.0.rebind().await
+            }
+            async fn insert_text(&mut self, text: &str) -> Result<(), CallError> {
+                self.0.insert_text(text).await
+            }
+            async fn type_text(&mut self, text: &str, delay: Option<u64>) -> Result<(), CallError> {
+                self.0.type_text(text, delay).await
+            }
+            async fn click(&mut self) -> Result<(f64, f64), CallError> {
+                self.0.click().await
+            }
+            async fn press_key(&mut self, _key: &str) -> Result<bool, CallError> {
+                Err(CallError::Dialog)
+            }
+        }
+        let mut control = DialogRange(RangeControl::new(
+            "0",
+            json!({ "ok": true, "stored": "50", "staged": "40", "increases": true }),
+        ));
+        assert!(matches!(
+            fill_range(&mut control, "50").await,
+            Err(CallError::Dialog)
+        ));
+        assert_eq!(control.0.releases, 0);
+    }
+
+    #[test]
+    fn campaign_range_fill_guard_is_installed_with_the_focus_check() {
+        // The guard goes in during the same call that confirms the focus, and
+        // cancels a trusted key that reaches anything but the control.
+        let stage = RANGE_STAGE_JS;
+        let focus = stage.find("root.activeElement !== el").unwrap();
+        let install = stage
+            .find("view.addEventListener('keydown', watch, true)")
+            .unwrap();
+        assert!(focus < install);
+        for needle in [
+            "event.isTrusted",
+            "event.key !== key",
+            "composedPath",
+            "event.preventDefault()",
+            "event.stopImmediatePropagation()",
+            "view.setTimeout(guard.release",
+        ] {
+            assert!(stage.contains(needle), "{needle}");
+        }
+        assert!(RANGE_RELEASE_JS.contains("guard.release()"));
+        assert_eq!(
+            key_landing(&json!({ "installed": true, "seen": true, "misdirectedKeydown": true })),
+            KeyLanding::Elsewhere
+        );
+        assert_eq!(
+            key_landing(&json!({ "installed": true, "misdirectedKeydown": true })),
+            KeyLanding::Elsewhere
+        );
+        // A keyup cancelled elsewhere, with no keydown seen, proves nothing.
+        assert_eq!(
+            key_landing(&json!({ "installed": true, "seen": false, "strayKeyup": true })),
+            KeyLanding::Unseen
+        );
+        assert_eq!(
+            key_landing(&json!({ "installed": true, "seen": true, "strayKeyup": true })),
+            KeyLanding::Target
+        );
+        assert!(stage.contains("if (event.type === 'keydown') guard.misdirectedKeydown = true;"));
+        assert!(stage.contains("else guard.strayKeyup = true;"));
+        assert_eq!(
+            key_landing(&json!({ "installed": true, "seen": true })),
+            KeyLanding::Target
+        );
+        assert_eq!(
+            key_landing(&json!({ "installed": true, "seen": "yes" })),
+            KeyLanding::Unseen
+        );
     }
 
     #[tokio::test]
@@ -2292,9 +2823,15 @@ mod tests {
         control.pressing = false;
         // The engine cannot press keys, or the control has no neighbour: the
         // caller sets the value directly instead.
-        assert!(fill_range(&mut control, "50").await.unwrap().is_none());
+        assert!(matches!(
+            fill_range(&mut control, "50").await.unwrap(),
+            RangeFill::Direct
+        ));
         let mut immobile = RangeControl::new("7", json!({ "immobile": true, "stored": "7" }));
-        assert!(fill_range(&mut immobile, "7").await.unwrap().is_none());
+        assert!(matches!(
+            fill_range(&mut immobile, "7").await.unwrap(),
+            RangeFill::Direct
+        ));
         assert!(immobile.keys.is_empty());
     }
 
