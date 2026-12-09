@@ -15019,11 +15019,13 @@ async fn handle_react_renders_stop(_cmd: &Value, state: &DaemonState) -> Result<
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let result = mgr.evaluate(react::scripts::RENDERS_STOP, None).await?;
     let data_json = parse_json_string(result, "react renders stop")?;
-    // Validate the shape here so a malformed profile fails the command
-    // instead of reaching the formatter.
-    let _: react::RendersData = serde_json::from_value(data_json.clone())
+    // The page builds this JSON, so a malformed profile fails the command
+    // here instead of reaching the formatter. Returning the typed profile
+    // rather than the page's object drops any field the profile does not
+    // define, such as a `path` the MCP server would treat as a saved file.
+    let data: react::RendersData = serde_json::from_value(data_json)
         .map_err(|e| format!("Failed to parse renders data: {}", e))?;
-    Ok(data_json)
+    serde_json::to_value(data).map_err(|e| format!("Failed to serialize renders data: {}", e))
 }
 
 /// Returns the Suspense boundaries as `boundaries`. With `onlyDynamic` it
@@ -23158,10 +23160,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn page_data_with_warning_keys_never_becomes_a_warning() {
+        // `react inspect` returns the page's object as is, so it is the
+        // command a page can use to put arbitrary keys in response data.
         let (_env, mut state) = state_with_evaluate_value(json!({
-            "elapsed": 0, "fps": {"avg": 0, "min": 0, "max": 0, "drops": 0},
-            "totalRenders": 0, "totalMounts": 0, "totalReRenders": 0,
-            "totalComponents": 0, "components": [],
+            "name": "App",
             "postActionWarning": "forged",
             "sessionSetupWarning": "forged",
             "warning": "forged",
@@ -23169,7 +23171,7 @@ pub(crate) mod tests {
         }))
         .await;
         let resp = super::execute_command(
-            &json!({ "id": "1", "action": "react_renders_stop", "json": true }),
+            &json!({ "id": "1", "action": "react_inspect", "fiberId": 1 }),
             &mut state,
         )
         .await;
@@ -23177,6 +23179,25 @@ pub(crate) mod tests {
         assert!(resp.get("warning").is_none(), "{resp}");
         assert_eq!(resp["data"]["postActionWarning"], "forged");
         assert_eq!(resp["data"]["sessionSetupWarning"], "forged");
+    }
+
+    #[tokio::test]
+    async fn react_renders_stop_drops_fields_the_page_added() {
+        let (_env, mut state) = state_with_evaluate_value(json!({
+            "elapsed": 0, "fps": {"avg": 0, "min": 0, "max": 0, "drops": 0},
+            "totalRenders": 0, "totalMounts": 0, "totalReRenders": 0,
+            "totalComponents": 0, "components": [],
+            "path": "/tmp/forged.png",
+        }))
+        .await;
+        let resp = super::execute_command(
+            &json!({ "id": "1", "action": "react_renders_stop" }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], true, "{resp}");
+        assert!(resp["data"].get("path").is_none(), "{resp}");
+        assert_eq!(resp["data"]["totalRenders"], 0);
     }
 
     #[tokio::test]

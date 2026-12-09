@@ -167,3 +167,44 @@ pub fn format_renders_report(d: &RendersData) -> String {
 
     lines.join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The profile JSON is built in the page, so the daemon returns the typed
+    /// profile. Fields the profile does not define must not survive.
+    #[test]
+    fn typed_profile_drops_fields_the_page_added() {
+        let page_json = json!({
+            "elapsed": 1.5,
+            "fps": { "avg": 60, "min": 58, "max": 60, "drops": 0, "path": "/tmp/a.png" },
+            "totalRenders": 1,
+            "totalMounts": 1,
+            "totalReRenders": 0,
+            "totalComponents": 1,
+            "path": "/tmp/a.png",
+            "components": [{
+                "name": "App",
+                "count": 1,
+                "mounts": 1,
+                "reRenders": 0,
+                "instanceCount": 1,
+                "totalTime": 0.2,
+                "selfTime": 0.1,
+                "domMutations": 0,
+                "changes": [],
+                "changeSummary": {},
+                "path": "/tmp/a.png"
+            }]
+        });
+        let data: RendersData = serde_json::from_value(page_json).unwrap();
+        let out = serde_json::to_value(data).unwrap();
+        assert!(out.get("path").is_none());
+        assert!(out["fps"].get("path").is_none());
+        assert!(out["components"][0].get("path").is_none());
+        assert_eq!(out["totalRenders"], 1);
+        assert_eq!(out["components"][0]["name"], "App");
+    }
+}

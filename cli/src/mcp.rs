@@ -2823,19 +2823,31 @@ fn call_cli_tool_at(
     literal_start: Option<usize>,
     stdin_body: Option<String>,
 ) -> Result<Value, ProtocolError> {
-    call_cli_tool_rewriting(arguments, command_args, literal_start, stdin_body, None)
+    call_cli_tool_rewriting(
+        arguments,
+        command_args,
+        literal_start,
+        stdin_body,
+        None,
+        false,
+    )
 }
 
 /// Runs a CLI command for a tool call. `rewrite_data` may reshape the `data`
 /// of a successful response before it becomes the tool result, so the text
 /// content and `structuredContent` are built from the reshaped response and
 /// pass through the same output safeguards as every other tool.
+///
+/// `attach_image` is set only for tools whose `data.path` names an image the
+/// command itself saved. Other responses can carry page-controlled data, so a
+/// `path` in them must never be read from disk.
 fn call_cli_tool_rewriting(
     arguments: &Value,
     command_args: Vec<String>,
     literal_start: Option<usize>,
     stdin_body: Option<String>,
     rewrite_data: Option<fn(&mut Value)>,
+    attach_image: bool,
 ) -> Result<Value, ProtocolError> {
     validate_arguments_object(arguments)?;
     let settings = server_settings();
@@ -2908,9 +2920,10 @@ fn call_cli_tool_rewriting(
     if let Some(rewrite_data) = rewrite_data {
         rewrite_response_data(&mut run, rewrite_data);
     }
-    Ok(tool_result_from_run_with_options(
+    Ok(tool_result_from_run_with_image(
         run,
         &settings.output_options(),
+        attach_image,
     ))
 }
 
@@ -4021,7 +4034,7 @@ fn call_wait_download(arguments: &Value) -> Result<Value, ProtocolError> {
 
 fn call_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
     let (args, literal_start) = screenshot_command_args(arguments)?;
-    call_cli_tool_at(arguments, args, literal_start, None)
+    call_cli_tool_rewriting(arguments, args, literal_start, None, None, true)
 }
 
 fn screenshot_command_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
@@ -4760,7 +4773,7 @@ fn call_react_tool(
 ) -> Result<Value, ProtocolError> {
     let structured = optional_bool(arguments, "json")?.unwrap_or(false);
     let rewrite = if structured { None } else { as_text };
-    call_cli_tool_rewriting(arguments, args, None, None, rewrite)
+    call_cli_tool_rewriting(arguments, args, None, None, rewrite, false)
 }
 
 /// Replaces the `nodes` of a `react tree` response with the formatted `tree`.
@@ -5414,8 +5427,22 @@ fn tool_result_from_run(run: CliRun) -> Value {
 }
 
 /// Convert CLI output into an MCP tool result, applying the server's
-/// `--max-output` and `--content-boundaries` settings to page content.
+/// `--max-output` and `--content-boundaries` settings to page content. Never
+/// attaches image content.
+#[cfg(test)]
 fn tool_result_from_run_with_options(run: CliRun, opts: &crate::output::OutputOptions) -> Value {
+    tool_result_from_run_with_image(run, opts, false)
+}
+
+/// Like `tool_result_from_run_with_options`. With `attach_image`, a small
+/// PNG/JPEG at the response's `data.path` is also returned as image content.
+/// Only pass `true` for a command that wrote that file itself: the path is
+/// read from disk, and other responses can carry page-controlled data.
+fn tool_result_from_run_with_image(
+    run: CliRun,
+    opts: &crate::output::OutputOptions,
+    attach_image: bool,
+) -> Value {
     let parsed = serde_json::from_str::<Value>(run.stdout.trim()).ok();
     let cli_success = parsed
         .as_ref()
@@ -5428,7 +5455,7 @@ fn tool_result_from_run_with_options(run: CliRun, opts: &crate::output::OutputOp
         "text": tool_text(parsed.as_ref(), &run.stdout, &run.stderr, opts),
     })];
 
-    if success {
+    if success && attach_image {
         if let Some(image) = parsed.as_ref().and_then(image_content_from_response) {
             content.push(image);
         }
@@ -9807,6 +9834,29 @@ mod tests {
             webmcp_list_args(&json!({})).unwrap(),
             vec!["webmcp", "list"]
         );
+    }
+
+    #[test]
+    fn image_content_is_attached_only_for_image_producing_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.png");
+        fs::write(&path, b"not really a png").unwrap();
+        let run = || CliRun {
+            exit_code: Some(0),
+            stdout: json!({"success": true, "data": {"path": path.to_string_lossy()}}).to_string(),
+            stderr: String::new(),
+        };
+        let opts = crate::output::OutputOptions::default();
+
+        // A response that only happens to carry a `path`, which a page can
+        // forge in data it controls, must not have that file read from disk.
+        let result = tool_result_from_run_with_image(run(), &opts, false);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "text");
+
+        let result = tool_result_from_run_with_image(run(), &opts, true);
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
     }
 
     #[test]
