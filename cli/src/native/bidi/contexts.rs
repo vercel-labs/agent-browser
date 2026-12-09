@@ -45,6 +45,8 @@ pub struct Removed {
     pub contexts: HashSet<String>,
     /// True when the active context was among them, so another one took over.
     pub active_changed: bool,
+    /// True when the active top-level tab changed, excluding frame-only fallback.
+    pub active_tab_changed: bool,
 }
 
 /// Every browsing context of one Firefox session. All questions about tab ownership, cookie
@@ -56,6 +58,8 @@ pub struct Contexts {
     next_tab: u32,
     owned_user_contexts: HashSet<String>,
     pin: PinState,
+    follow_opened_tabs: bool,
+    opened_in_background: Vec<u32>,
 }
 
 impl Default for Contexts {
@@ -66,6 +70,8 @@ impl Default for Contexts {
             next_tab: 1,
             owned_user_contexts: HashSet::new(),
             pin: PinState::Off,
+            follow_opened_tabs: false,
+            opened_in_background: Vec::new(),
         }
     }
 }
@@ -81,7 +87,23 @@ impl Contexts {
             ..Self::default()
         };
         contexts.sync(tree);
+        contexts.opened_in_background.clear();
         Ok(contexts)
+    }
+
+    /// Sets whether a popup opened by the active tab becomes active when recorded.
+    pub fn set_follow_opened_tabs(&mut self, follow: bool) {
+        self.follow_opened_tabs = follow;
+    }
+
+    /// True when popups opened by the active tab may become active.
+    pub fn follow_opened_tabs(&self) -> bool {
+        self.follow_opened_tabs
+    }
+
+    /// Drains tab ids registered in the background since the last check.
+    pub fn take_background_tabs(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.opened_in_background)
     }
 
     /// Enables or disables strict tab pinning. Enabling binds the active tab immediately and
@@ -138,8 +160,9 @@ impl Contexts {
 
     /// Records one `browsingContext.Info`, a `getTree` entry or a `contextCreated` event, along
     /// with the contexts nested in it. Returns true when it became the active context: no open
-    /// tab was active, or it is a popup the active tab just opened. While pinned to a bound or
-    /// gone tab, discovered tabs and popups are recorded without taking over.
+    /// tab was active, or a popup the active tab just opened while `follow_opened_tabs` is enabled
+    /// and the session is not pinned. While pinned to a bound or gone tab, discovered tabs and
+    /// popups are recorded without taking over.
     pub fn record(&mut self, info: &Value) -> bool {
         let context = info["context"].as_str().unwrap_or_default();
         let known = self.nodes.contains_key(context);
@@ -153,12 +176,18 @@ impl Contexts {
             && match self.nodes.get(context) {
                 Some(Node::Tab(tab)) => {
                     !self.nodes.contains_key(&self.active)
-                        || (!known && tab.opener.as_deref() == Some(self.active_tab()))
+                        || (self.follow_opened_tabs
+                            && !known
+                            && tab.opener.as_deref() == Some(self.active_tab()))
                 }
                 _ => false,
             };
         if adopted {
             self.activate(context);
+        } else if !known {
+            if let Some(Node::Tab(tab)) = self.nodes.get(context) {
+                self.opened_in_background.push(tab.id);
+            }
         }
         adopted
     }
@@ -231,10 +260,18 @@ impl Contexts {
     pub fn apply(&mut self, event: &Value) -> Removed {
         let params = &event["params"];
         match event["method"].as_str() {
-            Some("browsingContext.contextCreated") => Removed {
-                contexts: HashSet::new(),
-                active_changed: self.record(params),
-            },
+            Some("browsingContext.contextCreated") => {
+                let previous_tab = self.active_tab_id();
+                let active_changed = self.record(params);
+                let active_tab_changed = active_changed
+                    && previous_tab.is_some()
+                    && self.active_tab_id() != previous_tab;
+                Removed {
+                    contexts: HashSet::new(),
+                    active_changed,
+                    active_tab_changed,
+                }
+            }
             Some("browsingContext.contextDestroyed") => {
                 self.remove(params["context"].as_str().unwrap_or_default())
             }
@@ -255,6 +292,7 @@ impl Contexts {
         }
         let mut seen = HashSet::new();
         ids(&tree["contexts"], &mut seen);
+        let previous_tab = self.active_tab_id();
         let mut adopted = false;
         for info in tree["contexts"].as_array().into_iter().flatten() {
             adopted |= self.record(info);
@@ -267,6 +305,8 @@ impl Contexts {
             .collect();
         let mut removed = self.drop_contexts(gone);
         removed.active_changed |= adopted;
+        removed.active_tab_changed |=
+            previous_tab.is_some() && self.active_tab_id() != previous_tab;
         removed
     }
 
@@ -285,6 +325,7 @@ impl Contexts {
         if gone.is_empty() {
             return Removed::default();
         }
+        let previous_tab = self.active_tab_id();
         let active_tab = self.active_tab().to_string();
         let opener = self.tab(&active_tab).and_then(|tab| tab.opener.clone());
         let bound_before = match &self.pin {
@@ -294,6 +335,17 @@ impl Contexts {
             )),
             PinState::Off | PinState::Unbound | PinState::Gone { .. } => None,
         };
+        let removed_tab_ids: HashSet<u32> = gone
+            .iter()
+            .filter_map(|context| match self.nodes.get(context) {
+                Some(Node::Tab(tab)) => Some(tab.id),
+                _ => None,
+            })
+            .collect();
+        if !removed_tab_ids.is_empty() {
+            self.opened_in_background
+                .retain(|id| !removed_tab_ids.contains(id));
+        }
         self.nodes.retain(|context, _| !gone.contains(context));
         let bound_removed = bound_before
             .as_ref()
@@ -330,9 +382,12 @@ impl Contexts {
                 }
             }
         }
+        let active_tab_changed =
+            active_changed && previous_tab.is_some() && self.active_tab_id() != previous_tab;
         Removed {
             contexts: gone,
             active_changed,
+            active_tab_changed,
         }
     }
 
@@ -356,10 +411,24 @@ impl Contexts {
         self.tab_of(&self.active).unwrap_or(&self.active)
     }
 
+    /// Numeric `t<N>` id of the active tab, or `None` when no tab is active.
+    pub fn active_tab_id(&self) -> Option<u32> {
+        self.tab(self.active_tab()).map(|tab| tab.id)
+    }
+
+    /// Whether a tab with numeric `t<N>` id is currently open.
+    pub fn has_tab_id(&self, tab_id: u32) -> bool {
+        self.tabs().any(|(_, tab)| tab.id == tab_id)
+    }
+
     /// Makes `context` the one commands act on. While pinned, explicitly rebinds the pin to
     /// `context`'s tab and clears any `tab_gone` state.
     pub fn activate(&mut self, context: &str) {
         self.active = context.to_string();
+        if let Some(tab) = self.tab(context) {
+            let tab_id = tab.id;
+            self.opened_in_background.retain(|&id| id != tab_id);
+        }
         if !matches!(self.pin, PinState::Off) {
             if let Some(tab) = self.tab_of(context).map(str::to_string) {
                 self.pin = PinState::Bound(tab);
@@ -395,6 +464,20 @@ impl Contexts {
     /// Whether the browser reported `context` as a frame directly inside `parent`.
     pub fn is_child_of(&self, context: &str, parent: &str) -> bool {
         matches!(self.nodes.get(context), Some(Node::Frame { parent: recorded }) if recorded == parent)
+    }
+
+    /// Returns `tab` followed by every known frame context belonging to it.
+    pub fn in_tab(&self, tab: &str) -> Vec<String> {
+        let mut frames: Vec<&str> = self
+            .nodes
+            .keys()
+            .filter(|context| self.is_frame_of(context, tab))
+            .map(String::as_str)
+            .collect();
+        frames.sort_unstable();
+        std::iter::once(tab.to_string())
+            .chain(frames.into_iter().map(str::to_string))
+            .collect()
     }
 
     /// Every tab with its context id.
@@ -549,14 +632,52 @@ mod tests {
     fn a_popup_takes_over_from_the_tab_that_opened_it_and_hands_back_on_close() {
         let mut contexts = Contexts::from_tree(&tree()).unwrap();
         contexts.activate("frame-a");
+        let timer_popup =
+            json!({"context": "timer", "parent": null, "originalOpener": "frame-a-inner"});
+        assert!(!contexts.record(&timer_popup));
+        assert_eq!(contexts.active(), "frame-a");
+        assert_eq!(contexts.take_background_tabs(), [3]);
+
+        contexts.set_follow_opened_tabs(true);
         let popup = json!({"context": "popup", "parent": null, "originalOpener": "frame-a-inner"});
         assert!(contexts.record(&popup));
         assert_eq!(contexts.active(), "popup");
+        assert!(contexts.take_background_tabs().is_empty());
         assert!(!contexts.record(&popup));
         assert!(contexts.remove("popup").active_changed);
         assert_eq!(contexts.active(), "tab-a");
         let background = json!({"context": "other", "parent": null, "originalOpener": "tab-b"});
         assert!(!contexts.record(&background));
+        assert_eq!(contexts.active(), "tab-a");
+        assert_eq!(contexts.take_background_tabs(), [5]);
+    }
+
+    #[test]
+    fn background_popups_clear_when_they_close_and_track_tab_changes_separately() {
+        let mut contexts = Contexts::from_tree(&tree()).unwrap();
+        let background = json!({"context": "bg", "parent": null, "originalOpener": "tab-b"});
+        assert!(!contexts.record(&background));
+        let bg_removed = contexts.remove("bg");
+        assert!(!bg_removed.active_changed);
+        assert!(!bg_removed.active_tab_changed);
+        assert!(contexts.take_background_tabs().is_empty());
+
+        contexts.activate("frame-a");
+        let removed = contexts.remove("frame-a");
+        assert!(removed.active_changed);
+        assert!(!removed.active_tab_changed);
+        assert_eq!(contexts.active_tab(), "tab-a");
+
+        contexts.set_follow_opened_tabs(true);
+        let popup = json!({"context": "popup", "parent": null, "originalOpener": "tab-a"});
+        let opened = contexts
+            .apply(&json!({"method":"browsingContext.contextCreated", "params": popup.clone()}));
+        assert!(opened.active_changed);
+        assert!(opened.active_tab_changed);
+        assert_eq!(contexts.active(), "popup");
+        let closed = contexts.apply(&json!({"method":"browsingContext.contextDestroyed", "params":{"context":"popup", "parent":null}}));
+        assert!(closed.active_changed);
+        assert!(closed.active_tab_changed);
         assert_eq!(contexts.active(), "tab-a");
     }
 
@@ -606,11 +727,34 @@ mod tests {
     }
 
     #[test]
+    fn in_tab_lists_the_tab_first_then_its_frames_only() {
+        let mut contexts = Contexts::from_tree(&tree()).unwrap();
+        assert_eq!(
+            contexts.in_tab("tab-a"),
+            ["tab-a", "frame-a", "frame-a-inner"]
+        );
+        assert_eq!(contexts.in_tab("tab-b"), ["tab-b"]);
+        assert_eq!(
+            contexts.in_tab("unknown"),
+            ["unknown"],
+            "the requested context always leads the list"
+        );
+        contexts.record(&json!({"context": "popup", "parent": null, "originalOpener": "tab-a"}));
+        contexts.record(&json!({"context": "popup-frame", "parent": "popup"}));
+        assert_eq!(
+            contexts.in_tab("popup"),
+            ["popup", "popup-frame"],
+            "a popup frame never joins another tab"
+        );
+    }
+
+    #[test]
     fn pinned_session_does_not_adopt_popups_and_marks_closed_bound_tab_gone() {
         let mut contexts = Contexts::from_tree(&tree()).unwrap();
         contexts.set_url("tab-a", "https://user:secret@app.test/account?token=1#frag");
         contexts.activate("frame-a");
         contexts.set_pin(true);
+        contexts.set_follow_opened_tabs(true);
         assert!(contexts.pinned());
 
         let popup = json!({"context": "popup", "parent": null, "originalOpener": "frame-a-inner"});

@@ -10,6 +10,7 @@ Multiple isolated browser sessions with state persistence and concurrent browsin
 - [Session Isolation Properties](#session-isolation-properties)
 - [Attaching to a Running Firefox](#attaching-to-a-running-firefox)
 - [Tab Pinning in a Shared Browser](#tab-pinning-in-a-shared-browser)
+- [Limiting Concurrent Sessions](#limiting-concurrent-sessions)
 - [Changing settings on a running session](#changing-settings-on-a-running-session)
 - [Session State Persistence](#session-state-persistence)
 - [Common Patterns](#common-patterns)
@@ -54,13 +55,13 @@ Each session has independent:
 
 ## Attaching to a Running Firefox
 
-Firefox attaches over WebDriver BiDi with `connect <port|url>` or `--cdp <port|url>`, for example `agent-browser connect 9222`. Start Firefox 150 or newer with `--remote-debugging-port 9222 --start-debugger-server 6000 -profile <dir>` and the DevTools prefs listed in [commands.md](commands.md). A `ws://` or `wss://` URL whose path is `/session` is treated as Firefox, and `?devtools=<port>` overrides the DevTools port, which defaults to 6000.
+Firefox attaches over WebDriver BiDi with `connect <port|url>` or `--cdp <port|url>`, for example `agent-browser connect 9222`. Start Firefox 150 or newer with `--remote-debugging-port 9222`. No Firefox preferences or extra debugger server are needed. agent-browser probes the endpoint on the wire: a port or `http://` URL is tried as CDP and then as a WebDriver server, and a `ws://` or `wss://` URL is probed as CDP or BiDi.
 
-The attached browser is externally owned, so `close` ends the BiDi session and leaves Firefox running. Only one client can hold a Firefox BiDi session at a time, so close the other client before attaching; a client that exits without ending its session keeps it until Firefox restarts. `--user-agent` and `--download-path` apply to the attached browser in place. Attaching leaves the size of your tabs alone. `close` resets the download folder and every override the session set (viewport, user agent, locale, timezone, geolocation, and offline mode), so Firefox keeps its own settings, and media emulation ends when the session closes. Overrides reach the tabs that show web pages, while Firefox's own pages such as `about:home` cannot be changed and are skipped. `download` is refused on an attached Firefox; `wait --download` reports the path Firefox saved to. Firefox's DevTools companion uses unencrypted RDP, so remote Firefox requires forwarding both the BiDi and DevTools ports through an encrypted tunnel such as `ssh -L`, then connecting to `127.0.0.1`.
+The attached browser is externally owned, so `close` ends the BiDi session and leaves Firefox running. Only one client can hold a Firefox BiDi session at a time, so close the other client before attaching; a client that exits without ending its session keeps it until Firefox restarts. `--user-agent` and `--download-path` apply to the attached browser in place. Attaching leaves the size of your tabs alone. `close` resets the download folder and every override the session set (viewport, user agent, locale, timezone, geolocation, and offline mode), so Firefox keeps its own settings, and media emulation ends when the session closes. Overrides reach the tabs that show web pages, while Firefox's own pages such as `about:home` cannot be changed and are skipped. `download` is refused on an attached Firefox; `wait --download` reports the path Firefox saved to. The BiDi connection is unencrypted, so for a remote Firefox forward its port through an encrypted tunnel such as `ssh -L`, then connect to `127.0.0.1`.
 
 ## Tab Pinning in a Shared Browser
 
-Full isolation applies when each session launches its own browser. When sessions instead share one Chrome over `--cdp <port>`, cookies and storage are shared, and only the tab selection separates the sessions. Add `--pin-tab` so each session sticks to its own tab. The pin and its `tab_gone` guarantee are CDP-only; Firefox attach rejects `--pin-tab`:
+Full isolation applies when each session launches its own browser. When sessions instead share one Chrome over `--cdp <port>`, cookies and storage are shared, and only the tab selection separates the sessions. Add `--pin-tab` so each session sticks to its own tab. The strict binding described here is CDP-based; `--pin-tab` also works on owned Firefox BiDi and owned local Safari/Ladybird/iOS launches, but attached BiDi and WebDriver sessions reject it:
 
 ```bash
 agent-browser --session agent1 --cdp 9222 --pin-tab open https://site-a.com
@@ -117,7 +118,13 @@ agent-browser --session "$SESSION" session info --json
 
 ### Manual State Files
 
-Use `state save`, `state load`, and `--state <path>` when you need an explicit portable JSON file. `state save` overwrites its target. Do not make agents construct paths under `~/.agent-browser/sessions/`; prefer `--restore` for reusable agent sessions.
+Use `state save`, `state load`, and `--state <path>` when you need an explicit portable JSON file. `state save` overwrites its target. Do not make agents construct paths under `~/.agent-browser/sessions/`; prefer `--restore` for reusable agent sessions. New automatically saved files use `v2@.<restore-key>.<session-id>.json`, or `.json.enc` when encrypted. A namespace uses its own sessions directory. `state clear <name>` removes only that restore key's saved states, including backups; `state clear --all` removes every saved state, and bare `state clear` is an error.
+
+### Ambiguous legacy state files
+
+If a legacy filename has multiple plausible owners for a restore key, automatic restore skips it (`restoreStatus: "skipped_ambiguous"` when no unambiguous state file exists) and allows the session to launch and save a new `v2@.<restore-key>.<session-id>.json` file. Named `state clear <name>` deletes only the files that `<name>` alone owns, keeps ambiguous legacy files and their `.previous` backups, and lists the kept paths in `skipped`.
+
+Preserve the reported files in a secure location outside the managed sessions directory, keeping their filenames and suffixes. Verify each file's owner from your records; if you cannot confirm ownership, do not load it. After confirming ownership, use `agent-browser state load <path>` to load the preserved file into the intended session. Encrypted files require the original `AGENT_BROWSER_ENCRYPTION_KEY` in the daemon's environment.
 
 ## Common Patterns
 
@@ -174,6 +181,12 @@ agent-browser open https://example.com
 agent-browser snapshot -i
 agent-browser close  # Closes default session
 ```
+
+## Limiting Concurrent Sessions
+
+`--max-sessions <n>`, `AGENT_BROWSER_MAX_SESSIONS=<n>`, or `"maxSessions": <n>` in a trusted config caps the live session daemons in the socket directory. It is opt-in: unset or `0` is unlimited, and a flag beats the env var, which beats config. The cap is enforced when a daemon starts, so a running session keeps answering commands at the cap and `close` (including `close --all`) always runs. A daemon a `close` started is exempt only while it runs, so the next command for that session is refused at the cap instead of reusing an uncapped daemon. A new session is refused rather than evicting another one, and a crashed session's slot is reclaimed on the next start.
+
+The cap is per socket directory, so namespaces are capped separately, and every caller sharing a directory should use the same value. MCP tool calls are CLI subprocesses, so the MCP server passes the cap it resolved from its own flags, environment, or config to every call it starts; `extraArgs` cannot raise the cap, and a capped server refuses a tool's `namespace` argument because a namespace keeps its own sessions. When a command or tool fails with `type: session_limit`, close a session you no longer need or reuse a running one, then retry.
 
 ## Session Cleanup
 

@@ -252,6 +252,12 @@ pub fn clear_file(session: &str) -> Result<(), String> {
     clear_path(&SessionFile::Settings.path(session))
 }
 
+/// Whether `session` keeps a stored settings file. Only a daemon can enforce
+/// it, so a `close` that finds one still has to start one.
+pub fn has_stored(session: &str) -> bool {
+    SessionFile::Settings.path(session).exists()
+}
+
 fn clear_path(path: &Path) -> Result<(), String> {
     let err = match fs::remove_file(path) {
         Ok(()) => return Ok(()),

@@ -32,7 +32,7 @@ fn reject_unsupported_screenshot_options(cmd: &Value) -> Result<(), String> {
 /// The BiDi parameters for a viewport or full-page screenshot of `context`.
 fn screenshot_params(cmd: &Value, context: &str) -> Result<Value, String> {
     reject_unsupported_screenshot_options(cmd)?;
-    let format = screenshot_format(cmd);
+    let format = screenshot_format(cmd)?;
     let mime = match format.as_str() {
         "png" => "image/png",
         "jpeg" => "image/jpeg",
@@ -78,7 +78,7 @@ fn pdf_params(cmd: &Value, context: &str) -> Value {
 }
 
 async fn evaluate(
-    ff: &super::session::FirefoxSession,
+    ff: &super::session::BidiSession,
     context: &str,
     expression: &str,
 ) -> Result<Value, String> {
@@ -106,7 +106,7 @@ async fn evaluate(
 }
 
 async fn target_rect(state: &DaemonState, target: &Target) -> Option<Rect> {
-    let ff = state.firefox.as_ref()?;
+    let ff = state.bidi.as_ref()?;
     let value = query::element_rect(&ff.bidi, target).await.ok().flatten()?;
     parse_rect(&value)
 }
@@ -118,7 +118,7 @@ async fn collect_annotations(
     state: &DaemonState,
     capture: &str,
 ) -> Result<(Vec<RawAnnotation>, Vec<RawAnnotation>), String> {
-    let Some(ff) = state.firefox.as_ref() else {
+    let Some(ff) = state.bidi.as_ref() else {
         return Ok((Vec::new(), Vec::new()));
     };
     let tree = frame_transform::tree(ff).await?;
@@ -182,13 +182,16 @@ async fn collect_annotations(
 /// Must return what Chrome's `handle_screenshot` returns for the same flags.
 pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     screenshot_params(cmd, "validate")?;
-    let options = screenshot_options(cmd);
+    let options = screenshot_options(cmd)?;
+    if let Some(warning) = options.format_warning.as_deref() {
+        state.push_action_warning(warning);
+    }
     let annotate = options.annotate;
     let full_page = options.full_page;
 
     if annotate {
         state.ref_map.begin_snapshot();
-        let ff = state.firefox.as_mut().ok_or("Browser not launched")?;
+        let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
         let snapshot_options = SnapshotOptions {
             interactive: true,
             ..SnapshotOptions::default()
@@ -337,7 +340,7 @@ mod tests {
         assert_eq!(element["origin"], "viewport");
         let annotated = screenshot_params(&json!({"annotate": true}), "c").unwrap();
         assert_eq!(annotated["origin"], "viewport");
-        let options = screenshot_options(&json!({"selector": "#main", "annotate": true}));
+        let options = screenshot_options(&json!({"selector": "#main", "annotate": true})).unwrap();
         assert_eq!(options.selector.as_deref(), Some("#main"));
         assert!(options.annotate);
     }

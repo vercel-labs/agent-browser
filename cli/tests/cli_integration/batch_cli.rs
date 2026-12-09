@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -24,8 +24,21 @@ impl Fixture {
     }
 
     fn run_raw(&self, args: &[&str], input: &str, code: i32) -> Output {
+        let mut child = self.spawn(args);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        output
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
         let root = self.0.path();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-browser"))
+        Command::new(env!("CARGO_BIN_EXE_agent-browser"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", root)
@@ -43,17 +56,43 @@ impl Fixture {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Runs with the given commands on stdin, failing instead of hanging when a
+    /// batch item reads a file before the loop reaches it.
+    fn run_with_deadline(&self, args: &[&str], input: &str, timeout: Duration) -> Output {
+        let mut child = self.spawn(args);
         child
             .stdin
             .take()
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        wait_with_deadline(child, timeout, "batch blocked on an input file")
+    }
+
+    /// Runs with stdin held open and empty, so a parse that reads stdin blocks.
+    fn run_with_open_stdin(&self, args: &[&str], timeout: Duration) -> Output {
+        let mut child = self.spawn(args);
+        let stdin = child.stdin.take();
+        let output = wait_with_deadline(child, timeout, "batch blocked reading stdin");
+        drop(stdin);
         output
     }
+}
+
+fn wait_with_deadline(mut child: Child, timeout: Duration, context: &str) -> Output {
+    let deadline = Instant::now() + timeout;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("{context}: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
 }
 
 impl Drop for Fixture {
@@ -574,4 +613,137 @@ fn errors_content_boundaries_skip_empty_results() {
         json!([])
     );
     server.join().unwrap();
+}
+
+#[test]
+fn batch_reads_an_import_file_only_when_the_loop_reaches_that_item() {
+    for observe in [false, true] {
+        let fixture = Fixture::new();
+        // A FIFO blocks on open until a writer appears, so an item parsed before
+        // the loop reaches it would hang the whole batch.
+        let fifo = fixture.0.path().join("cookies.json");
+        let fifo_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed for {fifo:?}"
+        );
+        let commands = json!([
+            ["PUBLIC_SENTINEL"],
+            ["cookies", "set", "--curl", fifo.to_str().unwrap()]
+        ]);
+        let mut args = vec!["batch", "--json", "--bail"];
+        if observe {
+            args.push("--observe");
+        }
+
+        let output =
+            fixture.run_with_deadline(&args, &commands.to_string(), Duration::from_secs(30));
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "observe={observe}: {output:?}"
+        );
+        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            rows.as_array().unwrap().len(),
+            1,
+            "observe={observe}: {rows}"
+        );
+        assert_eq!(rows[0]["error"], "Unknown command: PUBLIC_SENTINEL");
+    }
+}
+
+#[test]
+fn batch_does_not_read_stdin_before_an_earlier_item_runs() {
+    for observe in [false, true] {
+        let fixture = Fixture::new();
+        // stdin stays open and empty for the whole run, so a batch item parsed
+        // ahead of the loop would block on `eval --stdin`.
+        let mut args = vec![
+            "batch",
+            "--json",
+            "--bail",
+            "PUBLIC_SENTINEL",
+            "eval --stdin",
+        ];
+        if observe {
+            args.push("--observe");
+        }
+
+        let output = fixture.run_with_open_stdin(&args, Duration::from_secs(30));
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "observe={observe}: {output:?}"
+        );
+        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            rows.as_array().unwrap().len(),
+            1,
+            "observe={observe}: {rows}"
+        );
+        assert_eq!(rows[0]["error"], "Unknown command: PUBLIC_SENTINEL");
+    }
+}
+
+#[test]
+fn batch_items_print_their_parse_notices() {
+    let fixture = Fixture::new();
+    let output = fixture.run_raw(
+        &["--annotate", "batch", "--json"],
+        r#"[["PUBLIC_SENTINEL"]]"#,
+        1,
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--annotate only applies to the screenshot command"),
+        "{stderr}"
+    );
+
+    let bootstrap = fixture.run(&["stream", "status", "--json"], "", 0);
+    assert_eq!(bootstrap["success"], true);
+    let sockets = fixture.0.path().join("s");
+    let socket = sockets.join("batch-test.sock");
+    std::fs::remove_file(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a screenshot request"
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            // Liveness probes connect and close without a request.
+            if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
+                continue;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["action"], "screenshot");
+            assert_eq!(request["quality"], 50);
+            stream
+                .write_all(b"{\"success\":true,\"data\":{}}\n")
+                .unwrap();
+            break;
+        }
+    });
+    let commands = json!([["screenshot", "shot.png"]]);
+    let output = fixture.run_raw(
+        &["--screenshot-quality", "50", "batch", "--json"],
+        &commands.to_string(),
+        0,
+    );
+    server.join().unwrap();
+    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["success"], true, "{rows}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--screenshot-quality is ignored for PNG"),
+        "{stderr}"
+    );
 }

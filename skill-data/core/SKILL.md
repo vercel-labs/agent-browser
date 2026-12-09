@@ -6,9 +6,9 @@ allowed-tools: Bash(agent-browser:*), Bash(npx agent-browser:*)
 
 # agent-browser core
 
-agent-browser drives Chrome over CDP or Firefox over WebDriver BiDi from the command line. A snapshot returns the page's accessibility tree with a compact `@eN` ref for each element, and you act on those refs. This guide covers the loop and the common web tasks. Detailed flags, edge cases, and specialized workflows live in references and other skills; [Load more when you need it](#load-more-when-you-need-it) says which one to load for what.
+agent-browser drives Chrome over CDP and Firefox over WebDriver BiDi from the command line. Other WebDriver servers get a BiDi session when the driver offers one and fall back to WebDriver Classic, which Safari, iOS, and Ladybird currently use. A snapshot returns the page's accessibility tree with a compact `@eN` ref for each element, and you act on those refs. This guide covers the loop and the common web tasks. Detailed flags, edge cases, and specialized workflows live in references and other skills; [Load more when you need it](#load-more-when-you-need-it) says which one to load for what.
 
-Pass `--engine firefox` when opening a session to use Firefox 150 or newer. See the [Firefox engine guide](https://agent-browser.dev/engines/firefox).
+Pass `--engine firefox` when opening a session to use Firefox 150 or newer, or Zen Browser, a Gecko fork found on `PATH` and in standard install locations as a fallback to Firefox. See the [Firefox engine guide](https://agent-browser.dev/engines/firefox).
 
 ## Always use your own session
 
@@ -31,7 +31,7 @@ agent-browser click @e3         # 3. Act on refs from the snapshot
 agent-browser snapshot -i       # 4. Re-snapshot after any page change
 ```
 
-Refs stay valid for elements that survive a same-document update. A ref used after the page navigated to a new document, including a navigation caused by a click, fails with a "no longer loaded" error. Take a fresh snapshot after navigation or to observe page changes.
+Refs stay valid for elements that survive a same-document update. A ref used after the page navigated to a new document, including a navigation caused by a click, fails with a "no longer loaded" error. Take a fresh snapshot after navigation or to observe page changes. `back` and `forward` are the exception: when Chrome restores a document you already snapshotted from its back/forward cache, the refs from that document still work. When you want the change itself rather than a fresh tree, add `--observe` to the action and its reply carries the delta snapshot.
 
 Prefer snapshots. Take a screenshot only when the user asks for one, or for something the DOM cannot represent, such as a canvas. Never screenshot to check whether an element exists or the page finished loading. If the snapshot is missing an element you expect, the page is usually still loading: wait for it (`wait --text "<text you expect>"` or `wait @eN`, see [Waiting](#waiting)) and snapshot again. A snapshot is faster and uses far fewer tokens.
 
@@ -43,7 +43,7 @@ Install once with `npm i -g agent-browser && agent-browser install` (on Linux, `
 
 ### Attach to a running browser
 
-Use `connect <port|url>` or `--cdp <port|url>` to attach to a browser you started. Chrome uses CDP; Firefox 150 or newer uses WebDriver BiDi. Firefox auto-detection probes after CDP discovery fails, and a `/session` WebSocket URL selects BiDi directly. `--auto-connect` does not support Firefox, and Firefox allows one BiDi client at a time. See [CDP mode](https://agent-browser.dev/cdp-mode) for setup and remote-port security.
+Use `connect <port|url>` or `--cdp <port|url>` to attach to a browser or WebDriver server you started. agent-browser probes the endpoint to detect its protocol: CDP for Chrome, WebDriver BiDi for Firefox 150 or newer, and WebDriver Classic for servers without BiDi. Pass W3C capabilities with `--capabilities <json>`. `--auto-connect` does not support Firefox, and Firefox allows one BiDi client at a time. See [CDP mode](https://agent-browser.dev/cdp-mode) for setup and remote-port security.
 
 ## Load more when you need it
 
@@ -82,6 +82,7 @@ Load another skill with `agent-browser skills get <name>` when the task is outsi
 | `modern-web-guidance` | Apply Chrome's Modern Web Guidance to UI code and verify the built page in the browser |
 | `vercel-sandbox` | agent-browser inside Vercel Sandbox microVMs |
 | `vercel` | Vercel deployments behind Authentication, SSO, or Deployment Protection, or viewed at a different feature flag variant |
+| `poppy` | A site publishes `/.well-known/poppy.json` with a browser session endpoint and you have a Personal Agent authorizer (experimental) |
 | `agentcore` | AWS Bedrock AgentCore cloud browsers |
 
 ## Reading a page
@@ -256,10 +257,12 @@ Run `agent-browser doctor` before anything else when a command fails unexpectedl
 
 - **"Ref not found" or "Element not found: @eN"**: the page changed. Snapshot again and use the new refs.
 - **"Ref @eN is from a document that is no longer loaded"**: the page navigated, or the iframe the ref lives in navigated or was removed, after the snapshot, so nothing ran. Snapshot again.
+- **A ref still works after `back` or `forward`**: Chrome restored that document from its back/forward cache, so its refs are still valid. If the page replaced the node after the restore, the action fails as stale instead of matching a lookalike; snapshot again.
 - **"The document changed while the snapshot was being captured"**: the page navigated, or the frame was removed, during the snapshot, so it returned no refs. Run the snapshot again.
 - **"Stale ref ... cannot be recovered"**: the element was replaced and duplicates make the match ambiguous, so nothing ran. Snapshot again.
 - **`page_wedged`**: the page stopped responding. When agent-browser launched the browser and the tab times out twice in a row, it is replaced by a blank one, so navigate again and snapshot. With `--cdp` or `--auto-connect`, or when policy gates `tab_new` or `tab_close`, the tab is left alone; close it or switch tabs.
 - **"Target closed: CDP session ... detached"**: the tab closed while the command ran, for example a script called `window.close()`. Run `agent-browser tab`, switch to a remaining tab, and snapshot.
+- **"Target crashed"**: the page's renderer crashed. Run `agent-browser reload` or `agent-browser open <url>`, then snapshot again.
 - **A background tab shows stale state or its timers and animations stall**: Chrome throttles tabs in the background. Run `agent-browser tab keep live` on it before switching away.
 - **Element in the DOM but not in the snapshot**: it is off-screen or not rendered yet. Scroll or `wait --text "..."`, then snapshot.
 - **Click does nothing**: an overlay is covering the target. If `click` reports `covered by <...>`, dismiss that element first.
