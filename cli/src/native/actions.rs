@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -13919,6 +13919,22 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     result
 }
 
+/// Canonicalizes an existing directory for use as a Chrome download directory.
+///
+/// On Windows `std::fs::canonicalize` returns a verbatim `\\?\` path, which
+/// `Browser.setDownloadBehavior` accepts but then cancels every download into.
+/// `dunce` returns the plain form whenever that keeps the path's meaning.
+fn canonicalize_for_cdp(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        dunce::canonicalize(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.canonicalize()
+    }
+}
+
 /// Resolves a download target to an absolute `(directory, file)` pair, creating the directory.
 pub(crate) fn resolve_download_dest(path_str: &str) -> Result<(PathBuf, PathBuf), String> {
     // Resolve to absolute path and canonicalize to prevent path traversal
@@ -13941,8 +13957,7 @@ pub(crate) fn resolve_download_dest(path_str: &str) -> Result<(PathBuf, PathBuf)
         .map_err(|e| format!("Failed to create download directory: {}", e))?;
 
     // Canonicalize after mkdir so the path actually exists for resolution
-    let download_dir = download_dir
-        .canonicalize()
+    let download_dir = canonicalize_for_cdp(&download_dir)
         .map_err(|e| format!("Failed to resolve download directory: {}", e))?;
     let dest = download_dir.join(
         raw_dest
@@ -22817,6 +22832,36 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(!super::may_move_download(&link, true, downloads));
         }
+    }
+
+    #[test]
+    fn canonicalize_for_cdp_returns_a_plain_path_to_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = super::canonicalize_for_cdp(dir.path()).unwrap();
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        // Chrome cancels downloads into verbatim `\\?\` paths on Windows.
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "{resolved:?}"
+        );
+        assert_eq!(
+            resolved.canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn resolve_download_dest_returns_a_plain_path_to_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("report.csv");
+        let (download_dir, dest) = super::resolve_download_dest(&target.to_string_lossy()).unwrap();
+        assert!(download_dir.is_absolute(), "{download_dir:?}");
+        assert!(
+            !download_dir.to_string_lossy().starts_with(r"\\?\"),
+            "{download_dir:?}"
+        );
+        assert_eq!(dest, download_dir.join("report.csv"));
+        assert!(download_dir.exists());
     }
 
     #[test]
