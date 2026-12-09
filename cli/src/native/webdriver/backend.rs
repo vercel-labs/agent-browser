@@ -13,7 +13,7 @@ use crate::native::browser::format_tab_id;
 use crate::native::connect::{is_loopback_url, Endpoint};
 use crate::native::cookies::Cookie;
 use crate::native::element::{
-    intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS, BLOCKER_AT_JS,
+    blocker_at_js, intercepted_error, not_actionable_error, parse_ref, RefMap, ACTIONABILITY_JS,
 };
 use crate::native::state::StorageEntry;
 
@@ -1458,12 +1458,13 @@ const reason = notActionable(el, inView);
 if (reason) return {{ reason }};
 const x = Math.floor((left + right) / 2);
 const y = Math.floor((top + bottom) / 2);
-const blockerAt = {BLOCKER_AT_JS};
+const blockerAt = {blocker_at};
 const root = el.getRootNode && el.getRootNode();
 const blocker = blockerAt(document, el, x, y, false)
     || (root && root !== document && root.elementFromPoint ? blockerAt(root, el, x, y, false) : null);
 return {{ blocker, x, y, vw, vh }};
-"#
+"#,
+        blocker_at = blocker_at_js(),
     )
 }
 
@@ -1492,12 +1493,13 @@ const px = Math.floor(contentLeft + (vw > 0 ? x * (renderedWidth / vw) : 0));
 const py = Math.floor(contentTop + (vh > 0 ? y * (renderedHeight / vh) : 0));
 const pvw = window.innerWidth || document.documentElement.clientWidth;
 const pvh = window.innerHeight || document.documentElement.clientHeight;
-const blockerAt = {BLOCKER_AT_JS};
+const blockerAt = {blocker_at};
 const root = fe.getRootNode && fe.getRootNode();
 const blocker = blockerAt(document, fe, px, py, false)
     || (root && root !== document && root.elementFromPoint ? blockerAt(root, fe, px, py, false) : null);
 return {{ blocker, x: px, y: py, vw: pvw, vh: pvh }};
-"#
+"#,
+        blocker_at = blocker_at_js(),
     )
 }
 

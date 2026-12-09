@@ -5,7 +5,8 @@ use serde_json::Value;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::click_point::{
-    place_label_in_dispatch_viewport, place_with_relation, ClickPoint, Relation,
+    overlay_hit_press_handlers, place_label_in_dispatch_viewport, place_with_relation, ClickPoint,
+    Delivery, PressHandlers, Relation,
 };
 
 const BFCACHE_LRU_CAPACITY: usize = 6;
@@ -601,7 +602,8 @@ async fn resolve_center_in_same_process_frame(
     frame_id: &str,
     selector: &str,
     require_actionable: bool,
-) -> Result<(f64, f64), String> {
+    allow_overlay: bool,
+) -> Result<PlacedClickPoint, String> {
     let object_id =
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
@@ -618,7 +620,7 @@ async fn resolve_center_in_same_process_frame(
             .and_then(|v| v.as_i64())
             .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
 
-        let placed = placed_node_click_point(
+        placed_node_click_point(
             client,
             host_session,
             Some(frame_id),
@@ -627,10 +629,10 @@ async fn resolve_center_in_same_process_frame(
             selector,
             require_actionable,
             Relation::Element,
+            allow_overlay,
         )
         .await?
-        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
-        Ok((placed.point.x, placed.point.y))
+        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))
     }
     .await;
 
@@ -817,6 +819,7 @@ pub(super) async fn current_document(
     Some(loader.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_ref_center(
     client: &CdpClient,
     session_id: &str,
@@ -825,12 +828,22 @@ async fn resolve_ref_center(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
-) -> Result<(f64, f64, String), String> {
+    allow_overlay: bool,
+) -> Result<ElementPress, String> {
     let effective_session_id = match entry.frame_id.as_deref() {
         Some(fid) => find_frame_host_session(client, session_id, fid, iframe_sessions).await?,
         None => session_id.to_string(),
     };
     let effective_session_id = effective_session_id.as_str();
+    let frame_id = entry.frame_id.clone();
+    let press = |placed: PlacedClickPoint| ElementPress {
+        point: placed.point,
+        session: effective_session_id.to_string(),
+        delivery: placed.delivery,
+        cover: placed.cover,
+        backend_node_id: placed.backend_node_id,
+        frame_id: frame_id.clone(),
+    };
 
     // Try cached backend_node_id first (fast path)
     if let Some(backend_node_id) = entry.backend_node_id {
@@ -846,14 +859,11 @@ async fn resolve_ref_center(
                 selector_or_ref,
                 require_actionable,
                 Relation::Element,
+                allow_overlay,
             )
             .await?
             {
-                return Ok((
-                    placed.point.x,
-                    placed.point.y,
-                    effective_session_id.to_string(),
-                ));
+                return Ok(press(placed));
             }
         }
         // backend_node_id is stale; re-query the accessibility tree below
@@ -885,16 +895,29 @@ async fn resolve_ref_center(
         selector_or_ref,
         require_actionable,
         Relation::Element,
+        allow_overlay,
     )
     .await?
     .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
-    Ok((
-        placed.point.x,
-        placed.point.y,
-        effective_session_id.to_string(),
-    ))
+    Ok(press(placed))
 }
 
+/// Where a press on an element goes, and how the browser delivers it there.
+pub struct ElementPress {
+    pub point: ClickPoint,
+    pub session: String,
+    pub delivery: Delivery,
+    /// The face covering the point, when only the keyboard can reach it.
+    pub cover: Option<String>,
+    /// The node the press is meant for, so a keyboard activation focuses it.
+    pub backend_node_id: i64,
+    /// The element's own frame; `None` means the session's root frame.
+    pub frame_id: Option<String>,
+}
+
+/// Resolves where a press on `selector_or_ref` goes. `allow_overlay` lets a
+/// plain left click pass an overlay link to the element's own destination;
+/// every other caller keeps refusing a covered element.
 pub async fn resolve_element_center(
     client: &CdpClient,
     session_id: &str,
@@ -902,7 +925,8 @@ pub async fn resolve_element_center(
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
-) -> Result<(f64, f64, String), String> {
+    allow_overlay: bool,
+) -> Result<ElementPress, String> {
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map.resolve_entry(session_id, &ref_id)?;
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
@@ -914,6 +938,7 @@ pub async fn resolve_element_center(
             selector_or_ref,
             iframe_sessions,
             require_actionable,
+            allow_overlay,
         )
         .await;
         // A document replaced during resolution explains a failure here and
@@ -929,24 +954,57 @@ pub async fn resolve_element_center(
         // Cross-process iframe: its dedicated session's main frame IS the
         // iframe, so plain document-rooted resolution works there.
         if iframe_sessions.get(&frame_id).map(String::as_str) == Some(host_session.as_str()) {
-            let (x, y) =
-                resolve_by_selector(client, &host_session, selector_or_ref, require_actionable)
-                    .await?;
-            return Ok((x, y, host_session));
+            let placed = resolve_by_selector(
+                client,
+                &host_session,
+                selector_or_ref,
+                require_actionable,
+                allow_overlay,
+            )
+            .await?;
+            return Ok(ElementPress {
+                point: placed.point,
+                session: host_session,
+                delivery: placed.delivery,
+                cover: placed.cover,
+                backend_node_id: placed.backend_node_id,
+                frame_id: None,
+            });
         }
-        let (x, y) = resolve_center_in_same_process_frame(
+        let placed = resolve_center_in_same_process_frame(
             client,
             &host_session,
             &frame_id,
             selector_or_ref,
             require_actionable,
+            allow_overlay,
         )
         .await?;
-        return Ok((x, y, host_session));
+        return Ok(ElementPress {
+            point: placed.point,
+            session: host_session,
+            delivery: placed.delivery,
+            cover: placed.cover,
+            backend_node_id: placed.backend_node_id,
+            frame_id: Some(frame_id),
+        });
     }
-    let (x, y) =
-        resolve_by_selector(client, session_id, selector_or_ref, require_actionable).await?;
-    Ok((x, y, session_id.to_string()))
+    let placed = resolve_by_selector(
+        client,
+        session_id,
+        selector_or_ref,
+        require_actionable,
+        allow_overlay,
+    )
+    .await?;
+    Ok(ElementPress {
+        point: placed.point,
+        session: session_id.to_string(),
+        delivery: placed.delivery,
+        cover: placed.cover,
+        backend_node_id: placed.backend_node_id,
+        frame_id: None,
+    })
 }
 
 /// Origin of a CDP session's viewport in the recorded page's CSS coordinates.
@@ -1094,11 +1152,16 @@ async fn node_click_point(
     }
 }
 
-/// A press point and whether the browser would deliver it to an associated
-/// label rather than the element's own box.
+/// A press point and how the browser would deliver it there: to the element
+/// itself, through a label, or only through the keyboard when the control's own
+/// drawn face covers the point.
 pub(crate) struct PlacedClickPoint {
     pub point: ClickPoint,
-    pub through_label: bool,
+    pub delivery: Delivery,
+    /// The face covering the point, when only the keyboard can reach it.
+    pub cover: Option<String>,
+    /// The node the press is meant for, so a keyboard activation focuses it.
+    pub backend_node_id: i64,
 }
 
 /// The press point for a resolved node, placed in `session_id`'s viewport.
@@ -1116,6 +1179,7 @@ async fn placed_node_click_point(
     target: &str,
     require_actionable: bool,
     relation: Relation,
+    allow_overlay: bool,
 ) -> Result<Option<PlacedClickPoint>, String> {
     let relation = match relation {
         Relation::Element
@@ -1144,7 +1208,9 @@ async fn placed_node_click_point(
                 .map(|point| {
                     Some(PlacedClickPoint {
                         point,
-                        through_label: true,
+                        delivery: Delivery::Label,
+                        cover: None,
+                        backend_node_id,
                     })
                 });
             }
@@ -1158,12 +1224,15 @@ async fn placed_node_click_point(
         &mut point,
         target,
         relation,
+        allow_overlay,
     )
     .await
     {
-        Ok(through_label) => Ok(Some(PlacedClickPoint {
+        Ok(placed) => Ok(Some(PlacedClickPoint {
             point,
-            through_label,
+            delivery: placed.delivery,
+            cover: placed.cover,
+            backend_node_id,
         })),
         Err(error) if require_actionable => label_geometry_point(
             client,
@@ -1178,7 +1247,9 @@ async fn placed_node_click_point(
         .map(|point| {
             Some(PlacedClickPoint {
                 point,
-                through_label: true,
+                delivery: Delivery::Label,
+                cover: None,
+                backend_node_id,
             })
         }),
         Err(error) => Err(error),
@@ -1767,12 +1838,34 @@ pub(crate) fn build_count_elements_js(selector: &str) -> String {
 /// description of the element that would actually receive a click at (x, y)
 /// when that element is unrelated to `el`, or null when the click would land
 /// on `el` (or something that activates it). Relations that count as "lands
-/// on el": shadow-including ancestors/descendants in either direction, and
+/// on el": shadow-including ancestors/descendants in either direction,
 /// label/control association (custom checkboxes hide the input under a styled
-/// sibling inside the same label).
+/// sibling inside the same label), and a link covered by an overlay link to the
+/// same destination.
 /// Returns a CSS-like description of the element blocking `(x, y)` for `el`, or `null` if clear.
 /// When `rejectInteractiveDescendant` is true, an interactive control strictly inside `el` also blocks.
-pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant) => {
+pub(crate) fn blocker_at_js() -> String {
+    BLOCKER_AT_JS.replace("/*OVERLAY_RULES*/", &overlay_rules())
+}
+
+/// The one overlay-link comparator, shared unchanged with `click_point` so the
+/// selector path and the hit-test path accept exactly the same overlay links.
+fn overlay_rules() -> String {
+    format!(
+        "{}{}",
+        crate::native::click_point::SAME_DESTINATION_JS,
+        crate::native::click_point::OVERLAY_REACHES_JS
+    )
+}
+
+/// Names what covers the click point at `(x, y)`, or null when the press
+/// reaches `el`. With `allowOverlay`, a plain left click may pass an overlay
+/// link to the element's own destination; the `/*OVERLAY_RULES*/` marker is
+/// replaced with the comparator shared with `click_point`, and the accepted
+/// link and the node the point hit-tested inside it are written to the caller's
+/// `accepted.overlay` and `accepted.hit`, so the caller checks that exact node
+/// and its press path instead of hit-testing again.
+const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDescendant, allowOverlay, accepted) => {
     // Descend from the given document through same-origin iframes so a point
     // over a frame resolves to the element inside it, in that frame's space.
     let d = doc, lx = x, ly = y;
@@ -1811,7 +1904,9 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
         hit = d.elementFromPoint(lx, ly);
     }
     if (!hit || hit === el) return null;
-    const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
+    // Media with native controls owns the press, as in the ref path's list: a
+    // press on <audio controls> operates the audio, not a link around it.
+    const interactiveSel = 'button, a[href], area[href], input, select, textarea, summary, details, iframe, embed, object, video[controls], audio[controls], [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"]';
     const isInteractive = (n) => !!n && ((n.matches && n.matches(interactiveSel)) || typeof n.onclick === 'function');
     const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
     for (let n = hit; n; n = up(n)) {
@@ -1846,6 +1941,23 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     if (!hitInteractiveInsideLabel && hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
     const elLabel = el.closest ? el.closest('label') : null;
     if (!hitInteractiveInsideLabel && elLabel && elLabel.contains(hit)) return null;
+    /*OVERLAY_RULES*/
+    // A plain left click on a link covered by an overlay link to the same
+    // destination opens the same page, so the press reaches the same place.
+    // Right, middle, modified and double clicks pass allowOverlay false.
+    if (allowOverlay && el.matches && el.matches('a[href]')) {
+        const overlay = hit.closest ? hit.closest('a[href]') : null;
+        if (overlay && overlayReaches(hit, overlay) && sameDestination(overlay, el)) {
+            // Hand back the link this check validated and the node the point
+            // hit-tested inside it, both resolved through the same frames as
+            // the press, so the caller inspects those nodes and not new ones.
+            if (accepted) {
+                accepted.overlay = overlay;
+                accepted.hit = hit;
+            }
+            return null;
+        }
+    }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
     else if (typeof hit.className === 'string' && hit.className.trim())
@@ -1958,17 +2070,28 @@ pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
 
 /// Measures a resolved node by handle: its click point, why it cannot be
 /// pressed, and what covers it. It never re-runs a selector, so the node
-/// measured is the node that was resolved.
-fn measure_click_point_js() -> String {
+/// measured is the node that was resolved. `allow_overlay` lets a plain left
+/// click pass an overlay link to the node's own destination, and the answer
+/// carries that link and the node the point hit-tested inside it as handles, so
+/// the listener check inspects the node this measurement validated and its
+/// press path. The answer is an object handle because it can contain those
+/// nodes.
+fn measure_click_point_js(allow_overlay: bool) -> String {
+    let blocker = blocker_at_js();
     format!(
         r#"async function() {{
             const el = this;
             const clickPoint = {CLICK_POINT_JS};
             const point = await clickPoint(el, document);
-            const blockerAt = {BLOCKER_AT_JS};
+            const blockerAt = {blocker};
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
+            const allowOverlay = {allow_overlay};
+            const accepted = {{ overlay: null, hit: null }};
+            const reason = notActionable(el, point.inView);
+            const blocker = blockerAt(document, el, point.lx, point.ly, false, allowOverlay, accepted)
+                || blockerAt(topDoc, el, point.x, point.y, false, allowOverlay, accepted);
+            return {{ x: point.x, y: point.y, reason: reason, blocker: blocker, overlay: blocker ? null : accepted.overlay, hit: blocker ? null : accepted.hit }};
         }}"#
     )
 }
@@ -1978,7 +2101,8 @@ async fn resolve_by_selector(
     session_id: &str,
     selector: &str,
     require_actionable: bool,
-) -> Result<(f64, f64), String> {
+    allow_overlay: bool,
+) -> Result<PlacedClickPoint, String> {
     // Resolve the selector once. Measurement scrolls the page, so re-running it
     // afterwards could name a different node; this handle is measured and, for a
     // hidden control, is the only node its label press may reach.
@@ -2004,6 +2128,9 @@ async fn resolve_by_selector(
         return Err(format!("Element not found: {}", selector));
     };
 
+    // Every object this path creates is released once the answer is known,
+    // including the measurement and the link and hit node it may hand back.
+    let mut releases: Vec<String> = Vec::new();
     let result = async {
         let backend_node_id = object_backend_node(client, session_id, &object_id)
             .await
@@ -2022,45 +2149,120 @@ async fn resolve_by_selector(
                 selector,
                 require_actionable,
                 Relation::FormControl,
+                allow_overlay,
             )
             .await?
             .ok_or_else(|| format!("Element not found: {}", selector))?;
-            return Ok((placed.point.x, placed.point.y));
+            return Ok(placed);
         }
         let measured = client
             .send_command(
                 "Runtime.callFunctionOn",
                 Some(serde_json::json!({
                     "objectId": object_id,
-                    "functionDeclaration": measure_click_point_js(),
-                    "returnByValue": true,
+                    "functionDeclaration": measure_click_point_js(allow_overlay),
+                    // The measurement can carry the accepted link itself, so it
+                    // comes back as a handle and its fields are read by name.
+                    "returnByValue": false,
                     "awaitPromise": true,
                 })),
                 Some(session_id),
             )
             .await?;
-        let val = measured
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let Some(measurement) = measured
+            .pointer("/result/objectId")
+            .and_then(Value::as_str)
+            .map(String::from)
+        else {
+            return Err(format!("Element not found: {}", selector));
+        };
+        let query = serde_json::json!({
+            "objectId": measurement,
+            "ownProperties": true,
+        });
+        releases.push(measurement);
+        let properties = client
+            .send_command("Runtime.getProperties", Some(query), Some(session_id))
+            .await
+            .map_err(|error| format!("Cannot read the click point: {}", error))?;
         if require_actionable {
-            if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
+            if let Some(reason) = own_value(&properties, "reason").and_then(Value::as_str) {
                 return Err(not_actionable_error(selector, reason));
             }
         }
-        if let Some(blocker) = val.get("blocker").and_then(|v| v.as_str()) {
+        if let Some(blocker) = own_value(&properties, "blocker").and_then(Value::as_str) {
             return Err(intercepted_error(selector, blocker));
         }
-        let x = val.get("x").and_then(|v| v.as_f64());
-        let y = val.get("y").and_then(|v| v.as_f64());
+        // The measurement accepted a covering link only because that link opens
+        // the same destination in the same document. The browser must then show
+        // that the node the point hit-tested inside the link still sits inside
+        // it, and that no press handler runs on the press path: a listener on the
+        // hit node, on the link, or on any ancestor the press bubbles through,
+        // or a report that never arrived, means the press would not be the same
+        // press. The reply must name both nodes or say plainly that none covers
+        // the element; any other shape leaves it unknown which link the click
+        // would reach, so only a null RemoteObject or a node handle is accepted,
+        // and everything else fails closed.
+        let (overlay, hit) = accepted_overlay(selector, &properties)?;
+        if let (Some(overlay), Some(hit)) = (overlay, hit) {
+            releases.push(overlay.clone());
+            releases.push(hit.clone());
+            let overlay_backend = object_backend_node(client, session_id, &overlay)
+                .await
+                .map_err(|_| malformed_click_point_reply(selector))?;
+            let hit_backend = object_backend_node(client, session_id, &hit)
+                .await
+                .map_err(|_| malformed_click_point_reply(selector))?;
+            match overlay_hit_press_handlers(
+                client,
+                session_id,
+                selector,
+                hit_backend,
+                overlay_backend,
+            )
+            .await?
+            {
+                PressHandlers::None => {}
+                PressHandlers::Present => {
+                    return Err(intercepted_error(
+                        selector,
+                        "a[href] that runs its own press handler",
+                    ))
+                }
+                PressHandlers::Unknown => {
+                    return Err(format!(
+                        "Element '{}' is covered by a link to the same destination, so the input could reach it only through that link, but the browser did not report whether the link runs a press handler of its own, so the click was refused.",
+                        selector
+                    ))
+                }
+            }
+        }
+        let x = own_value(&properties, "x").and_then(Value::as_f64);
+        let y = own_value(&properties, "y").and_then(Value::as_f64);
 
         match (x, y) {
-            (Some(x), Some(y)) => Ok((x, y)),
+            // The page-script check accepts only a press on the element itself,
+            // so the point is pressed with the pointer.
+            (Some(x), Some(y)) => Ok(PlacedClickPoint {
+                point: ClickPoint { x, y },
+                delivery: Delivery::Pointer,
+                cover: None,
+                backend_node_id,
+            }),
             _ => Err(format!("Element not found: {}", selector)),
         }
     }
     .await;
 
+    for object in releases {
+        let _ = client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(serde_json::json!({ "objectId": object })),
+                Some(session_id),
+            )
+            .await;
+    }
     let _ = client
         .send_command(
             "Runtime.releaseObject",
@@ -2069,6 +2271,82 @@ async fn resolve_by_selector(
         )
         .await;
     result
+}
+
+/// The browser's description of one own property of an object it returned.
+/// `None` for a property the object does not have, and for a property set to
+/// null.
+fn own_property<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
+    own_property_raw(properties, name)
+        .filter(|value| value.get("subtype").and_then(Value::as_str) != Some("null"))
+}
+
+/// One own property of the object the browser returned, including an explicit
+/// null, so a caller can tell a null reply from a missing property.
+fn own_property_raw<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
+    properties
+        .get("result")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|property| property.get("name").and_then(Value::as_str) == Some(name))?
+        .get("value")
+}
+
+/// The node a `Runtime.getProperties` reply names for `overlay` or `hit`:
+/// `Some(None)` for the null RemoteObject that says no link covers the element,
+/// `Some(Some(object_id))` for the node handle, and `None` for any other shape.
+/// The null subtype must not carry an `objectId`, and only the node subtype may
+/// name one, since any other object is not a node the measurement validated.
+fn covered_node_reply(value: &Value) -> Option<Option<&str>> {
+    if value.get("type").and_then(Value::as_str) != Some("object") {
+        return None;
+    }
+    match value.get("subtype").and_then(Value::as_str) {
+        Some("null") if value.get("objectId").is_none() => Some(None),
+        Some("node") => value.get("objectId").and_then(Value::as_str).map(Some),
+        _ => None,
+    }
+}
+
+/// The covering link and the node the point hit-tested inside it, as a
+/// click-point reply names them, or `(None, None)` when it says plainly that
+/// nothing covers the element. Naming only one of the two, or anything other
+/// than a null RemoteObject or a node handle, leaves the acceptance unknown, so
+/// the reply is refused rather than inspected.
+fn accepted_overlay(
+    selector: &str,
+    properties: &Value,
+) -> Result<(Option<String>, Option<String>), String> {
+    match (
+        own_property_raw(properties, "overlay"),
+        own_property_raw(properties, "hit"),
+    ) {
+        (Some(overlay), Some(hit)) => {
+            match (covered_node_reply(overlay), covered_node_reply(hit)) {
+                (Some(None), Some(None)) => Ok((None, None)),
+                (Some(Some(overlay)), Some(Some(hit))) => {
+                    Ok((Some(overlay.to_string()), Some(hit.to_string())))
+                }
+                _ => Err(malformed_click_point_reply(selector)),
+            }
+        }
+        _ => Err(malformed_click_point_reply(selector)),
+    }
+}
+
+/// The refusal for a click-point reply that names neither a covering link and
+/// the node it hit-tested nor an explicit null, so the press cannot be placed on
+/// a known node.
+fn malformed_click_point_reply(selector: &str) -> String {
+    format!(
+        "Element '{}' was measured, but the browser's click-point reply did not say whether a link covers it and which node its point hit inside that link, so the click was refused.",
+        selector
+    )
+}
+
+/// The primitive of one own property of an object the browser returned.
+fn own_value<'a>(properties: &'a Value, name: &str) -> Option<&'a Value> {
+    own_property(properties, name)?.get("value")
 }
 
 pub(crate) fn intercepted_error(target: &str, blocker: &str) -> String {
@@ -2228,15 +2506,20 @@ pub(crate) fn target_frame_id(ref_map: &RefMap, selector_or_ref: &str) -> Option
 }
 
 /// Scrolls the element in, places its click point in `session_id`'s viewport
-/// using browser geometry, and confirms the browser hit-test delivers the
-/// press to the element (or its activating label/subtree).
+/// using browser geometry, and confirms how the browser hit-test delivers the
+/// press to the element (or its activating label, or its own drawn face, which
+/// only the keyboard can reach).
+/// Scrolls the element in, places its click point in `session_id`'s viewport
+/// using browser geometry, and confirms how the browser hit-test delivers the
+/// press to the element (or its activating label, or its own drawn face, which
+/// only the keyboard can reach).
 pub(crate) async fn place_object_click_point(
     client: &CdpClient,
     session_id: &str,
     frame_id: Option<&str>,
     object_id: &str,
     target: &str,
-) -> Result<(f64, f64, bool), String> {
+) -> Result<(ClickPoint, Delivery, Option<String>), String> {
     let backend_node_id = object_backend_node(client, session_id, object_id)
         .await
         .map_err(|_| format!("Element not found: {target}"))?;
@@ -2249,10 +2532,12 @@ pub(crate) async fn place_object_click_point(
         target,
         true,
         Relation::FormControl,
+        // The form control's press is a plain left click.
+        true,
     )
     .await?
     .ok_or_else(|| format!("Element not found: {target}"))?;
-    Ok((placed.point.x, placed.point.y, placed.through_label))
+    Ok((placed.point, placed.delivery, placed.cover))
 }
 
 pub(crate) const ELEMENT_INNER_TEXT_JS: &str = "function() { return this.innerText || ''; }";
@@ -2905,5 +3190,481 @@ mod tests {
             !ACTIONABILITY_JS.contains("aria-disabled"),
             "click actionability must not change"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign: a covering link the selector path accepted
+    // -----------------------------------------------------------------------
+
+    /// The backend node id the mock browser reports for one object handle.
+    fn selector_mock_backend(object_id: &str) -> i64 {
+        match object_id {
+            "el-1" | "measurement-1" => 42,
+            "hit-in-frame" | "iso-hit" | "main-77" => 77,
+            "overlay-in-frame" | "iso-overlay" | "main-78" => 78,
+            "chain-node-0" | "main-1000" => 1000,
+            "chain-node-1" | "main-1001" => 1001,
+            "chain-node-2" | "main-1002" => 1002,
+            _ => 0,
+        }
+    }
+
+    /// A node handle, the shape `Runtime.getProperties` reports for an element.
+    fn node_handle(object_id: &str) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "subtype": "node",
+            "className": "HTMLAnchorElement",
+            "objectId": object_id,
+        })
+    }
+
+    /// The null RemoteObject `Runtime.getProperties` reports for a null property.
+    fn null_handle() -> Value {
+        serde_json::json!({ "type": "object", "subtype": "null", "value": null })
+    }
+
+    /// Which node of the mocked press path answers with press handlers: every
+    /// node, the hit-tested child inside the accepted link, or the ancestor the
+    /// press bubbles through above that link.
+    #[derive(Clone, Copy)]
+    enum PathListener {
+        EveryNode,
+        HitChild,
+        AboveOverlay,
+    }
+
+    /// The `DOMDebugger.getEventListeners` reply for one node of the press path:
+    /// only the node `on` names carries `reply`, and every other node reports a
+    /// complete list without a press handler.
+    fn path_listener_reply(
+        reply: &Result<Value, String>,
+        on: PathListener,
+        object_id: &str,
+    ) -> Result<Value, String> {
+        let carries = match on {
+            PathListener::EveryNode => true,
+            PathListener::HitChild => object_id == "main-1000",
+            PathListener::AboveOverlay => object_id == "main-1002",
+        };
+        if carries {
+            reply.clone()
+        } else {
+            Ok(serde_json::json!({ "listeners": [] }))
+        }
+    }
+
+    /// Runs `resolve_by_selector` against a mock browser whose measurement
+    /// reports a clear point and, when `overlay` names a link, the node its point
+    /// hit inside that link. The mocked press path is the hit node, the accepted
+    /// link above it, and one ancestor above the link. `listeners` is what
+    /// `DOMDebugger.getEventListeners` answers for `on`, so one node of the path
+    /// can run a handler while the rest stay passive, and a failed command or a
+    /// malformed reply can be exercised. `inside` is the containment check's
+    /// answer; `None` makes that command fail.
+    async fn selector_measurement_full(
+        overlay: Option<Value>,
+        hit: Option<Value>,
+        on: PathListener,
+        listeners: Result<Value, String>,
+        inside: Option<bool>,
+    ) -> (
+        Result<PlacedClickPoint, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        let mut properties = vec![
+            serde_json::json!({ "name": "x", "value": { "type": "number", "value": 120, "description": "120" } }),
+            serde_json::json!({ "name": "y", "value": { "type": "number", "value": 240, "description": "240" } }),
+            serde_json::json!({ "name": "reason", "value": { "type": "object", "subtype": "null", "value": null } }),
+            serde_json::json!({ "name": "blocker", "value": { "type": "object", "subtype": "null", "value": null } }),
+        ];
+        if let Some(overlay) = overlay {
+            properties.push(serde_json::json!({ "name": "overlay", "value": overlay }));
+        }
+        if let Some(hit) = hit {
+            properties.push(serde_json::json!({ "name": "hit", "value": hit }));
+        }
+        let properties = serde_json::json!({ "result": properties });
+        let (client, calls) = crate::native::test_support::mock_cdp(move |request| {
+            match request["method"].as_str().unwrap_or_default() {
+                "Runtime.evaluate" => Ok(serde_json::json!({
+                    "result": { "type": "object", "objectId": "el-1" }
+                })),
+                "DOM.describeNode" => {
+                    let object_id = request["params"]["objectId"].as_str().unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "node": { "backendNodeId": selector_mock_backend(object_id) }
+                    }))
+                }
+                "Page.getFrameTree" => Ok(serde_json::json!({
+                    "frameTree": { "frame": { "id": "root-frame" } }
+                })),
+                "Page.createIsolatedWorld" => Ok(serde_json::json!({ "executionContextId": 7 })),
+                "DOM.resolveNode" => {
+                    let backend = request["params"]["backendNodeId"]
+                        .as_i64()
+                        .unwrap_or_default();
+                    let object_id = if request["params"]["executionContextId"].is_number() {
+                        match backend {
+                            77 => "iso-hit".to_string(),
+                            78 => "iso-overlay".to_string(),
+                            other => format!("iso-{}", other),
+                        }
+                    } else {
+                        format!("main-{}", backend)
+                    };
+                    Ok(serde_json::json!({
+                        "object": { "type": "object", "objectId": object_id }
+                    }))
+                }
+                "Runtime.callFunctionOn" => {
+                    let js = request["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if js.contains("localName === 'input'") {
+                        Ok(serde_json::json!({ "result": { "value": false } }))
+                    } else if js.contains("return this.length;") {
+                        Ok(serde_json::json!({ "result": { "value": 3 } }))
+                    } else if js.contains("return this[index];") {
+                        let index = request["params"]["arguments"][0]["value"]
+                            .as_u64()
+                            .unwrap_or_default();
+                        Ok(serde_json::json!({
+                            "result": { "type": "object", "objectId": format!("chain-node-{}", index) }
+                        }))
+                    } else if js.contains("chain.push(node)") {
+                        Ok(serde_json::json!({
+                            "result": { "type": "object", "objectId": "chain-1" }
+                        }))
+                    } else if js.contains("if (node === overlay) return true;") {
+                        match inside {
+                            Some(inside) => {
+                                Ok(serde_json::json!({ "result": { "type": "boolean", "value": inside } }))
+                            }
+                            None => Err("the link could not be read".to_string()),
+                        }
+                    } else {
+                        Ok(serde_json::json!({
+                            "result": { "type": "object", "objectId": "measurement-1" }
+                        }))
+                    }
+                }
+                "Runtime.getProperties" => Ok(properties.clone()),
+                "DOMDebugger.getEventListeners" => {
+                    let object_id = request["params"]["objectId"].as_str().unwrap_or_default();
+                    path_listener_reply(&listeners, on, object_id)
+                }
+                _ => Ok(serde_json::json!({})),
+            }
+        })
+        .await;
+        let placed = resolve_by_selector(&client, "session", "a.covered", true, true).await;
+        (placed, calls)
+    }
+
+    /// A measurement that accepts a covering link (`overlay`) or says plainly
+    /// that none covers the element, with the hit node the link acceptance hands
+    /// back. `listeners` answers every node of the press path.
+    async fn selector_measurement(
+        overlay: bool,
+        listeners: Result<Value, String>,
+    ) -> (
+        Result<PlacedClickPoint, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        if overlay {
+            selector_measurement_full(
+                Some(node_handle("overlay-in-frame")),
+                Some(node_handle("hit-in-frame")),
+                PathListener::EveryNode,
+                listeners,
+                Some(true),
+            )
+            .await
+        } else {
+            selector_measurement_full(
+                Some(null_handle()),
+                Some(null_handle()),
+                PathListener::EveryNode,
+                listeners,
+                Some(true),
+            )
+            .await
+        }
+    }
+
+    /// Like `selector_measurement`, but with control over the whole `overlay`
+    /// property. `None` omits the property from the measurement reply, and the
+    /// hit node stays valid so a refusal is attributable to the link alone.
+    async fn selector_measurement_reply(
+        overlay: Option<Value>,
+        listeners: Result<Value, String>,
+    ) -> (
+        Result<PlacedClickPoint, String>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        selector_measurement_full(
+            overlay,
+            Some(node_handle("hit-in-frame")),
+            PathListener::EveryNode,
+            listeners,
+            Some(true),
+        )
+        .await
+    }
+
+    /// The object ids whose listeners a set of recorded CDP calls read.
+    fn inspected_nodes(calls: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<String> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "DOMDebugger.getEventListeners")
+            .filter_map(|call| call["params"]["objectId"].as_str().map(String::from))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_accepts_a_listener_free_overlay_from_a_frame() {
+        let (placed, calls) =
+            selector_measurement(true, Ok(serde_json::json!({ "listeners": [] }))).await;
+        let placed = placed.expect("a listener-free covering link places the press");
+        assert_eq!(placed.point, ClickPoint { x: 120.0, y: 240.0 });
+        assert_eq!(placed.delivery, Delivery::Pointer);
+        assert_eq!(placed.backend_node_id, 42);
+        // The whole press path is inspected, not just the link: the hit-tested
+        // child, the link above it, and the ancestor the press bubbles through.
+        assert_eq!(
+            inspected_nodes(&calls),
+            vec![
+                "main-1000".to_string(),
+                "main-1001".to_string(),
+                "main-1002".to_string()
+            ],
+            "every node of the hit node's press path is inspected"
+        );
+        // The measurement ran once and answered with the link it validated, so
+        // nothing hit-tests the point again for a different node.
+        let calls = calls.lock().unwrap();
+        let measurements: Vec<&Value> = calls
+            .iter()
+            .filter(|call| call["method"] == "Runtime.callFunctionOn")
+            .filter(|call| {
+                call["params"]["functionDeclaration"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("const blockerAt = ")
+            })
+            .collect();
+        assert_eq!(measurements.len(), 1, "one measurement");
+        assert_eq!(measurements[0]["params"]["returnByValue"], false);
+    }
+
+    /// The refusal a placement returned, for a case that must not place.
+    fn refusal(placed: Result<PlacedClickPoint, String>) -> String {
+        match placed {
+            Ok(_) => panic!("expected the press to be refused"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_rejects_a_covering_link_that_runs_its_own_handler() {
+        let (placed, calls) = selector_measurement(
+            true,
+            Ok(serde_json::json!({ "listeners": [{ "type": "click" }] })),
+        )
+        .await;
+        let error = refusal(placed);
+        assert!(error.contains("runs its own press handler"), "{error}");
+        assert!(error.contains("a.covered"), "{error}");
+        assert_eq!(inspected_nodes(&calls).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_rejects_a_listener_on_the_hit_tested_child() {
+        // The link itself is passive; the child the point actually hit runs the
+        // handler, so a press would run that page code and the equivalence is
+        // refused.
+        let (placed, calls) = selector_measurement_full(
+            Some(node_handle("overlay-in-frame")),
+            Some(node_handle("hit-in-frame")),
+            PathListener::HitChild,
+            Ok(serde_json::json!({ "listeners": [{ "type": "mousedown" }] })),
+            Some(true),
+        )
+        .await;
+        let error = refusal(placed);
+        assert!(error.contains("runs its own press handler"), "{error}");
+        assert_eq!(
+            inspected_nodes(&calls),
+            vec!["main-1000".to_string()],
+            "the hit-tested child is inspected first, and its handler refuses the press"
+        );
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_rejects_a_listener_above_the_overlay_link() {
+        // A delegated handler above the link sees the press the same way, so the
+        // press path above the link is inspected too.
+        let (placed, _) = selector_measurement_full(
+            Some(node_handle("overlay-in-frame")),
+            Some(node_handle("hit-in-frame")),
+            PathListener::AboveOverlay,
+            Ok(serde_json::json!({ "listeners": [{ "type": "pointerup" }] })),
+            Some(true),
+        )
+        .await;
+        let error = refusal(placed);
+        assert!(error.contains("runs its own press handler"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_refuses_a_hit_node_that_left_the_link() {
+        // The link the measurement accepted must still hold the node the point
+        // hit, or the press cannot be shown to reach the same place.
+        for inside in [Some(false), None] {
+            let (placed, _) = selector_measurement_full(
+                Some(node_handle("overlay-in-frame")),
+                Some(node_handle("hit-in-frame")),
+                PathListener::EveryNode,
+                Ok(serde_json::json!({ "listeners": [] })),
+                inside,
+            )
+            .await;
+            let error = refusal(placed);
+            assert!(
+                error.contains("no longer hit-tests inside that link"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_refuses_when_listener_inspection_is_unavailable() {
+        for unavailable in [
+            Err("DOMDebugger.getEventListeners is not supported".to_string()),
+            Ok(serde_json::json!({})),
+            Ok(serde_json::json!({ "listeners": { "length": 0 } })),
+            Ok(serde_json::json!({ "listeners": [{ "type": null }] })),
+        ] {
+            let (placed, _) = selector_measurement(true, unavailable).await;
+            let error = refusal(placed);
+            assert!(
+                error.contains("did not report whether the link runs a press handler"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_never_inspects_listeners_without_a_covering_link() {
+        let (placed, calls) =
+            selector_measurement(false, Ok(serde_json::json!({ "listeners": [] }))).await;
+        assert!(placed.is_ok());
+        assert!(inspected_nodes(&calls).is_empty());
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_requires_the_link_and_the_hit_node() {
+        // The browser's null RemoteObjects are the only reply that lets valid
+        // coordinates place the press without inspecting a path.
+        let (placed, _) =
+            selector_measurement(false, Ok(serde_json::json!({ "listeners": [] }))).await;
+        assert!(placed.is_ok());
+
+        // A missing property or anything that is neither a plain null
+        // RemoteObject nor a node handle leaves the covering link unknown, so
+        // the press is refused even though the reply carries usable coordinates.
+        for reply in [
+            None,
+            // A bare JSON null is not the object the browser describes.
+            Some(Value::Null),
+            // The null subtype must be an object and carry no node handle.
+            Some(serde_json::json!({ "type": "string", "subtype": "null", "value": null })),
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "null", "value": null, "objectId": "overlay-in-frame" }),
+            ),
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "null", "value": null, "objectId": null }),
+            ),
+            // A non-node object is never the covering link, even with a handle.
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "array", "objectId": "overlay-in-frame" }),
+            ),
+            Some(
+                serde_json::json!({ "type": "object", "subtype": "date", "objectId": "overlay-in-frame" }),
+            ),
+            // The node subtype must be an object with a string handle.
+            Some(
+                serde_json::json!({ "type": "string", "subtype": "node", "objectId": "overlay-in-frame" }),
+            ),
+            Some(serde_json::json!({ "type": "object", "subtype": "node" })),
+            Some(serde_json::json!({ "type": "object", "subtype": "node", "objectId": 7 })),
+            Some(serde_json::json!({ "type": "object", "subtype": "node", "objectId": null })),
+            Some(serde_json::json!({ "type": "undefined" })),
+            Some(serde_json::json!({ "type": "string", "value": "overlay-in-frame" })),
+            Some(serde_json::json!({ "type": "object", "objectId": 7 })),
+        ] {
+            let (placed, calls) =
+                selector_measurement_reply(reply, Ok(serde_json::json!({ "listeners": [] }))).await;
+            let error = refusal(placed);
+            assert!(
+                error.contains("did not say whether a link covers it"),
+                "{error}"
+            );
+            assert!(
+                inspected_nodes(&calls).is_empty(),
+                "no listener check without a known link"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn campaign_click_selector_refuses_a_half_named_acceptance() {
+        // A node handle for the link without the node the point hit, and the
+        // reverse, both leave the press unattributable, so neither is inspected.
+        for (overlay, hit) in [
+            (Some(node_handle("overlay-in-frame")), Some(null_handle())),
+            (Some(null_handle()), Some(node_handle("hit-in-frame"))),
+            (Some(node_handle("overlay-in-frame")), None),
+            (None, Some(node_handle("hit-in-frame"))),
+        ] {
+            let (placed, calls) = selector_measurement_full(
+                overlay,
+                hit,
+                PathListener::EveryNode,
+                Ok(serde_json::json!({ "listeners": [] })),
+                Some(true),
+            )
+            .await;
+            let error = refusal(placed);
+            assert!(
+                error.contains("did not say whether a link covers it"),
+                "{error}"
+            );
+            assert!(
+                inspected_nodes(&calls).is_empty(),
+                "no listener check without both nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn campaign_click_blocker_hands_back_the_hit_node_it_validated() {
+        // The selector path inspects the node the measurement hit, and the
+        // comparator refuses a link in another document, so a link found by
+        // descending into a same-origin iframe never stands in for a covered
+        // link in the outer document.
+        let blocker = blocker_at_js();
+        assert!(blocker.contains("accepted.overlay = overlay;"));
+        assert!(blocker.contains("accepted.hit = hit;"));
+        assert!(blocker.contains("overlay.ownerDocument !== link.ownerDocument"));
+        let measurement = measure_click_point_js(true);
+        assert!(
+            measurement.contains("const accepted = { overlay: null, hit: null };"),
+            "{measurement}"
+        );
+        assert!(measurement.contains("hit: blocker ? null : accepted.hit"));
     }
 }

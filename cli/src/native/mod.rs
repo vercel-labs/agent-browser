@@ -75,3 +75,10 @@ mod e2e_tests;
 mod parity_tests;
 #[cfg(test)]
 pub(crate) mod test_wire;
+
+// Click and range campaign coverage, kept out of the shared e2e module.
+#[cfg(test)]
+mod click_range_e2e_tests;
+
+#[cfg(test)]
+pub(crate) mod test_support;

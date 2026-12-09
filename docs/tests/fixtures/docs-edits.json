@@ -2,6 +2,14 @@
   "pages": {
     "/commands": [
       {
+        "from": "Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, take a fresh snapshot, then retry the original action.",
+        "to": "Clicks fail before dispatch when another element covers the target's click point. A plain left click on a link covered by an overlay link to the same destination is not refused when both links resolve to the same URL and effective target, ask for the same download and rel policies, and neither is a same-page fragment link or carries its own click handler; the press lands on that overlay link. A checkbox or radio covered by its own non-interactive face is focused and toggled with a key press instead. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, take a fresh snapshot, then retry the original action."
+      },
+      {
+        "from": "Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example covered by <div#consent-banner>. Dismiss or interact with that element, take a fresh snapshot, then retry the original action.",
+        "to": "Clicks fail before dispatch when another element covers the target's click point. A plain left click on a link covered by an overlay link to the same destination is not refused when both links resolve to the same URL and effective target, ask for the same download and rel policies, and neither is a same-page fragment link or carries its own click handler; the press lands on that overlay link. A checkbox or radio covered by its own non-interactive face is focused and toggled with a key press instead. The error names the covering element, for example covered by <div#consent-banner>. Dismiss or interact with that element, take a fresh snapshot, then retry the original action."
+      },
+      {
         "from": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--max-output <chars>     # Truncate page output to N characters",
         "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
       },

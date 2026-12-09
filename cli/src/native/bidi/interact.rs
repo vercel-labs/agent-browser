@@ -16,7 +16,7 @@ use crate::native::actions::{
     next_mouse_buttons, raw_mouse, DaemonState, MouseState, PendingDialog, PointerMoveOptions,
 };
 use crate::native::element::{
-    intercepted_error, not_actionable_error, ACTIONABILITY_JS, BLOCKER_AT_JS,
+    blocker_at_js, intercepted_error, not_actionable_error, ACTIONABILITY_JS,
 };
 use crate::native::interaction::PendingRelease;
 use crate::native::interaction::{page_scroll_js, ScrollOutcome, CLICK_HREF_JS, SCROLL_BY_JS};
@@ -30,6 +30,7 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
     } else {
         "false"
     };
+    let blocker_at = blocker_at_js();
     format!(
         r#"async function() {{
             {SETTLE_JS}
@@ -83,7 +84,7 @@ fn prepare_js(reject_interactive_descendant: bool) -> String {
             if (!point.visible) {{
                 return {{ x: 0, y: 0, reason: 'not visible', blocker: null, viewport: viewport }};
             }}
-            const blockerAt = {BLOCKER_AT_JS};
+            const blockerAt = {blocker_at};
             const notActionable = {ACTIONABILITY_JS};
             const blocker = blockerAt(document, el, point.x, point.y, {strict});
             const reachable = point.x >= 0 && point.y >= 0 && point.x < window.innerWidth && point.y < window.innerHeight;

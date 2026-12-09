@@ -11443,19 +11443,20 @@ async fn handle_click(
 
     let options = PointerMoveOptions::from_cmd(cmd, state);
     if options.mode != "instant" {
-        let (x, y, target_session_id) = super::element::resolve_element_center(
+        let press = super::element::resolve_element_center(
             &mgr.client,
             &session_id,
             &state.ref_map,
             selector,
             &state.iframe_sessions,
             true,
+            spec.is_plain(),
         )
         .await?;
         let offset = super::element::session_viewport_offset(
             &mgr.client,
             &session_id,
-            &target_session_id,
+            &press.session,
             &state.iframe_sessions,
         )
         .await?;
@@ -11466,10 +11467,10 @@ async fn handle_click(
         };
         move_mouse_interpolated(
             &mgr.client,
-            &target_session_id,
+            &press.session,
             &mut state.mouse_state,
-            x,
-            y,
+            press.point.x,
+            press.point.y,
             &options,
             0,
             offset,
@@ -11485,6 +11486,7 @@ async fn handle_click(
         selector,
         spec,
         &state.iframe_sessions,
+        state.auto_dialog,
     )
     .await?;
     record_click_animation(
@@ -11495,6 +11497,7 @@ async fn handle_click(
 
     if result.dialog_opened {
         state.pending_pointer_release = result.pending_release;
+        state.owe_key_releases(result.key_releases);
         return Ok(json!({ "clicked": selector, "dialogOpened": true }));
     }
     Ok(json!({ "clicked": selector }))
@@ -11520,8 +11523,13 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         selector,
         &state.iframe_sessions,
     )
-    .await?;
-    let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+    .await?
+    .with_auto_dialog(state.auto_dialog);
+    let outcome = Box::pin(forms::fill(&mut control, value)).await;
+    let releases = control.take_key_releases();
+    drop(control);
+    state.owe_key_releases(releases);
+    let outcome = outcome?;
     Ok(form_response(state, json!({ "filled": selector }), outcome))
 }
 
@@ -11562,8 +11570,13 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         selector,
         &state.iframe_sessions,
     )
-    .await?;
-    let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
+    .await?
+    .with_auto_dialog(state.auto_dialog);
+    let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await;
+    let releases = control.take_key_releases();
+    drop(control);
+    state.owe_key_releases(releases);
+    let outcome = outcome?;
     Ok(form_response(state, json!({ "typed": text }), outcome))
 }
 
@@ -11598,6 +11611,7 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     let outcome = interaction::press_key_with_chord_and_held(
         &client,
         &session_id,
+        &[session_id.as_str()],
         &actual_key,
         modifiers.unwrap_or(0),
         held_modifiers,
@@ -11871,7 +11885,7 @@ pub(crate) fn toggle_response(
         json!({ key: selector }),
         forms::FormOutcome {
             warning: (!notes.is_empty()).then(|| notes.join("\n")),
-            dialog_opened: false,
+            dialog_opened: outcome.dialog_opened,
         },
     )
 }
@@ -11891,8 +11905,13 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         selector,
         &state.iframe_sessions,
     )
-    .await?;
-    let outcome = Box::pin(forms::set_checked(&mut control, true)).await?;
+    .await?
+    .with_auto_dialog(state.auto_dialog);
+    let outcome = Box::pin(forms::set_checked(&mut control, true)).await;
+    let releases = control.take_key_releases();
+    drop(control);
+    state.owe_key_releases(releases);
+    let outcome = outcome?;
     Ok(toggle_response(state, "checked", selector, &outcome))
 }
 
@@ -11911,8 +11930,13 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         selector,
         &state.iframe_sessions,
     )
-    .await?;
-    let outcome = Box::pin(forms::set_checked(&mut control, false)).await?;
+    .await?
+    .with_auto_dialog(state.auto_dialog);
+    let outcome = Box::pin(forms::set_checked(&mut control, false)).await;
+    let releases = control.take_key_releases();
+    drop(control);
+    state.owe_key_releases(releases);
+    let outcome = outcome?;
     Ok(toggle_response(state, "unchecked", selector, &outcome))
 }
 
@@ -13984,6 +14008,7 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         selector,
         ClickSpec::default(),
         &state.iframe_sessions,
+        state.auto_dialog,
     )
     .await?;
     record_click_animation(
@@ -13991,6 +14016,9 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         &mut state.mouse_state,
         &state.recording_state.shared_cursor,
     );
+    // A dialog can stop a keyboard activation mid-way; the releases it left
+    // owed go to the daemon, which sends them once the dialog closes.
+    state.owe_key_releases(result.key_releases);
 
     // Wait for download to complete
     const DOWNLOAD_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
@@ -15073,6 +15101,7 @@ async fn handle_clipboard(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             let outcome = interaction::press_key_with_chord_and_held(
                 &client,
                 &session_id,
+                &[session_id.as_str()],
                 key,
                 modifier,
                 0,
@@ -16184,6 +16213,7 @@ async fn execute_subaction(
                 selector,
                 ClickSpec::default(),
                 &state.iframe_sessions,
+                state.auto_dialog,
             )
             .await?;
             record_click_animation(
@@ -16193,6 +16223,7 @@ async fn execute_subaction(
             );
             if result.dialog_opened {
                 state.pending_pointer_release = result.pending_release;
+                state.owe_key_releases(result.key_releases);
                 return Ok(json!({ "clicked": selector, "dialogOpened": true }));
             }
             Ok(json!({ "clicked": selector }))
@@ -16209,8 +16240,13 @@ async fn execute_subaction(
                 selector,
                 &state.iframe_sessions,
             )
-            .await?;
-            let outcome = Box::pin(forms::fill(&mut control, value)).await?;
+            .await?
+            .with_auto_dialog(state.auto_dialog);
+            let outcome = Box::pin(forms::fill(&mut control, value)).await;
+            let releases = control.take_key_releases();
+            drop(control);
+            state.owe_key_releases(releases);
+            let outcome = outcome?;
             Ok(form_response(state, json!({ "filled": selector }), outcome))
         }
         "check" => {
@@ -16221,8 +16257,13 @@ async fn execute_subaction(
                 selector,
                 &state.iframe_sessions,
             )
-            .await?;
-            let outcome = Box::pin(forms::set_checked(&mut control, true)).await?;
+            .await?
+            .with_auto_dialog(state.auto_dialog);
+            let outcome = Box::pin(forms::set_checked(&mut control, true)).await;
+            let releases = control.take_key_releases();
+            drop(control);
+            state.owe_key_releases(releases);
+            let outcome = outcome?;
             Ok(toggle_response(state, "checked", selector, &outcome))
         }
         "hover" => {
@@ -17075,24 +17116,38 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .and_then(|v| v.as_str())
         .ok_or("Missing 'target' parameter")?;
 
-    let (sx, sy, source_session_id) = super::element::resolve_element_center(
+    let source_press = super::element::resolve_element_center(
         &mgr.client,
         &session_id,
         &state.ref_map,
         source,
         &state.iframe_sessions,
         false,
+        false,
     )
     .await?;
-    let (tx, ty, target_session_id) = super::element::resolve_element_center(
+    interaction::refuse_keyboard_only(&source_press, source)?;
+    let target_press = super::element::resolve_element_center(
         &mgr.client,
         &session_id,
         &state.ref_map,
         target,
         &state.iframe_sessions,
         false,
+        false,
     )
     .await?;
+    interaction::refuse_keyboard_only(&target_press, target)?;
+    let (sx, sy, source_session_id) = (
+        source_press.point.x,
+        source_press.point.y,
+        source_press.session,
+    );
+    let (tx, ty, target_session_id) = (
+        target_press.point.x,
+        target_press.point.y,
+        target_press.session,
+    );
 
     let options = PointerMoveOptions::from_cmd(cmd, state);
     let human = options.human();
@@ -26515,6 +26570,7 @@ pub(crate) mod tests {
             interaction::press_key_with_chord_and_held(
                 client,
                 "S-PAGE",
+                &["S-PAGE"],
                 key,
                 chord,
                 0,

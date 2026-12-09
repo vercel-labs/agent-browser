@@ -95,7 +95,7 @@ agent-browser click @e1 --modifiers control,shift  # Hold keys during the click
 agent-browser dblclick @e1        # Double-click
 agent-browser dblclick @e1 --modifiers shift  # Double-click with Shift held
 agent-browser focus @e1           # Focus element
-agent-browser fill @e2 "text"     # Clear and fill (date/time/color/range set directly, color takes any CSS color; errors if readonly, disabled or not text)
+agent-browser fill @e2 "text"     # Clear and fill (date/time/color set directly, a range finished with an arrow key press, color takes any CSS color; errors if readonly, disabled or not text)
 agent-browser type @e2 "text"     # Type without clearing (--clear on a readonly field is an error)
 agent-browser press Enter         # Press key (alias: key)
 agent-browser press Control+a     # Key combination; dialogOpened: true if a dialog interrupts it
@@ -137,7 +137,7 @@ MCP tools pass typed values literally where they are emitted as positionals (`fi
 
 Visible-label matching treats non-breaking and ordinary spaces equivalently.
 
-Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, run a fresh snapshot, then retry the original action. Click and dblclick fail, instead of reporting success, when the element is hidden, disabled, or outside the viewport. `click --new-tab` opens the link's URL directly, so these checks do not apply to it.
+Clicks fail before dispatch when another element covers the target's click point. A plain left click on a link covered by an overlay link to the same destination is not refused when both links resolve to the same URL and effective target, ask for the same download and rel policies, and neither is a same-page fragment link or carries its own click handler; the press lands on that overlay link. A checkbox or radio covered by its own non-interactive face is focused and toggled with a key press instead. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, run a fresh snapshot, then retry the original action. Click and dblclick fail, instead of reporting success, when the element is hidden, disabled, or outside the viewport. `click --new-tab` opens the link's URL directly, so these checks do not apply to it.
 
 A click or dblclick result includes `dialogOpened: true` when a page dialog interrupts the action. On Firefox, this also applies to `tap` and `drag`; an interrupted drag returns `dragged: false`, and with `--no-auto-dialog` a `dblclick` whose first click opens a dialog delivers the second click after the dialog closes. `press`, `clipboard copy`, and `clipboard paste` report `dialogOpened: true` the same way, and release the keys they still owe once the dialog closes. Other keyboard commands do not wait for a dialog. Resolve the dialog before sending the next page action.
 
