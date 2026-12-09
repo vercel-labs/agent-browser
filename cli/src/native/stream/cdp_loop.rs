@@ -6,7 +6,7 @@ use futures_util::FutureExt;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
 use crate::native::cdp::client::CdpClient;
-use crate::native::cdp::types::{session_matches, CdpEvent};
+use crate::native::cdp::types::{session_matches, CdpEvent, ExceptionThrownEvent};
 use crate::native::network;
 
 use super::timestamp_ms;
@@ -516,25 +516,16 @@ pub(super) async fn cdp_event_loop(
                                             let _ = frame_tx.send(msg.to_string());
                                         }
                                     } else if evt.method == "Runtime.exceptionThrown" {
-                                        let text = evt.params.get("exceptionDetails")
-                                            .and_then(|d| {
-                                                d.get("exception")
-                                                    .and_then(|e| e.get("description").and_then(|v| v.as_str()))
-                                                    .or_else(|| d.get("text").and_then(|v| v.as_str()))
-                                            })
-                                            .unwrap_or("Unknown error");
-                                        let line = evt.params.get("exceptionDetails")
-                                            .and_then(|d| d.get("lineNumber").and_then(|v| v.as_i64()));
-                                        let column = evt.params.get("exceptionDetails")
-                                            .and_then(|d| d.get("columnNumber").and_then(|v| v.as_i64()));
-                                        let msg = json!({
-                                            "type": "page_error",
-                                            "text": text,
-                                            "line": line,
-                                            "column": column,
-                                            "timestamp": timestamp_ms(),
-                                        });
-                                        let _ = frame_tx.send(msg.to_string());
+                                        if let Ok(event) = serde_json::from_value::<
+                                            ExceptionThrownEvent,
+                                        >(evt.params.clone())
+                                        {
+                                            let error = event.page_error();
+                                            let msg = super::page_error_message(
+                                                error.text, error.url, error.line, error.column,
+                                            );
+                                            let _ = frame_tx.send(msg.to_string());
+                                        }
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
