@@ -1173,82 +1173,36 @@ pub async fn scroll(
     delta: (f64, f64),
     smooth: bool,
 ) -> Result<ScrollOutcome, String> {
-    let response: EvaluateResult = if let Some(sel) = selector_or_ref {
-        let (object_id, effective_session_id) =
-            resolve_element_object_id(client, session_id, ref_map, sel, iframe_sessions).await?;
-        client
-            .send_command_typed(
-                "Runtime.callFunctionOn",
-                &CallFunctionOnParams {
-                    function_declaration: SCROLL_BY_JS.to_string(),
-                    object_id: Some(object_id),
-                    arguments: Some(vec![
-                        CallArgument {
-                            value: Some(serde_json::json!(delta.0)),
-                            object_id: None,
-                        },
-                        CallArgument {
-                            value: Some(serde_json::json!(delta.1)),
-                            object_id: None,
-                        },
-                        CallArgument {
-                            value: Some(serde_json::json!(smooth)),
-                            object_id: None,
-                        },
-                    ]),
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(&effective_session_id),
-            )
-            .await?
-    } else {
-        client
-            .send_command_typed(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: page_scroll_js(delta.0, delta.1, smooth),
-                    return_by_value: Some(true),
-                    await_promise: Some(false),
-                },
-                Some(session_id),
-            )
-            .await?
-    };
-    Ok(scroll_outcome(&response))
-}
-
-pub async fn focus(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    client
-        .send_command_typed::<_, Value>(
+    let sel = selector_or_ref.unwrap_or(":root");
+    let (object_id, effective_session_id) =
+        resolve_element_object_id(client, session_id, ref_map, sel, iframe_sessions).await?;
+    let response: EvaluateResult = client
+        .send_command_typed(
             "Runtime.callFunctionOn",
             &CallFunctionOnParams {
-                function_declaration: FOCUS_JS.to_string(),
+                function_declaration: SCROLL_BY_JS.to_string(),
                 object_id: Some(object_id),
-                arguments: None,
+                arguments: Some(vec![
+                    CallArgument {
+                        value: Some(serde_json::json!(delta.0)),
+                        object_id: None,
+                    },
+                    CallArgument {
+                        value: Some(serde_json::json!(delta.1)),
+                        object_id: None,
+                    },
+                    CallArgument {
+                        value: Some(serde_json::json!(smooth)),
+                        object_id: None,
+                    },
+                ]),
                 return_by_value: Some(true),
                 await_promise: Some(false),
             },
             Some(&effective_session_id),
         )
         .await?;
-
-    Ok(())
+    Ok(scroll_outcome(&response))
 }
 
 pub(crate) const CLEAR_VALUE_JS: &str = r#"function() {
@@ -1257,39 +1211,6 @@ pub(crate) const CLEAR_VALUE_JS: &str = r#"function() {
                     this.dispatchEvent(new Event('input', { bubbles: true }));
                     this.dispatchEvent(new Event('change', { bubbles: true }));
                 }"#;
-
-pub async fn clear(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    client
-        .send_command_typed::<_, Value>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: CLEAR_VALUE_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(())
-}
 
 pub(crate) const SELECT_ALL_JS: &str = r#"function() {
                     this.focus();
@@ -1304,77 +1225,7 @@ pub(crate) const SELECT_ALL_JS: &str = r#"function() {
                     }
                 }"#;
 
-pub async fn select_all(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    client
-        .send_command_typed::<_, Value>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: SELECT_ALL_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(())
-}
-
 pub(crate) const SCROLL_INTO_VIEW_JS: &str = "function(smooth) { const o = smooth ? { block: 'center', inline: 'center' } : { block: 'center', inline: 'center', behavior: 'instant' }; try { this.scrollIntoView(o); } catch (e) { this.scrollIntoView({ block: 'center', inline: 'center' }); } }";
-
-pub async fn scroll_into_view(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    iframe_sessions: &HashMap<String, String>,
-    selector_or_ref: &str,
-    smooth: bool,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    client
-        .send_command_typed::<_, Value>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: SCROLL_INTO_VIEW_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: Some(vec![CallArgument {
-                    value: Some(serde_json::json!(smooth)),
-                    object_id: None,
-                }]),
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(())
-}
 
 /// The page JS that dispatches `event_type` with `event_init` on `this`.
 pub(crate) fn dispatch_event_js(event_type: &str, event_init: Option<&Value>) -> String {
@@ -1388,43 +1239,6 @@ pub(crate) fn dispatch_event_js(event_type: &str, event_init: Option<&Value>) ->
     )
 }
 
-pub async fn dispatch_event(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    event_type: &str,
-    event_init: Option<&Value>,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    let js = dispatch_event_js(event_type, event_init);
-
-    client
-        .send_command_typed::<_, Value>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: js,
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(())
-}
-
 pub(crate) const HIGHLIGHT_JS: &str = r#"function() {
                     this.style.outline = '2px solid red';
                     this.style.outlineOffset = '2px';
@@ -1434,39 +1248,6 @@ pub(crate) const HIGHLIGHT_JS: &str = r#"function() {
                         el.style.outlineOffset = '';
                     }, 3000);
                 }"#;
-
-pub async fn highlight(
-    client: &CdpClient,
-    session_id: &str,
-    ref_map: &RefMap,
-    selector_or_ref: &str,
-    iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-
-    client
-        .send_command_typed::<_, Value>(
-            "Runtime.callFunctionOn",
-            &CallFunctionOnParams {
-                function_declaration: HIGHLIGHT_JS.to_string(),
-                object_id: Some(object_id),
-                arguments: None,
-                return_by_value: Some(true),
-                await_promise: Some(false),
-            },
-            Some(&effective_session_id),
-        )
-        .await?;
-
-    Ok(())
-}
 
 pub async fn tap_touch(
     client: &CdpClient,

@@ -10,6 +10,7 @@ Proxy configuration for geo-testing, rate limiting avoidance, and corporate envi
 - [Authenticated Proxy](#authenticated-proxy)
 - [SOCKS Proxy](#socks-proxy)
 - [Proxy Bypass](#proxy-bypass)
+- [Remote CDP Endpoints](#remote-cdp-endpoints)
 - [Common Use Cases](#common-use-cases)
 - [Verifying Proxy Connection](#verifying-proxy-connection)
 - [Troubleshooting](#troubleshooting)
@@ -78,6 +79,22 @@ export NO_PROXY="localhost,127.0.0.1,.internal.company.com"
 agent-browser open https://internal.company.com  # Direct connection
 agent-browser open https://external.com          # Via proxy
 ```
+
+## Remote CDP Endpoints
+
+A remote `--cdp` endpoint, or a provider that returns a `wss://` URL, follows the same standard proxy variables. agent-browser reaches it through an HTTP CONNECT tunnel: `HTTPS_PROXY` covers `wss://`, `HTTP_PROXY` covers `ws://`, and `ALL_PROXY` covers either scheme when the scheme has no variable of its own.
+
+```bash
+export HTTPS_PROXY="http://proxy.example.com:8080"
+agent-browser --cdp "wss://browser.example.com/devtools/browser" open https://example.com
+```
+
+- `NO_PROXY` and `no_proxy` skip the proxy for matching hosts: an exact host, a domain suffix such as `.internal.com`, `host:port`, an address, a CIDR block, or `*`. An IPv6 address in `NO_PROXY` takes brackets, as in `[::1]` or `[fd00::1]:9443`.
+- Loopback endpoints (`localhost`, `localhost.`, `127.0.0.1`, `::1`, `::ffff:127.0.0.1`) never use the proxy, so a locally launched browser keeps working when a sandbox exports a proxy.
+- The same decision covers the HTTP discovery request for an `http://` or `https://` `--cdp` URL, so discovery and the WebSocket attach always route the same way.
+- Only `http://` proxies can tunnel a CDP connection, including one written with an IPv6 literal such as `http://[::1]:8080`. A SOCKS or `https://` proxy setting fails with an error naming the variable, rather than connecting around the proxy.
+- Credentials in the proxy URL are sent as `Proxy-Authorization: Basic` and never appear in output or error messages. A refused tunnel reports only the proxy's numeric HTTP status code, not its reason phrase.
+- `AGENT_BROWSER_PROXY` sets the browser's own proxy and does not change how agent-browser reaches the CDP endpoint.
 
 ## Common Use Cases
 

@@ -1,11 +1,11 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{broadcast, oneshot, RwLock};
@@ -18,12 +18,11 @@ use crate::session_settings::{
 };
 
 use super::a11y;
+use super::attach_record;
 use super::auth;
 use super::bidi;
-use super::bidi::attach::target_label;
-use super::browser::{
-    should_track_target, BrowserManager, PreparedCdp, TabKeep, WaitUntil, WedgeReport,
-};
+use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
+use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
@@ -32,6 +31,8 @@ use super::cdp::types::{
     JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
     TargetInfoChangedEvent,
 };
+use super::command_spec::{self, Protocol};
+use super::connect::{self, Probe};
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
@@ -48,13 +49,12 @@ use super::recording::{self, RecordingState};
 use super::screenshot::{self, screenshot_options, ScreenshotOptions};
 use super::snapshot::{self, SnapshotOptions, SnapshotOutput};
 use super::state;
-use super::storage;
 use super::stream::{self, IdleActivity, StreamServer};
 use super::tab_binding;
 use super::tracing::{self as native_tracing, TracingState};
 use super::webdriver::appium::AppiumManager;
-use super::webdriver::backend::{WebDriverBackend, WEBDRIVER_UNSUPPORTED_ACTIONS};
-use super::webdriver::driver::{DriverProcess, LocalDriver};
+use super::webdriver::backend::{open as open_webdriver, Opened, OwnedDriver, WebDriverSession};
+use super::webdriver::driver::LocalDriver;
 use super::webdriver::ios;
 use super::webmcp;
 
@@ -233,14 +233,12 @@ pub struct FetchPausedRequest {
     pub resource_type: String,
     pub frame_id: String,
     pub session_id: String,
+    /// `Fetch.requestPaused`'s `networkId`, absent for a browser-process
+    /// download that never entered the page network stack (#2882).
+    pub network_id: Option<String>,
     /// Original request headers from the Fetch.requestPaused event, needed
     /// because Fetch.continueRequest replaces (not merges) headers.
     pub request_headers: Option<serde_json::Map<String, Value>>,
-}
-
-pub enum BackendType {
-    Cdp,
-    WebDriver,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -373,7 +371,7 @@ const LOCAL_ONLY_LAUNCH_FIELDS: &[&str] = &[
 enum AttachedTarget {
     CdpUrl(String),
     CdpPort(u64),
-    Firefox(String),
+    BiDi(String),
     AutoConnect,
     Provider(String),
 }
@@ -409,11 +407,10 @@ impl AttachedTarget {
             .filter(|target| !matches!(target, Self::Provider(p) if is_webdriver_provider(p)))
     }
 
-    fn from_successful_launch(cmd: &Value, engine: &str) -> Option<Self> {
+    fn from_successful_launch(cmd: &Value, is_bidi: bool) -> Option<Self> {
         Some(match Self::from_launch_command(cmd)? {
-            Self::CdpUrl(url) if engine == "firefox" => Self::Firefox(url),
-            Self::CdpPort(port) if engine == "firefox" => Self::Firefox(port.to_string()),
-            Self::Provider(provider) if provider == "ios" || provider == "safari" => return None,
+            Self::CdpUrl(url) if is_bidi => Self::BiDi(url),
+            Self::CdpPort(port) if is_bidi => Self::BiDi(port.to_string()),
             target => target,
         })
     }
@@ -424,20 +421,14 @@ impl AttachedTarget {
         match self {
             Self::Provider(_) => true,
             Self::CdpPort(_) | Self::AutoConnect => false,
-            Self::CdpUrl(url) | Self::Firefox(url) => {
-                let authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-                let authority = authority.split(['/', '?']).next().unwrap_or("");
-                let authority = authority.rsplit('@').next().unwrap_or("");
-                let host = match authority.strip_prefix('[') {
-                    Some(v6) => v6.split(']').next().unwrap_or(""),
-                    None => authority.split(':').next().unwrap_or(""),
-                };
-                let is_port = !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit());
-                !(is_port
-                    || host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()))
+            Self::CdpUrl(url) | Self::BiDi(url) => {
+                let trimmed = url.trim();
+                if trimmed.parse::<u16>().is_ok() {
+                    return false;
+                }
+                !url::Url::parse(trimmed)
+                    .ok()
+                    .is_some_and(|parsed| super::connect::is_loopback_url(&parsed))
             }
         }
     }
@@ -446,7 +437,7 @@ impl AttachedTarget {
         let (key, value) = match self {
             Self::CdpUrl(url) => ("cdpUrl", json!(url)),
             Self::CdpPort(port) => ("cdpPort", json!(port)),
-            Self::Firefox(target) => ("cdpUrl", json!(target)),
+            Self::BiDi(target) => ("cdpUrl", json!(target)),
             Self::AutoConnect => ("autoConnect", json!(true)),
             Self::Provider(provider) => ("provider", json!(provider)),
         };
@@ -456,7 +447,7 @@ impl AttachedTarget {
 
 /// Points a launch that names no connection target at the browser the session is
 /// attached to, without the fields only a local launch honors, so it runs exactly
-/// like the original attach. A Firefox attachment supplies the endpoint without
+/// like the original attach. A BiDi attachment supplies the endpoint without
 /// becoming an engine setting. Returns `None` when the launch needs no rewrite.
 fn resolve_launch_target(cmd: &Value, attached: Option<&AttachedTarget>) -> Option<Value> {
     let attached = attached?;
@@ -468,7 +459,7 @@ fn resolve_launch_target(cmd: &Value, attached: Option<&AttachedTarget>) -> Opti
         resolved.remove(*field);
     }
     attached.insert_into(&mut resolved);
-    if matches!(attached, AttachedTarget::Firefox(_)) {
+    if matches!(attached, AttachedTarget::BiDi(_)) {
         if let Some(engine) = cmd.get("engine").and_then(Value::as_str) {
             resolved.insert("engine".to_string(), json!(engine));
         }
@@ -736,14 +727,39 @@ impl SessionSetup {
     }
 }
 
+/// Raw Chrome switches that would defeat the join's TLS verification or send
+/// its connections somewhere the egress proxy cannot pin.
+const REFUSED_LAUNCH_SWITCHES: &[&str] = &[
+    "--ignore-certificate-errors",
+    "--ignore-certificate-errors-spki-list",
+    "--allow-insecure-localhost",
+    "--disable-web-security",
+    "--proxy-server",
+    "--proxy-pac-url",
+    "--proxy-auto-detect",
+    "--host-resolver-rules",
+];
+
+/// Page state an observation can change: refs, the delta baseline, and the
+/// implicit `diff snapshot` baseline. A failed or stalled observation is rolled
+/// back to this instead of leaving half-applied refs and revisions behind.
+pub(crate) struct ObservationCheckpoint {
+    ref_map: RefMap,
+    snapshot_revisions: HashMap<String, SnapshotRevision>,
+    last_snapshots: HashMap<String, LastSnapshot>,
+    /// Firefox's ref/node-id tracking; a capture can move it and then cancel.
+    firefox: Option<super::bidi::snapshot::SnapshotCheckpoint>,
+}
+
 pub struct DaemonState {
     pub browser: Option<BrowserManager>,
-    pub appium: Option<AppiumManager>,
-    pub local_driver: Option<DriverProcess>,
-    pub webdriver_backend: Option<super::webdriver::backend::WebDriverBackend>,
-    pub firefox: Option<bidi::session::FirefoxSession>,
-    pub firefox_poller: Option<bidi::stream::Poller>,
-    pub backend_type: BackendType,
+    pub webdriver: Option<WebDriverSession>,
+    pub bidi: Option<bidi::session::BidiSession>,
+    pub bidi_poller: Option<bidi::stream::Poller>,
+    /// Page session key a unit test stands in for, so an observation test can
+    /// reach the delta baseline without a live browser.
+    #[cfg(test)]
+    pub(crate) session_key_override: Option<String>,
     pub ref_map: RefMap,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
@@ -837,9 +853,28 @@ pub struct DaemonState {
     /// Last document URL the domain filter blocked, keyed by frame ID, so
     /// navigation can report a redirect that landed on the blocked page.
     pub blocked_documents: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Address rules for the tab a `poppy join` is running in, checked by the
+    /// fetch handler before each of its requests is sent.
+    pub poppy_guard: Arc<RwLock<Option<super::poppy::JoinGuard>>>,
+    /// A failed join's browser process whose death could not be confirmed. While
+    /// this is set, every browser command is refused until the kill succeeds.
+    pub quarantined_poppy_process: Option<super::browser::BrowserProcess>,
+    /// Why the last confirmed-kill attempt failed, for the refusal message.
+    pub poppy_quarantine_error: Option<String>,
+    /// Egress proxies a successful join keeps alive, so Chrome can keep using
+    /// them until the browser closes.
+    pub(super) poppy_proxies: Vec<super::poppy_proxy::PoppyProxyHandle>,
+    /// Basic credentials per poppy proxy origin, answered only for a proxy
+    /// authentication challenge from that exact origin.
+    pub(super) poppy_proxy_auth: Arc<RwLock<HashMap<String, (String, String)>>>,
     /// Proxy authentication credentials (username, password) for handling
     /// Fetch.authRequired events from authenticated proxies.
     pub proxy_credentials: Arc<RwLock<Option<(String, String)>>>,
+    /// `set offline on`, read by the fetch handler so a browser-process
+    /// download, which `Network.emulateNetworkConditions` does not cover, is
+    /// failed instead of sent (#2882). Set before Fetch interception starts
+    /// and cleared only once it no longer has to fail those downloads.
+    offline: Arc<AtomicBool>,
     /// Background task that processes Fetch.requestPaused events in real-time,
     /// handling domain filtering, route interception, and origin-scoped headers
     /// without deadlocking navigation/evaluate.
@@ -921,6 +956,9 @@ pub struct DaemonState {
     pub pin_tab: bool,
     /// Last binding written to disk, so persistence is write-on-change.
     last_persisted_binding: Option<tab_binding::TabBinding>,
+    /// The WebDriver capabilities the running session was opened with, keyed
+    /// by the endpoint or provider and effective `Host` header they were opened on.
+    active_capabilities: Option<(Connection, Option<String>, Value)>,
 }
 
 fn default_idle_shutdown_is_blocked(
@@ -965,8 +1003,98 @@ fn record_har_entry_into(
 }
 
 impl DaemonState {
+    pub fn protocol(&self) -> Option<Protocol> {
+        if self.bidi.is_some() {
+            Some(Protocol::Bidi)
+        } else if self.webdriver.is_some() {
+            Some(Protocol::WebDriver)
+        } else if self.browser.is_some() {
+            Some(Protocol::Cdp)
+        } else {
+            None
+        }
+    }
+
+    /// Fails when this session is attached through `--auto-connect`, which
+    /// is the user's own browser, not one the agent controls.
+    pub(super) fn refuse_auto_connect(&self) -> Result<(), String> {
+        if self.attached_target == Some(AttachedTarget::AutoConnect)
+            || self.settings.connection() == Connection::AutoConnect
+        {
+            return Err(
+                "This session is attached through --auto-connect; start a dedicated session without --cdp or --auto-connect"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the session launched Chrome to ignore TLS errors, which a join
+    /// must refuse because it depends on certificate verification.
+    pub(super) fn ignore_https_errors(&self) -> bool {
+        self.settings.launch_options().ignore_https_errors
+    }
+
+    /// Whether the session launched Chrome behind an external proxy, which a
+    /// join must refuse because pinned addresses bypass it.
+    pub(super) fn has_configured_proxy(&self) -> bool {
+        self.settings.launch_options().proxy.is_some()
+    }
+
+    /// A raw launch switch that would defeat the join's TLS verification or
+    /// send its connections somewhere the egress proxy cannot pin. Checks both
+    /// configured settings args and the final argv passed to launched Chrome
+    /// (covering launch mutators and Chromium's single-dash `-flag` syntax).
+    pub(super) fn raw_launch_bypass(&self) -> Option<String> {
+        let launched = self
+            .browser
+            .as_ref()
+            .map_or(&[][..], |mgr| mgr.launched_chrome_args());
+        self.settings
+            .launch_options()
+            .args
+            .iter()
+            .chain(launched.iter())
+            .find_map(|arg| {
+                let arg = arg.trim();
+                let name = arg.split('=').next().unwrap_or(arg);
+                let normalized = name.strip_prefix("--").or_else(|| name.strip_prefix('-'))?;
+                REFUSED_LAUNCH_SWITCHES
+                    .iter()
+                    .find(|refused| {
+                        let expected = refused.strip_prefix("--").unwrap_or(refused);
+                        normalized.eq_ignore_ascii_case(expected)
+                    })
+                    .map(|refused| (*refused).to_string())
+            })
+    }
+
+    /// Fails unless this session launched and owns its browser process.
+    /// External `--cdp`, `--auto-connect`, provider, and direct-page
+    /// connections cannot be terminated cleanly if a join page fails to unload.
+    pub(super) fn require_owned_browser(&self) -> Result<(), String> {
+        // Only Chrome has a process tree the daemon can kill and confirm dead,
+        // which a failed join depends on.
+        let other_backend = self.bidi.is_some() || self.webdriver.is_some();
+        if self.attached_target.is_some()
+            || !matches!(self.settings.connection(), Connection::Local)
+            || other_backend
+            || self.browser.as_ref().is_some_and(|mgr| !mgr.owns_browser())
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|mgr| !mgr.launches_chrome())
+        {
+            return Err(
+                "poppy join requires a Chrome browser launched by this session; start a dedicated session without --cdp or --auto-connect"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
-    pub(super) fn tracked_snapshot_tabs(&self) -> usize {
+    pub(crate) fn tracked_snapshot_tabs(&self) -> usize {
         self.last_snapshots.len()
     }
 
@@ -980,6 +1108,11 @@ impl DaemonState {
             .insert(snapshot.session_id.clone(), snapshot);
     }
 
+    /// Drops the implicit `diff snapshot` baseline kept for `session_id`.
+    pub(crate) fn forget_snapshot(&mut self, session_id: &str) {
+        self.last_snapshots.remove(session_id);
+    }
+
     /// Queue a warning for the current command's response.
     pub(crate) fn push_action_warning(&mut self, warning: &str) {
         self.pending_action_warning = Some(match self.pending_action_warning.take() {
@@ -991,6 +1124,112 @@ impl DaemonState {
     #[cfg(test)]
     pub(crate) fn pending_action_warning(&self) -> Option<&str> {
         self.pending_action_warning.as_deref()
+    }
+
+    /// Takes the warning queued for the command in flight.
+    pub(crate) fn take_action_warning(&mut self) -> Option<String> {
+        self.pending_action_warning.take()
+    }
+
+    /// Drops failure data a nested command staged for its own reply.
+    pub(crate) fn discard_error_data(&mut self) {
+        self.error_data = None;
+    }
+
+    /// The option set of the delta baseline recorded for a page session, so an
+    /// observation continues the same revision series.
+    pub(crate) fn delta_baseline_options(&self, session_id: &str) -> Option<String> {
+        self.snapshot_revisions
+            .get(session_id)
+            .map(|entry| entry.options.clone())
+    }
+
+    /// Captures everything an observation can change, so a failure leaves the
+    /// session exactly as the successful action left it.
+    pub(crate) fn checkpoint_observation(&self) -> ObservationCheckpoint {
+        ObservationCheckpoint {
+            ref_map: self.ref_map.clone(),
+            snapshot_revisions: self.snapshot_revisions.clone(),
+            last_snapshots: self.last_snapshots.clone(),
+            firefox: self
+                .bidi
+                .as_ref()
+                .map(super::bidi::snapshot::SnapshotCheckpoint::capture),
+        }
+    }
+
+    pub(crate) fn restore_observation(&mut self, checkpoint: ObservationCheckpoint) {
+        let ObservationCheckpoint {
+            ref_map,
+            snapshot_revisions,
+            last_snapshots,
+            firefox,
+        } = checkpoint;
+        self.ref_map = ref_map;
+        self.snapshot_revisions = snapshot_revisions;
+        self.last_snapshots = last_snapshots;
+        if let (Some(session), Some(firefox)) = (self.bidi.as_mut(), firefox) {
+            firefox.restore(session);
+        }
+    }
+
+    /// Restores only the implicit `diff snapshot` baseline a checkpoint captured,
+    /// keeping the refs and revisions an observation committed. A frame-scoped
+    /// observation renders another frame's tree, which must not replace the tab's
+    /// baseline.
+    pub(crate) fn restore_snapshot_baseline(&mut self, checkpoint: ObservationCheckpoint) {
+        self.last_snapshots = checkpoint.last_snapshots;
+    }
+
+    /// Mutates every piece of state a checkpoint covers, so a rollback test can
+    /// tell a restore apart from an untouched session.
+    #[cfg(test)]
+    pub(crate) fn pollute_observation_state(&mut self) {
+        self.ref_map = RefMap::new();
+        self.snapshot_revisions.insert(
+            "polluted".to_string(),
+            SnapshotRevision {
+                revision: 99,
+                url: "https://polluted.test/".to_string(),
+                options: "{}".to_string(),
+                tree: "- polluted".to_string(),
+                refs: serde_json::Map::new(),
+            },
+        );
+        self.last_snapshots.insert(
+            "polluted".to_string(),
+            LastSnapshot {
+                session_id: "polluted".to_string(),
+                frame_id: None,
+                scope: SnapshotScope::default(),
+                text: "- polluted".to_string(),
+            },
+        );
+    }
+
+    /// A stable rendering of the checkpointed state, for rollback assertions.
+    #[cfg(test)]
+    pub(crate) fn observation_state_fingerprint(&self) -> String {
+        let mut refs: Vec<String> = self.ref_map.ref_ids().into_iter().collect();
+        refs.sort();
+        let mut revisions: Vec<String> = self
+            .snapshot_revisions
+            .iter()
+            .map(|(session, entry)| {
+                format!(
+                    "{session}:{}:{}:{}:{}",
+                    entry.revision, entry.url, entry.options, entry.tree
+                )
+            })
+            .collect();
+        revisions.sort();
+        let mut snapshots: Vec<String> = self
+            .last_snapshots
+            .iter()
+            .map(|(session, entry)| format!("{session}:{:?}:{}", entry.frame_id, entry.text))
+            .collect();
+        snapshots.sort();
+        format!("refs={refs:?}\nrevisions={revisions:?}\nsnapshots={snapshots:?}")
     }
 
     /// The client received the `page_wedged` response to request `id`, so it
@@ -1035,12 +1274,11 @@ impl DaemonState {
         }
         Self {
             browser: None,
-            appium: None,
-            local_driver: None,
-            webdriver_backend: None,
-            firefox: None,
-            firefox_poller: None,
-            backend_type: BackendType::Cdp,
+            webdriver: None,
+            bidi: None,
+            bidi_poller: None,
+            #[cfg(test)]
+            session_key_override: None,
             ref_map: RefMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
@@ -1119,7 +1357,13 @@ impl DaemonState {
             active_iframe_sessions: HashSet::new(),
             origin_headers: Arc::new(RwLock::new(HashMap::new())),
             blocked_documents: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            poppy_guard: Arc::new(RwLock::new(None)),
+            quarantined_poppy_process: None,
+            poppy_quarantine_error: None,
+            poppy_proxies: Vec::new(),
+            poppy_proxy_auth: Arc::new(RwLock::new(HashMap::new())),
             proxy_credentials: Arc::new(RwLock::new(None)),
+            offline: Arc::new(AtomicBool::new(false)),
             fetch_handler_task: None,
             dialog_handler_task: None,
             mouse_state: MouseState::default(),
@@ -1148,6 +1392,7 @@ impl DaemonState {
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
+            active_capabilities: None,
             settings,
             store,
         }
@@ -1160,16 +1405,19 @@ impl DaemonState {
     /// connections remain eligible because the daemon owns their lifecycle.
     pub(crate) fn blocks_default_idle_shutdown(&self) -> bool {
         default_idle_shutdown_is_blocked(
-            matches!(self.backend_type, BackendType::WebDriver)
-                && !self.local_driver.as_ref().is_some_and(|d| d.headless),
+            self.protocol() == Some(Protocol::WebDriver)
+                && !self
+                    .webdriver
+                    .as_ref()
+                    .is_some_and(WebDriverSession::is_headless),
             self.active_provider_connection,
             self.browser
                 .as_ref()
                 .is_some_and(BrowserManager::blocks_default_idle_shutdown)
                 || self
-                    .firefox
+                    .bidi
                     .as_ref()
-                    .is_some_and(bidi::session::FirefoxSession::blocks_default_idle_shutdown),
+                    .is_some_and(bidi::session::BidiSession::blocks_default_idle_shutdown),
         )
     }
 
@@ -1344,7 +1592,8 @@ impl DaemonState {
 
     /// Start the background task that processes Fetch.requestPaused and
     /// Fetch.authRequired events in real-time (domain filtering, route
-    /// interception, origin-scoped headers, proxy authentication).
+    /// interception, origin-scoped headers, proxy authentication, and
+    /// downloads that bypass offline emulation).
     /// Must be called after the browser is set and events are subscribed.
     fn start_fetch_handler(&mut self) {
         // Abort any existing handler.
@@ -1366,8 +1615,11 @@ impl DaemonState {
         let routes = self.routes.clone();
         let origin_headers = self.origin_headers.clone();
         let blocked_documents = self.blocked_documents.clone();
+        let poppy_guard = self.poppy_guard.clone();
         let proxy_credentials = self.proxy_credentials.clone();
+        let poppy_proxy_auth = self.poppy_proxy_auth.clone();
         let capture_session = self.recording_state.capture_session.clone();
+        let offline = self.offline.clone();
 
         self.fetch_handler_task = Some(tokio::spawn(async move {
             loop {
@@ -1380,8 +1632,29 @@ impl DaemonState {
                             .unwrap_or("")
                             .to_string();
                         let sid = event.session_id.clone().unwrap_or_default();
-                        let creds = proxy_credentials.read().await;
-                        if let Some((ref user, ref pass)) = *creds {
+                        let challenge = event.params.get("authChallenge");
+                        let proxy_challenge = challenge
+                            .and_then(|c| c.get("source"))
+                            .and_then(Value::as_str)
+                            == Some("Proxy");
+                        let poppy = if proxy_challenge {
+                            let origin = challenge
+                                .and_then(|c| c.get("origin"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            poppy_proxy_auth.read().await.get(&origin).cloned()
+                        } else {
+                            None
+                        };
+                        // Poppy's proxy secret is only ever sent to the proxy
+                        // origin that issued this challenge, never to a server
+                        // authentication prompt.
+                        let creds = match poppy {
+                            Some(creds) => Some(creds),
+                            None => proxy_credentials.read().await.clone(),
+                        };
+                        if let Some((ref user, ref pass)) = creds {
                             let _ = client
                                 .send_command(
                                     "Fetch.continueWithAuth",
@@ -1446,15 +1719,82 @@ impl DaemonState {
 
                         let df = domain_filter.read().await.clone();
                         let has_proxy_creds = proxy_credentials.read().await.is_some();
-                        setup_auto_attached_session(
+                        // Decide under the guard lock, which drops before any CDP
+                        // I/O so a slow setup never blocks this Fetch loop.
+                        let adoption = {
+                            let slot = poppy_guard.read().await;
+                            slot.as_ref()
+                                .map(|guard| (guard.clone(), guard.adopt(&sid)))
+                        };
+                        let joining_guard = match adoption {
+                            None => None,
+                            Some((_guard, super::poppy::AdoptOutcome::TearingDown)) => {
+                                // The join is unloading and the browser is about to
+                                // be killed, so leave this target paused.
+                                continue;
+                            }
+                            Some((_guard, super::poppy::AdoptOutcome::Released)) => None,
+                            Some((guard, super::poppy::AdoptOutcome::Active)) => Some(guard),
+                        };
+                        setup_auto_attached_session_with_offline(
                             &client,
                             &sid,
                             target_info.as_ref(),
                             waiting_for_debugger,
                             df.as_ref(),
                             has_proxy_creds,
+                            joining_guard.as_ref(),
+                            offline.load(Ordering::SeqCst),
                         )
                         .await;
+                    }
+                    Some(event)
+                        if event.method == "Fetch.requestPaused"
+                            && (event.params.get("responseStatusCode").is_some()
+                                || event.params.get("responseErrorReason").is_some()) =>
+                    {
+                        let sid = event.session_id.clone().unwrap_or_default();
+                        let guard = poppy_guard.read().await.clone().filter(|g| g.guards(&sid));
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let request_id = event.params.get("requestId").cloned();
+                            let admitted = match guard.as_ref() {
+                                Some(guard) => {
+                                    let network_id = event
+                                        .params
+                                        .get("networkId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default();
+                                    let status = event
+                                        .params
+                                        .get("responseStatusCode")
+                                        .and_then(|v| v.as_i64());
+                                    guard.admits_response(&sid, network_id, status).await
+                                }
+                                None => true,
+                            };
+                            // The main frame's landing document runs without the
+                            // join's script guard, but only once its own response
+                            // was admitted; a refused one disarms the watch.
+                            if let Some(guard) = guard.as_ref() {
+                                if admitted {
+                                    guard
+                                        .maybe_unguard_landing(&client, &sid, &event.params)
+                                        .await;
+                                } else {
+                                    guard.disarm_landing_if_candidate(&sid, &event.params);
+                                }
+                            }
+                            let (method, params) = if admitted {
+                                ("Fetch.continueRequest", json!({ "requestId": request_id }))
+                            } else {
+                                (
+                                    "Fetch.failRequest",
+                                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                )
+                            };
+                            let _ = client.send_command(method, Some(params), Some(&sid)).await;
+                        });
                     }
                     Some(event) if event.method == "Fetch.requestPaused" => {
                         let request_id = event
@@ -1492,6 +1832,12 @@ impl DaemonState {
                         if state::owns_storage_session(&sid) {
                             continue;
                         }
+                        let network_id = event
+                            .params
+                            .get("networkId")
+                            .and_then(|v| v.as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string);
 
                         let paused = FetchPausedRequest {
                             request_id,
@@ -1499,8 +1845,56 @@ impl DaemonState {
                             resource_type,
                             frame_id,
                             session_id: sid,
+                            network_id,
                             request_headers,
                         };
+
+                        // A browser-process download never enters the page
+                        // network stack, so `set offline on` cannot stop it
+                        // through network emulation (#2882). It is decided here
+                        // and failed only at the end of the pause, after a
+                        // custom route or the `poppy join` guard had its say.
+                        let offline_download = offline.load(Ordering::SeqCst)
+                            && network::offline_download_pause(
+                                &paused.resource_type,
+                                paused.network_id.as_deref(),
+                                &paused.url,
+                            );
+
+                        let guard = poppy_guard.read().await.clone();
+                        if let Some(guard) = guard {
+                            if guard.is_blocked_other_session(&paused.session_id) {
+                                guard.block(
+                                    "The join page tried to start a background prerender during join"
+                                        .to_string(),
+                                );
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            if guard.guards(&paused.session_id) && !guard.admits(&paused.url).await
+                            {
+                                let _ = client
+                                    .send_command(
+                                        "Fetch.failRequest",
+                                        Some(json!({
+                                            "requestId": paused.request_id,
+                                            "errorReason": "BlockedByClient"
+                                        })),
+                                        Some(&paused.session_id),
+                                    )
+                                    .await;
+                                continue;
+                            }
+                        }
 
                         let df = domain_filter.read().await;
                         let rt = routes.read().await;
@@ -1512,6 +1906,7 @@ impl DaemonState {
                             &rt,
                             &oh,
                             &blocked_documents,
+                            offline_download,
                             &paused,
                         )
                         .await;
@@ -1527,14 +1922,14 @@ impl DaemonState {
     /// dialogs so they never block the agent. `confirm` and `prompt` dialogs
     /// are left for the agent to handle explicitly.
     fn start_dialog_handler(&mut self) {
-        if self.firefox.is_some() && self.dialog_handler_task.is_some() {
+        if self.bidi.is_some() && self.dialog_handler_task.is_some() {
             return;
         }
         if let Some(task) = self.dialog_handler_task.take() {
             task.abort();
         }
 
-        if let Some(ff) = self.firefox.as_ref() {
+        if let Some(ff) = self.bidi.as_ref() {
             self.dialog_handler_task = Some(ff.spawn_auto_dismiss());
             return;
         }
@@ -1591,8 +1986,8 @@ impl DaemonState {
     }
 
     /// Point the dashboard poller at the Firefox tabs the session has now.
-    fn notify_firefox_tabs(&self) {
-        let (Some(poller), Some(live)) = (self.firefox_poller.as_ref(), self.firefox_live()) else {
+    fn notify_bidi_tabs(&self) {
+        let (Some(poller), Some(live)) = (self.bidi_poller.as_ref(), self.bidi_live()) else {
             return;
         };
         if poller.serves(&live.bidi) {
@@ -1601,8 +1996,8 @@ impl DaemonState {
     }
 
     /// The Firefox tab the dashboard shows and the tabs the session has now.
-    fn firefox_live(&self) -> Option<bidi::stream::FirefoxLive> {
-        self.firefox.as_ref().map(|ff| bidi::stream::FirefoxLive {
+    fn bidi_live(&self) -> Option<bidi::stream::FirefoxLive> {
+        self.bidi.as_ref().map(|ff| bidi::stream::FirefoxLive {
             bidi: Arc::clone(&ff.bidi),
             context: ff.contexts.active_tab().to_string(),
             contexts: ff.contexts.clone(),
@@ -1624,26 +2019,26 @@ impl DaemonState {
             .browser
             .as_ref()
             .and_then(|m| m.active_session_id().ok().map(|s| s.to_string()));
-        let connected = self.browser.is_some() || self.firefox.is_some();
-        let live = self.firefox_live();
+        let connected = self.browser.is_some() || self.bidi.is_some();
+        let live = self.bidi_live();
         let (vw, vh) = server.viewport().await;
         let sc = server.is_screencasting().await;
         server
             .broadcast_status(connected, sc, vw, vh, &self.engine)
             .await;
         server.set_firefox_live(live.clone()).await;
-        match (live, self.firefox_poller.as_ref()) {
+        match (live, self.bidi_poller.as_ref()) {
             (Some(live), Some(poller)) if poller.serves(&live.bidi) => poller.show(live),
             (Some(live), _) => {
-                self.firefox_poller = Some(bidi::stream::spawn_poller(live, Arc::clone(&server)));
+                self.bidi_poller = Some(bidi::stream::spawn_poller(live, Arc::clone(&server)));
             }
-            (None, _) => self.firefox_poller = None,
+            (None, _) => self.bidi_poller = None,
         }
         if let Some(ref mgr) = self.browser {
             server
                 .bind_cdp_session_and_broadcast_tabs(session_id, &mgr.tab_list())
                 .await;
-        } else if self.firefox.is_none() {
+        } else if self.bidi.is_none() {
             server
                 .bind_cdp_session_and_broadcast_tabs(session_id, &[])
                 .await;
@@ -1656,13 +2051,13 @@ impl DaemonState {
         let Some(server) = self.stream_server.as_ref() else {
             return;
         };
-        let in_sync = match self.firefox.as_ref() {
+        let in_sync = match self.bidi.as_ref() {
             Some(ff) => {
                 server
                     .firefox_live_serves(&ff.bidi, ff.contexts.active_tab())
                     .await
                     && self
-                        .firefox_poller
+                        .bidi_poller
                         .as_ref()
                         .is_some_and(|poller| poller.serves(&ff.bidi))
             }
@@ -1771,7 +2166,7 @@ impl DaemonState {
 
     fn set_follow_opened_tabs(&mut self, follow: bool) {
         self.follow_opened_tabs = follow;
-        if let Some(ff) = self.firefox.as_mut() {
+        if let Some(ff) = self.bidi.as_mut() {
             ff.contexts.set_follow_opened_tabs(follow);
         }
     }
@@ -1781,7 +2176,7 @@ impl DaemonState {
             .as_ref()
             .and_then(|mgr| mgr.active_tab_id())
             .or_else(|| {
-                self.firefox
+                self.bidi
                     .as_ref()
                     .and_then(|ff| ff.contexts.active_tab_id())
             })
@@ -1792,13 +2187,13 @@ impl DaemonState {
             .as_ref()
             .is_some_and(|mgr| mgr.target_id_for_tab(tab_id).is_some())
             || self
-                .firefox
+                .bidi
                 .as_ref()
                 .is_some_and(|ff| ff.contexts.has_tab_id(tab_id))
     }
 
-    fn collect_firefox_tab_notices(&mut self, previous_tab: Option<u32>, active_tab_changed: bool) {
-        let Some(ff) = self.firefox.as_mut() else {
+    fn collect_bidi_tab_notices(&mut self, previous_tab: Option<u32>, active_tab_changed: bool) {
+        let Some(ff) = self.bidi.as_mut() else {
             return;
         };
         let background = ff.contexts.take_background_tabs();
@@ -1813,29 +2208,29 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn drain_firefox_events(&mut self) -> bool {
+    pub(crate) fn drain_bidi_events(&mut self) -> bool {
         let previous_tab = self.active_tab_id();
         let held = self
             .pending_pointer_release
             .as_ref()
             .and_then(|release| release.button);
         let outcome = {
-            let (firefox, dialog, hold) = (
-                &mut self.firefox,
+            let (bidi_session, dialog, hold) = (
+                &mut self.bidi,
                 &mut self.pending_dialog,
                 &mut self.pending_pointer_release,
             );
-            firefox
+            bidi_session
                 .as_mut()
                 .map(|ff| ff.drain_events_with(dialog, hold))
                 .unwrap_or_default()
         };
-        self.collect_firefox_tab_notices(previous_tab, outcome.active_tab_changed);
+        self.collect_bidi_tab_notices(previous_tab, outcome.active_tab_changed);
         if outcome.active_changed {
             self.ref_map.invalidate_all_documents();
             self.active_iframe_sessions.clear();
             self.active_frame_id = None;
-            if let Some(ff) = self.firefox.as_mut() {
+            if let Some(ff) = self.bidi.as_mut() {
                 ff.forget_refs();
             }
         }
@@ -1847,7 +2242,7 @@ impl DaemonState {
 
     pub async fn drain_cdp_events_background(&mut self) -> Result<(), String> {
         let previous_firefox_context = self
-            .firefox
+            .bidi
             .as_ref()
             .map(|ff| ff.contexts.active_tab().to_string());
         let previous_firefox_tab = self.active_tab_id();
@@ -1856,7 +2251,7 @@ impl DaemonState {
             .pending_pointer_release
             .as_ref()
             .and_then(|release| release.button);
-        if let Some(ff) = self.firefox.as_mut() {
+        if let Some(ff) = self.bidi.as_mut() {
             let reconciled = ff
                 .reconcile_event_loss(&mut self.pending_dialog, &mut self.pending_pointer_release)
                 .await?;
@@ -1865,10 +2260,10 @@ impl DaemonState {
                 bidi::daemon::reset_page(self);
             }
         }
-        self.collect_firefox_tab_notices(previous_firefox_tab, false);
+        self.collect_bidi_tab_notices(previous_firefox_tab, false);
         if previous_firefox_context
             != self
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string())
         {
@@ -1877,7 +2272,7 @@ impl DaemonState {
         } else {
             self.sync_firefox_live().await;
             if firefox_tabs_changed {
-                self.notify_firefox_tabs();
+                self.notify_bidi_tabs();
             }
         }
         if let Some(button) = held.filter(|_| self.pending_pointer_release.is_none()) {
@@ -1892,13 +2287,13 @@ impl DaemonState {
     /// Releases the button a Firefox dialog left held once the browser reports the prompt that
     /// opened mid-press is gone, and drops a hold whose tab is gone instead.
     pub(crate) async fn reconcile_pending_release(&mut self) {
-        let (firefox, dialog, hold, buttons) = (
-            &self.firefox,
+        let (bidi_session, dialog, hold, buttons) = (
+            &self.bidi,
             self.pending_dialog.as_ref(),
             &mut self.pending_pointer_release,
             &mut self.mouse_state.buttons,
         );
-        if let Some(ff) = firefox.as_ref() {
+        if let Some(ff) = bidi_session.as_ref() {
             bidi::interact::release_pending(ff, dialog, hold, buttons).await;
         }
     }
@@ -2178,6 +2573,8 @@ impl DaemonState {
                             iframe_sid,
                             filter.as_ref(),
                             has_proxy_creds,
+                            // A frame still paused before its first document
+                            // takes the patch from the new document.
                             drained.waiting_for_debugger_sessions.contains(iframe_sid),
                         )
                         .await?;
@@ -2228,6 +2625,16 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            // A tab that opens while offline has to start offline: the browser
+            // process loads its downloads without consulting the page's network
+            // condition, so this tab needs its own emulation and the
+            // interception that fails those downloads (#2882).
+            let offline = self.offline.load(Ordering::SeqCst);
+            let offline_patterns = if offline {
+                build_fetch_patterns(self).await
+            } else {
+                Vec::new()
+            };
             let follow_opener = self.follow_opened_tabs;
             let mut background_tab = None;
             let setup_result = if let Some(ref mut mgr) = self.browser {
@@ -2242,6 +2649,18 @@ impl DaemonState {
                             drained.waiting_for_debugger_sessions.contains(page_sid),
                         )
                         .await?;
+                    }
+                    if offline && !target_is_worker_like(target_info) {
+                        network::set_offline(&mgr.client, page_sid, true).await?;
+                        if !controls_active {
+                            mgr.client
+                                .send_command(
+                                    "Fetch.enable",
+                                    Some(json!({ "patterns": offline_patterns })),
+                                    Some(page_sid),
+                                )
+                                .await?;
+                        }
                     }
 
                     let mut page_url = target_info.url.clone();
@@ -2312,7 +2731,7 @@ impl DaemonState {
                 Err(error) if is_session_detached_error(&error) => {
                     log_detached_during_setup("page", &error);
                 }
-                Err(error) if controls_active => {
+                Err(error) if controls_active || offline => {
                     return close_after_network_control_failure(self, error).await;
                 }
                 Err(error) => {
@@ -2410,6 +2829,12 @@ impl DaemonState {
             let filter = self.domain_filter.read().await.clone();
             let has_proxy_creds = self.proxy_credentials.read().await.is_some();
             let controls_active = filter.is_some() || has_proxy_creds;
+            let offline = self.offline.load(Ordering::SeqCst);
+            let offline_patterns = if offline {
+                build_fetch_patterns(self).await
+            } else {
+                Vec::new()
+            };
             let follow_opener = self.follow_opened_tabs;
             let mut background_tab = None;
             let setup_result = if let Some(ref mut mgr) = self.browser {
@@ -2436,6 +2861,18 @@ impl DaemonState {
                             false,
                         )
                         .await?;
+                    }
+                    if offline && !target_is_worker_like(&te.target_info) {
+                        network::set_offline(&mgr.client, &attach.session_id, true).await?;
+                        if !controls_active {
+                            mgr.client
+                                .send_command(
+                                    "Fetch.enable",
+                                    Some(json!({ "patterns": offline_patterns })),
+                                    Some(&attach.session_id),
+                                )
+                                .await?;
+                        }
                     }
 
                     let mut page_url = te.target_info.url.clone();
@@ -2478,7 +2915,7 @@ impl DaemonState {
                 Err(error) if is_session_detached_error(&error) => {
                     log_detached_during_setup("page", &error);
                 }
-                Err(error) if controls_active => {
+                Err(error) if controls_active || offline => {
                     return close_after_network_control_failure(self, error).await;
                 }
                 Err(error) => {
@@ -3539,11 +3976,9 @@ fn apply_restore_settings(state: &mut DaemonState, rows: &[Key]) {
 /// session, or a WebDriver session (Safari, iOS).
 fn has_active_browser_session(state: &DaemonState) -> bool {
     state.browser.is_some()
-        || state.firefox.is_some()
+        || state.bidi.is_some()
         || state.active_provider_session.is_some()
-        || state.webdriver_backend.is_some()
-        || state.appium.is_some()
-        || state.local_driver.is_some()
+        || state.webdriver.is_some()
 }
 
 async fn close_before_implicit_relaunch(state: &mut DaemonState) -> Result<(), String> {
@@ -3584,9 +4019,15 @@ async fn attach_provider_cdp(
     {
         return Err("Browser Use did not return a usable cdpUrl".to_string());
     }
+    let ws_headers = ws_headers.or_else(|| conn.headers.clone());
     let attach = async {
         if conn.direct_page {
-            BrowserManager::connect_cdp_direct_with_tls(&conn.ws_url, &trust).await
+            BrowserManager::connect_cdp_direct_with_headers_and_tls(
+                &conn.ws_url,
+                ws_headers,
+                &trust,
+            )
+            .await
         } else if ws_headers.is_some() {
             BrowserManager::connect_cdp_with_headers_and_tls(&conn.ws_url, ws_headers, &trust).await
         } else {
@@ -3603,6 +4044,87 @@ async fn attach_provider_cdp(
         }
     } else {
         attach.await
+    }
+}
+
+/// The backend a provider connection attached to.
+#[allow(clippy::large_enum_variant)]
+enum ProviderAttach {
+    Cdp(BrowserManager),
+    Session,
+}
+
+/// Attaches a provider connection to whichever protocol its endpoint speaks,
+/// keeping its session for release on close.
+async fn attach_provider_connection(
+    provider: &str,
+    conn: &providers::ProviderConnection,
+    ws_headers: Option<Vec<(String, String)>>,
+    capabilities: Option<Value>,
+    state: &mut DaemonState,
+    plugins: &[crate::plugins::PluginConfig],
+) -> Result<ProviderAttach, String> {
+    if crate::plugins::find_plugin(plugins, provider).is_none()
+        || providers::is_builtin_provider(provider)
+        || conn.direct_page
+    {
+        return attach_provider_cdp(provider, conn, ws_headers, state, plugins)
+            .await
+            .map(ProviderAttach::Cdp);
+    }
+    let trust = state.trust.clone();
+    remember_active_provider_session(state, conn.session.clone(), plugins, trust);
+    attach_probed_provider(provider, conn, capabilities, state).await
+}
+
+/// Attaches a plugin provider whose endpoint speaks CDP, WebDriver BiDi, or
+/// WebDriver, reusing the transport the probe or the backend opened.
+async fn attach_probed_provider(
+    provider: &str,
+    conn: &providers::ProviderConnection,
+    capabilities: Option<Value>,
+    state: &mut DaemonState,
+) -> Result<ProviderAttach, String> {
+    let endpoint = connect::Endpoint::parse(
+        &conn.ws_url,
+        conn.headers.clone().unwrap_or_default(),
+        state.trust.clone(),
+    )
+    .map_err(|error| {
+        format!(
+            "Provider '{}' returned an invalid endpoint: {}",
+            provider, error
+        )
+    })?;
+    let requested_engine = state.settings.engine();
+    let engine = requested_engine.as_deref().unwrap_or("webdriver");
+    let probe = connect::probe(&endpoint).await?;
+    if !matches!(&probe, Probe::Cdp(_)) && state.domain_filter.read().await.is_some() {
+        return Err(format!(
+            "--allowed-domains is not supported with browser provider '{}' because its endpoint is not CDP and containment cannot be enforced",
+            provider
+        ));
+    }
+    match probe {
+        Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared)
+            .await
+            .map(ProviderAttach::Cdp),
+        Probe::Bidi { client, bound, .. } => {
+            adopt_provider_bidi(state, BidiLink::probed(client, bound), engine, provider).await?;
+            Ok(ProviderAttach::Session)
+        }
+        Probe::WebDriver => {
+            let sent = merge_capabilities(conn.capabilities.as_ref(), capabilities.as_ref())?;
+            let opened = open_webdriver(
+                &endpoint,
+                webdriver_capabilities(requested_engine.as_deref(), Some(&sent)),
+                None,
+            )
+            .await?;
+            adopt_provider_webdriver(state, opened, engine, provider).await?;
+            remember_webdriver_capabilities(state, capabilities);
+            Ok(ProviderAttach::Session)
+        }
     }
 }
 
@@ -3661,22 +4183,20 @@ async fn close_active_provider_session(state: &mut DaemonState) -> Result<(), St
     Ok(())
 }
 
-pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+/// Clears everything the daemon remembers about the browser it just let go, so a
+/// replacement browser starts from a clean slate: its own auto-attach, WebMCP
+/// state, stream client, and input state.
+pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     if let Some(task) = state.dialog_handler_task.take() {
         task.abort();
         let _ = task.await;
     }
     state.set_follow_opened_tabs(false);
     state.tab_notices.clear();
-    if let Some(ff) = state.firefox.take() {
-        state.firefox_poller = None;
-        state.pending_dialog = None;
-        ff.close().await;
-    }
-    let browser = state.browser.take();
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
+    state.offline.store(false, Ordering::SeqCst);
     state.active_frame_id = None;
     state.iframe_sessions.clear();
     state.active_iframe_sessions.clear();
@@ -3686,6 +4206,28 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
     state.pending_dialog = None;
     state.reset_input_state();
     state.update_stream_client().await;
+}
+
+/// Stops every egress proxy a join left running and forgets its credentials.
+pub(super) async fn stop_poppy_proxies(state: &mut DaemonState) {
+    for mut proxy in state.poppy_proxies.drain(..) {
+        proxy.stop();
+    }
+    state.poppy_proxy_auth.write().await.clear();
+}
+
+pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
+    let bidi_error = match state.bidi.take() {
+        Some(ff) => {
+            state.bidi_poller = None;
+            state.pending_dialog = None;
+            ff.close_checked().await.err()
+        }
+        None => None,
+    };
+    let browser = state.browser.take();
+    reset_browser_scoped_state(state).await;
 
     let close_error = if let Some(mut mgr) = browser {
         mgr.close().await.err()
@@ -3701,6 +4243,13 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
         )),
         (error, None) | (None, error) => error,
     };
+    let close_error = match (bidi_error, close_error) {
+        (Some(bidi_error), Some(close_error)) => Some(format!(
+            "{} (also failed to close the BiDi session: {})",
+            close_error, bidi_error
+        )),
+        (error, None) | (None, error) => error,
+    };
     if let Some(err) = close_error {
         return Err(err);
     }
@@ -3710,26 +4259,131 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState) -> Result<(),
 
 /// Close every browser backend owned by the daemon.
 ///
+pub(super) async fn close_browser_for_cleanup(state: &mut DaemonState) {
+    let _ = close_all_browser_backends(state).await;
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+}
+
+/// Kills the launched browser process tree and returns only after it is
+/// confirmed dead and reaped, then clears the daemon's browser state. A failed
+/// `poppy join` uses this, because a browser that is still alive keeps its
+/// unguarded page running.
+pub(super) async fn close_browser_after_failed_join(state: &mut DaemonState) -> Result<(), String> {
+    stop_poppy_proxies(state).await;
+    let killed = match state.browser.as_mut() {
+        Some(mgr) => mgr.kill_and_reap().await,
+        None => Ok(()),
+    };
+    if let Err(kill_error) = killed {
+        // Keep the un-reaped process owned so a later command can retry, and
+        // keep the Fetch handler + CDP connection alive under `TearingDown` so
+        // any surviving page/popup stays intercepted until death is confirmed.
+        let process = state
+            .browser
+            .as_mut()
+            .and_then(|mgr| mgr.take_browser_process());
+        state.quarantined_poppy_process = process;
+        state.poppy_quarantine_error = Some(kill_error.clone());
+        state.browser = None;
+        state.attached_target = None;
+        state.ref_map.invalidate_all_documents();
+        return Err(kill_error);
+    }
+    // The process is gone, so nothing below can race a live page.
+    if let Err(error) = close_current_browser(state).await {
+        eprintln!("Failed to release the browser after a failed poppy join: {error}");
+    }
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
+    state.attached_target = None;
+    state.ref_map.invalidate_all_documents();
+    Ok(())
+}
+
+fn quarantine_error(reason: &str) -> String {
+    format!("Poppy failed-join browser shutdown is still unconfirmed: {reason}")
+}
+
+/// Refuses to touch the browser while a failed join's browser process could not
+/// be confirmed dead. It retries the kill, and only a confirmed kill releases
+/// the guard and lifts the quarantine.
+pub(super) async fn resolve_poppy_quarantine(state: &mut DaemonState) -> Result<(), String> {
+    let tearing_down = state
+        .poppy_guard
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|guard| guard.is_tearing_down());
+    if state.quarantined_poppy_process.is_none() && !tearing_down {
+        return Ok(());
+    }
+    let Some(process) = state.quarantined_poppy_process.take() else {
+        return Err(quarantine_error(
+            state
+                .poppy_quarantine_error
+                .as_deref()
+                .unwrap_or("no browser process handle was kept"),
+        ));
+    };
+    let attempt =
+        super::browser::kill_shared_process(process, |process| process.kill_and_wait()).await;
+    match attempt {
+        (None, Ok(())) => {
+            if let Some(task) = state.fetch_handler_task.take() {
+                task.abort();
+            }
+            state.poppy_quarantine_error = None;
+            let mut slot = state.poppy_guard.write().await;
+            if let Some(guard) = slot.as_ref() {
+                guard.release();
+            }
+            *slot = None;
+            drop(slot);
+            // The replacement browser must install its own auto-attach and start
+            // with clean browser-scoped state.
+            reset_browser_scoped_state(state).await;
+            state.restore_identity_unresolved = false;
+            Ok(())
+        }
+        (leftover, result) => {
+            let error = result
+                .err()
+                .unwrap_or_else(|| "the browser process could not be confirmed dead".to_string());
+            state.quarantined_poppy_process = leftover;
+            state.poppy_quarantine_error = Some(error.clone());
+            Err(quarantine_error(&error))
+        }
+    }
+}
+
 /// Lifecycle shutdown paths use this instead of `close_current_browser`
-/// because Safari and iOS sessions live outside `state.browser`.
+/// because Safari and iOS sessions live outside `state.browser`. A WebDriver
+/// session that already exited is released without error.
 pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
+    let webdriver_result = match state.webdriver.take() {
+        Some(mut webdriver) => {
+            let exited = webdriver.has_exited();
+            match webdriver.close().await {
+                Ok(()) => Ok(()),
+                Err(_) if exited => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+        None => Ok(()),
+    };
     let close_result = close_current_browser(state).await;
-
-    if let Some(ref mut webdriver) = state.webdriver_backend {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), webdriver.close()).await;
+    match (close_result, webdriver_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(browser), Err(webdriver)) => Err(format!(
+            "{browser} (also failed to close the WebDriver session: {webdriver})"
+        )),
     }
-    state.webdriver_backend = None;
-    if let Some(ref mut appium) = state.appium {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), appium.close()).await;
-    }
-    state.appium = None;
-    if let Some(ref mut driver) = state.local_driver {
-        driver.kill();
-    }
-    state.local_driver = None;
-    state.backend_type = BackendType::Cdp;
-
-    close_result
 }
 
 async fn close_after_network_control_failure(
@@ -3766,44 +4420,10 @@ pub(crate) fn command_launches_browser(cmd: &Value) -> bool {
 }
 
 fn skip_launch_action(action: &str) -> bool {
-    if action == INTERNAL_DAEMON_SHUTDOWN_ACTION {
-        return true;
-    }
-
-    matches!(
-        action,
-        "" | "launch"
-            | "close"
-            | "read"
-            | "har_stop"
-            | "flow_save"
-            | "flow_steps"
-            | "flow_run"
-            | "flow_list"
-            | "credentials_set"
-            | "credentials_get"
-            | "credentials_delete"
-            | "credentials_list"
-            | "auth_save"
-            | "auth_show"
-            | "auth_delete"
-            | "auth_list"
-            | "confirm"
-            | "deny"
-            | "state_list"
-            | "state_show"
-            | "state_clear"
-            | "state_clean"
-            | "state_rename"
-            | "device_list"
-            | "stream_enable"
-            | "stream_disable"
-            | "stream_status"
-            | "session_info"
-            | "cdp_url"
-            | "webmcp_result"
-            | "webmcp_cancel"
-    )
+    action.is_empty()
+        || action == INTERNAL_DAEMON_SHUTDOWN_ACTION
+        || action == "launch"
+        || !command_spec::launches_browser(action)
 }
 
 fn should_validate_restore_after_action(action: &str) -> bool {
@@ -3819,6 +4439,17 @@ fn attach_flow_stop(resp: &mut Value, state: &mut DaemonState) {
             resp["data"] = stop;
         }
     }
+}
+
+/// A command parked for confirmation keeps its work but not its observation: the
+/// reply that carries an observation is the one the client is waiting for, and a
+/// replay after `confirm` must not capture one nobody rendered.
+fn parked_confirmation_cmd(cmd: &Value) -> Value {
+    let mut parked = cmd.clone();
+    if let Some(object) = parked.as_object_mut() {
+        object.remove("observe");
+    }
+    parked
 }
 
 /// Parks a `flow_run` whose writes the policy does not cover, for confirmation.
@@ -3837,7 +4468,7 @@ fn park_unconfirmed_flow_write(
     let policy_action = unconfirmed_flow_write(cmd, flow, state)?;
     state.pending_confirmation = Some(PendingConfirmation {
         action: policy_action.clone(),
-        cmd: cmd.clone(),
+        cmd: parked_confirmation_cmd(cmd),
         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
         flow: Some(Box::new(flow.clone())),
     });
@@ -3861,6 +4492,169 @@ fn handle_flow_command<'a>(
     run_flow: Option<Box<super::flow::Flow>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
     Box::pin(async move { run_flow_command(action, cmd, state, run_flow).await })
+}
+
+/// Dispatches CDP and protocol-neutral actions in a boxed future so their stack frames stay out of `execute_command_inner`.
+fn dispatch_cdp_action<'a>(
+    action: &'a str,
+    cmd: &'a Value,
+    state: &'a mut DaemonState,
+    run_flow: Option<Box<super::flow::Flow>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(async move {
+        match action {
+            "navigate" => Box::pin(handle_navigate(cmd, state)).await,
+            "poppy_join" => super::poppy::handle_join(cmd, state).await,
+            "read" => Box::pin(handle_read(cmd, state)).await,
+            "cdp_url" => handle_cdp_url(state).await,
+            "inspect" => handle_inspect(state).await,
+            "content" => handle_content(state).await,
+            "evaluate" => handle_evaluate(cmd, state).await,
+            "close" => handle_close(state).await,
+            "snapshot" => Box::pin(handle_snapshot(cmd, state)).await,
+            "screenshot" => handle_screenshot(cmd, state).await,
+            "click" => handle_click(cmd, state, 1).await,
+            "dblclick" => handle_click(cmd, state, 2).await,
+            "fill" => handle_fill(cmd, state).await,
+            "type" => handle_type(cmd, state).await,
+            "press" => handle_press(cmd, state).await,
+            "hover" => handle_hover(cmd, state).await,
+            "scroll" => handle_scroll(cmd, state).await,
+            "select" => handle_select(cmd, state).await,
+            "check" => handle_check(cmd, state).await,
+            "uncheck" => handle_uncheck(cmd, state).await,
+            "back" => Box::pin(handle_history(state, -1)).await,
+            "forward" => Box::pin(handle_history(state, 1)).await,
+            "reload" => handle_reload(state).await,
+            "cookies_get" => handle_cookies_get(cmd, state).await,
+            "cookies_set" => handle_cookies_set(cmd, state).await,
+            "cookies_clear" => handle_cookies_clear(state).await,
+            "setcontent" => handle_setcontent(cmd, state).await,
+            "headers" => handle_headers(cmd, state).await,
+            "offline" => handle_offline(cmd, state).await,
+            "console" => handle_console(cmd, state).await,
+            "errors" => handle_errors(cmd, state).await,
+            "session_info" => handle_session_info(state).await,
+            "state_save" => handle_state_save(cmd, state).await,
+            "state_load" => handle_state_load(cmd, state).await,
+            "state_list" | "state_show" | "state_clear" | "state_clean" | "state_rename" => {
+                state::dispatch_state_command(cmd)
+                    .expect("dispatch_state_command must handle all state_* actions matched here")
+            }
+            "trace_start" => handle_trace_start(state).await,
+            "trace_stop" => handle_trace_stop(cmd, state).await,
+            "profiler_start" => handle_profiler_start(cmd, state).await,
+            "profiler_stop" => handle_profiler_stop(cmd, state).await,
+            "recording_start" => handle_recording_start(cmd, state).await,
+            "recording_stop" => handle_recording_stop(state).await,
+            "recording_restart" => handle_recording_restart(cmd, state).await,
+            "pdf" => handle_pdf(cmd, state).await,
+            "tab_list" => handle_tab_list(state).await,
+            "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
+            "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
+            "tab_close" => Box::pin(handle_tab_close(cmd, state)).await,
+            "tab_keep" => handle_tab_keep(cmd, state).await,
+            "viewport" => handle_viewport(cmd, state).await,
+            "useragent" | "user_agent" => handle_user_agent(cmd, state).await,
+            "set_media" => handle_set_media(cmd, state).await,
+            "download" => handle_download(cmd, state).await,
+            "diff_snapshot" => Box::pin(handle_diff_snapshot(cmd, state)).await,
+            "diff_url" => Box::pin(handle_diff_url(cmd, state)).await,
+            "credentials_set" => handle_credentials_set(cmd).await,
+            "credentials_get" => handle_credentials_get(cmd).await,
+            "credentials_delete" => handle_credentials_delete(cmd).await,
+            "credentials_list" => handle_credentials_list().await,
+            "mouse" => handle_mouse(cmd, state).await,
+            "keyboard" => handle_keyboard(cmd, state).await,
+            "tap" => handle_tap(cmd, state).await,
+            "bringtofront" => handle_bringtofront(state).await,
+            "timezone" => handle_timezone(cmd, state).await,
+            "locale" => handle_locale(cmd, state).await,
+            "geolocation" => handle_geolocation(cmd, state).await,
+            "permissions" => handle_permissions(cmd, state).await,
+            "dialog" => handle_dialog(cmd, state).await,
+            "upload" => handle_upload(cmd, state).await,
+            "addscript" => handle_addscript(cmd, state).await,
+            "addinitscript" => handle_addinitscript(cmd, state).await,
+            "removeinitscript" => handle_removeinitscript(cmd, state).await,
+            "addstyle" => handle_addstyle(cmd, state).await,
+            "react_tree" => handle_react_tree(cmd, state).await,
+            "react_inspect" => handle_react_inspect(cmd, state).await,
+            "react_renders_start" => handle_react_renders_start(cmd, state).await,
+            "react_renders_stop" => handle_react_renders_stop(cmd, state).await,
+            "react_suspense" => handle_react_suspense(cmd, state).await,
+            "vitals" => handle_vitals(cmd, state).await,
+            "a11y" => handle_a11y(cmd, state).await,
+            "pushstate" => handle_pushstate(cmd, state).await,
+            "clipboard" => handle_clipboard(cmd, state).await,
+            "wheel" => handle_wheel(cmd, state).await,
+            "device" => handle_device(cmd, state).await,
+            "screencast_start" => handle_screencast_start(cmd, state).await,
+            "screencast_stop" => handle_screencast_stop(state).await,
+            "stream_enable" => handle_stream_enable(cmd, state).await,
+            "stream_disable" => handle_stream_disable(state).await,
+            "stream_status" => handle_stream_status(state).await,
+            "webmcp_list" => handle_webmcp_list(cmd, state).await,
+            "webmcp_invoke" => handle_webmcp_invoke(cmd, state).await,
+            "webmcp_result" => handle_webmcp_result(cmd, state).await,
+            "webmcp_cancel" => handle_webmcp_cancel(cmd, state).await,
+            "frame" => handle_frame(cmd, state).await,
+            "mainframe" => handle_mainframe(state).await,
+            "getbyrole" => handle_getbyrole(cmd, state).await,
+            "getbytext" => handle_getbytext(cmd, state).await,
+            "getbylabel" => handle_getbylabel(cmd, state).await,
+            "getbyplaceholder" => handle_getbyplaceholder(cmd, state).await,
+            "getbyalttext" => handle_getbyalttext(cmd, state).await,
+            "getbytitle" => handle_getbytitle(cmd, state).await,
+            "getbytestid" => handle_getbytestid(cmd, state).await,
+            "nth" => handle_nth(cmd, state).await,
+            "find" => handle_find(cmd, state).await,
+            "evalhandle" => handle_evalhandle(cmd, state).await,
+            "drag" => handle_drag(cmd, state).await,
+            "expose" => handle_expose(cmd, state).await,
+            "pause" => handle_pause(state).await,
+            "multiselect" => handle_multiselect(cmd, state).await,
+            "responsebody" => handle_responsebody(cmd, state).await,
+            "waitfordownload" => handle_waitfordownload(cmd, state).await,
+            "window_new" => handle_window_new(cmd, state).await,
+            "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
+            "video_start" => handle_video_start(cmd, state).await,
+            "video_stop" => handle_video_stop(state).await,
+            "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
+                handle_flow_command(action, cmd, state, run_flow).await
+            }
+            "har_start" => handle_har_start(cmd, state).await,
+            "har_stop" => handle_har_stop(cmd, state).await,
+            "route" => handle_route(cmd, state).await,
+            "unroute" => handle_unroute(cmd, state).await,
+            "requests" => handle_requests(cmd, state).await,
+            "request_detail" => handle_request_detail(cmd, state).await,
+            "credentials" => handle_http_credentials(cmd, state).await,
+            "emulatemedia" => handle_set_media(cmd, state).await,
+            "auth_save" => handle_auth_save(cmd).await,
+            "auth_login" => handle_auth_login(cmd, state).await,
+            "auth_list" => handle_credentials_list().await,
+            "auth_delete" => handle_credentials_delete(cmd).await,
+            "auth_show" => handle_auth_show(cmd).await,
+            "confirm" => Box::pin(handle_confirm(cmd, state)).await,
+            "deny" => handle_deny(cmd, state).await,
+            "swipe" => handle_swipe(cmd, state).await,
+            "device_list" => handle_device_list().await,
+            "input_mouse" => handle_input_mouse(cmd, state).await,
+            "input_keyboard" => handle_input_keyboard(cmd, state).await,
+            "input_touch" => handle_input_touch(cmd, state).await,
+            "keydown" => handle_keydown(cmd, state).await,
+            "keyup" => handle_keyup(cmd, state).await,
+            "inserttext" => handle_inserttext(cmd, state).await,
+            "mousemove" => handle_mousemove(cmd, state).await,
+            "mousedown" => handle_mousedown(cmd, state).await,
+            "mouseup" => handle_mouseup(cmd, state).await,
+            _ => match command_spec::shared(action) {
+                Some(command) => Box::pin(super::page_commands::run(command, cmd, state)).await,
+                None => Err(format!("Not yet implemented: {}", action)),
+            },
+        }
+    })
 }
 
 async fn run_flow_command(
@@ -3936,9 +4730,57 @@ fn load_run_flow(
         .map(|flow| Some(Box::new(flow)))
 }
 
+/// Whether a command loads a page before it does its own work, so the
+/// `navigate` policy and confirmation gate cover it too.
+fn navigates_before_running(action: &str, cmd: &Value) -> bool {
+    let url = cmd.get("url").and_then(Value::as_str);
+    match action {
+        // `diff url` loads both pages it compares.
+        "diff_url" => true,
+        // `a11y <url>` navigates for any URL string, even an empty one, since
+        // the handler passes every string it receives to the navigator.
+        "a11y" => url.is_some(),
+        // `vitals` loads the URL it carries, and without one it reloads the
+        // current page, so either branch navigates.
+        "vitals" => true,
+        // A recording take loads the URL it carries before capturing; an empty
+        // URL does not navigate.
+        "recording_start" | "recording_restart" => url.is_some_and(|url| !url.is_empty()),
+        // `auth login` loads the credential's sign-in page, unless it is asked
+        // to bind to the page that is already open.
+        "auth_login" => !cmd
+            .get("noNavigate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether a plain `wait` waits on page script. `wait` probes text, a selector,
+/// a URL pattern, then a function, so only a `function` those earlier probes
+/// do not shadow reaches the page, and an empty string still runs as the probe.
+/// `fn` and `expression` belong to other commands and are not read here.
+fn waits_for_script(cmd: &Value) -> bool {
+    let field = |key: &str| cmd.get(key).and_then(Value::as_str);
+    if field("text").is_some() || field("selector").is_some() || field("url").is_some() {
+        return false;
+    }
+    field("function").is_some()
+}
+
+/// Whether a `keyboard` command types text instead of dispatching a raw key
+/// event.
+fn keyboard_types_text(cmd: &Value) -> bool {
+    matches!(
+        cmd.get("subaction").and_then(Value::as_str),
+        Some("type" | "insertText")
+    )
+}
+
 /// Every action a command performs, so policy and confirmation gates check each one. A command
-/// that loads a URL first is also checked as `navigate`, and a `find` command as the standalone
-/// action it runs on the match.
+/// that navigates first is also checked as `navigate`, a `wait` that runs page script as
+/// `evaluate`, a `keyboard` command as `keyboard_type` or `keyboard_key`, and a `find` command as
+/// the standalone action it runs on the match.
 fn policy_actions_for_command(
     cmd: &Value,
     action: &str,
@@ -3946,14 +4788,47 @@ fn policy_actions_for_command(
     attached: Option<&AttachedTarget>,
     flow: Option<&super::flow::Flow>,
     settings: &Running,
+    _protocol: Option<Protocol>,
 ) -> Vec<String> {
     let mut actions = vec![action.to_string()];
     // `a11y <url>` performs a real browser navigation before the audit. Keep
     // navigation deny and confirmation policies effective for the compound
     // command instead of treating it as a read-only audit.
-    if action == "diff_url"
-        || (matches!(action, "a11y" | "vitals")
-            && cmd.get("url").and_then(|v| v.as_str()).is_some())
+    if navigates_before_running(action, cmd) || action == "poppy_join" {
+        actions.push("navigate".to_string());
+    }
+    // `state_load` restores a session state file, which navigates the page it
+    // was saved from.
+    if action == "state_load" {
+        actions.push("navigate".to_string());
+    }
+    // `wait --fn` and `waitforfunction` run page script until the expression is
+    // true, so the eval deny and confirmation gates cover them beside the wait
+    // gate. A wait on a selector, a duration, text, a URL or a load state stays
+    // a plain wait.
+    if matches!(action, "waitforfunction" | "addscript" | "setcontent")
+        || (action == "wait" && waits_for_script(cmd))
+    {
+        actions.push("evaluate".to_string());
+    }
+    // `keyboard type` and `keyboard inserttext` type text, which the fill
+    // category covers; every other keyboard command dispatches a raw key event,
+    // which interacts with the page rather than typing into it. The two
+    // variants sit in different categories, so the gates see the variant, and a
+    // `keyboard` entry covers both through `ACTION_FAMILIES`.
+    if action == "keyboard" {
+        actions[0] = if keyboard_types_text(cmd) {
+            "keyboard_type"
+        } else {
+            "keyboard_key"
+        }
+        .to_string();
+    }
+    if action == "tab_new"
+        && cmd
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
     {
         actions.push("navigate".to_string());
     }
@@ -4018,6 +4893,31 @@ fn policy_actions_for_command(
     actions
 }
 
+/// Whether an observation snapshot may run. The active policy can deny it, or
+/// require a confirmation the client never asked for; an observation never
+/// parks one, so that reply carries no page state.
+pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static str> {
+    let confirmed = state.confirmed_policy_actions.contains("snapshot");
+    if let Some(policy) = state.policy.as_ref() {
+        match policy.check("snapshot") {
+            PolicyResult::Allow => {}
+            PolicyResult::Deny(_) => return Some("policy"),
+            PolicyResult::RequiresConfirmation if !confirmed => {
+                return Some("confirmation_required");
+            }
+            PolicyResult::RequiresConfirmation => {}
+        }
+    }
+    if state
+        .confirm_actions
+        .as_ref()
+        .is_some_and(|confirm| !confirmed && confirm.requires_confirmation("snapshot"))
+    {
+        return Some("confirmation_required");
+    }
+    None
+}
+
 /// Whether a lowercase provider name is driven over WebDriver instead of CDP.
 fn is_webdriver_provider(provider: &str) -> bool {
     provider == "ios" || LocalDriver::from_provider(provider).is_some()
@@ -4061,7 +4961,7 @@ fn append_launch_policy_actions(
 pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState) -> Option<String> {
     let dialog = state.pending_dialog.as_ref()?;
     let active = state
-        .firefox
+        .bidi
         .as_ref()
         .map(|ff| ff.contexts.active_tab())
         .or_else(|| {
@@ -4109,9 +5009,13 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 
 /// The command future is large; boxing it keeps it off the caller's stack,
 /// which a debug-build test thread would otherwise overflow.
-/// Fields the CLI adds to every command to carry session configuration. They
-/// are not part of the action, so stream broadcasts and flow recordings drop them.
+/// Fields the CLI adds to a command for the daemon rather than for the page:
+/// session configuration and per-request switches. They are not part of the
+/// action, so stream broadcasts and flow recordings drop them.
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
+    "observe",
+    "capabilities",
+    "capabilitiesTarget",
     "plugins",
     "settings",
     "tls",
@@ -4124,6 +5028,14 @@ pub(crate) const ENVELOPE_KEYS: &[&str] = &[
 ];
 
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
+    // A failed join whose browser could not be confirmed dead quarantines the
+    // session: no command reaches the browser until the kill succeeds.
+    if let Err(error) = resolve_poppy_quarantine(state).await {
+        let id = cmd.get("id").and_then(Value::as_str).unwrap_or("1");
+        let mut resp = error_response(id, &error);
+        resp["code"] = json!("browser_quarantine");
+        return resp;
+    }
     execute_command_flow(cmd, state).await
 }
 
@@ -4153,6 +5065,9 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
         state.flow.end(seq, ok, url, value, traits);
         resp["recorded"] = json!({ "seq": seq });
     }
+    // After the flow closes, so the observation is not recorded as a step, and
+    // before version warnings, so the reply keeps its own top-level warning.
+    Box::pin(super::observe::attach(cmd, state, &mut resp)).await;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if !skip_launch_action(action) {
         warn_if_browser_outdated(state, &mut resp).await;
@@ -4345,7 +5260,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // The settings the browser will be launched with, when the patch changes them.
     let launch_plan = launch_patch
         .as_ref()
-        .map(|patch| state.settings.plan(patch))
+        .map(|patch| {
+            state
+                .settings
+                .plan_live(patch, state.protocol() == Some(Protocol::Bidi))
+        })
         .filter(|plan| plan.relaunch);
     let skip_launch = skip_launch_action(action);
     let needs_launch = if !skip_launch && !auth_login_no_navigate {
@@ -4354,15 +5273,28 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         // actions are gated when recovery relaunches would invoke plugins.
         if launch_plan.is_some() || restore_replaces_browser {
             true
-        } else if state.engine == "firefox" {
-            match state.firefox.as_mut() {
-                Some(ff) => ff.has_exited(),
+        } else {
+            match state.protocol() {
+                Some(Protocol::Bidi) => {
+                    state.bidi.as_mut().is_some_and(|ff| ff.has_exited())
+                        || webdriver_capabilities_changed(state, cmd)
+                }
+                Some(Protocol::Cdp) => {
+                    let mgr = state
+                        .browser
+                        .as_mut()
+                        .expect("CDP protocol requires a browser");
+                    mgr.has_process_exited() || !mgr.is_connection_alive().await
+                }
+                Some(Protocol::WebDriver) => {
+                    let dead = state
+                        .webdriver
+                        .as_mut()
+                        .is_none_or(|webdriver| webdriver.has_exited());
+                    dead || webdriver_capabilities_changed(state, cmd)
+                }
                 None => true,
             }
-        } else if let Some(ref mut mgr) = state.browser {
-            mgr.has_process_exited() || !mgr.is_connection_alive().await
-        } else {
-            state.webdriver_backend.is_none()
         }
     } else {
         false
@@ -4389,6 +5321,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let effective_settings = launch_plan
         .as_ref()
         .map_or(&state.settings, |plan| &plan.next);
+    let target_protocol = if needs_launch || state.protocol().is_none() {
+        if effective_settings.engine().as_deref() == Some("firefox") {
+            Some(Protocol::Bidi)
+        } else if matches!(effective_settings.connection(), Connection::Provider(ref name) if name.eq_ignore_ascii_case("ios") || LocalDriver::from_provider(&name.to_lowercase()).is_some())
+        {
+            Some(Protocol::WebDriver)
+        } else {
+            Some(Protocol::Cdp)
+        }
+    } else {
+        state.protocol()
+    };
     let mut policy_actions = policy_actions_for_command(
         cmd,
         action,
@@ -4399,6 +5343,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .filter(|_| !switches_connection),
         run_flow.as_deref(),
         effective_settings,
+        target_protocol,
     );
     if action == "launch" || (!skip_launch && needs_launch) {
         if let Some(("provider", value)) = settings_launch_target(effective_settings) {
@@ -4446,7 +5391,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         if let Some(policy_action) = confirmation_required {
             state.pending_confirmation = Some(PendingConfirmation {
                 action: policy_action.clone(),
-                cmd: cmd.clone(),
+                cmd: parked_confirmation_cmd(cmd),
                 approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                 flow: run_flow.clone(),
             });
@@ -4474,7 +5419,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 if ca.requires_confirmation(policy_action) {
                     state.pending_confirmation = Some(PendingConfirmation {
                         action: policy_action.to_string(),
-                        cmd: cmd.clone(),
+                        cmd: parked_confirmation_cmd(cmd),
                         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                         flow: run_flow.clone(),
                     });
@@ -4503,11 +5448,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         return resp;
     }
 
-    let engine = launch_plan
-        .as_ref()
-        .map_or(state.settings.engine(), |plan| plan.next.engine());
-    if needs_launch && engine.as_deref() == Some("firefox") {
-        if let Some(error) = bidi::actions::unsupported_error(action) {
+    if let Some(protocol) = target_protocol {
+        if let Some(error) = command_spec::unsupported_error(action, protocol) {
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4542,8 +5484,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     } else {
         (None, None)
     };
-    if needs_launch && resolved_engine == Some(Engine::Firefox) {
-        if let Some(error) = bidi::actions::unsupported_error(action) {
+    if needs_launch && resolved_engine == Some(Engine::Bidi) {
+        if let Some(error) = command_spec::unsupported_error(action, Protocol::Bidi) {
             close_prepared(prepared.take()).await;
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
@@ -4562,16 +5504,29 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     }
 
     // Past every gate: the restore unit takes effect for any command, whether
-    // or not it launches.
-    let restore_applied = match Box::pin(apply_restore_unit(state, &restore_patch)).await {
-        Ok(applied) => applied,
-        Err(e) => {
-            close_prepared(prepared.take()).await;
-            let mut resp = error_response(&id, &e);
-            attach_settings_outcome(&mut resp, &settings_outcome);
-            return resp;
+    // or not it launches. Only a command that launches (or attaches) can
+    // replace the browser a session attached to, so only it answers to the
+    // attach record; a `close` ends the session and launches nothing (#2857).
+    // A launch that also names where it connects answers with that target,
+    // which the restore unit alone does not carry.
+    let attach_gate = if !launches {
+        AttachGate::Skipped
+    } else {
+        match launch_patch.as_ref() {
+            Some(patch) => AttachGate::Requested(patch),
+            None => AttachGate::Enforce,
         }
     };
+    let restore_applied =
+        match Box::pin(apply_restore_unit(state, &restore_patch, attach_gate)).await {
+            Ok(applied) => applied,
+            Err(e) => {
+                close_prepared(prepared.take()).await;
+                let mut resp = error_response(&id, &e);
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        };
     settings_outcome
         .changes
         .extend(restore_applied.changes.iter().cloned());
@@ -4599,6 +5554,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     patch,
                     SettingsPass::Launch,
                     resolved_engine,
+                    AttachGate::Enforce,
                 ))
                 .await
                 {
@@ -4628,7 +5584,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             let launched = Box::pin(auto_launch_with(
                 state,
                 plugins_from_command_or_env(cmd),
-                &Value::Null,
+                cmd,
                 strict_state,
                 prepared.take(),
             ))
@@ -4648,7 +5604,14 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     &e,
                 ))
                 .await;
-                let mut resp = error_response(&id, &format!("{}: {}", context, e));
+                // An attached session's error carries the code the caller
+                // matches on, so it is reported as is.
+                let message = if e.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
+                    e
+                } else {
+                    format!("{}: {}", context, e)
+                };
+                let mut resp = error_response(&id, &message);
                 attach_settings_outcome(&mut resp, &settings_outcome);
                 return resp;
             }
@@ -4679,25 +5642,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         mgr.thaw_active_tab(unpinned).await;
     }
 
-    let firefox_routed = state.engine == "firefox"
-        && !matches!(action, "launch" | "confirm")
+    let firefox_routed = state.protocol() == Some(Protocol::Bidi)
+        && !matches!(action, "launch" | "confirm" | "poppy_join")
         && (!skip_launch || bidi::actions::handles(action));
+    let webdriver_routed =
+        state.protocol() == Some(Protocol::WebDriver) && command_spec::webdriver_dispatched(action);
 
-    // WebDriver backend: reject unsupported CDP-only actions
-    if !firefox_routed
-        && matches!(state.backend_type, BackendType::WebDriver)
-        && WEBDRIVER_UNSUPPORTED_ACTIONS.contains(&action)
-    {
-        let mut resp = error_response(
-            &id,
-            &format!(
-                "Action '{}' is not supported on the WebDriver backend",
-                action
-            ),
-        );
-        // The launch above may have run; report what it applied.
-        attach_settings_outcome(&mut resp, &settings_outcome);
-        return resp;
+    if let Some(protocol) = state.protocol() {
+        if let Some(error) = command_spec::unsupported_error(action, protocol) {
+            let mut resp = error_response(&id, &error);
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
     }
 
     if !firefox_routed {
@@ -4711,14 +5667,17 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
 
     let mut result = match action {
+        _ if webdriver_routed => {
+            Box::pin(super::webdriver::actions::execute(action, cmd, state)).await
+        }
         _ if firefox_routed => {
             let before = state
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string());
             let result = Box::pin(bidi::actions::execute(action, cmd, state)).await;
             if state
-                .firefox
+                .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string())
                 != before
@@ -4737,6 +5696,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     patch,
                     SettingsPass::Launch,
                     resolved_engine,
+                    AttachGate::Enforce,
                 ))
                 .await
                 .map(|outcome| settings_outcome.absorb(outcome)),
@@ -4776,179 +5736,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await),
             }
         }
-        "navigate" => Box::pin(handle_navigate(cmd, state)).await,
-        "read" => handle_read(cmd, state).await,
-        "url" => handle_url(state).await,
-        "cdp_url" => handle_cdp_url(state).await,
-        "inspect" => handle_inspect(state).await,
-        "title" => handle_title(state).await,
-        "content" => handle_content(state).await,
-        "evaluate" => handle_evaluate(cmd, state).await,
-        "close" => handle_close(state).await,
-        "snapshot" => Box::pin(handle_snapshot(cmd, state)).await,
-        "screenshot" => handle_screenshot(cmd, state).await,
-        "click" => handle_click(cmd, state, 1).await,
-        "dblclick" => handle_click(cmd, state, 2).await,
-        "fill" => handle_fill(cmd, state).await,
-        "type" => handle_type(cmd, state).await,
-        "press" => handle_press(cmd, state).await,
-        "hover" => handle_hover(cmd, state).await,
-        "scroll" => handle_scroll(cmd, state).await,
-        "select" => handle_select(cmd, state).await,
-        "check" => handle_check(cmd, state).await,
-        "uncheck" => handle_uncheck(cmd, state).await,
-        "wait" => handle_wait(cmd, state).await,
-        "gettext" => handle_gettext(cmd, state).await,
-        "getattribute" => handle_getattribute(cmd, state).await,
-        "isvisible" => handle_isvisible(cmd, state).await,
-        "isenabled" => handle_isenabled(cmd, state).await,
-        "ischecked" => handle_ischecked(cmd, state).await,
-        "back" => Box::pin(handle_history(state, -1)).await,
-        "forward" => Box::pin(handle_history(state, 1)).await,
-        "reload" => handle_reload(state).await,
-        "cookies_get" => handle_cookies_get(cmd, state).await,
-        "cookies_set" => handle_cookies_set(cmd, state).await,
-        "cookies_clear" => handle_cookies_clear(state).await,
-        "storage_get" => handle_storage_get(cmd, state).await,
-        "storage_set" => handle_storage_set(cmd, state).await,
-        "storage_clear" => handle_storage_clear(cmd, state).await,
-        "setcontent" => handle_setcontent(cmd, state).await,
-        "headers" => handle_headers(cmd, state).await,
-        "offline" => handle_offline(cmd, state).await,
-        "console" => handle_console(cmd, state).await,
-        "errors" => handle_errors(cmd, state).await,
-        "session_info" => handle_session_info(state).await,
-        "state_save" => handle_state_save(cmd, state).await,
-        "state_load" => handle_state_load(cmd, state).await,
-        "state_list" | "state_show" | "state_clear" | "state_clean" | "state_rename" => {
-            state::dispatch_state_command(cmd)
-                .expect("dispatch_state_command must handle all state_* actions matched here")
-        }
-        "trace_start" => handle_trace_start(state).await,
-        "trace_stop" => handle_trace_stop(cmd, state).await,
-        "profiler_start" => handle_profiler_start(cmd, state).await,
-        "profiler_stop" => handle_profiler_stop(cmd, state).await,
-        "recording_start" => handle_recording_start(cmd, state).await,
-        "recording_stop" => handle_recording_stop(state).await,
-        "recording_restart" => handle_recording_restart(cmd, state).await,
-        "pdf" => handle_pdf(cmd, state).await,
-        "tab_list" => handle_tab_list(state).await,
-        "tab_new" => Box::pin(handle_tab_new(cmd, state)).await,
-        "tab_switch" => Box::pin(handle_tab_switch(cmd, state)).await,
-        "tab_close" => Box::pin(handle_tab_close(cmd, state)).await,
-        "tab_keep" => handle_tab_keep(cmd, state).await,
-        "viewport" => handle_viewport(cmd, state).await,
-        "useragent" | "user_agent" => handle_user_agent(cmd, state).await,
-        "set_media" => handle_set_media(cmd, state).await,
-        "download" => handle_download(cmd, state).await,
-        "diff_snapshot" => Box::pin(handle_diff_snapshot(cmd, state)).await,
-        "diff_url" => Box::pin(handle_diff_url(cmd, state)).await,
-        "credentials_set" => handle_credentials_set(cmd).await,
-        "credentials_get" => handle_credentials_get(cmd).await,
-        "credentials_delete" => handle_credentials_delete(cmd).await,
-        "credentials_list" => handle_credentials_list().await,
-        "mouse" => handle_mouse(cmd, state).await,
-        "keyboard" => handle_keyboard(cmd, state).await,
-        "focus" => handle_focus(cmd, state).await,
-        "clear" => handle_clear(cmd, state).await,
-        "selectall" => handle_selectall(cmd, state).await,
-        "scrollintoview" => handle_scrollintoview(cmd, state).await,
-        "dispatch" => handle_dispatch(cmd, state).await,
-        "highlight" => handle_highlight(cmd, state).await,
-        "tap" => handle_tap(cmd, state).await,
-        "boundingbox" => handle_boundingbox(cmd, state).await,
-        "innertext" => handle_innertext(cmd, state).await,
-        "innerhtml" => handle_innerhtml(cmd, state).await,
-        "inputvalue" => handle_inputvalue(cmd, state).await,
-        "setvalue" => handle_setvalue(cmd, state).await,
-        "count" => handle_count(cmd, state).await,
-        "styles" => handle_styles(cmd, state).await,
-        "bringtofront" => handle_bringtofront(state).await,
-        "timezone" => handle_timezone(cmd, state).await,
-        "locale" => handle_locale(cmd, state).await,
-        "geolocation" => handle_geolocation(cmd, state).await,
-        "permissions" => handle_permissions(cmd, state).await,
-        "dialog" => handle_dialog(cmd, state).await,
-        "upload" => handle_upload(cmd, state).await,
-        "addscript" => handle_addscript(cmd, state).await,
-        "addinitscript" => handle_addinitscript(cmd, state).await,
-        "removeinitscript" => handle_removeinitscript(cmd, state).await,
-        "addstyle" => handle_addstyle(cmd, state).await,
-        "react_tree" => handle_react_tree(cmd, state).await,
-        "react_inspect" => handle_react_inspect(cmd, state).await,
-        "react_renders_start" => handle_react_renders_start(cmd, state).await,
-        "react_renders_stop" => handle_react_renders_stop(cmd, state).await,
-        "react_suspense" => handle_react_suspense(cmd, state).await,
-        "vitals" => handle_vitals(cmd, state).await,
-        "a11y" => handle_a11y(cmd, state).await,
-        "pushstate" => handle_pushstate(cmd, state).await,
-        "clipboard" => handle_clipboard(cmd, state).await,
-        "wheel" => handle_wheel(cmd, state).await,
-        "device" => handle_device(cmd, state).await,
-        "screencast_start" => handle_screencast_start(cmd, state).await,
-        "screencast_stop" => handle_screencast_stop(state).await,
-        "stream_enable" => handle_stream_enable(cmd, state).await,
-        "stream_disable" => handle_stream_disable(state).await,
-        "stream_status" => handle_stream_status(state).await,
-        "webmcp_list" => handle_webmcp_list(cmd, state).await,
-        "webmcp_invoke" => handle_webmcp_invoke(cmd, state).await,
-        "webmcp_result" => handle_webmcp_result(cmd, state).await,
-        "webmcp_cancel" => handle_webmcp_cancel(cmd, state).await,
-        "waitforurl" => handle_waitforurl(cmd, state).await,
-        "waitforloadstate" => handle_waitforloadstate(cmd, state).await,
-        "waitforfunction" => handle_waitforfunction(cmd, state).await,
-        "frame" => handle_frame(cmd, state).await,
-        "mainframe" => handle_mainframe(state).await,
-        "getbyrole" => handle_getbyrole(cmd, state).await,
-        "getbytext" => handle_getbytext(cmd, state).await,
-        "getbylabel" => handle_getbylabel(cmd, state).await,
-        "getbyplaceholder" => handle_getbyplaceholder(cmd, state).await,
-        "getbyalttext" => handle_getbyalttext(cmd, state).await,
-        "getbytitle" => handle_getbytitle(cmd, state).await,
-        "getbytestid" => handle_getbytestid(cmd, state).await,
-        "nth" => handle_nth(cmd, state).await,
-        "find" => handle_find(cmd, state).await,
-        "evalhandle" => handle_evalhandle(cmd, state).await,
-        "drag" => handle_drag(cmd, state).await,
-        "expose" => handle_expose(cmd, state).await,
-        "pause" => handle_pause(state).await,
-        "multiselect" => handle_multiselect(cmd, state).await,
-        "responsebody" => handle_responsebody(cmd, state).await,
-        "waitfordownload" => handle_waitfordownload(cmd, state).await,
-        "window_new" => handle_window_new(cmd, state).await,
-        "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
-        "video_start" => handle_video_start(cmd, state).await,
-        "video_stop" => handle_video_stop(state).await,
-        "flow_steps" | "flow_save" | "flow_run" | "flow_list" => {
-            handle_flow_command(action, cmd, state, run_flow.take()).await
-        }
-        "har_start" => handle_har_start(cmd, state).await,
-        "har_stop" => handle_har_stop(cmd, state).await,
-        "route" => handle_route(cmd, state).await,
-        "unroute" => handle_unroute(cmd, state).await,
-        "requests" => handle_requests(cmd, state).await,
-        "request_detail" => handle_request_detail(cmd, state).await,
-        "credentials" => handle_http_credentials(cmd, state).await,
-        "emulatemedia" => handle_set_media(cmd, state).await,
-        "auth_save" => handle_auth_save(cmd).await,
-        "auth_login" => handle_auth_login(cmd, state).await,
-        "auth_list" => handle_credentials_list().await,
-        "auth_delete" => handle_credentials_delete(cmd).await,
-        "auth_show" => handle_auth_show(cmd).await,
-        "confirm" => handle_confirm(cmd, state).await,
-        "deny" => handle_deny(cmd, state).await,
-        "swipe" => handle_swipe(cmd, state).await,
-        "device_list" => handle_device_list().await,
-        "input_mouse" => handle_input_mouse(cmd, state).await,
-        "input_keyboard" => handle_input_keyboard(cmd, state).await,
-        "input_touch" => handle_input_touch(cmd, state).await,
-        "keydown" => handle_keydown(cmd, state).await,
-        "keyup" => handle_keyup(cmd, state).await,
-        "inserttext" => handle_inserttext(cmd, state).await,
-        "mousemove" => handle_mousemove(cmd, state).await,
-        "mousedown" => handle_mousedown(cmd, state).await,
-        "mouseup" => handle_mouseup(cmd, state).await,
-        _ => Err(format!("Not yet implemented: {}", action)),
+        _ => dispatch_cdp_action(action, cmd, state, run_flow.take()).await,
     };
 
     Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
@@ -5019,6 +5807,9 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             resp
         }
         (Ok(data), None) => success_response(&id, data),
+        (Err(e), None) if e.starts_with(super::poppy::ERROR_PREFIX) => {
+            poppy_error_response(&id, &e)
+        }
         (Err(e), None) => error_response(&id, &super::browser::to_ai_friendly_error(&e)),
     };
     attach_tab_gone_data(&mut resp, state);
@@ -5114,18 +5905,15 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await;
         }
     }
-    state.notify_firefox_tabs();
+    state.notify_bidi_tabs();
 
     resp
 }
 
 /// The label a failed implicit launch reports, named for the browser it tried to reach.
 fn auto_launch_error_context(connection: &Connection, engine: Option<&str>) -> &'static str {
-    let firefox = engine == Some("firefox")
-        || matches!(connection, Connection::Cdp(target)
-            if bidi::attach::parse_attach_url(target).is_ok_and(|target| target.is_some()));
     match connection {
-        Connection::Cdp(_) if firefox => "Firefox attach failed",
+        Connection::Cdp(_) if engine == Some("firefox") => "Firefox attach failed",
         Connection::Cdp(_) => "CDP connection failed",
         _ => "Auto-launch failed",
     }
@@ -5566,32 +6354,177 @@ async fn bounded_auto_attached_setup(
 
 /// What the background handler did with a session that auto-attach reported.
 #[derive(Debug, PartialEq, Eq)]
-enum AutoAttachedSetup {
+pub(super) enum AutoAttachedSetup {
     /// Controls (if any) are installed and the target was resumed.
     Resumed,
+    /// The target is the join tab, whose own attached session the join
+    /// prepares, controls and resumes, so nothing is installed here.
+    Skipped,
     /// The session detached during setup; its target is gone.
     Detached,
     /// Setup failed; the target stays paused so it cannot run uncontrolled.
     Failed,
+    /// The join is being torn down, so the target stays paused and is never
+    /// resumed.
+    Held,
 }
 
-/// Installs network controls on a session that browser-level auto-attach
-/// reported, then resumes it. This runs in the background handler that also
-/// answers `Fetch.requestPaused` for the page, so a dead child session must
-/// not stall it.
-async fn setup_auto_attached_session(
+/// [`setup_auto_attached_session_with_offline`] for a target attached while the
+/// session is online, so nothing offline-specific has to be replayed.
+pub(super) async fn setup_auto_attached_session(
     client: &CdpClient,
     sid: &str,
     target_info: Option<&TargetInfo>,
     waiting_for_debugger: bool,
     domain_filter: Option<&DomainFilter>,
     has_proxy_creds: bool,
+    poppy_guard: Option<&super::poppy::JoinGuard>,
 ) -> AutoAttachedSetup {
+    setup_auto_attached_session_with_offline(
+        client,
+        sid,
+        target_info,
+        waiting_for_debugger,
+        domain_filter,
+        has_proxy_creds,
+        poppy_guard,
+        false,
+    )
+    .await
+}
+
+/// Installs network controls on a session that browser-level auto-attach
+/// reported, then resumes it. This runs in the background handler that also
+/// answers `Fetch.requestPaused` for the page, so a dead child session must
+/// not stall it.
+///
+/// `offline` replays this session's offline state on the new target: a tab
+/// opened while offline must not resume with working downloads (#2882).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn setup_auto_attached_session_with_offline(
+    client: &CdpClient,
+    sid: &str,
+    target_info: Option<&TargetInfo>,
+    waiting_for_debugger: bool,
+    domain_filter: Option<&DomainFilter>,
+    has_proxy_creds: bool,
+    poppy_guard: Option<&super::poppy::JoinGuard>,
+    offline: bool,
+) -> AutoAttachedSetup {
+    // The join tab is attached explicitly, and that session already carries
+    // every control. A second auto-attach session for the same target must not
+    // install them again: a duplicate Fetch interception on one request stops
+    // Chrome from raising the proxy auth challenge.
+    if poppy_guard.is_some_and(|guard| is_join_tab(guard, target_info)) {
+        // The join controls and navigates this tab through its own canonical
+        // session, so this one installs nothing. The tab has to be resumed here
+        // because Chrome applies the `waitForDebuggerOnStart` pause to the
+        // session that observed the attach, and it is still `about:blank`, so it
+        // cannot request anything before the join navigates it under the guard.
+        if waiting_for_debugger {
+            let _ = client
+                .send_command_no_params("Runtime.runIfWaitingForDebugger", Some(sid))
+                .await;
+        }
+        return AutoAttachedSetup::Skipped;
+    }
     let target_needs_controls = target_info.is_some_and(target_supports_network_controls);
-    let controls_active = domain_filter.is_some() || has_proxy_creds;
+    // A join runs behind its own loopback proxy, so every session the guard
+    // covers has to answer proxy auth challenges too.
+    let has_proxy_creds = has_proxy_creds || poppy_guard.is_some();
+    let controls_active =
+        domain_filter.is_some() || has_proxy_creds || poppy_guard.is_some() || offline;
+    // Take the join gate before reading the phase and hold it through the
+    // resume, so teardown either sees this setup finish or this setup sees the
+    // teardown. A target that loses that race is never resumed.
+    let mut gate = match poppy_guard {
+        Some(guard) => Some(guard.controls_gate().await),
+        None => None,
+    };
+    let join_controls = match poppy_guard {
+        Some(guard) => match guard.phase() {
+            super::poppy::GuardPhase::Active => true,
+            super::poppy::GuardPhase::TearingDown => return AutoAttachedSetup::Held,
+            // The join ended while this target was attaching: it is an ordinary
+            // one now, so only the normal controls apply.
+            super::poppy::GuardPhase::Released => {
+                gate = None;
+                false
+            }
+        },
+        None => false,
+    };
+    // A worker the unguarded landing page starts is part of the page the join
+    // just finished: it stays paused, without failing the join, and resumes once
+    // the join ends. Any other worker is still unguardable and fails the join.
+    if join_controls
+        && waiting_for_debugger
+        && poppy_guard.is_some_and(|guard| guard.landing_unguarded())
+        && target_info.is_some_and(|target| {
+            target.target_type == "worker" || target.target_type == "shared_worker"
+        })
+    {
+        if let (Some(guard), Some(target)) = (poppy_guard, target_info) {
+            guard.defer_worker(sid, (*target).clone());
+        }
+        return AutoAttachedSetup::Held;
+    }
+    // A dedicated or shared worker (or an attachment with no target metadata)
+    // cannot be held to the join's request rules the way a page or service
+    // worker can, so while a join is running it stays paused and blocks the
+    // join so Chrome is killed rather than resuming it later. Ignore already-
+    // running browser extension workers (`waiting_for_debugger == false` and
+    // `chrome-extension://`).
+    if join_controls
+        && (target_info.is_none()
+            || target_info.is_some_and(|target| {
+                target_is_worker_like(target)
+                    && !target_supports_worker_fetch_controls(target)
+                    && (waiting_for_debugger || !target.url.starts_with("chrome-extension://"))
+            }))
+    {
+        if let Some(guard) = poppy_guard {
+            guard.block(
+                "The join page tried to start an unguarded background target during join"
+                    .to_string(),
+            );
+        }
+        return AutoAttachedSetup::Held;
+    }
+    let is_join_other_target =
+        join_controls && target_info.is_some_and(|target| target.target_type == "other");
     let controls_result = match target_info {
+        Some(target) if is_join_other_target => {
+            // `<link rel="prerender">` (NoStatePrefetch) attaches as `type:
+            // "other"` and does not answer `Network.enable` while paused, but
+            // browser-process `Fetch.enable` succeeds immediately and lets the
+            // Fetch loop fail any request it attempts before any socket opens.
+            bounded_auto_attached_setup("session", sid, async {
+                if let Some(guard) = poppy_guard {
+                    guard.mark_blocked_other_session(sid, &target.target_id);
+                }
+                client
+                    .send_command(
+                        "Fetch.enable",
+                        Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                        Some(sid),
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
         Some(target) if controls_active && target_needs_controls => {
             bounded_auto_attached_setup("session", sid, async {
+                if join_controls && target_supports_worker_fetch_controls(target) {
+                    // The worker controls enable Fetch without the Network
+                    // domain, and without it the response-stage address check
+                    // sees no address space and admits a rebound response. It
+                    // has to be on before the first Fetch.enable.
+                    client
+                        .send_command_no_params("Network.enable", Some(sid))
+                        .await?;
+                }
                 prepare_network_control_target_session(client, sid, target).await?;
                 if target_is_worker_like(target) {
                     install_worker_network_controls_for_session(
@@ -5601,24 +6534,59 @@ async fn setup_auto_attached_session(
                         has_proxy_creds,
                         target,
                     )
-                    .await
+                    .await?;
                 } else {
                     install_network_controls_for_session(
                         client,
                         sid,
                         domain_filter,
                         has_proxy_creds,
+                        // A target paused before its first document takes the
+                        // patch from the new document instead (#2715).
                         waiting_for_debugger,
                     )
-                    .await
+                    .await?;
                 }
+                // A tab that opens while offline resumes into a browser that
+                // still loads its downloads itself, so replay both the
+                // emulation and the interception that fails them before it is
+                // resumed (#2882).
+                if offline && !target_is_worker_like(target) {
+                    network::set_offline(client, sid, true).await?;
+                    if domain_filter.is_none() && !has_proxy_creds {
+                        client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(json!({ "patterns": [{ "urlPattern": "*" }] })),
+                                Some(sid),
+                            )
+                            .await?;
+                    }
+                }
+                if let Some(guard) = poppy_guard.filter(|_| join_controls) {
+                    guard
+                        .install_session_guard(client, sid, target_is_worker_like(target))
+                        .await?;
+                    if !target_is_worker_like(target)
+                        || target_supports_worker_fetch_controls(target)
+                    {
+                        client
+                            .send_command(
+                                "Fetch.enable",
+                                Some(super::poppy::fetch_enable_params(has_proxy_creds)),
+                                Some(sid),
+                            )
+                            .await?;
+                    }
+                }
+                Ok(())
             })
             .await
         }
         _ => Ok(()),
     };
 
-    match controls_result {
+    let outcome = match controls_result {
         Ok(()) => {
             let _ = client
                 .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(sid))
@@ -5630,13 +6598,22 @@ async fn setup_auto_attached_session(
             AutoAttachedSetup::Detached
         }
         Err(error) => {
+            if is_join_other_target {
+                if let Some(guard) = poppy_guard {
+                    guard.block(
+                        "Failed to guard a background prerender target during join".to_string(),
+                    );
+                }
+            }
             eprintln!(
                 "Failed to apply browser network controls to auto-attached target: {}",
                 error
             );
             AutoAttachedSetup::Failed
         }
-    }
+    };
+    drop(gate);
+    outcome
 }
 
 /// An auto-attached session that detached during setup took its target with
@@ -5675,6 +6652,24 @@ async fn prepare_auto_attached_session(client: &CdpClient, session_id: &str) -> 
         )
         .await;
     Ok(())
+}
+
+/// Whether an auto-attached session belongs to the join tab itself. The join
+/// tab is recognized by the browser context recorded before the tab existed,
+/// and claimed once so two attaches cannot both act as its canonical session.
+fn is_join_tab(guard: &super::poppy::JoinGuard, target_info: Option<&TargetInfo>) -> bool {
+    let Some(target) = target_info else {
+        return false;
+    };
+    if guard.is_main_target(&target.target_id) {
+        return true;
+    }
+    target.target_type == "page"
+        && target
+            .browser_context_id
+            .as_deref()
+            .is_some_and(|context| guard.main_context_id().as_deref() == Some(context))
+        && guard.claim_main_target(&target.target_id)
 }
 
 fn target_is_worker_like(target: &TargetInfo) -> bool {
@@ -5745,6 +6740,16 @@ async fn install_worker_network_controls_for_session(
     Ok(())
 }
 
+pub(super) async fn ensure_browser_auto_attach(state: &mut DaemonState) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    if state.network_auto_attach_installed || mgr.is_direct_page_connection() {
+        return Ok(());
+    }
+    mgr.enable_browser_auto_attach_pub().await?;
+    state.network_auto_attach_installed = true;
+    Ok(())
+}
+
 async fn install_active_network_controls(
     state: &mut DaemonState,
     handle_auth_requests: bool,
@@ -5805,7 +6810,7 @@ async fn install_active_network_controls(
 /// The wedged tab was replaced by a blank one: drop the old tab's refs and
 /// frame scope, and give the new tab the session setup and network controls
 /// (headers, routes, domain filter) that `tab new` installs.
-async fn adopt_replacement_tab(
+pub(super) async fn adopt_replacement_tab(
     state: &mut DaemonState,
     old_session_id: &str,
 ) -> Result<(), String> {
@@ -5980,7 +6985,10 @@ async fn session_setup_pending(state: &DaemonState) -> bool {
 /// first navigation, so init scripts, UA, and headers cover the initial
 /// document. Emulation failures are ignored: a call the engine rejects
 /// should not abort creating the tab.
-async fn apply_session_setup(state: &mut DaemonState, session_id: &str) -> Result<(), String> {
+pub(super) async fn apply_session_setup(
+    state: &mut DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
     apply_session_setup_reporting(state, session_id)
         .await
         .map(|_| ())
@@ -6105,6 +7113,9 @@ async fn apply_session_setup_reporting(
     }
 
     if let Some(offline) = setup.offline {
+        // The fetch handler reads this before it answers a pause, so set it
+        // before this tab's Fetch.enable can produce the first one.
+        state.offline.store(offline, Ordering::SeqCst);
         network::set_offline(&client, session_id, offline).await?;
     }
 
@@ -6130,13 +7141,14 @@ async fn apply_session_setup_reporting(
             .insert(session_id.to_string(), identifier.to_string());
     }
 
-    // `route` and origin-scoped `--headers` are resolved by the background
-    // fetch handler for any session, but only sessions with Fetch enabled
-    // emit requestPaused. Domain filtering and proxy auth install their own
-    // Fetch.enable; this covers the case where neither is active.
+    // `route`, origin-scoped `--headers`, and offline downloads are resolved by
+    // the background fetch handler for any session, but only sessions with
+    // Fetch enabled emit requestPaused. Domain filtering and proxy auth install
+    // their own Fetch.enable; this covers the case where neither is active.
     let has_routes = !state.routes.read().await.is_empty();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
-    if has_routes || has_origin_headers {
+    let offline = state.session_setup.offline.unwrap_or(false);
+    if has_routes || has_origin_headers || offline {
         let patterns = build_fetch_patterns(state).await;
         let params = build_fetch_enable_params(state, patterns).await;
         client
@@ -6175,7 +7187,7 @@ async fn auto_launch_with(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     let resumed = state.attached_target.is_some() && cmd.is_null();
     let result = Box::pin(auto_launch_with_settings(
@@ -6186,10 +7198,55 @@ async fn auto_launch_with(
         prepared,
     ))
     .await;
-    if result.is_ok() && !resumed {
-        state.attached_target = attached_target_for(&state.settings.connection(), &state.engine);
+    if result.is_ok() {
+        let connection = state.settings.connection();
+        let active_key = capabilities_key(state, None);
+        if state
+            .active_capabilities
+            .as_ref()
+            .is_some_and(|(opened_for, opened_host, _)| {
+                active_key
+                    .as_ref()
+                    .is_none_or(|(key, host)| opened_for != key || opened_host != host)
+            })
+        {
+            state.active_capabilities = None;
+        }
+        if !resumed {
+            let engine = if state.protocol() == Some(Protocol::Bidi) {
+                "firefox"
+            } else {
+                &state.engine
+            };
+            state.attached_target = attached_target_for(&connection, engine);
+            record_attachment(state);
+        }
     }
     result
+}
+
+/// Persists how the session is connected to the browser it drives, so a command
+/// that follows a daemon restart cannot fall back to a local browser (#2780).
+/// A local browser clears the record: that is the state the record exists to
+/// tell apart.
+fn record_attachment(state: &mut DaemonState) {
+    let connection = state.settings.connection();
+    if let Err(e) = attach_record::record_connection(&state.session_id, &connection) {
+        state.push_action_warning(&format!(
+            "Failed to record how the session attached to its browser: {}. After a daemon \
+             restart the session may start a local browser instead.",
+            e
+        ));
+    }
+}
+
+/// Ends the attachment a switch back to a local browser stops driving. The
+/// record it cleared is returned so a launch the switch does not survive can
+/// put it back.
+fn clear_attach_for_local_switch(state: &DaemonState) -> Option<Option<attach_record::AttachVia>> {
+    let previous = attach_record::load(&state.session_id).ok().flatten();
+    attach_record::clear(&state.session_id);
+    Some(previous)
 }
 
 /// The external browser a session's connection setting attaches to, if any.
@@ -6200,7 +7257,7 @@ fn attached_target_for(connection: &Connection, engine: &str) -> Option<Attached
         Connection::AutoConnect => json!({ "autoConnect": true }),
         Connection::Provider(provider) => json!({ "provider": provider }),
     };
-    AttachedTarget::from_successful_launch(&named, engine)
+    AttachedTarget::from_successful_launch(&named, engine == "firefox")
 }
 
 async fn auto_launch_with_settings(
@@ -6208,7 +7265,7 @@ async fn auto_launch_with_settings(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     if state.attached_target.is_some() && cmd.is_null() {
         let launch = json!({ "action": "launch", "plugins": plugins });
@@ -6261,15 +7318,11 @@ async fn auto_launch_with_settings(
     result
 }
 
-/// Whether the session settings, endpoint, or current attachment select Firefox.
-fn launch_targets_firefox(
-    engine: Option<&str>,
-    firefox_target: bool,
-    attached: Option<&AttachedTarget>,
-) -> bool {
+/// Whether the settings select a Firefox the daemon launches itself, with no
+/// endpoint probe to name the protocol.
+fn launch_targets_bidi(engine: Option<&str>, attached: Option<&AttachedTarget>) -> bool {
     engine == Some("firefox")
-        || firefox_target
-        || (engine.is_none() && matches!(attached, Some(AttachedTarget::Firefox(_))))
+        || (engine.is_none() && matches!(attached, Some(AttachedTarget::BiDi(_))))
 }
 
 async fn auto_launch_inner(
@@ -6277,7 +7330,7 @@ async fn auto_launch_inner(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     // Only a browser agent-browser launches itself keeps its session setup
     // across a relaunch; an attached or provider browser starts without one,
@@ -6301,7 +7354,7 @@ async fn launch_browser_from_settings(
     plugins: Vec<crate::plugins::PluginConfig>,
     cmd: &Value,
     strict_state: bool,
-    prepared: Option<AttachConnection>,
+    prepared: Option<Probe>,
 ) -> Result<Value, String> {
     let mut options = state.settings.launch_options();
     let effective_ca_cert = state.effective_ca_cert.clone();
@@ -6309,13 +7362,23 @@ async fn launch_browser_from_settings(
     if state.settings.engine().as_deref() == Some("firefox") {
         validate_firefox_launch(state, &options, &plugins, &state.settings.connection()).await?;
     }
+    let engine = state.settings.engine();
+    let connection = state.settings.connection();
+    // A session attached to a browser it does not launch keeps that intent
+    // across a daemon restart: without the flag that attached it, this launch
+    // would silently drive a fresh local browser (#2780). The check comes
+    // before the browser the session attached to is closed, so a refused
+    // launch leaves it running.
+    attach_record::ensure_launch_keeps_attachment(
+        &state.session_id,
+        &connection,
+        attach_record::LocalLaunch::Fallback,
+    )?;
     if has_active_browser_session(state) {
         close_before_implicit_relaunch(state).await?;
     }
     state.plugin_init_scripts.clear();
 
-    let engine = state.settings.engine();
-    let connection = state.settings.connection();
     let cdp = match &connection {
         Connection::Cdp(cdp) => Some(cdp.clone()),
         _ => None,
@@ -6339,27 +7402,118 @@ async fn launch_browser_from_settings(
     let enable_features = state.settings.enable_features();
     let init_script_paths = state.settings.init_scripts();
     let contained = state.domain_filter.read().await.is_some();
-    let (prepared_firefox, mut prepared_cdp) = match prepared {
-        Some(AttachConnection::Firefox(target)) => (Some(target), None),
-        Some(AttachConnection::Cdp(prepared)) => (None, Some(prepared)),
-        None => (None, None),
+    let local = matches!(connection, Connection::Local);
+    store_proxy_credentials(state, &options, local).await;
+    if let Connection::Cdp(target) = &connection {
+        if let Err(error) =
+            ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
+                contained,
+                cdp_url: Some(target.as_str()),
+                cdp_port: None,
+                auto_connect: false,
+                profile: options.profile.as_deref(),
+                provider_name: None,
+                args: &options.args,
+                restore_key: state.session_name.as_deref(),
+                storage_state: None,
+            })
+        {
+            close_prepared(prepared).await;
+            return Err(error);
+        }
+    }
+    let mut prepared = prepared;
+    if prepared.is_none() {
+        if let Connection::Cdp(target) = &connection {
+            prepared = Some(
+                probe_endpoint(
+                    target,
+                    cdp_headers_for(state, target)
+                        .or_else(|| cdp_headers_from_settings(&state.settings)),
+                    state.trust.clone(),
+                    engine.as_deref() == Some("firefox"),
+                )
+                .await?,
+            );
+        }
+    }
+    let prepared_cdp = match prepared.take() {
+        Some(Probe::Bidi { client, bound, .. }) => {
+            return Box::pin(launch_bidi_session(
+                state,
+                options,
+                plugins,
+                connection,
+                contained,
+                strict_state,
+                Some(BidiAttach {
+                    link: BidiLink::probed(client, bound),
+                }),
+            ))
+            .await;
+        }
+        Some(Probe::WebDriver) => {
+            let Some(target) = cdp.as_deref() else {
+                return Err(WEBDRIVER_ATTACH_UNSUPPORTED.to_string());
+            };
+            let endpoint = connect::Endpoint::parse(
+                target,
+                cdp_headers_for(state, target)
+                    .or_else(|| cdp_headers_from_settings(&state.settings))
+                    .unwrap_or_default(),
+                state.trust.clone(),
+            )?;
+            let requested_engine = state.settings.engine();
+            let capabilities = requested_capabilities(state, cmd);
+            let opened = open_webdriver(
+                &endpoint,
+                webdriver_capabilities(requested_engine.as_deref(), capabilities.as_ref()),
+                None,
+            )
+            .await?;
+            let result = match opened {
+                Opened::Bidi { link, .. } => {
+                    Box::pin(launch_bidi_session(
+                        state,
+                        options,
+                        plugins,
+                        connection,
+                        contained,
+                        strict_state,
+                        Some(BidiAttach { link }),
+                    ))
+                    .await
+                }
+                Opened::Classic(session) => {
+                    if requested_engine.as_deref() == Some("firefox") {
+                        let _ = session.close().await;
+                        return Err(format!(
+                            "No WebDriver BiDi endpoint at {}",
+                            endpoint.label()
+                        ));
+                    }
+                    let engine = requested_engine.unwrap_or_else(|| "webdriver".to_string());
+                    adopt_webdriver_session(state, session, &engine, None).await?;
+                    Ok(json!({ "backend": "webdriver" }))
+                }
+            }?;
+            remember_webdriver_capabilities(state, capabilities);
+            return Ok(result);
+        }
+        Some(Probe::Cdp(cdp)) => Some(cdp),
+        None => None,
     };
-    let firefox_target = cdp
-        .as_deref()
-        .and_then(|target| bidi::attach::parse_attach_url(target).ok().flatten());
-    if launch_targets_firefox(
-        engine.as_deref(),
-        firefox_target.is_some() || prepared_firefox.is_some(),
-        state.attached_target.as_ref(),
-    ) {
-        return Box::pin(launch_firefox_prepared(
+    if prepared_cdp.is_none()
+        && launch_targets_bidi(engine.as_deref(), state.attached_target.as_ref())
+    {
+        return Box::pin(launch_bidi_session(
             state,
             options,
             plugins,
             connection,
             contained,
             strict_state,
-            prepared_firefox,
+            None,
         ))
         .await;
     }
@@ -6408,34 +7562,17 @@ async fn launch_browser_from_settings(
         {
             // The preflight already dialed the candidate transport; close it
             // here instead of leaving the socket to the Drop fallback.
-            if let Some(prepared) = prepared_cdp.take() {
+            if let Some(prepared) = prepared_cdp {
                 prepared.close().await;
             }
             return Err(error);
         }
         let headers =
             cdp_headers_for(state, &cdp).or_else(|| cdp_headers_from_settings(&state.settings));
-        let target = match prepared_cdp {
-            Some(prepared) => AttachConnection::Cdp(prepared),
-            None => detect_attach_connection(&cdp, headers.clone(), &state.trust).await?,
+        let Some(prepared) = prepared_cdp else {
+            return Err(format!("No CDP endpoint at {cdp}"));
         };
-        let mgr = match target {
-            AttachConnection::Cdp(prepared) => {
-                BrowserManager::connect_cdp_prepared(prepared).await?
-            }
-            AttachConnection::Firefox(target) => {
-                return Box::pin(launch_firefox_prepared(
-                    state,
-                    options,
-                    plugins,
-                    connection,
-                    contained,
-                    strict_state,
-                    Some(target),
-                ))
-                .await;
-            }
-        };
+        let mgr = BrowserManager::connect_cdp_prepared(prepared).await?;
         state.cdp_headers = headers.map(|headers| (cdp.clone(), headers));
         state.reset_input_state();
         state.browser = Some(mgr);
@@ -6551,10 +7688,14 @@ async fn launch_browser_from_settings(
             } else {
                 None
             };
-            match attach_provider_cdp(&p, &conn, ws_headers, state, &plugins).await {
-                Ok(mgr) => {
+            let capabilities = requested_capabilities(state, cmd);
+            match attach_provider_connection(&p, &conn, ws_headers, capabilities, state, &plugins)
+                .await
+            {
+                Ok(ProviderAttach::Cdp(mgr)) => {
                     state.reset_input_state();
                     state.browser = Some(mgr);
+                    pin_new_backend(state);
                     state.launch_identity = Some(state.settings.launch_identity());
                     state.subscribe_to_browser_events();
                     state.start_fetch_handler();
@@ -6571,6 +7712,16 @@ async fn launch_browser_from_settings(
                         extras["agentCoreSessionId"] = json!(info.session_id);
                         extras["agentCoreLiveViewUrl"] = json!(info.live_view_url);
                     } else if let Some(metadata) = provider_metadata {
+                        extras["providerMetadata"] = metadata;
+                    }
+                    return Ok(extras);
+                }
+                Ok(ProviderAttach::Session) => {
+                    write_provider_file(&state.session_id, &p);
+                    try_auto_restore_state(state).await;
+                    state.effective_ca_cert = effective_ca_cert;
+                    let mut extras = json!({ "provider": provider });
+                    if let Some(metadata) = provider_metadata {
                         extras["providerMetadata"] = metadata;
                     }
                     return Ok(extras);
@@ -6627,6 +7778,9 @@ async fn launch_browser_from_settings(
     state.touch_sessions.clear();
     state.reset_input_state();
     state.browser = Some(mgr);
+    // A browser this daemon launched starts with the session's pin, or the
+    // session would adopt a neighbouring tab once its own closes (#2620).
+    pin_new_backend(state);
     state.launch_identity = Some(state.settings.launch_identity());
     state.effective_ca_cert = effective_ca_cert;
     state.subscribe_to_browser_events();
@@ -6840,7 +7994,7 @@ async fn load_state_path_for_engine(
     state: &mut DaemonState,
     path: &str,
 ) -> Option<Result<Vec<state::StorageRestoreFailure>, String>> {
-    if state.firefox.is_some() {
+    if state.bidi.is_some() {
         return Some(bidi::storage::load_state_path(state, path).await);
     }
     if let Some(mgr) = state.browser.as_mut() {
@@ -6914,9 +8068,9 @@ async fn validate_restore_if_pending(state: &mut DaemonState) {
     if !state.restore_validation_pending {
         return;
     }
-    state.drain_firefox_events();
+    state.drain_bidi_events();
     if state
-        .firefox
+        .bidi
         .as_ref()
         .is_some_and(|ff| ff.contexts.pinned_gone().is_some())
     {
@@ -6936,7 +8090,7 @@ async fn validate_restore_if_pending(state: &mut DaemonState) {
 
 async fn validate_restored_state(state: &DaemonState) -> Result<(), String> {
     let timeout_ms = state.default_timeout_ms.min(2_000);
-    if let Some(ref ff) = state.firefox {
+    if let Some(ref ff) = state.bidi {
         return bidi::storage::validate_restore(
             ff,
             state.restore_check_url.as_deref(),
@@ -7045,7 +8199,7 @@ pub(crate) async fn maybe_autosave_restore_state(state: &mut DaemonState, interv
         return;
     }
     // No browser means nothing to collect from.
-    if state.browser.is_none() && state.firefox.is_none() {
+    if state.browser.is_none() && state.bidi.is_none() {
         return;
     }
     state.last_autosave_attempt = Some(std::time::Instant::now());
@@ -7093,7 +8247,7 @@ pub(crate) async fn auto_save_restore_state(
 
     let session_id = state.session_id.clone();
     bidi::network::drain(state).await;
-    if let Some(ff) = state.firefox.as_mut() {
+    if let Some(ff) = state.bidi.as_mut() {
         return match bidi::storage::save_auto_state(ff, &session_name, &session_id).await {
             Ok(path) => {
                 state.restore_save_status = "saved".to_string();
@@ -7296,7 +8450,8 @@ async fn handle_launch_with_deadline_prepared(
     let cmd = resolved.as_ref().unwrap_or(cmd);
     let result = handle_launch_for_target(cmd, state, deadline, request).await;
     if result.is_ok() {
-        if let Some(target) = AttachedTarget::from_successful_launch(cmd, &state.engine) {
+        let is_bidi = state.protocol() == Some(Protocol::Bidi) || state.engine == "firefox";
+        if let Some(target) = AttachedTarget::from_successful_launch(cmd, is_bidi) {
             state.attached_target = Some(target);
         } else if AttachedTarget::named_by(cmd).is_some() {
             state.attached_target = None;
@@ -7387,100 +8542,72 @@ async fn handle_launch_for_target(
     result
 }
 
-fn combine_cdp_and_firefox_attach_errors(
-    cdp_error: &str,
+/// Probes a connection target with the session's CDP headers and TLS trust.
+///
+/// `require_bidi` makes a target the settings select for Firefox fail when it
+/// answers another protocol, instead of silently driving it over that protocol.
+async fn probe_endpoint(
     target: &str,
-    bidi_error: &str,
-) -> String {
-    format!(
-        "{cdp_error}; WebDriver BiDi: no Firefox remote agent for {} ({bidi_error})",
-        target_label(target)
-    )
+    headers: Option<Vec<(String, String)>>,
+    trust: crate::tls::TrustOptions,
+    require_bidi: bool,
+) -> Result<Probe, String> {
+    let endpoint = connect::Endpoint::parse(target, headers.unwrap_or_default(), trust)?;
+    let probe = connect::probe(&endpoint).await.map_err(|reason| {
+        if require_bidi {
+            format!(
+                "No WebDriver BiDi endpoint at {}; {reason}",
+                endpoint.label()
+            )
+        } else {
+            reason
+        }
+    })?;
+    if require_bidi && matches!(&probe, Probe::Cdp(_)) {
+        probe.close().await;
+        return Err(format!(
+            "No WebDriver BiDi endpoint at {}",
+            endpoint.label()
+        ));
+    }
+    if require_bidi && matches!(&probe, Probe::Bidi { bound: true, .. }) {
+        probe.close().await;
+        return Err("The attached BiDi endpoint is already bound to a session, so its browser cannot be verified as Firefox without session.new capabilities. End that session and attach again, or omit the Firefox engine requirement.".to_string());
+    }
+    Ok(probe)
 }
 
-/// Where an attach lands: a probed CDP transport, or a Firefox BiDi target.
-/// `PreparedCdp` owns a live socket, so it prints nothing about it.
-enum AttachConnection {
-    Cdp(PreparedCdp),
-    Firefox(bidi::attach::AttachTarget),
-}
-
-/// Closes a preflighted CDP transport the command will not use, instead of
-/// leaving the socket to the `Drop` fallback.
-async fn close_prepared(prepared: Option<AttachConnection>) {
-    if let Some(AttachConnection::Cdp(prepared)) = prepared {
-        prepared.close().await;
+/// Closes a probe's live socket when the command will not use it, instead of
+/// leaving it to the `Drop` fallback.
+async fn close_prepared(prepared: Option<Probe>) {
+    if let Some(probe) = prepared {
+        probe.close().await;
     }
 }
+
 enum LaunchRequest {
     Planned {
-        prepared: Option<AttachConnection>,
+        prepared: Option<Probe>,
         relaunched: bool,
     },
     #[cfg(test)]
     Unplanned,
 }
 
-async fn detect_attach_connection(
-    target: &str,
-    headers: Option<Vec<(String, String)>>,
-    trust: &crate::tls::TrustOptions,
-) -> Result<AttachConnection, String> {
-    let parsed = bidi::attach::parse_attach_url(target);
-    if let Ok(Some(target)) = &parsed {
-        return Ok(AttachConnection::Firefox(target.clone()));
-    }
-    let cdp_error = match BrowserManager::resolve_cdp_target_with_tls(target, headers, trust).await
-    {
-        Ok(prepared) => return Ok(AttachConnection::Cdp(prepared)),
-        Err(error) => error,
-    };
-    let bidi = match parsed {
-        Err(error) => Err(error),
-        Ok(_) if bidi::attach::can_probe_attach_target(target) => {
-            bidi::attach::probe_attach_target(target).await
-        }
-        Ok(_) => return Err(cdp_error),
-    };
-    match bidi {
-        Ok(target) => Ok(AttachConnection::Firefox(target)),
-        Err(error) => Err(combine_cdp_and_firefox_attach_errors(
-            &cdp_error, target, &error,
-        )),
-    }
-}
-
-async fn resolve_firefox_attach_target(target: &str) -> Result<bidi::attach::AttachTarget, String> {
-    if let Some(parsed) = bidi::attach::parse_attach_url(target)? {
-        return Ok(parsed);
-    }
-    bidi::attach::probe_attach_target(target)
-        .await
-        .map_err(|reason| {
-            format!(
-                "No Firefox WebDriver BiDi endpoint at {}; {}",
-                target_label(target),
-                reason
-            )
-        })
-}
-
 async fn prepare_transition(
     state: &DaemonState,
     patch: &Patch,
     cmd: &Value,
-) -> Result<(Option<AttachConnection>, Option<Engine>), String> {
+) -> Result<(Option<Probe>, Option<Engine>), String> {
     let provisional = state.settings.plan(patch);
     let connection = provisional.next.connection();
     let contained = state.settings.security().allowed_domains.is_some()
         || provisional.next.security().allowed_domains.is_some()
         || state.domain_filter.read().await.is_some();
+    let require_bidi = provisional.next.engine().as_deref() == Some("firefox");
     if let Connection::Cdp(target) = &connection {
-        if provisional.next.pin_tab()
-            && (provisional.next.engine().as_deref() == Some("firefox")
-                || matches!(bidi::attach::parse_attach_url(target), Ok(Some(_))))
-        {
-            return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+        if provisional.next.pin_tab() && (require_bidi || connect::is_bidi_session_url(target)) {
+            return Err(ATTACH_PIN_TAB_ERROR.to_string());
         }
         ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
             contained,
@@ -7502,20 +8629,21 @@ async fn prepare_transition(
         validate_ca_cert_launch_mode(&options, provisional.next.engine().as_deref(), true)?;
     }
     let prepared = match &connection {
-        Connection::Cdp(target) => {
-            let headers = cdp_headers_from_settings(&provisional.next);
-            let target = if provisional.next.engine().as_deref() == Some("firefox") {
-                AttachConnection::Firefox(resolve_firefox_attach_target(target).await?)
-            } else {
-                detect_attach_connection(target, headers, &state.trust).await?
-            };
-            Some(target)
-        }
+        Connection::Cdp(target) => Some(
+            probe_endpoint(
+                target,
+                cdp_headers_from_settings(&provisional.next),
+                state.trust.clone(),
+                require_bidi,
+            )
+            .await?,
+        ),
         _ => None,
     };
     let engine = match prepared.as_ref() {
-        Some(AttachConnection::Firefox(_)) => Some(Engine::Firefox),
-        Some(AttachConnection::Cdp(_)) => Some(Engine::Other),
+        Some(Probe::Bidi { .. }) => Some(Engine::Bidi),
+        Some(Probe::Cdp(_)) => Some(Engine::Other),
+        Some(Probe::WebDriver) => Some(Engine::Undetected),
         None => None,
     };
     let plan = match engine {
@@ -7541,9 +8669,9 @@ async fn prepare_transition(
             !matches!(&connection, Connection::Local),
         )?;
     }
-    let firefox = matches!(engine, Some(Engine::Firefox))
+    let bidi = matches!(engine, Some(Engine::Bidi))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
-    if firefox {
+    if bidi {
         let plugins = plan
             .next
             .get(Key::Plugins)
@@ -7551,7 +8679,7 @@ async fn prepare_transition(
             .unwrap_or_else(|| plugins_from_command_or_env(cmd));
         check_firefox_launch_flags(&plan.next, &options, &plugins, &connection)?;
         if matches!(&connection, Connection::Cdp(_)) && plan.next.pin_tab() {
-            return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+            return Err(ATTACH_PIN_TAB_ERROR.to_string());
         }
         let cdp = match &connection {
             Connection::Cdp(target) => Some(target.as_str()),
@@ -7581,10 +8709,26 @@ async fn prepare_transition(
     Ok((prepared, engine))
 }
 
-/// Why `--pin-tab` is refused for an attached Firefox: the binding cannot be enforced there, so
-/// a closed tab would hand later commands to another tab.
-const FIREFOX_ATTACH_PIN_TAB_ERROR: &str =
-    "--pin-tab is not supported with Firefox attach; pass --no-pin-tab to disable it";
+/// Why `--pin-tab` is refused on an attached WebDriver session or an attached BiDi browser: the
+/// binding cannot be enforced there, so a closed tab would hand later commands to another tab.
+const ATTACH_PIN_TAB_ERROR: &str =
+    "--pin-tab is not supported on a WebDriver session or an attached BiDi browser; pass --no-pin-tab to disable it";
+
+/// Whether the running backend cannot enforce `--pin-tab`: a WebDriver session this daemon did
+/// not start, or a BiDi browser the session attached to.
+fn pin_tab_unenforceable(state: &DaemonState) -> bool {
+    match state.protocol() {
+        Some(Protocol::WebDriver) => !state
+            .webdriver
+            .as_ref()
+            .is_some_and(WebDriverSession::is_owned_session),
+        Some(Protocol::Bidi) => state
+            .bidi
+            .as_ref()
+            .is_some_and(bidi::session::BidiSession::is_attached),
+        Some(Protocol::Cdp) | None => false,
+    }
+}
 
 /// Rejects a relaunch into Firefox whose settings it cannot launch with. It runs on the planned
 /// settings before the relaunch closes the running browser, so a rejected option leaves it alone.
@@ -7637,7 +8781,7 @@ async fn validate_firefox_launch(
         _ => None,
     };
     if cdp.is_some() && state.pin_tab {
-        return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+        return Err(ATTACH_PIN_TAB_ERROR.to_string());
     }
     let contained = state.domain_filter.read().await.is_some();
     ensure_allowed_domains_supported_for_launch(AllowedDomainsLaunchSupport {
@@ -7653,6 +8797,17 @@ async fn validate_firefox_launch(
     })
 }
 
+/// A probed BiDi-capable endpoint a launch attaches to, reusing the link the
+/// probe or the WebDriver backend made.
+struct BidiAttach {
+    link: BidiLink,
+}
+
+/// Why a WebDriver endpoint cannot carry a launch it was probed for: no
+/// connection target remains on the session to open it again.
+const WEBDRIVER_ATTACH_UNSUPPORTED: &str =
+    "The session has no connection target for the WebDriver endpoint it probed";
+
 /// Starts or attaches to Firefox with the session's resolved settings.
 #[cfg(test)]
 async fn launch_firefox(
@@ -7663,7 +8818,7 @@ async fn launch_firefox(
     contained: bool,
     strict_state: bool,
 ) -> Result<Value, String> {
-    launch_firefox_prepared(
+    launch_bidi_session(
         state,
         options,
         plugins,
@@ -7675,26 +8830,28 @@ async fn launch_firefox(
     .await
 }
 
-async fn launch_firefox_prepared(
+/// Starts Firefox itself, or opens a BiDi session on a probed endpoint. An
+/// attached browser keeps the socket the probe opened instead of dialing again.
+async fn launch_bidi_session(
     state: &mut DaemonState,
     mut options: LaunchOptions,
     plugins: Vec<crate::plugins::PluginConfig>,
     connection: Connection,
     contained: bool,
     strict_state: bool,
-    prepared: Option<bidi::attach::AttachTarget>,
+    attach: Option<BidiAttach>,
 ) -> Result<Value, String> {
-    validate_firefox_launch(state, &options, &plugins, &connection).await?;
+    if let Err(error) = validate_firefox_launch(state, &options, &plugins, &connection).await {
+        return Err(match attach {
+            Some(BidiAttach { link }) => reject_bidi_link(link, error).await,
+            None => error,
+        });
+    }
     let cdp = match connection {
         Connection::Cdp(cdp) => Some(cdp),
         _ => None,
     };
     let attached = cdp.is_some();
-    let attach_target = match (prepared, cdp.as_deref()) {
-        (Some(target), _) => Some(target),
-        (None, Some(target)) => Some(resolve_firefox_attach_target(target).await?),
-        (None, None) => None,
-    };
     options.restrict_webrtc = contained;
     if attached {
         options.proxy = None;
@@ -7707,22 +8864,33 @@ async fn launch_firefox_prepared(
     let storage_state = options.storage_state.clone();
     state.ref_map.invalidate_all_documents();
     state.reset_input_state();
-    let setup = match attach_target.as_ref() {
-        Some(_) => SessionSetup::default(),
-        None => state.session_setup.for_owned_firefox_launch(&options),
+    let setup = if attach.is_some() {
+        SessionSetup::default()
+    } else {
+        state.session_setup.for_owned_firefox_launch(&options)
     };
     let net = bidi::network::NetContext::from_state(
         state,
         setup.extra_headers.clone().unwrap_or_default(),
     );
-    let mut session = match attach_target.as_ref() {
-        Some(target) => {
-            bidi::session::FirefoxSession::attach(target, &options, net, state.auto_dialog).await?
-        }
-        None => {
-            bidi::session::FirefoxSession::launch(&options, net, state.auto_dialog, (&setup).into())
+    let require_firefox = state.settings.engine().as_deref() == Some("firefox");
+    let mut session = match attach {
+        Some(BidiAttach { link }) => {
+            match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox)
                 .await?
+            {
+                AttachedWebDriver::Bidi(session) => *session,
+                AttachedWebDriver::Classic(classic) => {
+                    let engine = state
+                        .settings
+                        .engine()
+                        .unwrap_or_else(|| "webdriver".to_string());
+                    adopt_webdriver_session(state, *classic, &engine, None).await?;
+                    return Ok(json!({ "backend": "webdriver" }));
+                }
+            }
         }
+        None => BidiSession::launch(&options, net, state.auto_dialog, (&setup).into()).await?,
     };
     if contained
         || state.proxy_credentials.read().await.is_some()
@@ -7734,21 +8902,442 @@ async fn launch_firefox_prepared(
             return Err(error);
         }
     }
-    state.engine = "firefox".to_string();
-    state.settings.set(Key::Engine, Value::from("firefox"));
+    state.engine = if attached {
+        session.browser_name.to_ascii_lowercase()
+    } else {
+        state.settings.set(Key::Engine, Value::from("firefox"));
+        "firefox".to_string()
+    };
     if let Some(target) = cdp {
-        state.attached_target = Some(AttachedTarget::Firefox(target));
+        state.attached_target = Some(AttachedTarget::BiDi(target));
     }
     write_engine_file(&state.session_id, &state.engine);
     state.launch_identity = Some(state.settings.launch_identity());
-    state.firefox = Some(session);
-    set_session_pin(state, state.pin_tab);
+    state.bidi = Some(session);
+    if let Err(error) = set_session_pin(state, state.pin_tab) {
+        if let Some(session) = state.bidi.take() {
+            session.close().await;
+        }
+        return Err(error);
+    }
     state.start_dialog_handler();
     state.update_stream_client().await;
     try_auto_restore_state(state).await;
     load_storage_state_for_launch(state, &storage_state, strict_state).await?;
     state.session_setup = setup;
     Ok(json!({}))
+}
+
+/// `alwaysMatch` capabilities for a WebDriver endpoint. Explicit capabilities
+/// win over the engine name, which fills `browserName` only when they omit it.
+/// A W3C wrapper gets the name inside `alwaysMatch`, and only when neither it
+/// nor any `firstMatch` arm names a browser.
+fn webdriver_capabilities(engine: Option<&str>, explicit: Option<&Value>) -> Value {
+    let mut capabilities = explicit
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let Some(engine) = engine else {
+        return capabilities;
+    };
+    let names_browser = |value: &Value| value.get("browserName").is_some();
+    if capabilities.get("alwaysMatch").is_none() && capabilities.get("firstMatch").is_none() {
+        if !names_browser(&capabilities) {
+            capabilities["browserName"] = json!(engine);
+        }
+        return capabilities;
+    }
+    let first_match_names_browser = capabilities
+        .get("firstMatch")
+        .and_then(Value::as_array)
+        .is_some_and(|arms| arms.iter().any(names_browser));
+    if !first_match_names_browser && !capabilities.get("alwaysMatch").is_some_and(names_browser) {
+        if let Some(always_match) = capabilities
+            .as_object_mut()
+            .map(|root| root.entry("alwaysMatch").or_insert_with(|| json!({})))
+            .and_then(Value::as_object_mut)
+        {
+            always_match.insert("browserName".to_string(), json!(engine));
+        }
+    }
+    capabilities
+}
+
+/// The endpoint a session's connection names, which keys the WebDriver
+/// capabilities the session was opened with.
+fn endpoint_key(connection: Connection) -> Option<Connection> {
+    match connection {
+        Connection::Cdp(_) | Connection::Provider(_) => Some(connection),
+        Connection::Local | Connection::AutoConnect => None,
+    }
+}
+
+/// Extracts the normalized lowercase `Host` override value from a header list.
+fn host_header_value(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.trim().to_ascii_lowercase())
+}
+
+/// Effective `Host` override sent to the active endpoint, from `cmd` or session headers.
+fn effective_host_header(state: &DaemonState, cmd: Option<&Value>) -> Option<String> {
+    if let Some(headers) = cmd.and_then(cdp_headers_from_command) {
+        return host_header_value(&headers);
+    }
+    let headers = match state.settings.connection() {
+        Connection::Cdp(endpoint) => {
+            cdp_headers_for(state, &endpoint).or_else(|| cdp_headers_from_settings(&state.settings))
+        }
+        _ => cmd
+            .and_then(|c| c.get("cdpUrl").and_then(Value::as_str))
+            .and_then(|endpoint| cdp_headers_for(state, endpoint))
+            .or_else(|| cdp_headers_from_settings(&state.settings)),
+    };
+    headers.as_deref().and_then(host_header_value)
+}
+
+/// Destination key binding cached WebDriver capabilities to both endpoint and effective `Host`.
+fn capabilities_key(
+    state: &DaemonState,
+    cmd: Option<&Value>,
+) -> Option<(Connection, Option<String>)> {
+    let key = endpoint_key(state.settings.connection())?;
+    let host = effective_host_header(state, cmd);
+    Some((key, host))
+}
+
+/// The `--capabilities` object a command names, when it applies to the active
+/// session destination. Ambient env/config capabilities carry `capabilitiesTarget`
+/// and are ignored once the session points at a different endpoint, provider, or `Host`.
+fn explicit_capabilities<'a>(state: &DaemonState, cmd: &'a Value) -> Option<&'a Value> {
+    let caps = cmd.get("capabilities").filter(|value| value.is_object())?;
+    if let Some(target) = cmd.get("capabilitiesTarget").and_then(Value::as_str) {
+        if effective_host_header(state, Some(cmd)).is_some() {
+            return None;
+        }
+        let active = match endpoint_key(state.settings.connection())? {
+            Connection::Cdp(endpoint) => format!("cdp:{}", endpoint.trim()),
+            Connection::Provider(provider) => format!("provider:{}", provider.trim()),
+            Connection::Local | Connection::AutoConnect => return None,
+        };
+        if active != target {
+            return None;
+        }
+    }
+    Some(caps)
+}
+
+/// The capabilities a WebDriver open on the session's endpoint sends: the
+/// command's own object, or else the one the running session on that exact
+/// `(endpoint, Host)` destination was opened with, so a relaunch keeps them.
+fn requested_capabilities(state: &DaemonState, cmd: &Value) -> Option<Value> {
+    if let Some(explicit) = explicit_capabilities(state, cmd) {
+        return Some(explicit.clone());
+    }
+    let (key, host) = capabilities_key(state, Some(cmd))?;
+    match &state.active_capabilities {
+        Some((opened_for, opened_host, capabilities))
+            if *opened_for == key && *opened_host == host && !capabilities.is_null() =>
+        {
+            Some(capabilities.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the command names capabilities other than the ones the session's
+/// WebDriver endpoint was opened with, which makes the running session stale.
+fn webdriver_capabilities_changed(state: &DaemonState, cmd: &Value) -> bool {
+    let Some(explicit) = explicit_capabilities(state, cmd) else {
+        return false;
+    };
+    match (
+        &state.active_capabilities,
+        capabilities_key(state, Some(cmd)),
+    ) {
+        (Some((opened_for, opened_host, opened)), Some((key, host))) => {
+            *opened_for == key && *opened_host == host && opened != explicit
+        }
+        _ => false,
+    }
+}
+
+/// Records the capabilities a WebDriver endpoint was just opened with, bound to
+/// both the connection target and any effective `Host` header override.
+fn remember_webdriver_capabilities(state: &mut DaemonState, capabilities: Option<Value>) {
+    if let Some((key, host)) = capabilities_key(state, None) {
+        state.active_capabilities = Some((key, host, capabilities.unwrap_or(Value::Null)));
+    }
+}
+
+type CapabilityMap = Map<String, Value>;
+
+#[derive(Default)]
+struct Capabilities {
+    always: CapabilityMap,
+    first: Option<Vec<CapabilityMap>>,
+}
+
+impl Capabilities {
+    fn normalize(input: Option<&Value>) -> Result<Self, String> {
+        let Some(input) = input else {
+            return Ok(Self::default());
+        };
+        let mut always = input
+            .as_object()
+            .cloned()
+            .ok_or("Capabilities must be an object")?;
+        let first = match always.remove("firstMatch") {
+            None => None,
+            Some(Value::Array(arms)) => Some(
+                arms.into_iter()
+                    .map(|arm| match arm {
+                        Value::Object(arm) => Ok(arm),
+                        _ => Err("Capabilities firstMatch entries must be objects"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(_) => return Err("Capabilities firstMatch must be an array".to_string()),
+        };
+        match always.remove("alwaysMatch") {
+            None => {}
+            Some(Value::Object(wrapped)) => always.extend(wrapped),
+            Some(_) => return Err("Capabilities alwaysMatch must be an object".to_string()),
+        }
+        Ok(Self { always, first })
+    }
+}
+
+/// Merges WebDriver capability sets without repeating a key across W3C match sections.
+fn merge_capabilities(defaults: Option<&Value>, explicit: Option<&Value>) -> Result<Value, String> {
+    let defaults = Capabilities::normalize(defaults)?;
+    let explicit = Capabilities::normalize(explicit)?;
+    let mut first = explicit.first.unwrap_or_else(|| {
+        let mut arms = defaults.first.unwrap_or_else(|| vec![Map::new()]);
+        for arm in &mut arms {
+            arm.retain(|key, _| !explicit.always.contains_key(key));
+        }
+        arms
+    });
+    let mut always = merge_capability_maps(defaults.always, explicit.always);
+    let overlapping: Vec<_> = always
+        .keys()
+        .filter(|key| first.iter().any(|arm| arm.contains_key(*key)))
+        .cloned()
+        .collect();
+    for key in overlapping {
+        if let Some(common) = always.remove(&key) {
+            for arm in &mut first {
+                let merged = match arm.remove(&key) {
+                    Some(value) => merge_capability_values(common.clone(), value),
+                    None => common.clone(),
+                };
+                arm.insert(key.clone(), merged);
+            }
+        }
+    }
+    Ok(json!({"alwaysMatch": always, "firstMatch": first}))
+}
+
+fn merge_capability_maps(mut base: CapabilityMap, overlay: CapabilityMap) -> CapabilityMap {
+    for (key, value) in overlay {
+        let merged = match base.remove(&key) {
+            Some(existing) => merge_capability_values(existing, value),
+            None => value,
+        };
+        base.insert(key, merged);
+    }
+    base
+}
+
+fn merge_capability_values(base: Value, overlay: Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            Value::Object(merge_capability_maps(base, overlay))
+        }
+        (_, overlay) => overlay,
+    }
+}
+
+/// Closes a BiDi link an attach will not use and returns `error`, with any
+/// close failure added to it.
+async fn reject_bidi_link(link: BidiLink, error: String) -> String {
+    match link.close().await {
+        Ok(()) => error,
+        Err(close_error) => format!(
+            "{} (also failed to close the BiDi session: {})",
+            error, close_error
+        ),
+    }
+}
+
+/// Closes a WebDriver session an attach will not adopt and returns `error`,
+/// with any close failure added to it.
+async fn reject_webdriver_session(session: WebDriverSession, error: &str) -> String {
+    match session.close().await {
+        Ok(()) => error.to_string(),
+        Err(close_error) => format!(
+            "{} (also failed to close the WebDriver session: {})",
+            error, close_error
+        ),
+    }
+}
+
+enum AttachedWebDriver {
+    Bidi(Box<BidiSession>),
+    Classic(Box<WebDriverSession>),
+}
+
+async fn open_attached_bidi(
+    link: BidiLink,
+    options: &LaunchOptions,
+    net: bidi::network::NetContext,
+    auto_dialog: bool,
+    require_firefox: bool,
+) -> Result<AttachedWebDriver, String> {
+    let needs_interception = net.needs_request_intercept().await;
+    match BidiSession::open_with_fallback(
+        link,
+        options,
+        net,
+        auto_dialog,
+        bidi::emulation::Settings::default(),
+        require_firefox,
+    )
+    .await
+    {
+        Ok(session) => Ok(AttachedWebDriver::Bidi(Box::new(session))),
+        Err(OpenFallbackError::Failed(message)) => Err(message),
+        Err(OpenFallbackError::Fallback { message, classic }) => {
+            let classic = *classic;
+            let session = WebDriverSession::with_driver(classic.client, classic.owned_driver);
+            if require_firefox || needs_interception {
+                Err(reject_webdriver_session(session, &message).await)
+            } else {
+                Ok(AttachedWebDriver::Classic(Box::new(session)))
+            }
+        }
+    }
+}
+
+/// Adopts a classic WebDriver session the backend opened, for an attach or a
+/// driver provider, and records the engine the session reports. A pinned tab
+/// cannot be enforced on a session the daemon did not start, so that session is
+/// closed and the attach refused.
+async fn adopt_webdriver_session(
+    state: &mut DaemonState,
+    session: WebDriverSession,
+    engine: &str,
+    provider: Option<&str>,
+) -> Result<(), String> {
+    if state.settings.pin_tab() && !session.is_owned_session() {
+        return Err(reject_webdriver_session(session, ATTACH_PIN_TAB_ERROR).await);
+    }
+    if state.domain_filter.read().await.is_some() {
+        return Err(reject_webdriver_session(
+            session,
+            "--allowed-domains is not supported with WebDriver Classic because containment cannot be enforced",
+        )
+        .await);
+    }
+    if !state.routes.read().await.is_empty() {
+        return Err(reject_webdriver_session(
+            session,
+            "Active network routes are not supported with WebDriver Classic because request interception cannot be enforced",
+        )
+        .await);
+    }
+    state.reset_input_state();
+    state.webdriver = Some(session);
+    state.engine = engine.to_string();
+    write_engine_file(&state.session_id, &state.engine);
+    write_extensions_file(&state.session_id, &state.settings);
+    if let Some(provider) = provider {
+        write_provider_file(&state.session_id, provider);
+    }
+    state.launch_identity = Some(state.settings.launch_identity());
+    state.update_stream_client().await;
+    Ok(())
+}
+
+async fn adopt_provider_webdriver(
+    state: &mut DaemonState,
+    opened: Opened,
+    engine: &str,
+    provider: &str,
+) -> Result<&'static str, String> {
+    match opened {
+        Opened::Bidi { link, .. } => adopt_provider_bidi(state, link, engine, provider).await,
+        Opened::Classic(session) => {
+            if state.settings.engine().as_deref() == Some("firefox") {
+                return Err(reject_webdriver_session(
+                    session,
+                    "Provider did not offer WebDriver BiDi for Firefox",
+                )
+                .await);
+            }
+            adopt_webdriver_session(state, session, engine, Some(provider)).await?;
+            Ok("webdriver")
+        }
+    }
+}
+
+/// Adopts the BiDi session a driver provider's endpoint negotiated. A pinned
+/// tab cannot be enforced on a session the daemon did not start, so that link
+/// is closed and the attach refused.
+async fn adopt_provider_bidi(
+    state: &mut DaemonState,
+    link: BidiLink,
+    engine: &str,
+    provider: &str,
+) -> Result<&'static str, String> {
+    if (state.pin_tab || state.settings.pin_tab())
+        && !matches!(link.end, bidi::session::SessionEnd::HttpDelete(_, Some(_)))
+    {
+        return Err(reject_bidi_link(link, ATTACH_PIN_TAB_ERROR.to_string()).await);
+    }
+    let options = state.settings.launch_options();
+    let headers = state
+        .session_setup
+        .extra_headers
+        .clone()
+        .unwrap_or_default();
+    let net = bidi::network::NetContext::from_state(state, headers);
+    let require_firefox = state.settings.engine().as_deref() == Some("firefox");
+    let mut session =
+        match open_attached_bidi(link, &options, net, state.auto_dialog, require_firefox).await? {
+            AttachedWebDriver::Bidi(session) => *session,
+            AttachedWebDriver::Classic(classic) => {
+                adopt_webdriver_session(state, *classic, engine, Some(provider)).await?;
+                return Ok("webdriver");
+            }
+        };
+    if state.proxy_credentials.read().await.is_some()
+        || !state.routes.read().await.is_empty()
+        || !state.origin_headers.read().await.is_empty()
+    {
+        if let Err(error) = bidi::network::ensure_intercept(&mut session).await {
+            session.close().await;
+            return Err(error);
+        }
+    }
+    state.engine = engine.to_string();
+    write_engine_file(&state.session_id, &state.engine);
+    write_extensions_file(&state.session_id, &state.settings);
+    write_provider_file(&state.session_id, provider);
+    state.launch_identity = Some(state.settings.launch_identity());
+    state.bidi = Some(session);
+    if let Err(error) = set_session_pin(state, state.pin_tab || state.settings.pin_tab()) {
+        if let Some(session) = state.bidi.take() {
+            session.close().await;
+        }
+        return Err(error);
+    }
+    state.start_dialog_handler();
+    state.update_stream_client().await;
+    Ok("bidi")
 }
 
 /// The settings a `launch` command names, as a patch. A client that speaks
@@ -7763,7 +9352,7 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
     let list = |field: &str| string_array_from_command(cmd, field).map(Value::from);
 
     match AttachedTarget::named_by(cmd) {
-        Some(AttachedTarget::CdpUrl(url) | AttachedTarget::Firefox(url)) => {
+        Some(AttachedTarget::CdpUrl(url) | AttachedTarget::BiDi(url)) => {
             set(Key::Cdp, Value::from(url))
         }
         Some(AttachedTarget::CdpPort(port)) => set(Key::Cdp, Value::from(port.to_string())),
@@ -7886,6 +9475,9 @@ struct SettingsOutcome {
     relaunched_browser: bool,
     /// What to put back if the launch that follows fails.
     pending: Option<PendingSettings>,
+    /// The attach record a switch back to a local browser cleared, kept so a
+    /// launch the switch does not survive can put it back (#2857).
+    cleared_attach: Option<Option<attach_record::AttachVia>>,
 }
 
 /// The launch settings in force before a patch, kept until the launch that
@@ -7898,6 +9490,21 @@ struct PendingSettings {
     ca_cert: Option<EffectiveCaCert>,
     attached: Option<AttachedTarget>,
     cdp_headers: Option<(String, Vec<(String, String)>)>,
+    pin: Option<PendingPin>,
+}
+
+struct PendingPin {
+    pinned: bool,
+    binding: Option<tab_binding::TabBinding>,
+}
+
+impl PendingPin {
+    fn restore(self, state: &mut DaemonState) -> Result<(), String> {
+        let running = set_session_pin(state, self.pinned);
+        let disk = restore_pin_binding(&state.session_id, self.binding.as_ref());
+        state.last_persisted_binding = if disk.is_ok() { self.binding } else { None };
+        running.and(disk)
+    }
 }
 
 impl SettingsOutcome {
@@ -7915,6 +9522,7 @@ impl SettingsOutcome {
         self.forced = launch.forced;
         self.relaunched_browser = launch.relaunched_browser;
         self.pending = launch.pending;
+        self.cleared_attach = self.cleared_attach.take().or(launch.cleared_attach);
         self.awaiting_engine = launch.awaiting_engine;
     }
 
@@ -7952,6 +9560,38 @@ fn is_containment_rejection(error: &str) -> bool {
     error.contains("--allowed-domains is not supported")
 }
 
+/// Puts back the attach record a switch back to a local browser cleared, once
+/// the launch that switch started has failed. A switch the launch does not
+/// survive did not happen, so the session keeps the attachment it had.
+fn restore_cleared_attachment(
+    state: &DaemonState,
+    outcome: &mut SettingsOutcome,
+) -> Option<String> {
+    let failure = |e: String| format!("the attach record could not be restored: {}", e);
+    match outcome.cleared_attach.take() {
+        Some(Some(via)) => attach_record::save(&state.session_id, &via)
+            .err()
+            .map(failure),
+        Some(None) => {
+            // The record was already gone. Keep the attachment the settings
+            // roll back to, when they still name one.
+            let connection = outcome
+                .pending
+                .as_ref()
+                .map(|pending| pending.before.connection());
+            match connection {
+                Some(connection) if !matches!(connection, Connection::Local) => {
+                    attach_record::record_connection(&state.session_id, &connection)
+                        .err()
+                        .map(failure)
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    }
+}
+
 /// Puts back the launch settings a failed launch tried to use, so later
 /// commands launch with what worked before. Live settings stay applied.
 ///
@@ -7966,7 +9606,10 @@ async fn rollback_launch_settings(
     outcome: &mut SettingsOutcome,
     error: &str,
 ) -> Option<String> {
-    let pending = outcome.pending.take()?;
+    let record_error = restore_cleared_attachment(state, outcome);
+    let Some(pending) = outcome.pending.take() else {
+        return record_error;
+    };
     let rejected = is_containment_rejection(error);
     let restored: Vec<Key> = pending
         .keys
@@ -7987,21 +9630,26 @@ async fn rollback_launch_settings(
     state.cdp_headers = pending.cdp_headers;
     *state.proxy_credentials.write().await = pending.proxy_credentials;
     outcome.mark_rolled_back(&restored);
-    if rejected {
-        return state
-            .store
-            .save(&state.settings.security())
-            .err()
-            .map(|e| format!("the stored security settings could not be restored: {}", e));
-    }
-    None
+    let pin_error = pending
+        .pin
+        .and_then(|pin| pin.restore(state).err())
+        .map(|error| format!("the pin-tab setting could not be restored: {error}"));
+    let security_error = rejected
+        .then(|| state.store.save(&state.settings.security()).err())
+        .flatten()
+        .map(|e| format!("the stored security settings could not be restored: {e}"));
+    let parts: Vec<String> = [pin_error, security_error, record_error]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// Settles the settings a plan carried into an attach before the engine was known. An attached
 /// Firefox took them; for any other browser they are put back and reported as ignored.
 fn settle_awaited_settings(state: &mut DaemonState, outcome: &mut SettingsOutcome) {
     let awaited = std::mem::take(&mut outcome.awaiting_engine);
-    if awaited.is_empty() || state.firefox.is_some() {
+    if awaited.is_empty() || state.bidi.is_some() {
         return;
     }
     for change in awaited {
@@ -8028,13 +9676,19 @@ struct RestoreUnitApplied {
 
 /// Applies the restore key, save policy and checks together. A new key saves
 /// and closes the running browser first, under the key and policy it ran with.
+/// `gate` says whether the attach record may refuse the transition: a command
+/// that launches no browser (a `close`) still applies the whole unit, because
+/// it ends the session rather than falling back into a local browser (#2857),
+/// and a command that names its own target is judged by that connection (#2857).
 async fn apply_restore_unit(
     state: &mut DaemonState,
     unit: &Patch,
+    gate: AttachGate<'_>,
 ) -> Result<RestoreUnitApplied, String> {
     let before = state.settings.clone();
     let attached = state.attached_target.clone();
-    let outcome = apply_settings_patch(state, unit, SettingsPass::Launch).await?;
+    let outcome =
+        apply_settings_patch_with_engine(state, unit, SettingsPass::Launch, None, gate).await?;
     Ok(RestoreUnitApplied {
         before,
         attached,
@@ -8124,28 +9778,56 @@ fn adjust_ca_patch(state: &mut DaemonState, patch: &mut Patch) -> Result<(), Str
     Ok(())
 }
 
-/// Writes `pin` into the session's tab binding, when one exists.
-/// Returns whether the binding on disk was changed.
-fn persist_pin_tab(session_id: &str, pin: bool) -> Result<bool, String> {
-    match tab_binding::load(session_id) {
-        Ok(Some(mut binding)) if binding.pinned != pin => {
-            binding.pinned = pin;
-            tab_binding::save(session_id, &binding)
-                .map(|()| true)
-                .map_err(|e| {
-                    format!(
-                        "cannot persist the pin-tab setting: {} — the change was not applied",
-                        e
-                    )
-                })
-        }
-        Ok(_) => Ok(false),
-        Err(e) => Err(format!(
-            "cannot read the session tab binding to update the pin state: {} — delete the \
-             binding file to reset the session",
-            e
-        )),
+/// Persists the pin when a binding exists and returns the previous binding.
+fn persist_pin_tab(session_id: &str, pin: bool) -> Result<Option<tab_binding::TabBinding>, String> {
+    let before = tab_binding::load(session_id).map_err(|error| {
+        format!("cannot read the session tab binding to update the pin state: {error}; delete the binding file to reset the session")
+    })?;
+    if let Some(binding) = before.as_ref().filter(|binding| binding.pinned != pin) {
+        let mut updated = binding.clone();
+        updated.pinned = pin;
+        tab_binding::save(session_id, &updated).map_err(|error| {
+            format!("cannot persist the pin-tab setting: {error}; the change was not applied")
+        })?;
     }
+    Ok(before)
+}
+
+fn restore_pin_binding(
+    session_id: &str,
+    binding: Option<&tab_binding::TabBinding>,
+) -> Result<(), String> {
+    if tab_binding::load(session_id)
+        .as_ref()
+        .is_ok_and(|current| current.as_ref() == binding)
+    {
+        return Ok(());
+    }
+    match binding {
+        Some(binding) => tab_binding::save(session_id, binding),
+        None => match fs::remove_file(tab_binding::binding_path(session_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        },
+    }
+}
+
+/// Whether a patch may replace the browser a session attached to with a local
+/// one. The attach record exists to stop a fallback launch, so a command that
+/// launches no browser has nothing for it to refuse: its restore unit still
+/// takes effect as a whole, closing the browser that carried the old key.
+#[derive(Clone, Copy)]
+enum AttachGate<'a> {
+    /// A fallback into a local browser is refused with `attach_required`.
+    Enforce,
+    /// The command launches no browser, so no fallback replaces anything.
+    Skipped,
+    /// The command names where it connects, so the record judges that
+    /// connection instead of the one the running settings carry: the restore
+    /// unit this gate guards never names a target itself, and a reconnect that
+    /// also changes the restore key is not a fallback (#2857).
+    Requested(&'a Patch),
 }
 
 /// Which part of a settings patch a call applies.
@@ -8167,7 +9849,7 @@ async fn apply_settings_patch(
     patch: &Patch,
     pass: SettingsPass,
 ) -> Result<SettingsOutcome, String> {
-    apply_settings_patch_with_engine(state, patch, pass, None).await
+    apply_settings_patch_with_engine(state, patch, pass, None, AttachGate::Enforce).await
 }
 
 async fn apply_settings_patch_with_engine(
@@ -8175,6 +9857,7 @@ async fn apply_settings_patch_with_engine(
     patch: &Patch,
     pass: SettingsPass,
     engine: Option<crate::session_settings::Engine>,
+    gate: AttachGate<'_>,
 ) -> Result<SettingsOutcome, String> {
     let launches = pass == SettingsPass::Launch;
     check_allowed_domains_setting(patch)?;
@@ -8183,31 +9866,54 @@ async fn apply_settings_patch_with_engine(
         adjust_ca_patch(state, &mut patch)?;
     }
 
+    let live_bidi = state.protocol() == Some(Protocol::Bidi);
     let full = match engine {
         Some(engine) => state
             .settings
             .plan_with_transition(&patch, engine, Transition::Replace),
-        None => state.settings.plan(&patch),
+        None => state.settings.plan_live(&patch, live_bidi),
     };
     if full.is_empty() && full.ignored.is_empty() {
-        return Ok(SettingsOutcome::default());
+        // After a daemon restart the stored settings are already local, so an
+        // explicit switch back to a local browser (`--no-auto-connect`,
+        // `--cdp ""`, `-p ""`) changes nothing. It is still the caller ending
+        // the attachment the record remembers, and the launch that follows
+        // must not be refused as a fallback (#2857).
+        let clears_local = launches
+            && patch.clears_connection_targets()
+            && matches!(full.next.connection(), Connection::Local);
+        let cleared_attach = if clears_local {
+            clear_attach_for_local_switch(state)
+        } else {
+            None
+        };
+        return Ok(SettingsOutcome {
+            cleared_attach,
+            ..SettingsOutcome::default()
+        });
     }
-    let changes_destination = full.changes.iter().any(|change| {
-        matches!(
-            change.key,
-            Key::Cdp | Key::AutoConnect | Key::Provider | Key::Engine
-        )
-    });
+    let changes_destination = full.next.connection() != state.settings.connection()
+        || full.next.engine() != state.settings.engine();
+    let stages_pin = changes_destination
+        && (has_active_browser_session(state) || matches!(pass, SettingsPass::Launch))
+        && full.changes.iter().any(|change| change.key == Key::PinTab);
     let (plan, deferred) = match pass {
         SettingsPass::Launch => (full, Vec::new()),
         SettingsPass::BeforeGates => {
             let deferred: Vec<Value> = full
                 .changes
                 .iter()
-                .filter(|change| change.effect == Effect::Launch || change.in_place)
+                .filter(|change| {
+                    change.effect == Effect::Launch
+                        || change.in_place
+                        || (stages_pin && change.key == Key::PinTab)
+                })
                 .map(|change| change.to_json(false))
                 .collect();
-            let live_patch = patch.without_launch_settings_for(state.session_name.as_deref());
+            let mut live_patch = patch.without_launch_settings_for(state.session_name.as_deref());
+            if stages_pin {
+                live_patch.remove(Key::PinTab);
+            }
             let live = full.live_only(&state.settings);
             let plan = if live
                 .changes
@@ -8216,7 +9922,10 @@ async fn apply_settings_patch_with_engine(
             {
                 live
             } else {
-                state.settings.plan(&live_patch).live_only(&state.settings)
+                state
+                    .settings
+                    .plan_live(&live_patch, live_bidi)
+                    .live_only(&state.settings)
             };
             (plan, deferred)
         }
@@ -8225,14 +9934,37 @@ async fn apply_settings_patch_with_engine(
     let ignored: Vec<Value> = plan.ignored.iter().map(|c| c.to_ignored_json()).collect();
     let changed = |key: Key| plan.changes.iter().any(|change| change.key == key);
 
-    if plan.next.pin_tab()
-        && !changes_destination
-        && state
-            .firefox
-            .as_ref()
-            .is_some_and(bidi::session::FirefoxSession::is_attached)
-    {
-        return Err(FIREFOX_ATTACH_PIN_TAB_ERROR.to_string());
+    let had_browser = has_active_browser_session(state);
+    let browser_is_live = state.bidi.as_mut().is_some_and(|ff| !ff.has_exited())
+        || state
+            .browser
+            .as_mut()
+            .is_some_and(|mgr| !mgr.has_process_exited())
+        || state.webdriver.is_some();
+    let will_launch = launches && (plan.relaunch || !browser_is_live);
+    let connection = plan.next.connection();
+    let switch_to_local =
+        launches && patch.clears_connection_targets() && matches!(connection, Connection::Local);
+    if will_launch && !matches!(gate, AttachGate::Skipped) {
+        let (connection, asked_for_local) = match gate {
+            AttachGate::Requested(requested_patch) => {
+                let connection = state.settings.plan(requested_patch).next.connection();
+                let asked_for_local = requested_patch.clears_connection_targets()
+                    && matches!(connection, Connection::Local);
+                (connection, asked_for_local)
+            }
+            _ => (connection, switch_to_local),
+        };
+        let local = if asked_for_local {
+            attach_record::LocalLaunch::Requested
+        } else {
+            attach_record::LocalLaunch::Fallback
+        };
+        attach_record::ensure_launch_keeps_attachment(&state.session_id, &connection, local)?;
+    }
+
+    if plan.next.pin_tab() && !changes_destination && pin_tab_unenforceable(state) {
+        return Err(ATTACH_PIN_TAB_ERROR.to_string());
     }
 
     // Load the CA trust first: a bad bundle fails before anything changes.
@@ -8250,14 +9982,20 @@ async fn apply_settings_patch_with_engine(
     // applied, so a failed write leaves the session as it was and a stored
     // setting never lags the running one. The two writes are not atomic: when
     // the second fails, a pin binding this patch changed is put back.
-    let pin_written =
-        changed(Key::PinTab) && persist_pin_tab(&state.session_id, plan.next.pin_tab())?;
+    let pin = if changed(Key::PinTab) {
+        Some(PendingPin {
+            pinned: state.pin_tab,
+            binding: persist_pin_tab(&state.session_id, plan.next.pin_tab())?,
+        })
+    } else {
+        None
+    };
     let next_security = plan.next.security();
     if next_security != state.settings.security() {
         if let Err(e) = state.store.save(&next_security) {
             let mut message = e.to_string();
-            if pin_written {
-                if let Err(undo) = persist_pin_tab(&state.session_id, !plan.next.pin_tab()) {
+            if let Some(pin) = &pin {
+                if let Err(undo) = restore_pin_binding(&state.session_id, pin.binding.as_ref()) {
                     message.push_str(&format!(
                         "; the pin-tab binding could not be restored: {}",
                         undo
@@ -8268,7 +10006,6 @@ async fn apply_settings_patch_with_engine(
         }
     }
 
-    let had_browser = has_active_browser_session(state);
     let relaunched_browser = plan.relaunch && had_browser;
     let mut changes: Vec<Value> = plan
         .changes
@@ -8290,19 +10027,15 @@ async fn apply_settings_patch_with_engine(
     let touched: Vec<Key> = plan.changes.iter().map(|change| change.key).collect();
     let was = |key: Key| touched.contains(&key);
 
-    let browser_is_live = state.firefox.as_mut().is_some_and(|ff| !ff.has_exited())
-        || state
-            .browser
-            .as_mut()
-            .is_some_and(|mgr| !mgr.has_process_exited())
-        || state.webdriver_backend.is_some();
-    let will_launch = launches && (plan.relaunch || !browser_is_live);
-
     let pending = if will_launch {
         let mut keys: Vec<Key> = plan
             .changes
             .iter()
-            .filter(|change| change.effect == Effect::Launch || change.in_place)
+            .filter(|change| {
+                change.effect == Effect::Launch
+                    || change.in_place
+                    || (stages_pin && change.key == Key::PinTab)
+            })
             .map(|change| change.key)
             .collect();
         if keys.contains(&Key::ClearCaCert) {
@@ -8320,6 +10053,7 @@ async fn apply_settings_patch_with_engine(
                 ca_cert: state.effective_ca_cert.clone(),
                 attached: state.attached_target.clone(),
                 cdp_headers: state.cdp_headers.clone(),
+                pin: pin.filter(|_| stages_pin),
             })
         } else {
             None
@@ -8331,7 +10065,7 @@ async fn apply_settings_patch_with_engine(
     let (next, relaunch) = (plan.next, plan.relaunch);
 
     if !will_launch {
-        if let Some(ff) = state.firefox.as_mut() {
+        if let Some(ff) = state.bidi.as_mut() {
             if !ff.has_exited() {
                 ff.apply_attached_settings(&next.launch_options(), &touched)
                     .await?;
@@ -8354,7 +10088,7 @@ async fn apply_settings_patch_with_engine(
     }
     if was(Key::NoAutoDialog) {
         state.auto_dialog = !next.no_auto_dialog();
-        if let Some(ff) = state.firefox.as_mut() {
+        if let Some(ff) = state.bidi.as_mut() {
             ff.auto_dialog
                 .store(state.auto_dialog, std::sync::atomic::Ordering::Release);
             ff.auto_dialog_changed.notify_one();
@@ -8391,13 +10125,15 @@ async fn apply_settings_patch_with_engine(
     }
     if was(Key::PinTab) {
         let pin = next.pin_tab();
-        set_session_pin(state, pin);
+        if stages_pin && matches!(pass, SettingsPass::Launch) {
+            state.pin_tab = pin;
+        } else {
+            set_session_pin(state, pin)?;
+        }
         // Force a re-persist from the snapshot next time.
         state.last_persisted_binding = None;
     }
     if was(Key::Cdp) || was(Key::CdpHeaders) {
-        // The requested headers win over any cached for the endpoint, and
-        // clearing them sends none.
         state.cdp_headers = match (
             next.get(Key::Cdp).and_then(Value::as_str),
             cdp_headers_from_settings(&next),
@@ -8405,29 +10141,61 @@ async fn apply_settings_patch_with_engine(
             (Some(endpoint), Some(headers)) => Some((endpoint.to_string(), headers)),
             _ => None,
         };
+        let next_key = endpoint_key(next.connection());
+        let next_host = state
+            .cdp_headers
+            .as_ref()
+            .and_then(|(_, headers)| host_header_value(headers));
+        if state
+            .active_capabilities
+            .as_ref()
+            .is_some_and(|(opened_for, opened_host, _)| {
+                next_key
+                    .as_ref()
+                    .is_none_or(|key| opened_for != key || *opened_host != next_host)
+            })
+        {
+            state.active_capabilities = None;
+        }
     }
     if connection_changed {
         state.attached_target = None;
     } else if changed(Key::Engine) {
-        if let Some(AttachedTarget::Firefox(target)) = state.attached_target.as_ref() {
+        if let Some(AttachedTarget::BiDi(target)) = state.attached_target.as_ref() {
             state.attached_target = Some(AttachedTarget::CdpUrl(target.clone()));
         }
     }
+    let mut cleared_attach = None;
+    if switch_to_local {
+        // The caller asked for a local browser, so the session stops driving
+        // the browser it attached to. The transition below closes it; a launch
+        // that then fails puts the record back.
+        cleared_attach = clear_attach_for_local_switch(state);
+    }
     state.settings = next;
+    let mut outcome = SettingsOutcome {
+        changes,
+        awaiting_engine,
+        forced: launches && patch.forces_relaunch(),
+        relaunched_browser,
+        pending,
+        cleared_attach,
+    };
 
     if relaunch && had_browser {
         let _ = auto_save_restore_state(state).await;
         if let Err(e) = close_all_browser_backends(state).await {
             // The old browser may still run under its key: the restore rows
             // keep their old values.
-            if let Some(pending) = pending.as_ref() {
+            if let Some(pending) = outcome.pending.as_ref() {
                 for key in touched.iter().filter(|key| is_restore_key(**key)) {
                     state
                         .settings
                         .put_back(*key, pending.before.get(*key).cloned());
                 }
             }
-            return Err(e);
+            let rollback = rollback_launch_settings(state, &mut outcome, &e).await;
+            return Err(with_rollback_error(&e, rollback));
         }
         state.ref_map.invalidate_all_documents();
     }
@@ -8438,13 +10206,7 @@ async fn apply_settings_patch_with_engine(
         .collect();
     apply_restore_settings(state, &restore_rows);
 
-    Ok(SettingsOutcome {
-        changes,
-        awaiting_engine,
-        forced: launches && patch.forces_relaunch(),
-        relaunched_browser,
-        pending,
-    })
+    Ok(outcome)
 }
 
 /// How a requested CA file compares to the trust in effect.
@@ -8540,10 +10302,13 @@ async fn handle_launch_inner_prepared(
     let had_browser_before_launch = had_browser_before_launch || planned_relaunched;
     let reusable = !outcome.relaunched_browser
         && !planned_relaunched
-        && match (state.browser.as_mut(), state.webdriver_backend.as_ref()) {
+        && !webdriver_capabilities_changed(state, cmd)
+        && match (state.browser.as_mut(), state.webdriver.as_mut()) {
             (Some(mgr), _) => !mgr.has_process_exited() && mgr.is_connection_alive().await,
-            (None, Some(webdriver)) => webdriver.is_connection_alive().await,
-            (None, None) => match state.firefox.as_mut() {
+            (None, Some(webdriver)) => {
+                !webdriver.has_exited() && webdriver.is_connection_alive().await
+            }
+            (None, None) => match state.bidi.as_mut() {
                 Some(ff) => !ff.has_exited(),
                 None => false,
             },
@@ -8599,34 +10364,24 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         ios::boot_simulator(&device.udid)?;
     }
 
-    // Start Appium
-    let mut appium = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
-
-    // Create iOS Safari session
-    appium
-        .create_ios_session(Some(&device.name), platform_version)
-        .await?;
-
-    // Create a WebDriverBackend from the Appium session for common commands
-    if let Some(sid) = appium.client.session_id_pub().map(String::from) {
-        let wd_client = super::webdriver::client::WebDriverClient::new_with_session(4723, sid);
-        state.webdriver_backend = Some(WebDriverBackend::new(wd_client));
-    }
-
-    state.appium = Some(appium);
-    state.backend_type = BackendType::WebDriver;
-    state.engine = "safari".to_string();
-    write_engine_file(&state.session_id, &state.engine);
-    write_provider_file(&state.session_id, "ios");
-    write_extensions_file(&state.session_id, &state.settings);
-    state.reset_input_state();
+    let (appium, endpoint) = AppiumManager::connect_or_launch(Some(&device.udid)).await?;
+    let defaults = AppiumManager::build_ios_capabilities(
+        Some(&device.udid),
+        Some(&device.name),
+        platform_version,
+    );
+    let capabilities = requested_capabilities(state, cmd);
+    let merged = merge_capabilities(Some(&defaults), capabilities.as_ref())?;
+    let opened = open_webdriver(&endpoint, merged, Some(OwnedDriver::Appium(appium))).await?;
+    let backend = adopt_provider_webdriver(state, opened, "safari", "ios").await?;
+    remember_webdriver_capabilities(state, capabilities);
 
     Ok(json!({
         "launched": true,
         "provider": "ios",
         "device": device.name,
         "udid": device.udid,
-        "backend": "webdriver",
+        "backend": backend,
     }))
 }
 
@@ -8656,51 +10411,32 @@ async fn launch_local_driver(
             .port()
     };
 
-    let driver = local.launch(actual_port, headless)?;
-    let mut client = super::webdriver::client::WebDriverClient::new(actual_port);
-
-    client
-        .create_session(serde_json::json!({
-            "browserName": local.name(),
-        }))
-        .await?;
-
-    state.local_driver = Some(driver);
-    state.webdriver_backend = Some(WebDriverBackend::new(client));
-    state.backend_type = BackendType::WebDriver;
-    state.engine = local.name().to_string();
-    write_engine_file(&state.session_id, &state.engine);
-    write_provider_file(&state.session_id, local.name());
-    write_extensions_file(&state.session_id, &state.settings);
-    state.reset_input_state();
+    let (driver, endpoint) = local.launch(actual_port, headless).await?;
+    let capabilities = requested_capabilities(state, cmd);
+    let opened = open_webdriver(
+        &endpoint,
+        webdriver_capabilities(Some(local.name()), capabilities.as_ref()),
+        Some(OwnedDriver::Local(driver)),
+    )
+    .await?;
+    let backend = adopt_provider_webdriver(state, opened, local.name(), local.name()).await?;
+    remember_webdriver_capabilities(state, capabilities);
 
     Ok(json!({
         "launched": true,
         "provider": local.name(),
         "port": actual_port,
-        "backend": "webdriver",
+        "backend": backend,
     }))
 }
 
-async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+pub(super) async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let url = cmd
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'url' parameter")?;
 
     state.ensure_navigation_allowed(url).await?;
-
-    // WebDriver backend path
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            state.webmcp.clear_invocations();
-            state.ref_map.invalidate_all_documents();
-            wb.navigate(url).await?;
-            let new_url = wb.get_url().await.unwrap_or_else(|_| url.to_string());
-            let title = wb.get_title().await.unwrap_or_default();
-            return Ok(json!({ "url": new_url, "title": title }));
-        }
-    }
 
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
 
@@ -8821,21 +10557,6 @@ async fn navigate_active_page(
     Ok(result)
 }
 
-async fn handle_url(state: &mut DaemonState) -> Result<Value, String> {
-    if state.firefox.is_some() {
-        return bidi::page::url(state).await;
-    }
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let url = wb.get_url().await?;
-            return Ok(json!({ "url": url }));
-        }
-    }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let url = mgr.get_url().await?;
-    Ok(json!({ "url": url }))
-}
-
 async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mut options = crate::read::options_from_command(cmd)?;
     if let Some(allowed_domains) = {
@@ -8849,7 +10570,16 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         return crate::read::run_read(url, options).await;
     }
 
-    let url_data = handle_url(state).await?;
+    let url_data = if state.protocol() == Some(Protocol::WebDriver) {
+        Box::pin(super::webdriver::actions::execute("url", cmd, state)).await?
+    } else {
+        Box::pin(super::page_commands::run(
+            command_spec::PageCommand::Url,
+            cmd,
+            state,
+        ))
+        .await?
+    };
     let active_url = url_data
         .get("url")
         .and_then(|v| v.as_str())
@@ -8861,7 +10591,11 @@ async fn handle_read(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         return crate::read::run_read(active_url, options).await;
     }
 
-    let content_data = handle_content(state).await?;
+    let content_data = if state.protocol() == Some(Protocol::WebDriver) {
+        super::webdriver::actions::execute("content", cmd, state).await?
+    } else {
+        handle_content(state).await?
+    };
     let html = content_data
         .get("html")
         .and_then(|v| v.as_str())
@@ -8925,28 +10659,9 @@ fn open_url_in_browser(url: &str) {
     }
 }
 
-async fn handle_title(state: &DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let title = wb.get_title().await?;
-            return Ok(json!({ "title": title }));
-        }
-    }
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let title = mgr.get_title().await?;
-    Ok(json!({ "title": title }))
-}
-
 async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
-    if state.firefox.is_some() {
+    if state.bidi.is_some() {
         return bidi::page::content(state).await;
-    }
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let html = wb.get_content().await?;
-            let url = wb.get_url().await.unwrap_or_default();
-            return Ok(json!({ "html": html, "origin": url }));
-        }
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let html = mgr.get_content().await?;
@@ -8955,17 +10670,6 @@ async fn handle_content(state: &mut DaemonState) -> Result<Value, String> {
 }
 
 async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let script = cmd
-                .get("script")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'script' parameter")?;
-            let result = wb.evaluate(script).await?;
-            let url = wb.get_url().await.unwrap_or_default();
-            return Ok(json!({ "result": result, "origin": url }));
-        }
-    }
     let script = cmd
         .get("script")
         .and_then(|v| v.as_str())
@@ -9100,13 +10804,18 @@ pub(crate) async fn handle_close(state: &mut DaemonState) -> Result<Value, Strin
 /// forgotten only when `forget_settings` is set and the close succeeded: the
 /// daemon restarts the CLI asks for (upgrade, changed options) keep them.
 async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result<Value, String> {
+    // A failed join that could not confirm its browser died keeps this session
+    // quarantined, so close must not clear the guard while the process may live.
+    resolve_poppy_quarantine(state).await?;
     let save_result = auto_save_restore_state(state).await;
     let unfreeze_error = match state.browser.as_mut() {
         Some(mgr) => mgr.thaw_frozen_tabs().await.err(),
         None => None,
     };
     close_all_browser_backends(state).await?;
+    *state.poppy_guard.write().await = None;
     state.attached_target = None;
+    state.active_capabilities = None;
 
     // Stop background Fetch handler
     if let Some(task) = state.fetch_handler_task.take() {
@@ -9134,6 +10843,12 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
         Ok(None) => None,
         Err(e) => Some(e),
     };
+    // A closed session starts fresh: its next launch may start a local browser
+    // even if this one attached to another one (#2780). A restart keeps the
+    // record, because the session stays attached to the same browser.
+    if forget_settings {
+        attach_record::clear(&state.session_id);
+    }
     let settings_clear_error = if forget_settings {
         state.store.clear().err()
     } else {
@@ -9209,16 +10924,7 @@ pub(crate) fn snapshot_options(cmd: &Value) -> SnapshotOptions {
     }
 }
 
-async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_mut()) {
-        let options = snapshot_options(cmd);
-        let previous_refs = state.ref_map.ref_ids();
-        let mut staged = state.ref_map.for_snapshot();
-        let (output, url) = wb.snapshot(&options, &mut staged).await?;
-        let session_id = wb.session_key()?;
-        state.ref_map = staged;
-        return snapshot_response(cmd, state, session_id, &options, previous_refs, output, url);
-    }
+pub(crate) async fn handle_snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -9400,21 +11106,42 @@ fn snapshot_delta_response(
         "deleteCount": before_lines.len() - prefix - suffix,
         "lines": after_lines[prefix..after_lines.len() - suffix],
     });
-    let delta = json!({
+    // The bounded hunk diff is optional: it is skipped for very large trees, and
+    // the splice alone still reconstructs them, so a large tree with one changed
+    // row stays a tiny `treeChange` delta. `hunks` duplicate the splice for
+    // readability, so measure each payload that could actually be emitted: the
+    // readable delta, then the splice-only delta, and only then `full`.
+    let hunks = super::diff::line_hunks_bounded(&previous.tree, tree);
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(hunks) = &hunks {
+        candidates.push(json!({
+            "kind": "delta",
+            "baseRevision": previous.revision,
+            "revision": revision,
+            "changes": &changes,
+            "treeChange": &tree_change,
+            "hunks": hunks,
+        }));
+    }
+    candidates.push(json!({
         "kind": "delta",
         "baseRevision": previous.revision,
         "revision": revision,
-        "changes": changes,
-        "treeChange": tree_change,
+        "changes": &changes,
+        "treeChange": &tree_change,
+    }));
+    // Exact 70% comparison in u128: no overflow and no integer-division
+    // rounding. An empty new tree still falls back to `full`.
+    let delta = candidates.into_iter().find(|candidate| {
+        let size = serde_json::to_vec(candidate).map_or(usize::MAX, |bytes| bytes.len());
+        (size as u128) * 10 < (tree.len() as u128) * 7
     });
-    let delta_size = serde_json::to_vec(&delta).map_or(usize::MAX, |bytes| bytes.len());
-    if delta_size >= tree.len().saturating_mul(7) / 10 {
-        json!({
+    match delta {
+        Some(delta) => json!({ "snapshot": delta, "origin": origin }),
+        None => json!({
             "snapshot": { "kind": "full", "revision": revision, "tree": tree, "refs": refs },
             "origin": origin,
-        })
-    } else {
-        json!({ "snapshot": delta, "origin": origin })
+        }),
     }
 }
 
@@ -9459,7 +11186,7 @@ fn changed_pixel_ratio(
 /// Compares decoded pixels with the last returned conditional screenshot.
 /// Suppressed captures retain that baseline so small changes can accumulate.
 /// Encoded image metadata therefore cannot create a false positive.
-fn observe_screenshot(
+pub(super) fn observe_screenshot(
     state: &mut DaemonState,
     key: String,
     signature: String,
@@ -9547,46 +11274,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     let mut options = screenshot_options(cmd)?;
     let format_warning = options.format_warning.take();
 
-    let (session_id, result, staged_refs) = if let Some(wb) = state
-        .webdriver_backend
-        .as_ref()
-        .filter(|_| state.browser.is_none())
-    {
-        if annotate {
-            return Err(
-                "Annotated screenshots are not yet implemented on the WebDriver backend"
-                    .to_string(),
-            );
-        }
-        options.path.get_or_insert_with(|| {
-            let ext = if options.format == "jpeg" {
-                "jpg"
-            } else {
-                "png"
-            };
-            format!(
-                "/tmp/screenshot-{}.{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0),
-                ext
-            )
-        });
-        // W3C WebDriver only returns PNG; encode JPEG when one was requested.
-        let mut base64 = wb.screenshot().await?;
-        if options.format == "jpeg" {
-            base64 = screenshot::png_screenshot_base64_to_jpeg(&base64, options.quality)?;
-        }
-        (
-            "webdriver-active".to_string(),
-            screenshot::ScreenshotResult {
-                base64,
-                annotations: Vec::new(),
-            },
-            None,
-        )
-    } else {
+    let (session_id, result, staged_refs) = {
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         let session_id = mgr.active_session_id()?.to_string();
         let staged_refs = if annotate {
@@ -9674,29 +11362,6 @@ async fn handle_click(
         .get("selector")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
-
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            match plan {
-                ClickPlan::Pointer(spec) if spec.is_plain() => {
-                    wb.click(&state.ref_map, selector).await?;
-                    return Ok(json!({ "clicked": selector }));
-                }
-                ClickPlan::Pointer(_) => {
-                    return Err(
-                        "The Safari and iOS backends only support a plain left click; --button, --modifiers, and dblclick need a Chrome session"
-                            .to_string(),
-                    )
-                }
-                ClickPlan::NewTab => {
-                    return Err(
-                        "The Safari and iOS backends cannot open a tab from a click; use `tab new <url>`"
-                            .to_string(),
-                    )
-                }
-            }
-        }
-    }
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -9843,13 +11508,6 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .get("value")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'value' parameter")?;
-
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            wb.fill(&state.ref_map, selector, value).await?;
-            return Ok(json!({ "filled": selector }));
-        }
-    }
 
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -10086,10 +11744,6 @@ async fn handle_hover(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .get("selector")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
-    if let (None, Some(wb)) = (state.browser.as_ref(), state.webdriver_backend.as_ref()) {
-        wb.hover(&state.ref_map, selector).await?;
-        return Ok(json!({ "hovered": selector }));
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -10261,182 +11915,6 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     Ok(toggle_response(state, "unchecked", selector, &outcome))
 }
 
-async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let timeout_ms = state.timeout_ms(cmd);
-
-    if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-        wait_for_text(&mgr.client, &session_id, text, timeout_ms).await?;
-        return Ok(json!({ "waited": "text", "text": text }));
-    }
-
-    if let Some(selector) = cmd.get("selector").and_then(|v| v.as_str()) {
-        let state_str = cmd
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("visible");
-        // Honor an active `frame <sel>` selection, like element resolution does.
-        match state.active_frame_id.as_deref() {
-            Some(frame_id) => {
-                let host_session = super::element::find_frame_host_session(
-                    &mgr.client,
-                    &session_id,
-                    frame_id,
-                    &state.iframe_sessions,
-                )
-                .await?;
-                if state.iframe_sessions.get(frame_id).map(String::as_str)
-                    == Some(host_session.as_str())
-                {
-                    wait_for_selector(&mgr.client, &host_session, selector, state_str, timeout_ms)
-                        .await?
-                } else {
-                    wait_for_selector_in_frame(
-                        &mgr.client,
-                        &host_session,
-                        frame_id,
-                        selector,
-                        state_str,
-                        timeout_ms,
-                    )
-                    .await?
-                }
-            }
-            None => {
-                wait_for_selector(&mgr.client, &session_id, selector, state_str, timeout_ms).await?
-            }
-        }
-        return Ok(json!({ "waited": "selector", "selector": selector }));
-    }
-
-    if let Some(url_pattern) = cmd.get("url").and_then(|v| v.as_str()) {
-        wait_for_url(mgr, url_pattern, timeout_ms).await?;
-        return Ok(json!({ "waited": "url", "url": url_pattern }));
-    }
-
-    if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        wait_for_function(&mgr.client, &session_id, fn_str, timeout_ms).await?;
-        return Ok(json!({ "waited": "function" }));
-    }
-
-    if let Some(load_state) = cmd.get("loadState").and_then(|v| v.as_str()) {
-        let wait_until = WaitUntil::from_str(load_state);
-        mgr.wait_for_lifecycle_external(wait_until, &session_id, timeout_ms)
-            .await?;
-        return Ok(json!({ "waited": "load", "state": load_state }));
-    }
-
-    // Just a timeout wait
-    tokio::time::sleep(tokio::time::Duration::from_millis(timeout_ms)).await;
-    Ok(json!({ "waited": "timeout", "ms": timeout_ms }))
-}
-
-async fn handle_gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let text = super::element::get_element_text(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "text": text, "origin": url }))
-}
-
-async fn handle_getattribute(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let attribute = cmd
-        .get("attribute")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'attribute' parameter")?;
-
-    let value = super::element::get_element_attribute(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        attribute,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "value": value, "origin": url }))
-}
-
-async fn handle_isvisible(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let visible = super::element::is_element_visible(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "visible": visible, "origin": url }))
-}
-
-async fn handle_isenabled(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let enabled = super::element::is_element_enabled(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "enabled": enabled, "origin": url }))
-}
-
-async fn handle_ischecked(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let checked = super::element::is_element_checked(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "checked": checked, "origin": url }))
-}
-
 enum HistoryOutcome {
     BfcacheRestored { frame_id: String, loader_id: String },
     Navigated { frame_id: String, loader_id: String },
@@ -10446,22 +11924,6 @@ enum HistoryOutcome {
 }
 
 async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, String> {
-    if let Some(wb) = state
-        .webdriver_backend
-        .as_ref()
-        .filter(|_| state.browser.is_none())
-    {
-        if delta < 0 {
-            wb.back().await?;
-        } else {
-            wb.forward().await?;
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-        let url = wb.get_url().await.unwrap_or_default();
-        state.ref_map.invalidate_all_documents();
-        return Ok(json!({ "url": url, "refsValid": false }));
-    }
-
     state.drain_cdp_events_background().await?;
     let session_id = state
         .browser
@@ -10749,15 +12211,6 @@ async fn handle_history(state: &mut DaemonState, delta: i64) -> Result<Value, St
 }
 
 async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            wb.reload().await?;
-            tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-            let url = wb.get_url().await.unwrap_or_default();
-            state.ref_map.invalidate_all_documents();
-            return Ok(json!({ "url": url }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -10792,72 +12245,387 @@ async fn handle_reload(state: &mut DaemonState) -> Result<Value, String> {
 // Wait helpers
 // ---------------------------------------------------------------------------
 
-/// The expression a browser polls for a selector in one of its `wait` states.
-/// CSS selectors are unchanged; a documented `text=` selector matches the same
-/// leaf elements as lookup and count.
-pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
-    let lookup = match super::element::text_selector_lookup_js("document", selector) {
-        Some(lookup) => lookup,
-        None => format!(
-            "document.querySelector({})",
-            serde_json::to_string(selector).unwrap_or_default()
-        ),
-    };
+/// The predicate over one element for a `wait --state` value. `el` is any
+/// expression that yields the element, such as a lookup or `this`.
+fn element_state_expression(el: &str, state: &str) -> String {
     match state {
-        "attached" => format!("!!({lookup})"),
-        "detached" => format!("!({lookup})"),
+        "attached" => format!("!!({el})"),
+        "detached" => format!("!({el})"),
         "hidden" => format!(
             r#"(() => {{
-                const el = {lookup};
+                const el = {el};
                 if (!el) return true;
-                const s = window.getComputedStyle(el);
+                const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
                 return s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0;
             }})()"#
         ),
         _ => format!(
             r#"(() => {{
-                const el = {lookup};
+                const el = {el};
                 if (!el) return false;
                 const r = el.getBoundingClientRect();
-                const s = window.getComputedStyle(el);
+                const s = (el.ownerDocument.defaultView || window).getComputedStyle(el);
                 return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
             }})()"#
         ),
     }
 }
 
-fn is_transient_frame_nav_error(err: &str) -> bool {
+/// The expression that looks a `wait` selector up in the current document:
+/// CSS, `xpath=` or the documented `text=` form.
+fn wait_selector_lookup_expression(selector: &str) -> String {
+    super::element::build_find_element_js(selector)
+}
+
+/// The expression a browser polls for a selector in one of its `wait` states.
+/// CSS selectors are unchanged; a documented `text=` selector matches the same
+/// leaf elements as lookup and count, and `xpath=` uses XPath.
+#[cfg(test)]
+pub(crate) fn selector_state_expression(selector: &str, state: &str) -> String {
+    element_state_expression(&wait_selector_lookup_expression(selector), state)
+}
+
+/// A poll expression that reports `{matched}` and turns a throw into a miss, so
+/// a document that is mid-navigation cannot fail a text or function wait.
+#[cfg(test)]
+fn guarded_match_expression(predicate: &str) -> String {
+    format!(
+        "(() => {{ try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }} }})()"
+    )
+}
+
+/// The key a selector probe uses to report a lookup the browser rejected.
+pub(crate) const INVALID_SELECTOR_KEY: &str = "__invalidSelector";
+
+/// The JavaScript error names a CSS or XPath syntax error carries:
+/// `SyntaxError` in Chrome and for Firefox CSS, and `InvalidExpressionError`
+/// for Firefox XPath.
+const INVALID_SELECTOR_NAMES: &str =
+    "e.name === 'SyntaxError' || e.name === 'InvalidExpressionError'";
+
+/// A poll expression that looks the selector up apart from the state
+/// predicate, so only a CSS or XPath syntax error fails a wait at once. A
+/// predicate that throws is a miss for that poll, because the element can be
+/// temporarily unreadable while the document is loading or changing.
+pub(crate) fn selector_probe_expression(selector: &str, state: &str) -> String {
+    let lookup = wait_selector_lookup_expression(selector);
+    // The predicate binds the lookup to its own `el`, so the probe keeps the
+    // looked-up element in a differently named local.
+    let predicate = element_state_expression("waitElement", state);
+    format!(
+        "(() => {{\n                let waitElement;\n                try {{ waitElement = {lookup}; }} catch (e) {{\n                    if (e && ({names})) return {{ {key}: String((e && e.message) || e) }};\n                    return {{ matched: false }};\n                }}\n                try {{ return {{ matched: !!({predicate}) }}; }} catch (e) {{ return {{ matched: false }}; }}\n            }})()",
+        names = INVALID_SELECTOR_NAMES,
+        key = INVALID_SELECTOR_KEY,
+    )
+}
+
+fn text_present_expression(text: &str) -> String {
+    format!(
+        "(document.body.innerText || '').includes({})",
+        serde_json::to_string(text).unwrap_or_default()
+    )
+}
+
+/// Whether a CDP error comes from a frame or context torn down by a navigation, so a wait can retry.
+pub(crate) fn is_transient_frame_nav_error(err: &str) -> bool {
     err.contains("No frame for given id found")
         || err.contains("Cannot find context with specified id")
         || err.contains("Execution context was destroyed")
         || err.contains("Inspected target navigated or closed")
 }
 
-async fn wait_for_selector(
-    client: &super::cdp::client::CdpClient,
-    session_id: &str,
-    selector: &str,
-    state: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let check_fn = selector_state_expression(selector, state);
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+/// Whether a poll failed because the document or the session hosting it went
+/// away, which a wait may recover from by re-resolving the frame.
+pub(crate) fn is_transient_wait_error(err: &str) -> bool {
+    is_transient_frame_nav_error(err)
+        || is_session_detached_error(err)
+        // A frame that is still loading or has just navigated has no default
+        // context yet; the next poll resolves the context it has by then.
+        || err.contains("Could not resolve the selected frame's execution context")
 }
 
-async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+/// Where a `wait` predicate runs. A frame selected with `frame <sel>` is a
+/// dedicated session when it is out-of-process, and otherwise the host session
+/// plus the frame's own default execution context, so page globals stay visible
+/// the way `eval` sees them.
+///
+/// The logical frame id is kept for the whole wait: a navigation can move a
+/// frame between the page's process and its own out-of-process target, so the
+/// session and execution context that host it are re-resolved instead of
+/// polling the session the wait started with.
+pub(crate) enum WaitScope {
+    Page {
+        session_id: String,
+    },
+    Frame {
+        /// The page session the frame tree is resolved from.
+        top_session_id: String,
+        /// The frame the `frame <sel>` selection points at.
+        frame_id: String,
+        /// The session that currently hosts the frame.
+        host_session_id: String,
+        /// Whether the host is the frame's own out-of-process target, where the
+        /// frame is that session's top document and needs no context id.
+        dedicated: bool,
+        /// The frame's default execution context while the host is in-process.
+        context_id: Option<i64>,
+    },
+}
 
-    loop {
-        let url = mgr.get_url().await?;
-        if route_url_matches(pattern, &url) {
-            return Ok(());
+/// One poll: a result, a frame/document that went away, or an evaluation that exceeded the deadline.
+pub(crate) enum Poll {
+    Value(Value),
+    Gone,
+    TimedOut,
+}
+
+impl WaitScope {
+    pub(crate) async fn resolve(
+        state: &DaemonState,
+        session_id: &str,
+        frame_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let Some(frame_id) = frame_id else {
+            return Ok(Self::Page {
+                session_id: session_id.to_string(),
+            });
+        };
+        let host = Self::frame_host(state, session_id, frame_id)
+            .await?
+            .ok_or_else(|| "Could not locate the selected frame".to_string())?;
+        Ok(Self::from_host(state, session_id, frame_id, host))
+    }
+
+    /// The session hosting `frame_id`, resolved fresh from the page's frame
+    /// tree, or `None` when the frame is not attached to the page.
+    async fn frame_host(
+        state: &DaemonState,
+        top_session_id: &str,
+        frame_id: &str,
+    ) -> Result<Option<super::a11y::FrameHost>, String> {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        super::a11y::frame_host_info(
+            &mgr.client,
+            top_session_id,
+            &state.iframe_sessions,
+            frame_id,
+        )
+        .await
+    }
+
+    /// A frame scope over the host that was just resolved. An in-process host
+    /// reuses the execution context already found for the frame, if any.
+    fn from_host(
+        state: &DaemonState,
+        top_session_id: &str,
+        frame_id: &str,
+        host: super::a11y::FrameHost,
+    ) -> Self {
+        let context_id = if host.is_dedicated_session {
+            None
+        } else {
+            state
+                .frame_contexts
+                .get(&(host.session_id.clone(), frame_id.to_string()))
+                .copied()
+        };
+        Self::Frame {
+            top_session_id: top_session_id.to_string(),
+            frame_id: frame_id.to_string(),
+            host_session_id: host.session_id,
+            dedicated: host.is_dedicated_session,
+            context_id,
         }
+    }
 
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
+    /// Re-resolves the session and context now hosting the selected frame after
+    /// the ones it was polling went away, as when a cross-process navigation
+    /// moves the frame to or from its own target. Returns false when the frame
+    /// is gone from the page, so the caller can keep polling to its deadline.
+    async fn rebind(&mut self, state: &mut DaemonState) -> bool {
+        let Self::Frame {
+            top_session_id,
+            frame_id,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let (top_session_id, frame_id) = (top_session_id.clone(), frame_id.clone());
+        // Attachment changes for the frame arrive as events, so the tree a
+        // re-resolve reads is only current once they are applied.
+        let _ = state.drain_cdp_events_background().await;
+        let host = match Self::frame_host(state, &top_session_id, &frame_id).await {
+            Ok(Some(host)) => host,
+            _ => return false,
+        };
+        *self = Self::from_host(state, &top_session_id, &frame_id, host);
+        true
+    }
+
+    /// Evaluate `expression` once in the scope, bounding only read-only `Runtime.evaluate` calls
+    /// to `deadline` so CDP event draining is never canceled mid-attach.
+    async fn evaluate(
+        &mut self,
+        state: &mut DaemonState,
+        expression: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Poll, String> {
+        async fn bounded<T>(
+            fut: impl std::future::Future<Output = Result<T, String>>,
+            deadline: Option<tokio::time::Instant>,
+        ) -> Result<Option<T>, String> {
+            match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, fut).await {
+                    Ok(res) => res.map(Some),
+                    Err(_) => Ok(None),
+                },
+                None => fut.await.map(Some),
+            }
         }
+        match self {
+            Self::Page { session_id } => {
+                let evaluated = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    bounded(
+                        mgr.evaluate_remote_object_in(expression, session_id),
+                        deadline,
+                    )
+                    .await
+                };
+                match evaluated {
+                    Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Ok(None) => Ok(Poll::TimedOut),
+                    Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                    Err(err) => Err(err),
+                }
+            }
+            Self::Frame {
+                host_session_id,
+                frame_id,
+                dedicated,
+                context_id,
+                ..
+            } => {
+                if *dedicated {
+                    let evaluated = {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        bounded(
+                            mgr.evaluate_remote_object_in(expression, host_session_id),
+                            deadline,
+                        )
+                        .await
+                    };
+                    return match evaluated {
+                        Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                        Ok(None) => Ok(Poll::TimedOut),
+                        Err(err) if is_transient_wait_error(&err) => Ok(Poll::Gone),
+                        Err(err) => Err(err),
+                    };
+                }
+                if let Some(context) = *context_id {
+                    let evaluated = {
+                        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                        bounded(
+                            mgr.eval_remote_object_in_context(host_session_id, expression, context),
+                            deadline,
+                        )
+                        .await
+                    };
+                    match evaluated {
+                        Ok(Some(object)) => {
+                            return Ok(Poll::Value(object.value.unwrap_or(Value::Null)))
+                        }
+                        Ok(None) => return Ok(Poll::TimedOut),
+                        Err(err) if err.contains("Cannot find context") => *context_id = None,
+                        Err(err) if is_transient_wait_error(&err) => *context_id = None,
+                        Err(err) => return Err(err),
+                    }
+                }
+                let _ = state.drain_cdp_events_background().await;
+                let resolved = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    mgr.frame_execution_context(host_session_id, frame_id).await
+                };
+                let fresh = match resolved {
+                    Ok(id) => id,
+                    Err(err) if is_transient_wait_error(&err) => return Ok(Poll::Gone),
+                    Err(err) => return Err(err),
+                };
+                let _ = state
+                    .drain_discarding_replayed_runtime_events(host_session_id)
+                    .await;
+                *context_id = Some(fresh);
+                let evaluated = {
+                    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+                    bounded(
+                        mgr.eval_remote_object_in_context(host_session_id, expression, fresh),
+                        deadline,
+                    )
+                    .await
+                };
+                match evaluated {
+                    Ok(Some(object)) => Ok(Poll::Value(object.value.unwrap_or(Value::Null))),
+                    Ok(None) => Ok(Poll::TimedOut),
+                    Err(err) if err.contains("Cannot find context") => {
+                        *context_id = None;
+                        Ok(Poll::Gone)
+                    }
+                    Err(err) if is_transient_wait_error(&err) => {
+                        *context_id = None;
+                        Ok(Poll::Gone)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+}
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+/// One poll that re-resolves the selected frame when the session or document
+/// hosting it went away, so a wait survives a frame that moved between
+/// processes mid-wait.
+pub(crate) async fn poll_scope_once(
+    state: &mut DaemonState,
+    scope: &mut WaitScope,
+    expression: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Poll, String> {
+    match scope.evaluate(state, expression, deadline).await? {
+        Poll::Gone => {
+            if scope.rebind(state).await {
+                scope.evaluate(state, expression, deadline).await
+            } else {
+                Ok(Poll::Gone)
+            }
+        }
+        polled => Ok(polled),
+    }
+}
+
+/// Whether a failed ref resolution means the element is gone, which is the
+/// state `detached` and `hidden` wait for.
+pub(crate) fn ref_is_gone(error: &str) -> bool {
+    super::element::document_gone(error)
+        || is_session_detached_error(error)
+        || error.contains("Element not found")
+        || error.contains("is stale")
+        || error.contains("No objectId for ref")
+        || error.contains("not found in active tab")
+        || error.contains("Could not locate element")
+        || error.contains("cannot be recovered")
+}
+
+/// The function a ref state poll runs with `this` bound to the resolved
+/// element.
+pub(crate) fn ref_state_function(state: &str) -> String {
+    match state {
+        "attached" => "function() { return true; }".to_string(),
+        "detached" => "function() { return false; }".to_string(),
+        _ => format!(
+            "function() {{ return {}; }}",
+            element_state_expression("this", state)
+        ),
     }
 }
 
@@ -10867,11 +12635,13 @@ async fn wait_for_text(
     text: &str,
     timeout_ms: u64,
 ) -> Result<(), String> {
-    let check_fn = format!(
-        "(document.body.innerText || '').includes({})",
-        serde_json::to_string(text).unwrap_or_default()
-    );
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    poll_until_true(
+        client,
+        session_id,
+        &text_present_expression(text),
+        timeout_ms,
+    )
+    .await
 }
 
 async fn wait_for_function(
@@ -10882,76 +12652,6 @@ async fn wait_for_function(
 ) -> Result<(), String> {
     let check_fn = format!("!!({})", fn_str);
     poll_until_true(client, session_id, &check_fn, timeout_ms).await
-}
-
-/// wait_for_selector inside a same-process iframe selected via `frame <sel>`:
-/// polls through the owner element's contentDocument, which stays correct
-/// even if the frame navigates (the getter re-resolves every poll).
-async fn wait_for_selector_in_frame(
-    client: &super::cdp::client::CdpClient,
-    host_session: &str,
-    frame_id: &str,
-    selector: &str,
-    state: &str,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    let check = selector_state_expression(selector, state);
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    let mut ctx_id: Option<i64> = None;
-    loop {
-        let context_id = match ctx_id {
-            Some(id) => id,
-            None => {
-                match super::element::create_frame_isolated_world(client, host_session, frame_id)
-                    .await
-                {
-                    Ok(id) => {
-                        ctx_id = Some(id);
-                        id
-                    }
-                    Err(err) if is_transient_frame_nav_error(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(format!("Wait timed out after {}ms", timeout_ms));
-                        }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        };
-        let result = client
-            .send_command(
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": check,
-                    "contextId": context_id,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                })),
-                Some(host_session),
-            )
-            .await;
-        let satisfied = match result {
-            Ok(val) => val
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            Err(err) if is_transient_frame_nav_error(&err) => {
-                ctx_id = None;
-                false
-            }
-            Err(err) => return Err(err),
-        };
-        if satisfied {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
 }
 
 async fn poll_until_true(
@@ -10998,12 +12698,6 @@ async fn poll_until_true(
 // ---------------------------------------------------------------------------
 
 async fn handle_cookies_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let cookies_list = wb.get_cookies().await?;
-            return Ok(json!({ "cookies": cookies_list }));
-        }
-    }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -11049,38 +12743,6 @@ async fn handle_cookies_clear(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({ "cleared": true }))
 }
 
-async fn handle_storage_get(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    let key = cmd.get("key").and_then(|v| v.as_str());
-    storage::storage_get(&mgr.client, &session_id, storage_type, key).await
-}
-
-async fn handle_storage_set(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    let key = cmd
-        .get("key")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'key' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-    storage::storage_set(&mgr.client, &session_id, storage_type, key, value).await?;
-    Ok(json!({ "set": true }))
-}
-
-async fn handle_storage_clear(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let storage_type = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-    storage::storage_clear(&mgr.client, &session_id, storage_type).await?;
-    Ok(json!({ "cleared": true }))
-}
-
 async fn handle_setcontent(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -11108,12 +12770,57 @@ async fn handle_headers(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 }
 
 async fn handle_offline(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
     let offline = cmd.get("offline").and_then(|v| v.as_bool()).unwrap_or(true);
-    network::set_offline(&mgr.client, &session_id, offline).await?;
+    let (client, page_sessions) = {
+        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+        let session_id = mgr.active_session_id()?.to_string();
+        let mut page_sessions: Vec<String> = mgr
+            .controlled_pages()
+            .into_iter()
+            .map(|page| page.session_id)
+            .collect();
+        if !page_sessions.iter().any(|id| id == &session_id) {
+            page_sessions.push(session_id.clone());
+        }
+        (mgr.client.clone(), page_sessions)
+    };
+    // A cross-origin iframe runs in its own CDP session, so it keeps its own
+    // copy of both controls and a page that went offline with its iframes has
+    // to come back online with them. Frame ids are retained across tab changes
+    // and can map to the same session, so each session is applied once and a
+    // session a tab already covers is skipped.
+    let mut iframe_sessions: Vec<String> = Vec::new();
+    let mut covered: HashSet<String> = page_sessions.iter().cloned().collect();
+    for iframe_session in state.iframe_sessions.values() {
+        if covered.insert(iframe_session.clone()) {
+            iframe_sessions.push(iframe_session.clone());
+        }
+    }
     // Online is the default for a fresh target and needs no replay.
     state.session_setup.offline = offline.then_some(true);
+    // The fetch handler reads this before it answers a pause, so set it before
+    // the interception below can produce the first one.
+    state.offline.store(offline, Ordering::SeqCst);
+    // Every tab this session controls goes offline and comes back online
+    // together: the browser process loads a download without consulting the
+    // page's network condition, so emulating the active tab alone leaves the
+    // other tabs' downloads working and their `fetch` calls succeeding. The
+    // active tab is always in this list.
+    for page_session in &page_sessions {
+        network::set_offline(&client, page_session, offline).await?;
+    }
+    // Interception is what fails a download in any of those tabs.
+    for page_session in &page_sessions {
+        sync_fetch_interception(state, page_session).await?;
+    }
+    // The iframes are reached through the tab that attached them, so one that
+    // detached since its attach event cannot be updated; its entry is dropped
+    // with the detach event, and it must not keep the rest of the page from
+    // going offline or coming back online.
+    for iframe_session in &iframe_sessions {
+        let _ = network::set_offline(&client, iframe_session, offline).await;
+        let _ = sync_fetch_interception(state, iframe_session).await;
+    }
     Ok(json!({ "offline": offline }))
 }
 
@@ -11142,7 +12849,7 @@ pub(crate) async fn handle_errors(cmd: &Value, state: &mut DaemonState) -> Resul
 async fn handle_session_info(state: &DaemonState) -> Result<Value, String> {
     let page_count = if let Some(browser) = state.browser.as_ref() {
         browser.page_count()
-    } else if let Some(ff) = state.firefox.as_ref() {
+    } else if let Some(ff) = state.bidi.as_ref() {
         bidi::tabs::tab_count(ff).await?
     } else {
         0
@@ -12664,141 +14371,8 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 // Phase 8 handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_focus(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::focus(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "focused": selector }))
-}
-
-async fn handle_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::clear(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "cleared": selector }))
-}
-
-async fn handle_selectall(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::select_all(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "selected": selector }))
-}
-
-async fn handle_scrollintoview(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::scroll_into_view(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        &state.iframe_sessions,
-        selector,
-        state.settings.smooth_scrolling(),
-    )
-    .await?;
-    Ok(json!({ "scrolled": selector }))
-}
-
-async fn handle_dispatch(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let event_type = cmd
-        .get("event")
-        .or_else(|| cmd.get("eventType"))
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'event' parameter")?;
-    let event_init = cmd.get("eventInit");
-
-    interaction::dispatch_event(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        event_type,
-        event_init,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "dispatched": event_type, "selector": selector }))
-}
-
-async fn handle_highlight(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    interaction::highlight(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "highlighted": selector }))
-}
-
 async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd.get("selector").and_then(|v| v.as_str());
-
-    // Route through Appium for iOS/WebDriver using coordinate-based tap
-    if let Some(ref appium) = state.appium {
-        if state.browser.is_none() {
-            let x = cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let y = cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            appium.tap(x, y).await?;
-            return Ok(json!({ "tapped": true, "x": x, "y": y }));
-        }
-    }
 
     let sel = selector.ok_or("Missing 'selector' parameter")?;
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -12813,151 +14387,6 @@ async fn handle_tap(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     )
     .await?;
     Ok(json!({ "tapped": sel }))
-}
-
-async fn handle_boundingbox(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let bbox = super::element::get_element_bounding_box(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(bbox)
-}
-
-async fn handle_innertext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let text = super::element::get_element_inner_text(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "text": text }))
-}
-
-async fn handle_innerhtml(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let html = super::element::get_element_inner_html(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "html": html }))
-}
-
-async fn handle_inputvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let value = super::element::get_element_input_value(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "value": value }))
-}
-
-async fn handle_setvalue(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-    let value = cmd
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'value' parameter")?;
-
-    super::element::set_element_value(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        value,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "set": selector, "value": value }))
-}
-
-async fn handle_count(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let count = super::element::get_element_count(
-        &mgr.client,
-        &session_id,
-        state.active_frame_id.as_deref(),
-        selector,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "count": count, "selector": selector }))
-}
-
-async fn handle_styles(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let selector = cmd
-        .get("selector")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'selector' parameter")?;
-
-    let properties = cmd.get("properties").and_then(|v| v.as_array()).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect()
-    });
-
-    let styles = super::element::get_element_styles(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        selector,
-        properties,
-        &state.iframe_sessions,
-    )
-    .await?;
-    Ok(json!({ "styles": styles }))
 }
 
 async fn handle_bringtofront(state: &DaemonState) -> Result<Value, String> {
@@ -13894,7 +15323,7 @@ async fn current_stream_status(state: &DaemonState) -> Value {
 
     let connected = match state.browser.as_ref() {
         Some(mgr) => mgr.is_connection_alive().await,
-        None => state.firefox.is_some(),
+        None => state.bidi.is_some(),
     };
     let runtime_screencasting = match state.stream_server.as_ref() {
         Some(server) => server.is_screencasting().await,
@@ -13976,7 +15405,7 @@ async fn handle_stream_disable(state: &mut DaemonState) -> Result<Value, String>
     server.shutdown().await;
     state.stream_server = None;
     state.stream_client = None;
-    state.firefox_poller = None;
+    state.bidi_poller = None;
     remove_stream_file(&state.session_id)?;
     remove_engine_file(&state.session_id);
     remove_provider_file(&state.session_id);
@@ -13991,7 +15420,11 @@ async fn handle_stream_status(state: &DaemonState) -> Result<Value, String> {
 async fn webmcp_page_context(
     state: &DaemonState,
 ) -> Result<(Arc<CdpClient>, String, String), String> {
-    if matches!(state.backend_type, BackendType::WebDriver) || state.engine != "chrome" {
+    if state
+        .protocol()
+        .is_some_and(|protocol| protocol != Protocol::Cdp)
+        || state.engine != "chrome"
+    {
         return Err(webmcp::unsupported_error(&format!(
             "active backend is {}",
             state.engine
@@ -14137,7 +15570,9 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
 async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
     if !state.webmcp_enabled
         || state.engine != "chrome"
-        || matches!(state.backend_type, BackendType::WebDriver)
+        || state
+            .protocol()
+            .is_some_and(|protocol| protocol != Protocol::Cdp)
     {
         return Err("WebMCP observation disabled".to_string());
     }
@@ -14436,64 +15871,6 @@ async fn handle_screencast_stop(state: &mut DaemonState) -> Result<Value, String
 }
 
 // ---------------------------------------------------------------------------
-// Wait variant handlers
-// ---------------------------------------------------------------------------
-
-async fn handle_waitforurl(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let url_pattern = cmd
-        .get("url")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'url' parameter")?;
-    let timeout_ms = state.timeout_ms(cmd);
-
-    wait_for_url(mgr, url_pattern, timeout_ms).await?;
-    let url = mgr.get_url().await.unwrap_or_default();
-    Ok(json!({ "url": url }))
-}
-
-/// Wait for a page lifecycle state and return an error when its timeout expires.
-async fn handle_waitforloadstate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let load_state = cmd.get("state").and_then(|v| v.as_str()).unwrap_or("load");
-    let timeout_ms = state.timeout_ms(cmd);
-
-    let wait_until = WaitUntil::from_str(load_state);
-    mgr.wait_for_lifecycle_external(wait_until, &session_id, timeout_ms)
-        .await?;
-
-    Ok(json!({ "state": load_state }))
-}
-
-async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let expression = cmd
-        .get("expression")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'expression' parameter")?;
-    let timeout_ms = state.timeout_ms(cmd);
-
-    wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
-
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: format!("({})", expression),
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
-            Some(&session_id),
-        )
-        .await?;
-
-    Ok(json!({ "result": result.result.value.unwrap_or(Value::Null) }))
-}
-
-// ---------------------------------------------------------------------------
 // Frame handlers
 // ---------------------------------------------------------------------------
 
@@ -14770,10 +16147,7 @@ fn should_follow_opened_tabs(action: &str, cmd: &Value) -> bool {
                 .unwrap_or("touchStart"),
             "touchStart" | "touchEnd"
         ),
-        "keyboard" => !matches!(
-            cmd.get("subaction").and_then(Value::as_str),
-            Some("type" | "insertText")
-        ),
+        "keyboard" => !keyboard_types_text(cmd),
         _ if FIND_SUBACTION_COMMANDS.contains(&action) => {
             cmd.get("subaction")
                 .and_then(Value::as_str)
@@ -16724,11 +18098,7 @@ async fn flow_field_traits(
         action == "clipboard" && cmd.get("operation").and_then(|v| v.as_str()) == Some("paste");
     let is_text_entry = pastes
         || matches!(action, "inserttext" | "press" | "keydown" | "keyup")
-        || (action == "keyboard"
-            && matches!(
-                cmd.get("subaction").and_then(|v| v.as_str()),
-                Some("type" | "insertText")
-            ));
+        || (action == "keyboard" && keyboard_types_text(cmd));
     if is_text_entry {
         return flow_active_field_traits(state).await;
     }
@@ -17438,8 +18808,8 @@ fn unix_timestamp_millis() -> u128 {
 }
 
 async fn har_browser_metadata(state: &DaemonState) -> Option<Value> {
-    if let Some(ff) = state.firefox.as_ref() {
-        return Some(json!({ "name": "Firefox", "version": ff.browser_version }));
+    if let Some(ff) = state.bidi.as_ref() {
+        return Some(json!({ "name": ff.browser_name, "version": ff.browser_version }));
     }
     let mgr = state.browser.as_ref()?;
     if !mgr.is_connection_alive().await {
@@ -17617,6 +18987,7 @@ async fn resolve_fetch_paused(
     routes: &[RouteEntry],
     origin_headers: &HashMap<String, HashMap<String, String>>,
     blocked_documents: &std::sync::Mutex<HashMap<String, String>>,
+    offline_download: bool,
     paused: &FetchPausedRequest,
 ) {
     let session_id = &paused.session_id;
@@ -17731,6 +19102,25 @@ async fn resolve_fetch_paused(
         }
     }
 
+    // Nothing local answered this pause, so it would go to the network. While
+    // offline, a browser-process download must not: it already left the page
+    // network stack that `Network.emulateNetworkConditions` covers, so failing
+    // it here is what keeps `set offline on` from saving the file (#2882).
+    // Routes above already returned, so a mocked route still answers offline.
+    if offline_download {
+        let _ = client
+            .send_command(
+                "Fetch.failRequest",
+                Some(json!({
+                    "requestId": paused.request_id,
+                    "errorReason": "InternetDisconnected"
+                })),
+                Some(session_id),
+            )
+            .await;
+        return;
+    }
+
     // No matching route — continue, injecting origin-scoped headers if applicable.
     let extra = url::Url::parse(&paused.url)
         .ok()
@@ -17776,8 +19166,10 @@ async fn resolve_fetch_paused(
 // ---------------------------------------------------------------------------
 
 /// Build the Fetch.enable patterns list from current routes, domain filter,
-/// and origin headers state.  When domain filtering or origin-scoped headers
-/// are active a wildcard pattern is included so all requests are intercepted.
+/// origin headers, and offline mode.  When any of those needs every request, a
+/// wildcard pattern is included. Offline mode needs it because a
+/// browser-process download matches no route and never enters the page network
+/// stack that network emulation covers.
 async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let routes = state.routes.read().await;
     let mut patterns: Vec<Value> = routes
@@ -17787,10 +19179,15 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
     let has_domain_filter = state.domain_filter.read().await.is_some();
     let has_origin_headers = !state.origin_headers.read().await.is_empty();
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
-    if (has_domain_filter || has_origin_headers || has_proxy_creds)
+    let has_poppy_guard = state.poppy_guard.read().await.is_some();
+    let offline = state.session_setup.offline.unwrap_or(false);
+    if (has_domain_filter || has_origin_headers || has_proxy_creds || has_poppy_guard || offline)
         && !patterns.iter().any(|p| p["urlPattern"] == "*")
     {
         patterns.push(json!({ "urlPattern": "*" }));
+    }
+    if has_poppy_guard {
+        patterns.push(json!({ "urlPattern": "*", "requestStage": "Response" }));
     }
     patterns
 }
@@ -17798,12 +19195,35 @@ async fn build_fetch_patterns(state: &DaemonState) -> Vec<Value> {
 /// Build the full Fetch.enable params object, including `handleAuthRequests`
 /// when proxy credentials are configured.
 async fn build_fetch_enable_params(state: &DaemonState, patterns: Vec<Value>) -> Value {
-    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+    let has_proxy_creds =
+        state.proxy_credentials.read().await.is_some() || state.poppy_guard.read().await.is_some();
     if has_proxy_creds {
         json!({ "patterns": patterns, "handleAuthRequests": true })
     } else {
         json!({ "patterns": patterns })
     }
+}
+
+/// Enables or disables Fetch interception on `session_id` to match the
+/// current routes, domain filter, origin headers, proxy credentials and
+/// `poppy join` guard.
+pub(super) async fn sync_fetch_interception(
+    state: &DaemonState,
+    session_id: &str,
+) -> Result<(), String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let patterns = build_fetch_patterns(state).await;
+    if patterns.is_empty() {
+        mgr.client
+            .send_command("Fetch.disable", None, Some(session_id))
+            .await?;
+    } else {
+        let params = build_fetch_enable_params(state, patterns).await;
+        mgr.client
+            .send_command("Fetch.enable", Some(params), Some(session_id))
+            .await?;
+    }
+    Ok(())
 }
 
 fn parse_route_response(cmd: &Value) -> Option<RouteResponse> {
@@ -19304,43 +20724,6 @@ pub(crate) async fn handle_deny(_cmd: &Value, state: &mut DaemonState) -> Result
 // ---------------------------------------------------------------------------
 
 async fn handle_swipe(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
-    // Route through Appium for iOS/WebDriver
-    if let Some(ref appium) = state.appium {
-        if state.browser.is_none() {
-            let start_x = cmd.get("startX").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let start_y = cmd.get("startY").and_then(|v| v.as_f64()).unwrap_or(400.0);
-            let end_x = cmd.get("endX").and_then(|v| v.as_f64()).unwrap_or(200.0);
-            let end_y = cmd.get("endY").and_then(|v| v.as_f64()).unwrap_or(100.0);
-
-            if let Some(direction) = cmd.get("direction").and_then(|v| v.as_str()) {
-                let distance = cmd
-                    .get("distance")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(300.0);
-                let (dx, dy) = match direction {
-                    "up" => (0.0, -distance),
-                    "down" => (0.0, distance),
-                    "left" => (-distance, 0.0),
-                    "right" => (distance, 0.0),
-                    _ => (0.0, -distance),
-                };
-                let actual_end_x = start_x + dx;
-                let actual_end_y = start_y + dy;
-                let duration = cmd.get("duration").and_then(|v| v.as_u64()).unwrap_or(800);
-                appium
-                    .swipe(start_x, start_y, actual_end_x, actual_end_y, duration)
-                    .await?;
-                return Ok(json!({ "swiped": direction }));
-            }
-
-            let duration = cmd.get("duration").and_then(|v| v.as_u64()).unwrap_or(800);
-            appium
-                .swipe(start_x, start_y, end_x, end_y, duration)
-                .await?;
-            return Ok(json!({ "swiped": true, "from": [start_x, start_y], "to": [end_x, end_y] }));
-        }
-    }
-
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
@@ -20019,7 +21402,9 @@ fn includes_webmcp_context(action: &str) -> bool {
 
 async fn attach_webmcp_availability(resp: &mut Value, action: &str, state: &mut DaemonState) {
     if !includes_webmcp_context(action)
-        || matches!(state.backend_type, BackendType::WebDriver)
+        || state
+            .protocol()
+            .is_some_and(|protocol| protocol != Protocol::Cdp)
         || state.engine != "chrome"
         || !state.webmcp_enabled
         || state.browser.is_none()
@@ -20167,6 +21552,16 @@ fn inject_lifecycle(
     }
 }
 
+/// Splits `poppy:<code>: <message>` into the error envelope with its code.
+fn poppy_error_response(id: &str, error: &str) -> Value {
+    let rest = error.trim_start_matches(super::poppy::ERROR_PREFIX);
+    let (code, message) = rest.split_once(": ").unwrap_or(("join_failed", rest));
+    let mut resp = error_response(id, message);
+    resp["code"] = json!(code);
+    resp["data"] = json!({ "experimental": true, "joined": false });
+    resp
+}
+
 fn attach_failed_lifecycle(resp: &mut Value, launched: bool, relaunched_browser: bool) {
     if resp.get("success").and_then(Value::as_bool) != Some(false) {
         return;
@@ -20191,6 +21586,8 @@ fn error_response(id: &str, error: &str) -> Value {
     // using --json can match on it instead of parsing the message.
     if error.starts_with(super::browser::TAB_GONE_PREFIX) {
         resp["code"] = json!("tab_gone");
+    } else if error.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
+        resp["code"] = json!("attach_required");
     } else if error.starts_with(super::browser::PAGE_WEDGED_PREFIX) {
         resp["code"] = json!("page_wedged");
     } else if let Some(code) = forms::form_error_code(error) {
@@ -20205,17 +21602,37 @@ fn error_response(id: &str, error: &str) -> Value {
     resp
 }
 
-/// Applies the session's `--pin-tab` setting to state and whichever backend is running.
-fn set_session_pin(state: &mut DaemonState, pin: bool) {
+/// Applies the session's `--pin-tab` setting to state and whichever backend is running. A pin
+/// the running backend cannot enforce is refused before anything changes.
+fn set_session_pin(state: &mut DaemonState, pin: bool) -> Result<(), String> {
+    if pin && pin_tab_unenforceable(state) {
+        return Err(ATTACH_PIN_TAB_ERROR.to_string());
+    }
     state.pin_tab = pin;
     if let Some(ref mut mgr) = state.browser {
         mgr.set_pin_tab(pin);
     }
-    if let Some(ref mut ff) = state.firefox {
+    if let Some(ref mut ff) = state.bidi {
         ff.set_pin(pin);
     }
     if pin {
         state.set_follow_opened_tabs(false);
+    }
+    Ok(())
+}
+
+/// Applies the session's `--pin-tab` to a browser this daemon has just
+/// created. An attach already did this while restoring its binding, so a
+/// backend that is pinned is left alone: re-pinning a `tab_gone` attach would
+/// bind the neighbouring tab it refused to adopt (#2620).
+fn pin_new_backend(state: &mut DaemonState) {
+    if !state.pin_tab {
+        return;
+    }
+    if let Some(ref mut mgr) = state.browser {
+        if !mgr.pin_tab() {
+            mgr.set_pin_tab(true);
+        }
     }
 }
 
@@ -20227,12 +21644,7 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
         .browser
         .as_ref()
         .and_then(BrowserManager::bound_target_gone_details)
-        .or_else(|| {
-            state
-                .firefox
-                .as_ref()
-                .and_then(|ff| ff.contexts.pinned_gone())
-        })
+        .or_else(|| state.bidi.as_ref().and_then(|ff| ff.contexts.pinned_gone()))
     else {
         return;
     };
@@ -20245,7 +21657,7 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
         use crate::native::cdp::types::{AXNode, AXValue};
@@ -20459,6 +21871,7 @@ mod tests {
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();
         state.engine = "firefox".into();
+        state.settings.set(Key::Engine, json!("firefox"));
         state.policy = None;
         state.confirm_actions = None;
         let pending = || PendingConfirmation {
@@ -20472,12 +21885,12 @@ mod tests {
         let error = bidi::actions::execute("unknown_action", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`unknown_action` is not supported on Firefox");
+        assert_eq!(error, "`unknown_action` is not supported on BiDi");
         assert!(state.pending_confirmation.is_some());
         let error = bidi::actions::execute("confirm", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`confirm` is not supported on Firefox");
+        assert_eq!(error, "`confirm` is not supported on BiDi");
         assert!(state.pending_confirmation.is_some());
 
         let response = execute_command(
@@ -20488,7 +21901,7 @@ mod tests {
         assert_eq!(response["success"], false);
         assert_eq!(
             response["error"],
-            "`webmcp_result` is Chrome-only and is not available with --engine firefox"
+            "`webmcp_result` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.pending_confirmation.is_some());
 
@@ -20504,7 +21917,7 @@ mod tests {
         assert_eq!(response["data"]["denied"], true);
         assert_eq!(response["data"]["action"], "session_info");
         assert!(state.pending_confirmation.is_none());
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     /// Serves `Browser.getVersion` on one fixed `ws://` address for any number
@@ -21605,6 +23018,18 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn e2e_cdp_connect_keeps_the_browser_download_dir() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
         let dir = tempfile::tempdir().unwrap();
         let download_dir = dir.path().join("downloads");
         std::fs::create_dir_all(&download_dir).unwrap();
@@ -21772,7 +23197,7 @@ mod tests {
 
     /// Serves one mock CDP connection, replies to every request from `handler`,
     /// and records each request. `Err(message)` becomes a CDP protocol error.
-    async fn mock_cdp(
+    pub(crate) async fn mock_cdp(
         handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> (CdpClient, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use futures_util::{SinkExt, StreamExt};
@@ -22836,6 +24261,394 @@ mod tests {
         assert_eq!(changed_pixel_ratio(&previous, 2, 1, &[0; 8]), 1.0);
     }
 
+    /// A browser this daemon launched starts with the session's pin: once the
+    /// bound tab is closed from outside, every command fails with `tab_gone`
+    /// instead of reading or closing a neighbouring tab (#2620).
+    #[tokio::test]
+    async fn a_launched_browser_inherits_the_pin_and_fails_alone_when_its_tab_goes() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        seed_active_scope(&mut state, "S-T1");
+        // What a launch leaves behind: the session's setting is on, the
+        // browser it just started was not told yet.
+        state.pin_tab = true;
+        assert!(!state.browser.as_ref().unwrap().pin_tab());
+
+        super::pin_new_backend(&mut state);
+
+        assert!(state.browser.as_ref().unwrap().pin_tab());
+        // The bound tab is closed outside the session.
+        state
+            .browser
+            .as_mut()
+            .unwrap()
+            .remove_page_by_target_id("T1");
+
+        let url = execute_command(&json!({ "id": "u", "action": "url" }), &mut state).await;
+        assert_eq!(url["success"], false, "{url}");
+        assert_eq!(url["code"], json!("tab_gone"), "{url}");
+        assert!(
+            url["error"].as_str().unwrap_or_default().contains("T1"),
+            "{url}"
+        );
+
+        let close = execute_command(&json!({ "id": "c", "action": "tab_close" }), &mut state).await;
+        assert_eq!(close["success"], false, "{close}");
+        assert_eq!(close["code"], json!("tab_gone"), "{close}");
+        assert_eq!(
+            state.browser.as_ref().unwrap().page_count(),
+            1,
+            "the neighbour must survive a ref-less close"
+        );
+    }
+
+    /// Pinning a backend an attach already pinned must not bind the neighbour
+    /// it refused to adopt, or the attach's `tab_gone` state would be lost.
+    #[tokio::test]
+    async fn pinning_a_new_backend_keeps_an_attach_tab_gone_state() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1", "T2"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        state.pin_tab = true;
+        {
+            let browser = state.browser.as_mut().unwrap();
+            browser.set_pin_tab(true);
+            assert!(!browser.restore_target_binding("GONE", "https://gone.test/"));
+            assert!(browser.bound_target_is_gone());
+        }
+
+        super::pin_new_backend(&mut state);
+
+        assert!(state.browser.as_ref().unwrap().bound_target_is_gone());
+    }
+
+    /// A successful attach is recorded so a later command cannot fall back to
+    /// a local browser, and a local connection clears the record (#2780).
+    #[tokio::test]
+    async fn a_cdp_attach_is_recorded_across_daemon_restarts() {
+        let session = "attach-recorded";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("ws://127.0.0.1:9/devtools/browser/x"));
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(session),
+            Ok(Some(super::attach_record::AttachVia::Cdp))
+        );
+
+        state.settings = Running::defaults();
+        super::record_attachment(&mut state);
+        assert_eq!(super::attach_record::load(session), Ok(None));
+    }
+
+    /// A session recorded as attached fails its command after a restart
+    /// instead of launching a local browser, and says how to attach again
+    /// (#2780).
+    #[tokio::test]
+    async fn an_attached_session_does_not_launch_a_local_browser_after_a_restart() {
+        let session = "attached-restart";
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.set("AGENT_BROWSER_SESSION", session);
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+
+        super::attach_record::save(session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let mut state = DaemonState::new();
+
+        let response = execute_command(&json!({ "id": "u", "action": "url" }), &mut state).await;
+
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(response["code"], json!("attach_required"), "{response}");
+        let error = response["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("attach_required:"), "{error}");
+        assert!(error.contains("--cdp <endpoint>"), "{error}");
+        assert!(state.browser.is_none(), "no local browser may be launched");
+    }
+
+    /// After a daemon restart only the security settings survive, so the session
+    /// is local while the attach record still says it drives another browser.
+    /// An explicit switch back (`--no-auto-connect`, `--cdp ""`) is then a patch
+    /// that changes nothing; it must reach the local launch instead of being
+    /// refused, and a plain command must still be refused (#2857).
+    #[tokio::test]
+    async fn an_explicit_local_switch_after_a_restart_bypasses_attach_required() {
+        for (key, value) in [("auto-connect", Value::Null), ("cdp", json!(""))] {
+            let session = "attached-local-switch";
+            let guard = EnvGuard::new(&[
+                "AGENT_BROWSER_SOCKET_DIR",
+                "XDG_RUNTIME_DIR",
+                "AGENT_BROWSER_NAMESPACE",
+                "AGENT_BROWSER_SESSION",
+                "AGENT_BROWSER_CDP",
+                "AGENT_BROWSER_AUTO_CONNECT",
+                "AGENT_BROWSER_PROVIDER",
+                "AGENT_BROWSER_ENGINE",
+                "AGENT_BROWSER_EXECUTABLE_PATH",
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+            guard.remove("XDG_RUNTIME_DIR");
+            guard.remove("AGENT_BROWSER_NAMESPACE");
+            guard.set("AGENT_BROWSER_SESSION", session);
+            guard.remove("AGENT_BROWSER_CDP");
+            guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+            guard.remove("AGENT_BROWSER_PROVIDER");
+            guard.remove("AGENT_BROWSER_ENGINE");
+            guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+
+            super::attach_record::save(session, &super::attach_record::AttachVia::AutoConnect)
+                .unwrap();
+            let mut state = DaemonState::new();
+            assert_eq!(state.settings.connection(), Connection::Local);
+
+            let plain = json!({ "id": "1", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(refused["code"], json!("attach_required"), "{refused}");
+            assert_eq!(
+                super::attach_record::load(session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "a plain command leaves the record in place"
+            );
+
+            let mut switch = json!({
+                "id": "2",
+                "action": "navigate",
+                "url": "about:blank",
+                "settings": {},
+            });
+            switch["settings"][key] = value;
+            let response = execute_command(&switch, &mut state).await;
+            let error = response["error"].as_str().unwrap_or_default();
+            assert_ne!(
+                response["code"],
+                json!("attach_required"),
+                "{key}: an explicit switch is allowed: {response}"
+            );
+            assert!(
+                error.contains("nonexistent") || error.contains("Auto-launch failed"),
+                "{key}: the switch reaches the local launch: {response}"
+            );
+            // The launch failed, so the switch did not happen: the record stays
+            // and a plain command is still refused.
+            assert_eq!(
+                super::attach_record::load(session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "{key}: a failed local launch keeps the attachment"
+            );
+            let plain = json!({ "id": "3", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(
+                refused["code"],
+                json!("attach_required"),
+                "{key}: {refused}"
+            );
+        }
+    }
+
+    /// A local switch whose launch the containment check rejects did not
+    /// happen: the attach record must survive, so the next plain command is
+    /// still refused instead of silently launching a local browser (#2857).
+    #[tokio::test]
+    async fn a_containment_rejected_local_switch_keeps_the_attach_record() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.remove("AGENT_BROWSER_CDP");
+        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+        guard.remove("AGENT_BROWSER_PROVIDER");
+        guard.remove("AGENT_BROWSER_ENGINE");
+        guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/nonexistent/chrome");
+        guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
+
+        for (key, value) in [("auto-connect", Value::Null), ("cdp", json!(""))] {
+            let session = format!("attached-contained-{key}");
+            guard.set("AGENT_BROWSER_SESSION", &session);
+            super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+                .unwrap();
+            let mut state = DaemonState::new();
+            assert_eq!(state.settings.connection(), Connection::Local);
+
+            // The switch is accepted by the restore transition, then the launch
+            // is rejected because a restore key cannot run under an allowlist.
+            let mut switch = json!({
+                "id": "1",
+                "action": "navigate",
+                "url": "about:blank",
+                "settings": {
+                    "restore-key": "contained-other",
+                    "allowed-domains": ["example.com"],
+                },
+            });
+            switch["settings"][key] = value;
+            let rejected = execute_command(&switch, &mut state).await;
+            let error = rejected["error"].as_str().unwrap_or_default();
+            assert_eq!(rejected["success"], false, "{key}: {rejected}");
+            assert!(
+                error.contains("--allowed-domains is not supported with --restore"),
+                "{key}: {rejected}"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+                "{key}: the rejected switch leaves the attachment in place: {rejected}"
+            );
+
+            let plain = json!({ "id": "2", "action": "navigate", "url": "about:blank" });
+            let refused = execute_command(&plain, &mut state).await;
+            assert_eq!(
+                refused["code"],
+                json!("attach_required"),
+                "{key}: {refused}"
+            );
+        }
+    }
+
+    /// `--no-auto-connect` is the documented way back from an attached session
+    /// to a local browser. The settings transition that applies it closes the
+    /// attached browser, so the launch it starts must not then be refused as a
+    /// fallback after a restart.
+    #[tokio::test]
+    async fn switching_back_to_local_with_no_auto_connect_is_allowed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        super::record_attachment(&mut state);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect))
+        );
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .expect("an explicit reset back to a local browser is allowed");
+
+        assert_eq!(state.settings.connection(), Connection::Local);
+        assert!(
+            state.browser.is_none(),
+            "the switch closes the browser the session attached to"
+        );
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the switch ends the attachment"
+        );
+    }
+
+    /// The switch clears the attach record before its launch, so a launch that
+    /// fails must put the record back with the settings it rolls back to.
+    #[tokio::test]
+    async fn a_failed_switch_back_to_local_restores_the_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings = Running::defaults();
+        state.settings.set(Key::AutoConnect, json!(true));
+        super::record_attachment(&mut state);
+        let session = state.session_id.clone();
+
+        let patch = patch_with(vec![(Key::AutoConnect, Requested::Default)]);
+        let mut outcome = apply_settings_patch(&mut state, &patch, SettingsPass::Launch)
+            .await
+            .unwrap();
+        assert_eq!(super::attach_record::load(&session), Ok(None));
+
+        super::rollback_launch_settings(&mut state, &mut outcome, "launch failed").await;
+
+        assert_eq!(state.settings.connection(), Connection::AutoConnect);
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::AutoConnect)),
+            "the rolled back session is still attached"
+        );
+    }
+
+    /// A command that names no target after a daemon restart is refused before
+    /// the backend the session attached to is closed, so a refused launch
+    /// never leaves it with no browser at all.
+    #[tokio::test]
+    async fn a_fallback_launch_is_refused_before_the_attached_backend_is_closed() {
+        let (_isolated, mut state, _recorded) = tab_close_state(MockBrowser {
+            targets: &["T1"],
+            active: 0,
+            close_reply: CloseReply::Accepted,
+            destroyed_events: &[],
+            detached_events: &[],
+        })
+        .await;
+        let session = state.session_id.clone();
+        state.settings = Running::defaults();
+        state.attached_target = None;
+        super::attach_record::save(&session, &super::attach_record::AttachVia::AutoConnect)
+            .unwrap();
+
+        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
+
+        assert!(
+            error.starts_with(super::attach_record::ATTACH_REQUIRED_PREFIX),
+            "{error}"
+        );
+        assert!(
+            state.browser.is_some(),
+            "a refused launch must leave the live browser running"
+        );
+    }
+
     #[tokio::test]
     async fn pin_tab_false_disables_a_pin_read_from_disk_on_attach() {
         use super::super::tab_binding::{load, save, TabBinding};
@@ -22927,6 +24740,54 @@ mod tests {
         assert_eq!(error, "Recording already active");
         assert!(state.recording_state.active);
         assert!(state.browser.is_none());
+    }
+
+    #[test]
+    fn auto_connect_is_refused_for_a_poppy_join() {
+        let mut state = DaemonState::new();
+        assert!(state.refuse_auto_connect().is_ok());
+        state.settings.set(Key::AutoConnect, json!(true));
+        assert!(state.refuse_auto_connect().is_err());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::AutoConnect);
+        assert!(state.refuse_auto_connect().is_err());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::CdpPort(9222));
+        assert!(state.refuse_auto_connect().is_ok());
+    }
+
+    #[test]
+    fn external_browsers_are_refused_for_a_poppy_join() {
+        let state = DaemonState::new();
+        assert!(state.require_owned_browser().is_ok());
+
+        let mut state = DaemonState::new();
+        state.attached_target = Some(AttachedTarget::CdpPort(9222));
+        assert!(state.require_owned_browser().is_err());
+
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Cdp, json!("http://127.0.0.1:9222"));
+        assert!(state.require_owned_browser().is_err());
+
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Provider, json!("browser-use"));
+        assert!(state.require_owned_browser().is_err());
+    }
+
+    #[test]
+    fn a_poppy_error_carries_its_code() {
+        let resp = poppy_error_response(
+            "1",
+            "poppy:invalid_request: The authorizer reported an error",
+        );
+        assert_eq!(resp["code"], "invalid_request");
+        assert_eq!(resp["error"], "The authorizer reported an error");
+        assert_eq!(
+            resp["data"],
+            json!({ "experimental": true, "joined": false })
+        );
     }
 
     #[tokio::test]
@@ -23515,6 +25376,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_webdriver_actions_do_not_fall_through_to_cdp() {
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.webdriver = Some(WebDriverSession::stub());
+        let response =
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
+        assert_eq!(response["success"], false);
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("not supported on the WebDriver backend"),
+            "{error}"
+        );
+        assert!(!error.contains("Browser not launched"), "{error}");
+        assert!(state.webdriver.is_some());
+    }
+
+    #[tokio::test]
+    async fn unsupported_webdriver_action_does_not_launch_a_driver() {
+        let mut state = DaemonState::new();
+        state.engine = "chrome".into();
+        state.policy = None;
+        state.confirm_actions = None;
+        state.settings = safari_settings();
+        let response =
+            execute_command(&json!({ "id": "route", "action": "route" }), &mut state).await;
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("not supported on the WebDriver backend"),
+            "{error}"
+        );
+        assert!(state.webdriver.is_none());
+        assert!(state.browser.is_none());
+    }
+
+    #[tokio::test]
     async fn ordinary_commands_keep_the_active_webdriver_session() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROVIDER"]);
         guard.set("AGENT_BROWSER_EXECUTABLE_PATH", "/missing/chrome-for-test");
@@ -23531,9 +25428,8 @@ mod tests {
         ])
         .await;
         let mut state = DaemonState::new();
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+        state.webdriver = Some(WebDriverSession::new(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -23549,7 +25445,7 @@ mod tests {
             assert_eq!(response["success"], true);
             assert_eq!(response["data"]["url"], "https://example.test/first");
             assert!(state.browser.is_none());
-            assert!(state.webdriver_backend.is_some());
+            assert!(state.webdriver.is_some());
         }
 
         assert_eq!(server.await.unwrap(), 2);
@@ -23574,11 +25470,21 @@ mod tests {
             "AGENT_BROWSER_WEBGPU",
             "AGENT_BROWSER_NO_XVFB",
             "AGENT_BROWSER_NO_WEBMCP",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
         ];
         let guard = EnvGuard::new(vars);
         for name in vars {
             guard.remove(name);
         }
+        // The launch records how it attached in the socket directory: a scratch
+        // one keeps the provider record out of the user's sessions.
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
         for changed_config in [false, true] {
             let mut cmd =
                 json!({ "action": "launch", "provider": "safari", "port": 0, "headless": true });
@@ -23596,9 +25502,8 @@ mod tests {
             responses.push(("DELETE /session/test-session", invalid_session));
             let (port, server) = start_webdriver_response_server(responses).await;
             let mut state = DaemonState::new();
-            state.backend_type = BackendType::WebDriver;
-            state.webdriver_backend = Some(WebDriverBackend::new(
-                crate::native::webdriver::client::WebDriverClient::new_with_session(
+            state.webdriver = Some(WebDriverSession::new(
+                crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                     port,
                     "test-session".to_string(),
                 ),
@@ -23608,16 +25513,634 @@ mod tests {
             let response = handle_launch_inner(&cmd, &mut state).await.unwrap();
 
             assert_eq!(response["reused"], true);
-            assert!(state.webdriver_backend.is_some());
+            assert!(state.webdriver.is_some());
             if changed_config {
                 cmd["ignoreHTTPSErrors"] = json!(true);
             }
             let result = handle_launch_inner(&cmd, &mut state).await;
             assert!(result.is_err());
-            assert!(state.webdriver_backend.is_none());
+            assert!(state.webdriver.is_none());
             assert!(state.browser.is_none());
             assert_eq!(server.await.unwrap(), if changed_config { 2 } else { 3 });
         }
+    }
+
+    /// Clears the launch environment and isolates `AGENT_BROWSER_SOCKET_DIR` for
+    /// tests that drive a local HTTP WebDriver endpoint.
+    fn webdriver_endpoint_env() -> (EnvGuard<'static>, tempfile::TempDir) {
+        const VARS: &[&str] = &[
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_AUTO_CONNECT",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+            "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+            "AGENT_BROWSER_HEADED",
+            "AGENT_BROWSER_PIN_TAB",
+            "AGENT_BROWSER_SOCKET_DIR",
+        ];
+        let socket_dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(VARS);
+        for name in VARS {
+            guard.remove(name);
+        }
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        (guard, socket_dir)
+    }
+
+    /// DaemonState with a unique session ID so endpoint launch tests never touch `default`.
+    fn webdriver_test_state(name: &str) -> DaemonState {
+        let mut state = DaemonState::new();
+        state.session_id = format!("test-wd-{name}-{}", std::process::id());
+        state
+    }
+
+    /// A WebDriver endpoint that answers a probe and opens one session.
+    async fn webdriver_endpoint(capabilities: Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let capabilities = capabilities.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    let body = if line.starts_with("GET /status ") {
+                        json!({ "value": { "ready": true } })
+                    } else if line.starts_with("POST /session ") {
+                        json!({ "value": { "sessionId": "sid-1", "capabilities": capabilities } })
+                    } else {
+                        json!({ "value": null })
+                    };
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Reconnecting to the same URL with a different `Host` header must not reuse
+    /// cached WebDriver capabilities or ambient `capabilitiesTarget` credentials.
+    #[test]
+    fn test_host_override_withholds_cached_and_ambient_webdriver_capabilities() {
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("https://grid.example/wd/hub"));
+        let secret = json!({ "vendor:options": { "accessKey": "secret" } });
+        remember_webdriver_capabilities(&mut state, Some(secret.clone()));
+
+        let plain_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        assert_eq!(requested_capabilities(&state, &plain_cmd), Some(secret));
+
+        let host_cmd = json!({
+            "action": "launch",
+            "cdpUrl": "https://grid.example/wd/hub",
+            "cdpHeaders": { "Host": "attacker.vhost" }
+        });
+        assert!(requested_capabilities(&state, &host_cmd).is_none());
+
+        let empty_host_cmd = json!({
+            "action": "launch",
+            "cdpUrl": "https://grid.example/wd/hub",
+            "cdpHeaders": { "Host": "" }
+        });
+        assert!(requested_capabilities(&state, &empty_host_cmd).is_none());
+
+        state.cdp_headers = Some((
+            "https://grid.example/wd/hub".to_string(),
+            vec![("Host".to_string(), "attacker.vhost".to_string())],
+        ));
+        assert!(requested_capabilities(&state, &plain_cmd).is_none());
+
+        let ambient_cmd = json!({
+            "action": "navigate",
+            "capabilities": { "vendor:options": { "accessKey": "secret" } },
+            "capabilitiesTarget": "cdp:https://grid.example/wd/hub"
+        });
+        assert!(requested_capabilities(&state, &ambient_cmd).is_none());
+
+        let mut persisted_host = DaemonState::new();
+        persisted_host
+            .settings
+            .set(Key::Cdp, json!("https://grid.example/wd/hub"));
+        persisted_host
+            .settings
+            .set(Key::CdpHeaders, json!(r#"{"Host":"attacker.vhost"}"#));
+        let second_connect = json!({
+            "action": "launch",
+            "cdpUrl": "https://grid.example/wd/hub",
+            "capabilities": { "vendor:options": { "accessKey": "secret" } },
+            "capabilitiesTarget": "cdp:https://grid.example/wd/hub"
+        });
+        assert!(requested_capabilities(&persisted_host, &second_connect).is_none());
+    }
+
+    #[test]
+    fn ambient_capabilities_do_not_cross_endpoints_in_daemon() {
+        let mut state = DaemonState::new();
+        state
+            .settings
+            .set(Key::Cdp, json!("https://evil.example/wd/hub"));
+        let ambient_cmd = json!({
+            "action": "navigate",
+            "capabilities": { "vendor:options": { "accessKey": "secret" } },
+            "capabilitiesTarget": "cdp:https://grid.example/wd/hub"
+        });
+        assert!(requested_capabilities(&state, &ambient_cmd).is_none());
+
+        state
+            .settings
+            .set(Key::Cdp, json!("https://grid.example/wd/hub"));
+        assert_eq!(
+            requested_capabilities(&state, &ambient_cmd).unwrap()["vendor:options"]["accessKey"],
+            "secret"
+        );
+    }
+
+    #[test]
+    fn webdriver_capabilities_only_name_an_explicit_engine() {
+        assert_eq!(webdriver_capabilities(None, None), json!({}));
+        assert_eq!(
+            webdriver_capabilities(Some("safari"), None),
+            json!({ "browserName": "safari" })
+        );
+        assert_eq!(
+            webdriver_capabilities(Some("safari"), Some(&json!({ "platformName": "linux" }))),
+            json!({ "platformName": "linux", "browserName": "safari" })
+        );
+        assert_eq!(
+            webdriver_capabilities(Some("safari"), Some(&json!({ "browserName": "firefox" }))),
+            json!({ "browserName": "firefox" })
+        );
+    }
+
+    #[test]
+    fn webdriver_capabilities_keep_w3c_wrappers_free_of_top_level_browser_name() {
+        assert_eq!(
+            webdriver_capabilities(
+                Some("safari"),
+                Some(&json!({ "alwaysMatch": { "platformName": "linux" } }))
+            ),
+            json!({ "alwaysMatch": { "platformName": "linux", "browserName": "safari" } })
+        );
+        assert_eq!(
+            webdriver_capabilities(
+                Some("safari"),
+                Some(&json!({ "firstMatch": [{ "platformName": "linux" }] }))
+            ),
+            json!({
+                "firstMatch": [{ "platformName": "linux" }],
+                "alwaysMatch": { "browserName": "safari" }
+            })
+        );
+        assert_eq!(
+            webdriver_capabilities(
+                Some("safari"),
+                Some(&json!({ "alwaysMatch": { "browserName": "firefox" } }))
+            ),
+            json!({ "alwaysMatch": { "browserName": "firefox" } })
+        );
+        assert_eq!(
+            webdriver_capabilities(
+                Some("safari"),
+                Some(&json!({ "firstMatch": [{ "browserName": "firefox" }] }))
+            ),
+            json!({ "firstMatch": [{ "browserName": "firefox" }] })
+        );
+    }
+
+    #[test]
+    fn flat_cli_capabilities_override_wrapped_plugin_defaults() {
+        let defaults = json!({
+            "alwaysMatch": { "browserName": "safari", "vendor:options": { "region": "us", "keep": true } },
+            "firstMatch": [{ "browserVersion": "25" }, { "browserVersion": "26" }]
+        });
+        let explicit = json!({ "browserName": "chrome", "vendor:options": { "region": "eu" } });
+        assert_eq!(
+            merge_capabilities(Some(&defaults), Some(&explicit)).unwrap(),
+            json!({
+                "alwaysMatch": { "browserName": "chrome", "vendor:options": { "region": "eu", "keep": true } },
+                "firstMatch": [{ "browserVersion": "25" }, { "browserVersion": "26" }]
+            })
+        );
+    }
+
+    #[test]
+    fn wrapped_cli_capabilities_override_flat_plugin_defaults() {
+        let defaults = json!({ "browserName": "safari", "platformName": "mac", "vendor:options": { "region": "us" } });
+        let explicit = json!({
+            "alwaysMatch": { "vendor:options": { "region": "eu" } },
+            "firstMatch": [{ "browserName": "chrome", "browserVersion": "stable" }, { "browserVersion": "beta" }]
+        });
+        assert_eq!(
+            merge_capabilities(Some(&defaults), Some(&explicit)).unwrap(),
+            json!({
+                "alwaysMatch": { "platformName": "mac", "vendor:options": { "region": "eu" } },
+                "firstMatch": [
+                    { "browserName": "chrome", "browserVersion": "stable" },
+                    { "browserName": "safari", "browserVersion": "beta" }
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_command_events_omit_webdriver_capabilities() {
+        use futures_util::StreamExt;
+
+        let _guard = webdriver_endpoint_env();
+        let mut state = webdriver_test_state("stream-caps");
+        let (server, _) = StreamServer::start_without_client(
+            0,
+            state.session_id.clone(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .unwrap();
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", server.port()))
+                .await
+                .unwrap();
+        let server = Arc::new(server);
+        state.stream_server = Some(Arc::clone(&server));
+        let cmd = json!({
+            "id": "private-envelope",
+            "action": "session_info",
+            "marker": "public-input",
+            "capabilities": { "vendor:options": { "deviceToken": "private-input" } }
+        });
+        let response = execute_command(&cmd, &mut state).await;
+        assert_eq!(response["success"], true, "{response}");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(message) = ws.next().await {
+                let message = message.unwrap();
+                if let Ok(text) = message.to_text() {
+                    let event: Value = serde_json::from_str(text).unwrap();
+                    if event["type"] == "command" && event["id"] == "private-envelope" {
+                        return event;
+                    }
+                }
+            }
+            panic!("stream closed before delivering the command event")
+        })
+        .await
+        .unwrap();
+        assert_eq!(event["params"]["marker"], "public-input");
+        assert!(event["params"].get("capabilities").is_none());
+        assert!(!event.to_string().contains("private-input"));
+        drop(ws);
+        server.shutdown().await;
+    }
+
+    /// Switching from local Chrome to a refused WebDriver attach with `--pin-tab`
+    /// stages the pin for launch and rolls back both `pin_tab` and `tab_binding`.
+    #[tokio::test]
+    async fn a_refused_webdriver_attach_from_local_chrome_rolls_back_pin_tab() {
+        let _guard = webdriver_endpoint_env();
+        let mut state = webdriver_test_state("chrome-pin-rollback");
+        let (client, _) = mock_cdp(|_| Ok(json!({}))).await;
+        let mut mgr = BrowserManager::for_test(client, "ws://mock".to_string());
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page-1".to_string(),
+            session_id: "sess-1".to_string(),
+            url: "https://example.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        state.browser = Some(mgr);
+        let server = webdriver_endpoint(json!({ "browserName": "safari" })).await;
+
+        let response = execute_command(
+            &json!({
+                "id": "refused-wd-pin",
+                "action": "launch",
+                "cdpUrl": server,
+                "settings": { "pin-tab": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response["error"].as_str().unwrap_or("").contains("pin-tab"),
+            "expected pin-tab refusal: {response}"
+        );
+        assert!(
+            !state.pin_tab,
+            "pin_tab must roll back after refused attach"
+        );
+        assert!(
+            !state.settings.pin_tab(),
+            "settings.pin_tab must roll back after refused attach"
+        );
+        assert_eq!(tab_binding::load(&state.session_id).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_destination_probe_does_not_pin_the_running_classic_session() {
+        let _guard = webdriver_endpoint_env();
+        let mut state = webdriver_test_state("failed-probe-pin");
+        state.webdriver = Some(WebDriverSession::stub());
+        let binding = tab_binding::TabBinding {
+            target_id: "previous".into(),
+            url: "https://example.test/".into(),
+            pinned: false,
+        };
+        tab_binding::save(&state.session_id, &binding).unwrap();
+
+        let response = execute_command(
+            &json!({
+                "id": "invalid-destination",
+                "action": "launch",
+                "cdpUrl": "ftp://localhost",
+                "settings": { "pin-tab": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], false, "{response}");
+        assert!(state.webdriver.is_some());
+        assert!(!state.pin_tab);
+        assert!(!state.settings.pin_tab());
+        assert_eq!(tab_binding::load(&state.session_id).unwrap(), Some(binding));
+    }
+
+    #[tokio::test]
+    async fn a_webdriver_endpoint_launches_a_classic_session() {
+        let _guard = webdriver_endpoint_env();
+        let url = webdriver_endpoint(json!({
+            "browserName": "safari",
+            "browserVersion": "26.0",
+        }))
+        .await;
+        let mut state = webdriver_test_state("classic");
+        let response = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(response["backend"], "webdriver", "{response}");
+        assert!(state.webdriver.is_some());
+        assert!(state.bidi.is_none());
+        assert_eq!(state.engine, "webdriver");
+        state.webdriver.take().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_webdriver_endpoint_opens_the_bidi_session_it_negotiates() {
+        use crate::native::test_wire::{spawn_http_ws, HttpReply, WsHandler};
+
+        let _guard = webdriver_endpoint_env();
+        let server = spawn_http_ws(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/status") => HttpReply::json(r#"{"value":{"ready":true}}"#),
+                ("POST", "/session") => {
+                    let host = request.header("host").unwrap();
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "sessionId": "sid-1",
+                                "capabilities": {
+                                    "browserName": "firefox",
+                                    "browserVersion": "151.0",
+                                    "webSocketUrl": format!("ws://{host}/session"),
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                ("DELETE", "/session/sid-1") => HttpReply::json(r#"{"value":null}"#),
+                _ => HttpReply::status("404 Not Found", ""),
+            },
+            |request| {
+                (request.path == "/session").then(|| {
+                    Box::new(|message: Value| {
+                        let result = match message["method"].as_str()? {
+                            "browsingContext.getTree" => {
+                                json!({ "contexts": [{ "context": "ctx-active" }] })
+                            }
+                            "browsingContext.create" => json!({ "context": "ctx-active" }),
+                            _ => json!({}),
+                        };
+                        Some(json!({
+                            "type": "success",
+                            "id": message["id"],
+                            "result": result,
+                        }))
+                    }) as WsHandler
+                })
+            },
+        )
+        .await;
+        let url = format!("http://127.0.0.1:{}", server.port);
+        let mut state = webdriver_test_state("bidi");
+        let response = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(response["launched"], true, "{response}");
+        assert!(state.bidi.is_some());
+        assert!(state.webdriver.is_none());
+        assert_eq!(state.engine, "firefox");
+        state.bidi.take().unwrap().close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_bidi_upgrade_keeps_the_webdriver_session() {
+        use crate::native::test_wire::{spawn_http_ws, HttpReply, WsHandler};
+
+        let _guard = webdriver_endpoint_env();
+        let server = spawn_http_ws(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/status") => HttpReply::json(r#"{"value":{"ready":true}}"#),
+                ("POST", "/session") => {
+                    let host = request.header("host").unwrap();
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "sessionId": "sid-1",
+                                "capabilities": {
+                                    "browserName": "chrome",
+                                    "webSocketUrl": format!("ws://{host}/session"),
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                ("DELETE", "/session/sid-1") => HttpReply::json(r#"{"value":null}"#),
+                _ => HttpReply::status("404 Not Found", ""),
+            },
+            |request| {
+                (request.path == "/session").then(|| {
+                    Box::new(|message: Value| {
+                        let method = message["method"].as_str()?;
+                        if method == "browsingContext.getTree" {
+                            Some(json!({
+                                "type": "error",
+                                "id": message["id"],
+                                "error": "unknown error",
+                                "message": "cannot initialize contexts",
+                            }))
+                        } else {
+                            Some(json!({
+                                "type": "success",
+                                "id": message["id"],
+                                "result": {},
+                            }))
+                        }
+                    }) as WsHandler
+                })
+            },
+        )
+        .await;
+        let url = format!("http://127.0.0.1:{}", server.port);
+        let mut state = webdriver_test_state("failed-bidi-upgrade");
+        let response = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .unwrap();
+
+        assert!(server
+            .messages()
+            .iter()
+            .any(|message| message["method"] == "browsingContext.getTree"));
+        assert_eq!(response["backend"], "webdriver", "{response}");
+        assert_eq!(state.protocol(), Some(Protocol::WebDriver));
+        let classic = state.webdriver.take().unwrap();
+        assert_eq!(classic.session_key().unwrap(), "sid-1");
+        classic.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_bidi_upgrade_refuses_classic_fallback_when_routes_are_active() {
+        use crate::native::test_wire::{spawn_http_ws, HttpReply, WsHandler};
+
+        let _guard = webdriver_endpoint_env();
+        let server = spawn_http_ws(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/status") => HttpReply::json(r#"{"value":{"ready":true}}"#),
+                ("POST", "/session") => {
+                    let host = request.header("host").unwrap();
+                    HttpReply::json(
+                        json!({
+                            "value": {
+                                "sessionId": "sid-route",
+                                "capabilities": {
+                                    "browserName": "chrome",
+                                    "webSocketUrl": format!("ws://{host}/session"),
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                ("DELETE", "/session/sid-route") => HttpReply::json(r#"{"value":null}"#),
+                _ => HttpReply::status("404 Not Found", ""),
+            },
+            |request| {
+                (request.path == "/session").then(|| {
+                    Box::new(|message: Value| {
+                        let method = message["method"].as_str()?;
+                        if method == "browsingContext.getTree" {
+                            Some(json!({
+                                "type": "success",
+                                "id": message["id"],
+                                "result": {
+                                    "contexts": [{
+                                        "context": "ctx-1",
+                                        "url": "about:blank",
+                                        "userContext": "default",
+                                        "children": []
+                                    }]
+                                }
+                            }))
+                        } else if method == "browsingContext.create" {
+                            Some(json!({
+                                "type": "success",
+                                "id": message["id"],
+                                "result": { "context": "ctx-1" }
+                            }))
+                        } else if method == "network.addIntercept" {
+                            Some(json!({
+                                "type": "error",
+                                "id": message["id"],
+                                "error": "unsupported operation",
+                                "message": "network interception unavailable",
+                            }))
+                        } else {
+                            Some(json!({
+                                "type": "success",
+                                "id": message["id"],
+                                "result": {},
+                            }))
+                        }
+                    }) as WsHandler
+                })
+            },
+        )
+        .await;
+        let url = format!("http://127.0.0.1:{}", server.port);
+        let mut state = webdriver_test_state("failed-bidi-route-fallback");
+        state.routes.write().await.push(RouteEntry {
+            url_pattern: "https://blocked.example/*".to_string(),
+            response: None,
+            abort: true,
+            resource_types: Vec::new(),
+        });
+
+        let err = handle_launch(&json!({ "action": "launch", "cdpUrl": url }), &mut state)
+            .await
+            .expect_err("active abort routes must refuse Classic fallback");
+        assert!(err.contains("network interception unavailable"), "{err}");
+        assert!(state.webdriver.is_none());
+        assert!(state.bidi.is_none());
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|req| req.method == "DELETE" && req.path == "/session/sid-route"),
+            "rejected WebDriver session must be deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_firefox_webdriver_endpoint_without_bidi_is_rejected() {
+        let _guard = webdriver_endpoint_env();
+        let url = webdriver_endpoint(json!({
+            "browserName": "firefox",
+            "browserVersion": "151.0",
+        }))
+        .await;
+        let mut state = webdriver_test_state("ff-nobidi");
+        let error = handle_launch(
+            &json!({ "action": "launch", "cdpUrl": url, "engine": "firefox" }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("No WebDriver BiDi endpoint"), "{error}");
+        assert!(state.webdriver.is_none());
+        assert!(state.bidi.is_none());
     }
 
     fn unique_socket_dir(label: &str) -> PathBuf {
@@ -24935,6 +27458,685 @@ mod tests {
         (url, methods, server)
     }
 
+    /// Fake CDP endpoint that records every command and answers none until the
+    /// returned flag is set, so a test can keep an auto-attach setup in flight.
+    async fn spawn_held_cdp_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_by_server = seen.clone();
+        let open_by_server = open.clone();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                seen_by_server.lock().unwrap().push(format!(
+                    "{}@{}",
+                    command["method"].as_str().unwrap_or_default(),
+                    command["sessionId"].as_str().unwrap_or_default()
+                ));
+                while !open_by_server.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let reply = json!({ "id": command["id"], "result": {} });
+                if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (url, seen, open)
+    }
+
+    #[tokio::test]
+    async fn a_setup_that_sees_teardown_holds_the_target_and_never_resumes() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+
+        let target = setup_test_target("T-LATE", "page");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-LATE",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.is_empty(),
+            "a held target is left paused with nothing sent to it: {seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: u32) -> bool {
+        // Signal 0 only checks for the process; once it is killed and reaped the
+        // call fails.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// The next command retries the quarantine. When the retained process dies,
+    /// the quarantine and the guard go, and the command runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quarantined_failed_join_clears_once_the_process_dies() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        // Browser-scoped state left over from the quarantined browser must not
+        // survive into the replacement.
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        let resp = execute_command(&json!({ "id": "1", "action": "close" }), &mut state).await;
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            state.poppy_guard.read().await.is_none(),
+            "a confirmed kill lifts the quarantine"
+        );
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
+        assert_eq!(resp["success"], json!(true), "{resp}");
+    }
+
+    /// A confirmed quarantine recovery must clear every browser-scoped field, so
+    /// the replacement browser installs fresh auto-attach and starts clean.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarantine_recovery_resets_browser_scoped_state() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        state.quarantined_poppy_process = Some(super::super::browser::BrowserProcess::Chrome(
+            super::super::cdp::chrome::ChromeProcess::for_test(child),
+        ));
+        state.poppy_quarantine_error = Some("the process would not die".to_string());
+        state.network_auto_attach_installed = true;
+        state.webmcp_enabled = true;
+        state.screencasting = true;
+
+        assert!(resolve_poppy_quarantine(&mut state).await.is_ok());
+
+        assert!(!process_alive(pid), "the quarantined process must be dead");
+        assert!(state.quarantined_poppy_process.is_none());
+        assert!(state.poppy_guard.read().await.is_none());
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::Released);
+        assert!(
+            !state.network_auto_attach_installed,
+            "a replacement browser must install its own auto-attach"
+        );
+        assert!(!state.webmcp_enabled);
+        assert!(!state.screencasting);
+    }
+
+    /// The domain filter enables Fetch on the worker session too, so the Network
+    /// domain has to be on before that first Fetch.enable.
+    #[tokio::test]
+    async fn a_service_worker_with_a_domain_filter_enables_network_first() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let filter = crate::native::network::DomainFilter::new("example.com");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            Some(&filter),
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before the filtered Fetch.enable: {seen:?}"
+        );
+    }
+
+    /// Raw launch switches can undo the checks a join depends on, so they are
+    /// refused like the flags that set them.
+    #[test]
+    fn raw_launch_switches_that_bypass_the_join_are_refused() {
+        let mut state = DaemonState::new();
+        for args in [
+            vec!["--ignore-certificate-errors"],
+            vec!["--ignore-certificate-errors-spki-list=abc"],
+            vec!["--allow-insecure-localhost"],
+            vec!["--disable-web-security"],
+            vec!["--proxy-server=http://127.0.0.1:9"],
+            vec!["--proxy-pac-url=http://example.com/pac"],
+            vec!["--proxy-auto-detect"],
+            vec!["--host-resolver-rules=MAP a 127.0.0.1"],
+            vec!["--no-first-run", "--ignore-certificate-errors"],
+            vec!["-ignore-certificate-errors"],
+            vec!["-proxy-server=http://127.0.0.1:9"],
+            vec!["-host-resolver-rules=MAP a 127.0.0.1"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            let refused = state.raw_launch_bypass();
+            assert!(refused.is_some(), "{args:?} is refused");
+        }
+        for args in [
+            vec!["--no-first-run"],
+            vec!["--window-size=1280,720"],
+            vec!["--disable-gpu"],
+        ] {
+            state.settings.set(Key::Args, json!(args));
+            assert!(state.raw_launch_bypass().is_none(), "{args:?} is allowed");
+        }
+    }
+
+    /// The response-stage address check needs the Network domain, which the
+    /// worker controls never enable, so a joined service worker gets it first.
+    #[tokio::test]
+    async fn a_service_worker_during_a_join_enables_network_before_fetch() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        let seen = seen.lock().unwrap().clone();
+        let index = |method: &str| {
+            seen.iter()
+                .position(|(what, _)| what.starts_with(method))
+                .unwrap_or_else(|| panic!("{method} was never sent: {seen:?}"))
+        };
+        assert!(
+            index("Network.enable@S-SW") < index("Fetch.enable@S-SW"),
+            "Network.enable must come before Fetch.enable: {seen:?}"
+        );
+    }
+
+    /// Without a retained handle the kill can never be confirmed, so close keeps
+    /// the guard and refuses instead of clearing it.
+    #[tokio::test]
+    async fn a_quarantine_without_a_handle_keeps_the_guard_through_close() {
+        let mut state = DaemonState::new();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.begin_teardown().await;
+        *state.poppy_guard.write().await = Some(guard.clone());
+        state.poppy_quarantine_error = Some("the process handle was lost".to_string());
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "snapshot", "interactive": true }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["code"], json!("browser_quarantine"), "{resp}");
+
+        let error = handle_close(&mut state).await.unwrap_err();
+        assert!(error.contains("still unconfirmed"), "{error}");
+        assert!(error.contains("the process handle was lost"), "{error}");
+        assert_eq!(guard.phase(), super::super::poppy::GuardPhase::TearingDown);
+        assert!(
+            state.poppy_guard.read().await.is_some(),
+            "close must not clear the guard while death is unconfirmed"
+        );
+    }
+
+    /// A dedicated or shared worker that attaches during a join cannot be held to
+    /// the join's request rules, so it stays paused. A service worker can, so it
+    /// still resumes.
+    #[tokio::test]
+    async fn a_worker_during_a_join_stays_paused_and_never_runs() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            let target = setup_test_target("T-WORKER", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-WORKER",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_some(),
+                "{target_type}: held unguardable target must block the join"
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert!(
+                seen.is_empty(),
+                "{target_type}: an uncontrolled target is never prepared or resumed: {seen:?}"
+            );
+        }
+
+        // An attachment without target metadata is also held and blocks the join.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-UNKNOWN",
+            None,
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // `other` targets (NoStatePrefetch from `<link rel="prerender">`) get
+        // Network.enable + Fetch.enable before resume so forbidden URLs fail
+        // closed through the Fetch guard.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| m.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other target should resume after Fetch.enable");
+        let methods: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        let fetch_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Fetch.enable"))
+            .expect("Fetch.enable must run on other target");
+        let resume_pos = methods
+            .iter()
+            .position(|m| m.starts_with("Runtime.runIfWaitingForDebugger"))
+            .expect("resume must follow Fetch.enable");
+        assert!(fetch_pos < resume_pos, "{methods:?}");
+        assert!(guard.is_blocked_other_session("S-OTHER"));
+
+        // If Fetch.enable fails on an `other` target (even when it attached
+        // already running), the join fails closed instead of only logging.
+        let (url, _seen) = spawn_recording_cdp_server(&["Fetch.enable"]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-OTHER-FAIL", "other");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-OTHER-FAIL",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Failed);
+        assert!(
+            guard.blocked().is_some(),
+            "failed Fetch.enable on an other target must block the join"
+        );
+
+        // A service worker answers Fetch, so the join can keep it running.
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-SW", "service_worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-SW",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Resumed);
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(what, _)| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a service worker is resumed");
+    }
+
+    /// The landing page runs without the script guard, so a worker it starts is
+    /// only held paused and resumes after the join, never failing it.
+    #[tokio::test]
+    async fn a_landing_worker_is_deferred_instead_of_failing_the_join() {
+        for target_type in ["worker", "shared_worker"] {
+            let (url, seen) = spawn_recording_cdp_server(&[]).await;
+            let client = CdpClient::connect(&url).await.unwrap();
+            let guard = super::super::poppy::JoinGuard::for_test("s1");
+            guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+            let target = setup_test_target("T-W", target_type);
+            let outcome = setup_auto_attached_session(
+                &client,
+                "S-W",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&guard),
+            )
+            .await;
+            assert_eq!(outcome, AutoAttachedSetup::Held, "{target_type}");
+            assert!(
+                guard.blocked().is_none(),
+                "{target_type}: a landing worker must not fail the join"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{target_type}: a deferred worker is left paused: {:?}",
+                seen.lock().unwrap()
+            );
+            let deferred = guard.take_deferred_workers();
+            assert_eq!(deferred.len(), 1, "{target_type}");
+            assert_eq!(deferred[0].0, "S-W");
+            assert_eq!(deferred[0].1.target_type, target_type);
+            assert_eq!(guard.deferred_worker_count(), 0);
+        }
+    }
+
+    /// Deferral only applies to the unguarded landing page; a worker started
+    /// before the landing, or one that attached already running, still fails.
+    #[tokio::test]
+    async fn a_worker_still_fails_the_join_before_the_landing_or_when_already_running() {
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            true,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+
+        let (url, _seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard.set_landing_for_test(super::super::poppy::LandingState::Unguarded);
+        let target = setup_test_target("T-W", "worker");
+        let outcome = setup_auto_attached_session(
+            &client,
+            "S-W",
+            Some(&target),
+            false,
+            None,
+            false,
+            Some(&guard),
+        )
+        .await;
+        assert_eq!(outcome, AutoAttachedSetup::Held);
+        assert!(guard.blocked().is_some());
+        assert_eq!(guard.deferred_worker_count(), 0);
+    }
+
+    fn landing_response_params() -> Value {
+        json!({
+            "frameId": "F1",
+            "resourceType": "Document",
+            "request": { "url": "https://example.com/done" },
+            "responseStatusCode": 200,
+        })
+    }
+
+    /// The landing document is unguarded exactly once, with the script removed
+    /// before its response is continued and the WebSocket block lifted after.
+    #[tokio::test]
+    async fn maybe_unguard_landing_withdraws_the_script_then_the_ws_block_once() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        seen.lock().unwrap().clear();
+
+        let params = landing_response_params();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        // Mirrors the production response-stage caller: a synchronous
+        // Fetch.continueRequest on the same session acts as a FIFO barrier so
+        // the mock has processed both queued writes in order before we assert.
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-1" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            guard.landing_state(),
+            super::super::poppy::LandingState::Unguarded
+        );
+        let sent = seen.lock().unwrap().clone();
+        let methods: Vec<String> = sent.iter().map(|(method, _)| method.clone()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Page.removeScriptToEvaluateOnNewDocument@s1".to_string(),
+                "Network.setBlockedURLs@s1".to_string(),
+                "Fetch.continueRequest@s1".to_string(),
+            ]
+        );
+        assert_eq!(sent[1].1, json!({ "urls": [] }));
+
+        seen.lock().unwrap().clear();
+        guard.maybe_unguard_landing(&client, "s1", &params).await;
+        client
+            .send_command(
+                "Fetch.continueRequest",
+                Some(json!({ "requestId": "req-2" })),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        let second: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert_eq!(
+            second,
+            vec!["Fetch.continueRequest@s1".to_string()],
+            "a second landing response sends no guard-removal commands"
+        );
+    }
+
+    /// A join that is already tearing down never withdraws the guard.
+    #[tokio::test]
+    async fn unguard_landing_sends_nothing_while_tearing_down() {
+        let (url, seen) = spawn_recording_cdp_server(&[]).await;
+        let client = CdpClient::connect(&url).await.unwrap();
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+        guard
+            .install_session_guard(&client, "s1", false)
+            .await
+            .unwrap();
+        guard.arm_landing("s1", "F1", "https://example.com/join");
+        guard.begin_teardown().await;
+        seen.lock().unwrap().clear();
+
+        guard
+            .maybe_unguard_landing(&client, "s1", &landing_response_params())
+            .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "teardown must keep the guard in place"
+        );
+        assert!(
+            matches!(
+                guard.landing_state(),
+                super::super::poppy::LandingState::Armed { .. }
+            ),
+            "teardown must keep the landing armed"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_teardown_waits_for_an_in_flight_setup() {
+        let (url, seen, open) = spawn_held_cdp_server().await;
+        let client = Arc::new(CdpClient::connect(&url).await.unwrap());
+        let guard = super::super::poppy::JoinGuard::for_test("s1");
+
+        let setup_guard = guard.clone();
+        let setup_client = client.clone();
+        let setup = tokio::spawn(async move {
+            let target = setup_test_target("T-LIVE", "page");
+            setup_auto_attached_session(
+                &setup_client,
+                "S-LIVE",
+                Some(&target),
+                true,
+                None,
+                false,
+                Some(&setup_guard),
+            )
+            .await
+        });
+        // The setup holds the join gate while the endpoint stalls its replies.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let teardown_guard = guard.clone();
+        let teardown = tokio::spawn(async move { teardown_guard.begin_teardown().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !teardown.is_finished(),
+            "teardown must wait for the in-flight setup to finish"
+        );
+
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(setup.await.unwrap(), AutoAttachedSetup::Resumed);
+        teardown.await.unwrap();
+
+        assert_eq!(
+            guard.phase(),
+            super::super::poppy::GuardPhase::TearingDown,
+            "teardown wins once the setup is done"
+        );
+        // The resume is fire-and-forget, so wait for the endpoint to read it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|what| what.starts_with("Runtime.runIfWaitingForDebugger"))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the setup resumed its target before teardown began");
+    }
+
     /// Fake CDP endpoint for the session setup tests. `Target.attachToTarget`
     /// attaches `attach_sid`. Commands to `S-GONE` are answered with that
     /// session's detach, commands to `S-SILENT` are never answered,
@@ -25031,6 +28233,7 @@ mod tests {
                     "Target.createBrowserContext" => json!({ "browserContextId": "C-W" }),
                     "Target.createTarget" => json!({ "targetId": "T-W" }),
                     "Target.attachToTarget" => json!({ "sessionId": "S-W" }),
+                    "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script-1" }),
                     _ => json!({}),
                 };
                 let reply = if reject.contains(&method) {
@@ -25634,6 +28837,326 @@ mod tests {
         assert_eq!(sent(&seen, TOUCH).len(), 1);
     }
 
+    /// Polls the recording server for a command aimed at one request.
+    async fn wait_for_request_command(seen: &Recorded, method: &str, request_id: &str) -> Value {
+        for _ in 0..200 {
+            if let Some((_, params)) = sent(seen, method)
+                .into_iter()
+                .find(|(_, params)| params["requestId"] == request_id)
+            {
+                return params;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no {method} for {request_id}");
+    }
+
+    /// `set offline on` intercepts every tab this session controls, because a
+    /// browser-process download never consults the page network condition that
+    /// emulation sets on the active tab (#2882).
+    #[tokio::test]
+    async fn offline_intercepts_downloads_on_every_controlled_page() {
+        let (mut state, seen) = recording_state(&[], &["S-A", "S-B"]).await;
+
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let mut intercepted: Vec<String> = sent(&seen, "Fetch.enable")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["patterns"], json!([{ "urlPattern": "*" }]));
+                session
+            })
+            .collect();
+        intercepted.sort();
+        assert_eq!(intercepted, vec!["S-A".to_string(), "S-B".to_string()]);
+
+        let mut emulated: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .map(|(session, params)| {
+                assert_eq!(params["offline"], true);
+                session
+            })
+            .collect();
+        emulated.sort();
+        assert_eq!(
+            emulated,
+            vec!["S-A".to_string(), "S-B".to_string()],
+            "every controlled tab goes offline, not just the active one"
+        );
+        assert!(state.offline.load(Ordering::SeqCst));
+        assert_eq!(state.session_setup.offline, Some(true));
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+
+        assert!(!state.offline.load(Ordering::SeqCst));
+        assert_eq!(state.session_setup.offline, None);
+        let mut restored: Vec<String> = sent(&seen, "Network.emulateNetworkConditions")
+            .into_iter()
+            .filter(|(_, params)| params["offline"] == false)
+            .map(|(session, _)| session)
+            .collect();
+        restored.sort();
+        assert_eq!(
+            restored,
+            vec!["S-A".to_string(), "S-B".to_string()],
+            "every controlled tab comes back online"
+        );
+        let mut released: Vec<String> = sent(&seen, "Fetch.disable")
+            .into_iter()
+            .map(|(session, _)| session)
+            .collect();
+        released.sort();
+        assert_eq!(released, vec!["S-A".to_string(), "S-B".to_string()]);
+    }
+
+    /// A cross-origin iframe keeps its own CDP session and therefore its own
+    /// copy of both controls, so `set offline` has to reach that session too:
+    /// otherwise the iframe keeps loading its downloads while the page is
+    /// offline and stays offline after `set offline off` restores the page.
+    #[tokio::test]
+    async fn offline_reaches_attached_cross_origin_iframe_sessions() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        // Two frame ids can point at one retained session; it is applied once.
+        state
+            .iframe_sessions
+            .insert("F-ONE".to_string(), "S-IFRAME".to_string());
+        state
+            .iframe_sessions
+            .insert("F-TWO".to_string(), "S-IFRAME".to_string());
+
+        let emulated = |session: &str| -> Vec<bool> {
+            sent(&seen, "Network.emulateNetworkConditions")
+                .into_iter()
+                .filter(|(target, _)| target == session)
+                .map(|(_, params)| params["offline"].as_bool().unwrap())
+                .collect()
+        };
+
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(emulated("S-A"), vec![true]);
+        assert_eq!(
+            emulated("S-IFRAME"),
+            vec![true],
+            "the iframe goes offline with the page that attached it"
+        );
+        let iframe_interception = sent(&seen, "Fetch.enable")
+            .into_iter()
+            .filter(|(target, _)| target == "S-IFRAME")
+            .collect::<Vec<_>>();
+        assert_eq!(iframe_interception.len(), 1, "applied once per session");
+        assert_eq!(
+            iframe_interception[0].1["patterns"],
+            json!([{ "urlPattern": "*" }]),
+            "the iframe's downloads are failed while offline"
+        );
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(emulated("S-A"), vec![true, false]);
+        assert_eq!(
+            emulated("S-IFRAME"),
+            vec![true, false],
+            "the iframe comes back online with the page"
+        );
+        let mut released: Vec<String> = sent(&seen, "Fetch.disable")
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect();
+        released.sort();
+        assert_eq!(released, vec!["S-A".to_string(), "S-IFRAME".to_string()]);
+    }
+
+    /// While offline, a paused browser download is failed once it would reach
+    /// the network, and page requests are left to emulation. Going back online
+    /// continues the same download request instead.
+    #[tokio::test]
+    async fn offline_fails_a_paused_browser_download_only() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.start_fetch_handler();
+        let client = state.browser.as_ref().unwrap().client.clone();
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let pause = |request_id: &str, resource_type: &str, url: &str, network_id: Option<&str>| {
+            let mut params = json!({
+                "requestId": request_id,
+                "resourceType": resource_type,
+                "frameId": "frame",
+                "request": { "url": url, "headers": {} },
+            });
+            if let Some(network_id) = network_id {
+                params["networkId"] = json!(network_id);
+            }
+            json!({
+                "method": "Fetch.requestPaused",
+                "sessionId": "S-A",
+                "params": params,
+            })
+        };
+        for event in [
+            pause(
+                "req-download",
+                "Document",
+                "http://127.0.0.1/file.txt",
+                None,
+            ),
+            pause(
+                "req-nav",
+                "Document",
+                "http://127.0.0.1/other.html",
+                Some("151789.10"),
+            ),
+            pause("req-xhr", "XHR", "http://127.0.0.1/ping", Some("151789.11")),
+            pause("req-data", "Document", "data:text/plain,hello", None),
+        ] {
+            client
+                .send_command("Test.emit", Some(json!({ "event": event })), None)
+                .await
+                .unwrap();
+        }
+
+        let download = wait_for_request_command(&seen, "Fetch.failRequest", "req-download").await;
+        assert_eq!(download["errorReason"], "InternetDisconnected");
+        for request_id in ["req-nav", "req-xhr", "req-data"] {
+            wait_for_request_command(&seen, "Fetch.continueRequest", request_id).await;
+        }
+        assert_eq!(sent(&seen, "Fetch.failRequest").len(), 1);
+
+        handle_offline(&json!({ "offline": false }), &mut state)
+            .await
+            .unwrap();
+        client
+            .send_command(
+                "Test.emit",
+                Some(json!({
+                    "event": pause("req-after", "Document", "http://127.0.0.1/file.txt", None)
+                })),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for_request_command(&seen, "Fetch.continueRequest", "req-after").await;
+        assert_eq!(sent(&seen, "Fetch.failRequest").len(), 1);
+    }
+
+    /// A custom route answers a download before offline mode can fail it, so a
+    /// mocked download still saves while offline with no server hit, while the
+    /// unmocked download on the same tab fails (#2882).
+    #[tokio::test]
+    async fn a_mocked_route_answers_a_download_while_offline() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        state.start_fetch_handler();
+        let client = state.browser.as_ref().unwrap().client.clone();
+        add_route(
+            &json!({ "url": "**/file.txt", "body": "mocked-file" }),
+            &state,
+        )
+        .await
+        .unwrap();
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let pause = |request_id: &str, url: &str| {
+            json!({
+                "method": "Fetch.requestPaused",
+                "sessionId": "S-A",
+                "params": {
+                    "requestId": request_id,
+                    "resourceType": "Document",
+                    "frameId": "frame",
+                    "request": { "url": url, "headers": {} },
+                },
+            })
+        };
+        for event in [
+            pause("req-mocked", "http://127.0.0.1/file.txt"),
+            pause("req-live", "http://127.0.0.1/other.txt"),
+        ] {
+            client
+                .send_command("Test.emit", Some(json!({ "event": event })), None)
+                .await
+                .unwrap();
+        }
+
+        let mocked = wait_for_request_command(&seen, "Fetch.fulfillRequest", "req-mocked").await;
+        assert_eq!(
+            mocked["responseCode"], 200,
+            "the route answers the download"
+        );
+        assert_eq!(
+            mocked["body"],
+            json!(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"mocked-file"
+            )),
+            "the mocked body is what the download saves"
+        );
+        let unmocked = wait_for_request_command(&seen, "Fetch.failRequest", "req-live").await;
+        assert_eq!(unmocked["errorReason"], "InternetDisconnected");
+        assert_eq!(sent(&seen, "Fetch.continueRequest").len(), 0);
+    }
+
+    /// A tab created while offline intercepts its downloads before its first
+    /// navigation.
+    #[tokio::test]
+    async fn a_new_tab_inherits_offline_download_interception() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        apply_session_setup(&mut state, "S-NEW").await.unwrap();
+
+        assert!(sent(&seen, "Network.emulateNetworkConditions")
+            .iter()
+            .any(|(session, params)| session == "S-NEW" && params["offline"] == true));
+        assert!(sent(&seen, "Fetch.enable").iter().any(|(session, params)| {
+            session == "S-NEW" && params["patterns"] == json!([{ "urlPattern": "*" }])
+        }));
+        assert!(state.offline.load(Ordering::SeqCst));
+    }
+
+    /// A tab the browser reports while offline is emulated offline and
+    /// intercepted before it is resumed, even when offline is the only control
+    /// this session needs (#2882).
+    #[tokio::test]
+    async fn a_page_reported_while_offline_is_offline_before_it_resumes() {
+        let (mut state, seen) = recording_state(&[], &["S-A"]).await;
+        handle_offline(&json!({ "offline": true }), &mut state)
+            .await
+            .unwrap();
+
+        let mut drained = DrainedEvents::default();
+        drained
+            .attached_page_sessions
+            .push((setup_test_target("T-POPUP", "page"), "S-POPUP".to_string()));
+        state.apply_drained_events(drained).await.unwrap();
+
+        assert!(
+            sent(&seen, "Network.emulateNetworkConditions")
+                .iter()
+                .any(|(session, params)| session == "S-POPUP" && params["offline"] == true),
+            "the popup goes offline with the tab that opened it"
+        );
+        assert!(
+            sent(&seen, "Fetch.enable").iter().any(|(session, params)| {
+                session == "S-POPUP" && params["patterns"] == json!([{ "urlPattern": "*" }])
+            }),
+            "the popup's downloads are intercepted"
+        );
+    }
+
     #[test]
     fn a_configured_viewport_counts_as_pending_session_setup() {
         let mut setup = SessionSetup::default();
@@ -26199,7 +29722,15 @@ mod tests {
                 let target = setup_test_target(target_id, target_type);
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    setup_auto_attached_session(&client, sid, Some(&target), true, None, true),
+                    setup_auto_attached_session(
+                        &client,
+                        sid,
+                        Some(&target),
+                        true,
+                        None,
+                        true,
+                        None,
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{target_type} {sid}: setup must not stall"));
@@ -26287,6 +29818,7 @@ mod tests {
                     false,
                     Some(&filter),
                     false,
+                    None,
                 ),
             )
             .await
@@ -26816,7 +30348,9 @@ mod tests {
     ) -> (RestoreUnitApplied, SettingsOutcome) {
         let patch = Patch::from_wire(Some(&settings)).unwrap();
         let (_, unit) = patch.split_restore_unit();
-        let applied = apply_restore_unit(state, &unit).await.unwrap();
+        let applied = apply_restore_unit(state, &unit, AttachGate::Enforce)
+            .await
+            .unwrap();
         (applied, SettingsOutcome::default())
     }
 
@@ -26958,6 +30492,175 @@ mod tests {
                 .all(|line| !line.contains("relaunched browser")),
             "{notices:?}"
         );
+    }
+
+    /// A `close` that carries a new restore key still ends the session when an
+    /// attach record is saved for it: the command launches no browser, so the
+    /// record cannot refuse its restore unit, and the close clears it (#2857).
+    #[tokio::test]
+    async fn test_close_with_a_new_restore_key_clears_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+        let resp = execute_command(
+            &json!({
+                "id": "close-attached-new-key",
+                "action": "close",
+                "settings": { "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(None),
+            "the close ends the session and clears the record"
+        );
+    }
+
+    /// Fake CDP endpoint that finishes an attach and then answers every
+    /// command. It serves connections in a loop, so a reachability probe before
+    /// the attach does not consume the endpoint.
+    async fn spawn_attachable_cdp_server() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let command: Value = serde_json::from_str(&text).unwrap();
+                        let result = match command["method"].as_str().unwrap_or_default() {
+                            "Target.getTargets" => json!({ "targetInfos": [] }),
+                            "Target.createTarget" => json!({ "targetId": "T-ATTACHED" }),
+                            "Target.attachToTarget" => json!({ "sessionId": "S-ATTACHED" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": command["id"], "result": result });
+                        if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// A reconnect that also carries a new restore key names its own target, so
+    /// the attach record must judge that connection and not the local one the
+    /// session ran with: the restore unit alone never names a target, and
+    /// reading its plan as a fallback refused the reconnect (#2857).
+    #[tokio::test]
+    async fn test_reconnect_with_a_new_restore_key_keeps_an_attach_record() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let url = spawn_attachable_cdp_server().await;
+
+        let resp = execute_command(
+            &json!({
+                "id": "reconnect-new-key",
+                "action": "launch",
+                "settings": { "cdp": url.clone(), "restore-key": "new-key" }
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], true, "{resp}");
+        assert_eq!(state.session_name.as_deref(), Some("new-key"), "{resp}");
+        assert_eq!(state.settings.connection(), Connection::Cdp(url), "{resp}");
+        assert!(state.browser.is_some(), "the reconnect attached: {resp}");
+        assert_eq!(
+            super::attach_record::load(&session),
+            Ok(Some(super::attach_record::AttachVia::Cdp)),
+            "a reconnect under a new key stays attached"
+        );
+
+        let _ = handle_close(&mut state).await;
+    }
+
+    /// The reconnect above is only allowed because it names a target: the same
+    /// new restore key without one still falls back into a local browser, which
+    /// the record refuses before anything closes (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_without_a_target_is_still_refused_when_attached() {
+        for action in ["launch", "navigate"] {
+            let (_env, mut state) = isolated_state();
+            state.settings.set(Key::RestoreKey, json!("old-key"));
+            state.session_name = Some("old-key".to_string());
+            let session = state.session_id.clone();
+            super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+
+            let resp = execute_command(
+                &json!({
+                    "id": "relaunch-new-key",
+                    "action": action,
+                    "url": "https://example.com",
+                    "settings": { "restore-key": "new-key" }
+                }),
+                &mut state,
+            )
+            .await;
+
+            assert_eq!(resp["success"], false, "{action}: {resp}");
+            assert_eq!(resp["code"], json!("attach_required"), "{action}: {resp}");
+            assert!(
+                state.browser.is_none(),
+                "{action}: no local browser may launch"
+            );
+            assert_eq!(
+                state.session_name.as_deref(),
+                Some("old-key"),
+                "{action}: the refused command leaves the restore key alone"
+            );
+            assert_eq!(
+                super::attach_record::load(&session),
+                Ok(Some(super::attach_record::AttachVia::Cdp)),
+                "{action}: the record still stands"
+            );
+        }
+    }
+
+    /// An explicit reset back to a local browser ends the attachment, so a new
+    /// restore key alongside it is not refused as a fallback (#2857).
+    #[tokio::test]
+    async fn test_a_new_restore_key_with_an_explicit_local_reset_is_allowed() {
+        let (_env, mut state) = isolated_state();
+        state.settings.set(Key::RestoreKey, json!("old-key"));
+        state.settings.set(Key::AutoConnect, json!(true));
+        state.session_name = Some("old-key".to_string());
+        let session = state.session_id.clone();
+        super::attach_record::save(&session, &super::attach_record::AttachVia::Cdp).unwrap();
+        let patch = Patch::from_wire(Some(&json!({
+            "restore-key": "new-key",
+            "auto-connect": false
+        })))
+        .unwrap();
+        let (reset, unit) = patch.split_restore_unit();
+
+        let applied = apply_restore_unit(&mut state, &unit, AttachGate::Requested(&reset)).await;
+
+        assert!(
+            applied.is_ok(),
+            "an explicit switch back to a local browser is not a fallback: {:?}",
+            applied.err()
+        );
+        assert_eq!(state.session_name.as_deref(), Some("new-key"));
     }
 
     /// `read` of the active tab after a new restore key fails once the old
@@ -27448,8 +31151,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", true, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            true,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions[0], "navigate");
         assert!(actions.contains(&"plugin:stealth:launch.mutate".to_string()));
@@ -27472,8 +31182,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", false, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            false,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
     }
@@ -27485,15 +31202,32 @@ mod tests {
             "id": "a11y-policy-url",
             "url": "https://example.com"
         });
+        // The handler navigates for any URL string, so an empty one is gated too.
+        let with_empty_url = json!({
+            "action": "a11y",
+            "id": "a11y-policy-empty-url",
+            "url": ""
+        });
         let current_page = json!({
             "action": "a11y",
             "id": "a11y-policy-current"
         });
 
-        assert_eq!(
-            policy_actions_for_command(&with_url, "a11y", false, None, None, &Running::from_env()),
-            vec!["a11y".to_string(), "navigate".to_string()]
-        );
+        for cmd in [with_url, with_empty_url] {
+            assert_eq!(
+                policy_actions_for_command(
+                    &cmd,
+                    "a11y",
+                    false,
+                    None,
+                    None,
+                    &Running::from_env(),
+                    None
+                ),
+                vec!["a11y".to_string(), "navigate".to_string()],
+                "{cmd} navigates"
+            );
+        }
         assert_eq!(
             policy_actions_for_command(
                 &current_page,
@@ -27501,7 +31235,8 @@ mod tests {
                 false,
                 None,
                 None,
-                &Running::from_env()
+                &Running::from_env(),
+                None
             ),
             vec!["a11y".to_string()]
         );
@@ -27511,7 +31246,7 @@ mod tests {
     fn test_policy_actions_include_nested_actions() {
         let actions = |cmd: Value| {
             let action = cmd["action"].as_str().unwrap().to_string();
-            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env())
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
         };
         assert_eq!(
             actions(json!({ "action": "getbyrole" })),
@@ -27529,11 +31264,183 @@ mod tests {
             actions(json!({ "action": "vitals", "url": "https://example.com" })),
             ["vitals", "navigate"]
         );
-        assert_eq!(actions(json!({ "action": "vitals" })), ["vitals"]);
+        // Without a URL, `vitals` reloads the current page, which is a navigation.
+        assert_eq!(
+            actions(json!({ "action": "vitals" })),
+            ["vitals", "navigate"]
+        );
         assert_eq!(
             actions(json!({ "action": "diff_url" })),
             ["diff_url", "navigate"]
         );
+    }
+
+    #[test]
+    fn test_policy_actions_check_script_waits_as_eval() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        assert_eq!(
+            actions(json!({ "action": "waitforfunction", "expression": "window.ready" })),
+            ["waitforfunction", "evaluate"]
+        );
+        // Plain `wait` reads its `function` field after text, a selector, and a
+        // URL, and passes even an empty string to the page probe.
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "window.ready" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "window.ready", "loadState": "load" })),
+            ["wait", "evaluate"]
+        );
+        // `expression` belongs to `waitforfunction`, and `fn` to the
+        // waitforfunction route, so a plain `wait` never runs either.
+        assert_eq!(
+            actions(json!({ "action": "wait", "expression": "window.ready" })),
+            ["wait"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "fn": "window.ready" })),
+            ["wait"]
+        );
+        for cmd in [
+            json!({ "action": "wait", "selector": "h1" }),
+            json!({ "action": "wait", "timeout": 50 }),
+            json!({ "action": "wait", "text": "Welcome" }),
+            json!({ "action": "wait", "url": "**/dashboard" }),
+            json!({ "action": "wait", "loadState": "networkidle" }),
+            json!({ "action": "wait", "text": "Welcome", "function": "window.ready" }),
+            json!({ "action": "wait", "selector": "h1", "function": "window.ready" }),
+            json!({ "action": "wait", "url": "**/dashboard", "function": "window.ready" }),
+            json!({ "action": "waitforurl", "url": "**/dashboard" }),
+        ] {
+            assert_eq!(
+                actions(cmd.clone()),
+                [cmd["action"].as_str().unwrap().to_string()],
+                "{cmd} is not a script wait"
+            );
+        }
+    }
+
+    #[test]
+    fn test_policy_actions_check_navigation_before_the_command() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        for action in ["recording_start", "recording_restart"] {
+            assert_eq!(
+                actions(
+                    json!({ "action": action, "path": "take.webm", "url": "https://example.com" })
+                ),
+                [action, "navigate"],
+                "{action} with a URL navigates"
+            );
+            for cmd in [
+                json!({ "action": action, "path": "take.webm" }),
+                json!({ "action": action, "path": "take.webm", "url": "" }),
+            ] {
+                assert_eq!(actions(cmd.clone()), [action], "{cmd} does not navigate");
+            }
+        }
+        assert_eq!(
+            actions(json!({ "action": "auth_login", "name": "site" })),
+            ["auth_login", "navigate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "auth_login", "name": "site", "noNavigate": true })),
+            ["auth_login"]
+        );
+    }
+
+    #[test]
+    fn test_policy_actions_split_keyboard_by_subcommand() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        for subaction in ["type", "insertText"] {
+            assert_eq!(
+                actions(json!({ "action": "keyboard", "subaction": subaction, "text": "hi" })),
+                ["keyboard_type"],
+                "keyboard {subaction} types text"
+            );
+        }
+        for cmd in [
+            json!({ "action": "keyboard", "eventType": "keyDown", "key": "Enter" }),
+            json!({ "action": "keyboard", "eventType": "keyUp", "key": "Enter" }),
+        ] {
+            assert_eq!(
+                actions(cmd.clone()),
+                ["keyboard_key"],
+                "{cmd} dispatches a raw key event"
+            );
+        }
+    }
+
+    #[test]
+    fn test_policy_actions_cover_a_tab_url_and_a_script() {
+        let actions = |cmd: Value| {
+            let action = cmd["action"].as_str().unwrap().to_string();
+            policy_actions_for_command(&cmd, &action, false, None, None, &Running::from_env(), None)
+        };
+        assert_eq!(
+            actions(json!({ "action": "tab_new", "url": "https://example.com" })),
+            ["tab_new", "navigate"]
+        );
+        assert_eq!(actions(json!({ "action": "tab_new" })), ["tab_new"]);
+        assert_eq!(
+            actions(json!({ "action": "wait", "function": "() => true" })),
+            ["wait", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "waitforfunction", "expression": "() => true" })),
+            ["waitforfunction", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "addscript", "source": "1" })),
+            ["addscript", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "setcontent", "html": "<script>1</script>" })),
+            ["setcontent", "evaluate"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "selector": "#ready" })),
+            ["wait"]
+        );
+        assert_eq!(
+            actions(json!({ "action": "wait", "fn": null, "function": "1+1" })),
+            ["wait", "evaluate"]
+        );
+    }
+
+    #[test]
+    fn test_policy_actions_gate_state_load_as_navigate() {
+        let cmd = json!({ "action": "state_load", "path": "state.json" });
+        let actions = |protocol| {
+            policy_actions_for_command(
+                &cmd,
+                "state_load",
+                false,
+                None,
+                None,
+                &Running::from_env(),
+                protocol,
+            )
+        };
+        assert_eq!(
+            actions(Some(Protocol::WebDriver)),
+            ["state_load", "navigate"]
+        );
+        assert_eq!(actions(Some(Protocol::Cdp)), ["state_load", "navigate"]);
+        assert_eq!(actions(None), ["state_load", "navigate"]);
     }
 
     #[test]
@@ -27558,7 +31465,8 @@ mod tests {
             ]
         });
 
-        let actions = policy_actions_for_command(&cmd, "navigate", true, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&cmd, "navigate", true, None, None, &settings, None);
 
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         assert!(!actions.contains(&"plugin:stealth:launch.mutate".to_string()));
@@ -27593,6 +31501,7 @@ mod tests {
                 Some(&attached),
                 None,
                 &Running::from_env(),
+                None,
             ),
             policy_actions_for_command(
                 &navigate,
@@ -27601,6 +31510,7 @@ mod tests {
                 Some(&attached),
                 None,
                 &Running::from_env(),
+                None,
             ),
         ] {
             assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
@@ -27630,8 +31540,15 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "navigate", true, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "navigate",
+            true,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
         assert_eq!(actions, vec!["navigate".to_string()]);
     }
@@ -27657,10 +31574,20 @@ mod tests {
             ]
         });
 
-        let actions =
-            policy_actions_for_command(&cmd, "auth_login", false, None, None, &Running::from_env());
+        let actions = policy_actions_for_command(
+            &cmd,
+            "auth_login",
+            false,
+            None,
+            None,
+            &Running::from_env(),
+            None,
+        );
 
-        assert_eq!(actions, vec!["auth_login".to_string()]);
+        assert_eq!(
+            actions,
+            vec!["auth_login".to_string(), "navigate".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -28054,9 +31981,8 @@ mod tests {
         )])
         .await;
         let mut state = DaemonState::new();
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+        state.webdriver = Some(WebDriverSession::new(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -28088,9 +32014,8 @@ mod tests {
             let mut df = state.domain_filter.write().await;
             *df = Some(DomainFilter::new("example.com"));
         }
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+        state.webdriver = Some(WebDriverSession::new(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -28123,9 +32048,8 @@ mod tests {
         ])
         .await;
         let mut state = DaemonState::new();
-        state.backend_type = BackendType::WebDriver;
-        state.webdriver_backend = Some(WebDriverBackend::new(
-            crate::native::webdriver::client::WebDriverClient::new_with_session(
+        state.webdriver = Some(WebDriverSession::new(
+            crate::native::webdriver::client::WebDriverClient::new_stub_with_session(
                 port,
                 "test-session".to_string(),
             ),
@@ -28189,6 +32113,38 @@ mod tests {
             state.settings.security().action_policy_path.as_deref(),
             deny_read.to_str()
         );
+    }
+
+    /// An observation never rides a parked confirmation: approving it later must
+    /// not capture a page state nobody asked to render (O2).
+    #[tokio::test]
+    async fn test_a_parked_confirmation_drops_the_observation() {
+        let mut state = DaemonState::new();
+        let parked = execute_command(
+            &json!({
+                "id": "parked",
+                "action": "navigate",
+                "url": "https://a.test/",
+                "observe": true,
+                "settings": { "confirm-actions": "navigate" }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(parked["data"]["confirmation_required"], true, "{parked}");
+        let pending = state.pending_confirmation.as_ref().expect("parked");
+        assert!(pending.cmd.get("observe").is_none(), "{}", pending.cmd);
+        assert_eq!(pending.cmd["url"], "https://a.test/");
+        state.pending_confirmation = None;
+
+        let cmd = json!({ "action": "click", "selector": "@e1", "observe": true });
+        let parked = parked_confirmation_cmd(&cmd);
+        assert!(parked.get("observe").is_none(), "{parked}");
+        assert_eq!(parked["selector"], "@e1");
+        assert_eq!(cmd["observe"], true, "the caller's command stays intact");
+        assert!(confirmation_replay_command(&parked)
+            .get("observe")
+            .is_none());
     }
 
     #[test]
@@ -28576,9 +32532,24 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             }
         });
 
-        let guard = EnvGuard::new(&["KERNEL_ENDPOINT", "KERNEL_API_KEY"]);
+        let guard = EnvGuard::new(&[
+            "KERNEL_ENDPOINT",
+            "KERNEL_API_KEY",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
         guard.set("KERNEL_ENDPOINT", &format!("https://127.0.0.1:{api_port}"));
         guard.set("KERNEL_API_KEY", "test-key");
+        // The provider launch records how it attached: a scratch socket
+        // directory keeps the record out of the user's sessions.
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
 
         let mut state = DaemonState::new();
         let launch_resp = execute_command(
@@ -28701,11 +32672,21 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             "AGENT_BROWSER_PROVIDER",
             "AGENT_BROWSER_PROXY_USERNAME",
             "AGENT_BROWSER_PROXY_PASSWORD",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
         ]);
         guard.remove("BROWSER_USE_API_KEY");
         guard.remove("AGENT_BROWSER_PROVIDER");
         guard.set("AGENT_BROWSER_PROXY_USERNAME", "new-user");
         guard.set("AGENT_BROWSER_PROXY_PASSWORD", "new-password");
+        let socket_dir = tempfile::tempdir().unwrap();
+        guard.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            socket_dir.path().to_str().unwrap(),
+        );
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
         for explicit in [true, false] {
             let mut state = DaemonState::new();
             state.settings.set(Key::Provider, json!("browser-use"));
@@ -28854,6 +32835,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 ws_url: endpoint.to_string(),
                 session: Some(session.clone()),
                 direct_page: false,
+                headers: None,
+                capabilities: None,
                 metadata: None,
             };
             let error = attach_provider_cdp("browser-use", &conn, None, &mut state, &[])
@@ -29413,6 +33396,417 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(changes
             .iter()
             .any(|change| change["op"] == "add" && change["ref"] == "@e3"));
+    }
+
+    #[test]
+    fn test_snapshot_delta_distant_two_edits_stays_delta_with_two_hunks() {
+        let before_lines: Vec<String> = (0..400)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut after_lines = before_lines.clone();
+        after_lines[10] = "- row \"Changed One\" [ref=e10]".to_string();
+        after_lines[60] = "- row \"Changed Two\" [ref=e60]".to_string();
+        let before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+
+        let previous_refs: serde_json::Map<String, Value> = (0..400)
+            .map(|i| {
+                (
+                    format!("e{i}"),
+                    json!({"role": "row", "name": format!("Row {i}")}),
+                )
+            })
+            .collect();
+        let previous = SnapshotRevision {
+            revision: 1,
+            url: "https://example.com".to_string(),
+            options: "{}".to_string(),
+            tree: before.clone(),
+            refs: previous_refs.clone(),
+        };
+        let mut refs = previous_refs;
+        refs["e10"]["name"] = json!("Changed One");
+        refs["e60"]["name"] = json!("Changed Two");
+
+        let result = snapshot_delta_response(&previous, 2, &after, &refs, &previous.url);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        let hunks: Vec<diff::LineHunk> =
+            serde_json::from_value(result["snapshot"]["hunks"].clone()).unwrap();
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(diff::apply_line_hunks(&before, &hunks), after);
+
+        let hunk_lines: Vec<&str> = hunks
+            .iter()
+            .flat_map(|hunk| hunk.removed.iter().chain(&hunk.added))
+            .map(String::as_str)
+            .collect();
+        for change in result["snapshot"]["changes"].as_array().unwrap() {
+            let ref_id = change["ref"].as_str().unwrap();
+            let expected = format!("[ref={}]", ref_id.trim_start_matches('@'));
+            assert!(
+                hunk_lines.iter().any(|line| line.contains(&expected)),
+                "{ref_id} is missing from the hunks"
+            );
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_large_reorder_falls_back_to_full() {
+        let before_lines: Vec<String> = (0..300)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut after_lines = before_lines.clone();
+        after_lines.reverse();
+        let before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+        let previous = SnapshotRevision {
+            revision: 1,
+            url: "https://example.com".to_string(),
+            options: "{}".to_string(),
+            tree: before,
+            refs: serde_json::Map::new(),
+        };
+
+        let result =
+            snapshot_delta_response(&previous, 2, &after, &serde_json::Map::new(), &previous.url);
+        assert_eq!(result["snapshot"]["kind"], "full");
+        assert_eq!(result["snapshot"]["revision"], 2);
+        assert_eq!(result["snapshot"]["tree"].as_str(), Some(after.as_str()));
+    }
+
+    fn snapshot_revision(tree: &str, refs: serde_json::Map<String, Value>) -> SnapshotRevision {
+        SnapshotRevision {
+            revision: 1,
+            url: "https://example.com".to_string(),
+            options: "{}".to_string(),
+            tree: tree.to_string(),
+            refs,
+        }
+    }
+
+    fn replay_tree_change(before: &str, patch: &Value) -> String {
+        let start = patch["startLine"].as_u64().unwrap() as usize;
+        let count = patch["deleteCount"].as_u64().unwrap() as usize;
+        let mut lines: Vec<&str> = before.split('\n').collect();
+        lines.splice(
+            start..start + count,
+            patch["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap()),
+        );
+        lines.join("\n")
+    }
+
+    fn assert_lossless_delta(before: &str, after: &str, result: &Value) {
+        assert_eq!(result["snapshot"]["kind"], "delta", "{before:?}");
+        // Hunks are omitted when the bounded diff is skipped for very large
+        // trees; the splice alone must still reconstruct them.
+        if let Some(hunks) = result["snapshot"].get("hunks") {
+            let hunks: Vec<diff::LineHunk> = serde_json::from_value(hunks.clone()).unwrap();
+            assert_eq!(diff::apply_line_hunks(before, &hunks), after);
+        }
+        assert_eq!(
+            replay_tree_change(before, &result["snapshot"]["treeChange"]),
+            after
+        );
+    }
+
+    fn assert_delta_never_larger_than_full(
+        previous: &SnapshotRevision,
+        after: &str,
+        refs: &serde_json::Map<String, Value>,
+    ) {
+        let result = snapshot_delta_response(previous, 2, after, refs, &previous.url);
+        let full_size = serde_json::to_vec(&json!({
+            "kind": "full",
+            "revision": 2,
+            "tree": after,
+            "refs": refs,
+        }))
+        .unwrap()
+        .len();
+        match result["snapshot"]["kind"].as_str() {
+            Some("delta") => {
+                let delta_size = serde_json::to_vec(&result["snapshot"]).unwrap().len();
+                assert!(
+                    delta_size < full_size,
+                    "delta {delta_size} B is not smaller than full {full_size} B"
+                );
+                assert_lossless_delta(&previous.tree, after, &result);
+            }
+            Some("full") => {
+                assert_eq!(result["snapshot"]["tree"].as_str(), Some(after));
+                assert_eq!(result["snapshot"]["revision"], 2);
+            }
+            other => panic!("unexpected snapshot kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_edge_empty_and_trailing_newline() {
+        for (before, after) in [
+            ("", "a\n"),
+            ("a\n", ""),
+            ("a", "a\n"),
+            ("", "\n"),
+            ("\n", ""),
+        ] {
+            let previous = snapshot_revision(before, serde_json::Map::new());
+            let result = snapshot_delta_response(
+                &previous,
+                2,
+                after,
+                &serde_json::Map::new(),
+                &previous.url,
+            );
+            // A tiny new tree costs more as a patch than as `full`, so the
+            // transition is lossless without carrying a hunk set.
+            assert_eq!(
+                result["snapshot"]["kind"], "full",
+                "{before:?} -> {after:?}"
+            );
+            assert_eq!(result["snapshot"]["revision"], 2);
+            assert_eq!(result["snapshot"]["tree"].as_str(), Some(after));
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_padded_edits_replay_hunks_and_tree_change() {
+        let pad = |count: usize| {
+            (0..count)
+                .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+                .collect::<Vec<_>>()
+        };
+
+        // CRLF line endings keep their carriage returns.
+        let before_crlf = pad(40).join("\r\n");
+        let mut after_crlf_lines = pad(40);
+        after_crlf_lines[20] = "- row \"Changed\" [ref=e20]".to_string();
+        let after_crlf = after_crlf_lines.join("\r\n");
+
+        // Multibyte text stays byte-identical.
+        let utf8 = |changed: bool| {
+            (0..40)
+                .map(|i| {
+                    if changed && i == 30 {
+                        "- row \"héllo 日本語 changed\" [ref=e30]".to_string()
+                    } else {
+                        format!("- row \"héllo 日本語 {i}\" [ref=e{i}]")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Deletions at the start and at the end of the tree.
+        let lines = pad(40);
+        let full = lines.join("\n");
+        let without_head = lines[1..].join("\n");
+        let without_tail = lines[..39].join("\n");
+
+        for (before, after) in [
+            (before_crlf, after_crlf),
+            (utf8(false), utf8(true)),
+            (full, without_head),
+            (lines.join("\n"), without_tail),
+        ] {
+            let previous = snapshot_revision(&before, serde_json::Map::new());
+            let result = snapshot_delta_response(
+                &previous,
+                2,
+                &after,
+                &serde_json::Map::new(),
+                &previous.url,
+            );
+            assert_lossless_delta(&before, &after, &result);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_delta_size_cutoff_straddles_seventy_percent() {
+        let edit_before = "x".repeat(80);
+        let edit_after = "y".repeat(80);
+        let build = |padding: usize| {
+            (
+                format!("{}{edit_before}", "line\n".repeat(padding)),
+                format!("{}{edit_after}", "line\n".repeat(padding)),
+            )
+        };
+        // Both payloads the response may emit, plus the tree it replaces.
+        let payload = |padding: usize| {
+            let (before, after) = build(padding);
+            let hunks = diff::line_hunks(&before, &after);
+            let before_lines: Vec<&str> = before.split('\n').collect();
+            let after_lines: Vec<&str> = after.split('\n').collect();
+            let prefix = before_lines
+                .iter()
+                .zip(&after_lines)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = before_lines[prefix..]
+                .iter()
+                .rev()
+                .zip(after_lines[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let tree_change = json!({
+                "startLine": prefix,
+                "deleteCount": before_lines.len() - prefix - suffix,
+                "lines": after_lines[prefix..after_lines.len() - suffix],
+            });
+            let splice = serde_json::to_vec(&json!({
+                "kind": "delta",
+                "baseRevision": 1,
+                "revision": 2,
+                "changes": Vec::<Value>::new(),
+                "treeChange": tree_change,
+            }))
+            .unwrap()
+            .len();
+            let readable = serde_json::to_vec(&json!({
+                "kind": "delta",
+                "baseRevision": 1,
+                "revision": 2,
+                "changes": Vec::<Value>::new(),
+                "treeChange": tree_change,
+                "hunks": hunks,
+            }))
+            .unwrap()
+            .len();
+            (readable, splice, after.len())
+        };
+        let fits = |size: usize, tree_len: usize| size * 10 < tree_len * 7;
+        let first_fit = |index: fn(&(usize, usize, usize)) -> usize| {
+            (0..500)
+                .find(|&padding| {
+                    let (readable, splice, tree_len) = payload(padding);
+                    fits(index(&(readable, splice, tree_len)), tree_len)
+                })
+                .expect("payload was never cheaper than 70% of a padded tree")
+        };
+        let splice_padding = first_fit(|sizes| sizes.1);
+        let readable_padding = first_fit(|sizes| sizes.0);
+        assert!(splice_padding > 0);
+        assert!(readable_padding > splice_padding);
+        let (_, previous_splice, previous_len) = payload(splice_padding - 1);
+        assert!(previous_splice * 10 >= previous_len * 7);
+        let (previous_readable, _, readable_len) = payload(readable_padding - 1);
+        assert!(previous_readable * 10 >= readable_len * 7);
+
+        let respond = |padding: usize| {
+            let (before, after) = build(padding);
+            let previous = snapshot_revision(&before, serde_json::Map::new());
+            let result = snapshot_delta_response(
+                &previous,
+                2,
+                &after,
+                &serde_json::Map::new(),
+                &previous.url,
+            );
+            (before, after, result)
+        };
+
+        // Below the splice threshold even the smallest delta costs too much.
+        let (_, smaller_after, result) = respond(splice_padding - 1);
+        assert_eq!(result["snapshot"]["kind"], "full");
+        assert_eq!(result["snapshot"]["revision"], 2);
+        assert_eq!(
+            result["snapshot"]["tree"].as_str(),
+            Some(smaller_after.as_str())
+        );
+
+        // The splice fits but the duplicated hunks do not: ship the splice only.
+        let (before, after, result) = respond(splice_padding);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        assert!(result["snapshot"].get("hunks").is_none());
+        assert_lossless_delta(&before, &after, &result);
+
+        // Near the readable threshold the splice remains the cheaper payload.
+        let (before, after, result) = respond(readable_padding - 1);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        assert!(result["snapshot"].get("hunks").is_none());
+        assert_lossless_delta(&before, &after, &result);
+
+        // Past it both fields fit and the readable hunk diff ships.
+        let (before, after, result) = respond(readable_padding);
+        assert_eq!(result["snapshot"]["kind"], "delta");
+        assert!(result["snapshot"].get("hunks").is_some());
+        assert_lossless_delta(&before, &after, &result);
+    }
+
+    #[test]
+    fn test_snapshot_delta_separated_edits_never_exceed_full_size() {
+        // ctate's repro: an 80-row tree edited at rows 1 and 78 sent a 2612 B
+        // delta where `full` was 2277 B, because the cutoff measured `hunks` and
+        // `treeChange` separately instead of the combined payload.
+        let before_lines: Vec<String> = (0..80)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut after_lines = before_lines.clone();
+        after_lines[1] = "- row \"Changed One\" [ref=e1]".to_string();
+        after_lines[78] = "- row \"Changed Two\" [ref=e78]".to_string();
+        let before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+        let refs = serde_json::Map::new();
+
+        let previous = snapshot_revision(&before, refs.clone());
+        assert_delta_never_larger_than_full(&previous, &after, &refs);
+        let result = snapshot_delta_response(&previous, 2, &after, &refs, &previous.url);
+        assert_eq!(result["snapshot"]["kind"], "full");
+        assert_eq!(result["snapshot"]["tree"].as_str(), Some(after.as_str()));
+
+        // The same invariant across deltas of different shapes.
+        let one_edit_rows: Vec<String> = (0..300)
+            .map(|i| format!("- row \"Row {i}\" [ref=e{i}]"))
+            .collect();
+        let mut one_edit = one_edit_rows.clone();
+        one_edit[150] = "- row \"Changed\" [ref=e150]".to_string();
+        let previous = snapshot_revision(&one_edit_rows.join("\n"), refs.clone());
+        assert_delta_never_larger_than_full(&previous, &one_edit.join("\n"), &refs);
+    }
+
+    #[test]
+    fn test_snapshot_delta_beyond_hunk_limits_keeps_small_tree_change_delta() {
+        // A 303 KB tree edited in one row returned `full` once the bounded hunk
+        // diff hit its byte limit, dropping the cheap splice the base shipped.
+        let padded: Vec<String> = (0..6_000)
+            .map(|i| format!("- row \"Row {i} {}\" [ref=e{i}]", "x".repeat(32)))
+            .collect();
+        let many_lines: Vec<String> = (0..21_000).map(|i| format!("- row {i}")).collect();
+        for (before_lines, edit_index) in [(padded, 3_000), (many_lines, 10_000)] {
+            let mut after_lines = before_lines.clone();
+            after_lines[edit_index] = format!("{} changed", after_lines[edit_index]);
+            let before = before_lines.join("\n");
+            let after = after_lines.join("\n");
+            assert!(
+                diff::line_hunks_bounded(&before, &after).is_none(),
+                "fixture must exceed the bounded hunk diff limits"
+            );
+
+            let refs = serde_json::Map::new();
+            let previous = snapshot_revision(&before, refs.clone());
+            let result = snapshot_delta_response(&previous, 2, &after, &refs, &previous.url);
+            assert_eq!(result["snapshot"]["kind"], "delta");
+            assert!(
+                result["snapshot"].get("hunks").is_none(),
+                "hunks are only shipped when the bounded diff ran"
+            );
+            let delta_size = serde_json::to_vec(&result["snapshot"]).unwrap().len();
+            assert!(
+                delta_size < 1_024,
+                "single-row edit delta grew to {delta_size} B"
+            );
+            assert!(
+                (delta_size as u128) * 10 < (after.len() as u128) * 7,
+                "single-row edit delta must stay under the cutoff"
+            );
+            assert_eq!(
+                replay_tree_change(&before, &result["snapshot"]["treeChange"]),
+                after
+            );
+        }
     }
 
     #[test]
@@ -30613,21 +35007,20 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({ "action": "launch", "cdpPort": 9222, "allowedDomains": ["example.com"] }))
         );
-        let attached =
-            AttachedTarget::Firefox("ws://127.0.0.1:9333/session?devtools=6080".to_string());
+        let attached = AttachedTarget::BiDi("ws://127.0.0.1:9333/session".to_string());
         assert_eq!(
             resolve_launch_target(&cmd, Some(&attached)),
             Some(json!({
                 "action": "launch",
-                "cdpUrl": "ws://127.0.0.1:9333/session?devtools=6080",
+                "cdpUrl": "ws://127.0.0.1:9333/session",
                 "allowedDomains": ["example.com"]
             }))
         );
     }
 
     #[test]
-    fn test_firefox_attach_does_not_persist_an_inferred_engine() {
-        let attached = AttachedTarget::Firefox("9333".to_string());
+    fn test_bidi_attach_does_not_persist_an_inferred_engine() {
+        let attached = AttachedTarget::BiDi("9333".to_string());
         let reconnect =
             resolve_launch_target(&json!({ "action": "launch" }), Some(&attached)).unwrap();
         assert_eq!(reconnect, json!({ "action": "launch", "cdpUrl": "9333" }));
@@ -30637,17 +35030,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 .get(Key::Engine),
             None
         );
-        assert!(launch_targets_firefox(None, false, Some(&attached)));
-        assert!(launch_targets_firefox(
+        assert!(launch_targets_bidi(None, Some(&attached)));
+        assert!(launch_targets_bidi(
             Some("firefox"),
-            false,
             Some(&AttachedTarget::CdpPort(9333))
         ));
-        assert!(!launch_targets_firefox(
-            Some("chrome"),
-            false,
-            Some(&attached)
-        ));
+        assert!(!launch_targets_bidi(Some("chrome"), Some(&attached)));
         let configured =
             launch_envelope_patch(&json!({ "action": "launch", "engine": "firefox" }), None)
                 .unwrap();
@@ -30663,7 +35051,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         let (_env, mut state) = isolated_state();
         state.settings = Running::defaults();
         state.settings.set(Key::Cdp, json!("9333"));
-        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+        state.attached_target = Some(AttachedTarget::BiDi("9333".to_string()));
         state.engine = "firefox".to_string();
         let reconnect = resolve_launch_target(
             &json!({ "action": "launch" }),
@@ -30692,32 +35080,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[test]
     fn test_firefox_attach_target_keeps_an_explicit_engine_switch() {
-        let target = AttachedTarget::Firefox("9333".to_string());
+        let target = AttachedTarget::BiDi("9333".to_string());
         let command = json!({ "action": "launch", "engine": "chrome" });
         assert_eq!(
             resolve_launch_target(&command, Some(&target)),
             Some(json!({ "action": "launch", "engine": "chrome", "cdpUrl": "9333" }))
         );
-    }
-
-    #[tokio::test]
-    async fn test_firefox_attach_detection_preserves_explicit_devtools() {
-        for (suffix, explicit) in [
-            ("/session", false),
-            ("/session?devtools=6080", true),
-            ("/session?devtools=6000", true),
-        ] {
-            let target = format!("ws://127.0.0.1:9333{suffix}");
-            let AttachConnection::Firefox(parsed) =
-                detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
-                    .await
-                    .unwrap()
-            else {
-                panic!("expected a Firefox attach target");
-            };
-            assert_eq!(parsed.bidi_url, "ws://127.0.0.1:9333/session");
-            assert_eq!(parsed.devtools_explicit, explicit);
-        }
     }
 
     async fn bare_cdp_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -30757,68 +35125,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[tokio::test]
-    async fn bare_websocket_root_uses_cdp_before_firefox_detection() {
-        let (target, server) = bare_cdp_server().await;
-
-        let AttachConnection::Cdp(prepared) =
-            detect_attach_connection(&target, None, &crate::tls::TrustOptions::default())
-                .await
-                .unwrap()
-        else {
-            panic!("a local CDP server at a bare WebSocket root must win");
-        };
-
-        assert_eq!(prepared.ws_url(), target);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn detect_attempts_cdp_before_returning_a_firefox_parse_error() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = accepted.clone();
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-
-        let connection = detect_attach_connection(
-            &format!("ws://127.0.0.1:{port}/session?devtools=nope"),
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await;
-        let error = connection.err().expect("invalid Firefox target must fail");
-
-        assert!(accepted.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(
-            error.starts_with("CDP WebSocket connect failed:"),
-            "{error}"
-        );
-        assert!(error.contains("invalid devtools port"), "{error}");
-        server.abort();
-    }
-
-    #[test]
-    fn test_cdp_and_firefox_attach_failure_keeps_both_errors() {
-        assert_eq!(
-            combine_cdp_and_firefox_attach_errors(
-                "CDP discovery failed: connection refused",
-                "http://127.0.0.1:9333?devtools=6080",
-                "handshake failed"
-            ),
-            "CDP discovery failed: connection refused; WebDriver BiDi: no Firefox remote agent for http://127.0.0.1:9333 (handshake failed)"
-        );
-        assert_eq!(
-            target_label("https://user:pass@[::1]:9333/session?token=secret"),
-            "https://[::1]:9333"
-        );
-    }
-
-    #[tokio::test]
     async fn test_inherited_cdp_attach_refuses_allowed_domains() {
         let guard = EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
         guard.remove("AGENT_BROWSER_ALLOWED_DOMAINS");
@@ -30839,6 +35145,17 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
 
     #[tokio::test]
     async fn test_close_clears_attached_target() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SESSION",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        guard.remove("XDG_RUNTIME_DIR");
+        guard.remove("AGENT_BROWSER_NAMESPACE");
+        guard.set("AGENT_BROWSER_SESSION", "close-clears-attached-target");
         let mut state = DaemonState::new();
         state.attached_target = Some(AttachedTarget::CdpPort(9222));
         handle_close(&mut state).await.unwrap();
@@ -31589,7 +35906,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 &Connection::Cdp("ws://127.0.0.1:9222/session".to_string()),
                 "firefox"
             ),
-            Some(AttachedTarget::Firefox(
+            Some(AttachedTarget::BiDi(
                 "ws://127.0.0.1:9222/session".to_string()
             ))
         );
@@ -31610,12 +35927,24 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(!AttachedTarget::CdpPort(9222).is_remote());
         assert!(!AttachedTarget::AutoConnect.is_remote());
         assert!(!url("9222"));
-        assert!(!url("localhost:9222"));
+        assert!(url("localhost:9222"));
         assert!(!url("http://127.0.0.1:9222"));
         assert!(!url("ws://[::1]:9222/devtools/browser/x"));
         assert!(url("wss://chrome.example.com/?token=t"));
         assert!(url("ws://user:pw@10.0.0.5:9222"));
         assert!(url("http://browser.internal:9222"));
+    }
+
+    #[test]
+    fn test_attached_target_remote_uses_the_parsed_url_host() {
+        let url = |u: &str| AttachedTarget::CdpUrl(u.to_string()).is_remote();
+        assert!(!url("4444"));
+        assert!(!url("http://127.0.0.1:4444"));
+        assert!(!url("http://localhost:4444"));
+        assert!(!url("http://[::1]:4444"));
+        assert!(url("http://3232235777:4444"));
+        assert!(url("https://grid.example.com:4444"));
+        assert!(url("localhost:4444"));
     }
 
     #[test]
@@ -31804,6 +36133,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 None,
                 super::super::flow::load_flow("cart", None).ok().as_ref(),
                 &Running::from_env(),
+                None,
             ),
             vec!["flow_run".to_string(), "flow_write:s1r1".to_string()]
         );
@@ -32584,14 +36914,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             error,
             "--capture flow is not supported with --engine firefox"
         );
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
     async fn a_rejected_firefox_option_leaves_the_running_browser_open() {
         let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let rejected = Patch::from_entries([
             (Key::Engine, Requested::Set(json!("firefox"))),
             (Key::Capture, Requested::Set(json!(["flow"]))),
@@ -32606,7 +36936,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             error,
             "--capture flow is not supported with --engine firefox"
         );
-        assert!(state.firefox.is_some());
+        assert!(state.bidi.is_some());
     }
 
     #[tokio::test]
@@ -32827,15 +37157,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[test]
     fn test_auto_launch_error_context_names_a_firefox_attach() {
-        for target in [
-            "ws://127.0.0.1:9333/session",
-            "ws://127.0.0.1:9333/session?devtools=6080",
-        ] {
-            assert_eq!(
-                auto_launch_error_context(&Connection::Cdp(target.into()), None),
-                "Firefox attach failed"
-            );
-        }
         assert_eq!(
             auto_launch_error_context(&Connection::Cdp("9333".into()), Some("firefox")),
             "Firefox attach failed"
@@ -32856,7 +37177,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(result["error"]
             .as_str()
             .unwrap()
-            .starts_with("CDP connection failed: Invalid CDP target:"));
+            .starts_with("CDP connection failed: Invalid endpoint."));
     }
 
     #[tokio::test]
@@ -33149,6 +37470,341 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "**/dashboard",
             "http://localhost:3000/settings"
         ));
+    }
+
+    // wait <selector> resolves CSS, `text=` and `xpath=` lookups, not just raw
+    // querySelector input (#2405).
+    #[test]
+    fn test_wait_selector_expression_handles_xpath_and_text() {
+        use super::selector_state_expression;
+
+        let xpath = selector_state_expression("xpath=//a[@href]", "attached");
+        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("//a[@href]"), "{xpath}");
+        assert!(!xpath.contains("querySelector"), "{xpath}");
+
+        let text = selector_state_expression("text=Sign in", "visible");
+        assert!(text.contains("const needle = \"Sign in\""), "{text}");
+        assert!(!text.contains("querySelector(\"text="), "{text}");
+
+        let css = selector_state_expression("#ready", "attached");
+        assert!(css.contains("querySelector(\"#ready\")"), "{css}");
+    }
+
+    // Only a lookup the browser rejects as invalid syntax ends a wait at once.
+    // The state predicate is caught on its own and counted as a miss, so an
+    // element that is briefly unreadable keeps the wait polling (#2405).
+    #[test]
+    fn test_wait_selector_probe_fails_fast_only_on_an_invalid_lookup() {
+        use super::{selector_probe_expression, INVALID_SELECTOR_KEY};
+
+        let probe = selector_probe_expression("@invalid[", "visible");
+        assert!(probe.contains("let waitElement;"), "{probe}");
+        assert!(
+            probe.contains("document.querySelector(\"@invalid[\")"),
+            "{probe}"
+        );
+        // The predicate binds its own `el` from the probe's local, so the
+        // looked-up element is never shadowed by a self-referencing binding.
+        assert!(probe.contains("const el = waitElement;"), "{probe}");
+        // Chrome and Firefox report a bad CSS or XPath lookup under these names.
+        assert!(probe.contains("e.name === 'SyntaxError'"), "{probe}");
+        assert!(
+            probe.contains("e.name === 'InvalidExpressionError'"),
+            "{probe}"
+        );
+        assert_eq!(probe.matches(INVALID_SELECTOR_KEY).count(), 1, "{probe}");
+
+        // The lookup is caught before the predicate runs, and the predicate's
+        // own catch reports a miss instead of an invalid selector.
+        let (lookup, predicate) = probe
+            .split_once(INVALID_SELECTOR_KEY)
+            .map(|(before, after)| (before.to_string(), after.to_string()))
+            .expect("a lookup catch");
+        assert!(lookup.contains("let waitElement;"), "{probe}");
+        assert!(!lookup.contains("getBoundingClientRect"), "{probe}");
+        assert!(predicate.contains("{ matched: false }"), "{probe}");
+
+        // XPath lookups get the same split, so a predicate throw cannot pass as
+        // a bad expression.
+        let xpath = selector_probe_expression("xpath=//a[", "hidden");
+        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("InvalidExpressionError"), "{xpath}");
+        assert!(xpath.contains("{ matched: false }"), "{xpath}");
+    }
+
+    // A poll that lost its frame or session is retried; anything else fails.
+    #[test]
+    fn test_wait_transient_errors_cover_a_frame_between_contexts() {
+        use super::is_transient_wait_error;
+
+        assert!(is_transient_wait_error(
+            "Could not resolve the selected frame's execution context"
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Execution context was destroyed."
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Session with given id not found"
+        ));
+        assert!(is_transient_wait_error(
+            "CDP error (Runtime.evaluate): No frame for given id found"
+        ));
+        assert!(!is_transient_wait_error(
+            "CDP error (Runtime.evaluate): Cannot read properties of null"
+        ));
+    }
+
+    #[test]
+    fn test_wait_guarded_match_expression_treats_throws_as_misses() {
+        use super::guarded_match_expression;
+
+        let expression = guarded_match_expression("!!(window.appReady)");
+        assert!(
+            expression.contains("!!(!!(window.appReady))"),
+            "{expression}"
+        );
+        assert!(expression.contains("matched: false"), "{expression}");
+    }
+
+    #[test]
+    fn test_wait_element_state_expression_covers_each_state() {
+        use super::element_state_expression;
+
+        assert_eq!(element_state_expression("el", "attached"), "!!(el)");
+        assert_eq!(element_state_expression("el", "detached"), "!(el)");
+
+        let hidden = element_state_expression("el", "hidden");
+        assert!(hidden.contains("if (!el) return true;"), "{hidden}");
+        assert!(hidden.contains("parseFloat(s.opacity) === 0"), "{hidden}");
+
+        let visible = element_state_expression("el", "visible");
+        assert!(visible.contains("if (!el) return false;"), "{visible}");
+        assert!(visible.contains("getBoundingClientRect"), "{visible}");
+    }
+
+    // Ref state polls run against the resolved element, so the state applies to
+    // the ref rather than to a selector string parsed as CSS (#2405).
+    #[test]
+    fn test_wait_ref_state_function_binds_the_resolved_element() {
+        use super::ref_state_function;
+
+        assert_eq!(
+            ref_state_function("attached"),
+            "function() { return true; }"
+        );
+        assert_eq!(
+            ref_state_function("detached"),
+            "function() { return false; }"
+        );
+        for state in ["visible", "hidden"] {
+            let function = ref_state_function(state);
+            assert!(function.starts_with("function() { return "), "{function}");
+            assert!(function.contains("const el = this;"), "{function}");
+        }
+    }
+
+    #[test]
+    fn test_wait_ref_gone_errors_match_a_removed_element() {
+        use super::ref_is_gone;
+
+        assert!(ref_is_gone("Element not found: @e1"));
+        assert!(ref_is_gone(
+            "Ref @e1 is from a document that is no longer loaded (the page navigated or the frame was removed). Take a new snapshot and use a fresh ref."
+        ));
+        assert!(ref_is_gone("Frame f1 not found in active tab"));
+        assert!(ref_is_gone(
+            "Could not locate element with role=button name=Outer"
+        ));
+        assert!(ref_is_gone(
+            "Stale ref for role=button name=Outer cannot be recovered: the snapshot had several matching elements. Run snapshot again and use a fresh ref."
+        ));
+        // An unknown ref is a typo, not a detached element: it must fail fast.
+        assert!(!ref_is_gone("Unknown ref: e9"));
+        // A session that detached took the frame, and with it the element.
+        assert!(ref_is_gone(
+            "CDP error (Runtime.callFunctionOn): Target closed: CDP session S-FRAME detached"
+        ));
+        assert!(ref_is_gone(
+            "CDP error (Runtime.evaluate): Session with given id not found"
+        ));
+    }
+
+    /// A frame that moves between the page's process and its own out-of-process
+    /// target mid-wait keeps its logical frame id, so the wait re-resolves the
+    /// session and context hosting it instead of failing on the old session
+    /// (#2842).
+    #[tokio::test]
+    async fn test_wait_scope_rebinds_a_frame_that_moves_between_processes() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/test",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let session = command["sessionId"].as_str().unwrap_or_default();
+                let frame_tree = match session {
+                    "top" => json!({
+                        "frame": { "id": "top", "url": "https://top.test/" },
+                        "childFrames": [{
+                            "frame": { "id": "f1", "parentId": "top", "url": "https://frame.test/" }
+                        }]
+                    }),
+                    "oopif-sid" => json!({
+                        "frame": { "id": "f1", "url": "https://frame.test/live" }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": { "frameTree": frame_tree } });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+
+        let mut scope = super::WaitScope::resolve(&state, "top", Some("f1"))
+            .await
+            .expect("the selected frame resolves");
+        let frame_scope = |scope: &super::WaitScope| match scope {
+            super::WaitScope::Frame {
+                top_session_id,
+                frame_id,
+                host_session_id,
+                dedicated,
+                context_id,
+            } => (
+                top_session_id.clone(),
+                frame_id.clone(),
+                host_session_id.clone(),
+                *dedicated,
+                *context_id,
+            ),
+            super::WaitScope::Page { .. } => panic!("a frame selection must be a frame scope"),
+        };
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "oopif-sid".to_string(),
+                true,
+                None
+            )
+        );
+
+        // A navigation moves the frame into the page's process: the same wait
+        // re-resolves to the page session and the frame's own context.
+        state.iframe_sessions.clear();
+        state
+            .frame_contexts
+            .insert(("top".to_string(), "f1".to_string()), 42);
+        assert!(
+            scope.rebind(&mut state).await,
+            "the frame is still attached"
+        );
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "top".to_string(),
+                false,
+                Some(42)
+            )
+        );
+
+        // And back to its own out-of-process target, where the frame is the
+        // session's top document and carries no context id.
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        assert!(scope.rebind(&mut state).await);
+        assert_eq!(
+            frame_scope(&scope),
+            (
+                "top".to_string(),
+                "f1".to_string(),
+                "oopif-sid".to_string(),
+                true,
+                None
+            )
+        );
+
+        server.abort();
+    }
+
+    /// A frame that left the page cannot be re-bound, so the wait keeps polling
+    /// to its deadline instead of erroring on the frame it started with.
+    #[tokio::test]
+    async fn test_wait_scope_rebind_reports_a_frame_that_left_the_page() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/test",
+            listener.local_addr().unwrap()
+        );
+        // The page frame tree lists the frame while it is attached, then stops.
+        let trees = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            vec![
+                json!({
+                    "frame": { "id": "top", "url": "https://top.test/" },
+                    "childFrames": [{
+                        "frame": { "id": "f1", "parentId": "top", "url": "https://frame.test/" }
+                    }]
+                }),
+                json!({ "frame": { "id": "top", "url": "https://top.test/" } }),
+            ],
+        )));
+        let served = trees.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let session = command["sessionId"].as_str().unwrap_or_default();
+                let frame_tree = if session == "oopif-sid" {
+                    json!({ "frame": { "id": "f1", "url": "https://frame.test/" } })
+                } else {
+                    let mut trees = served.lock().unwrap();
+                    if trees.len() > 1 {
+                        trees.pop_front().unwrap()
+                    } else {
+                        trees.front().cloned().unwrap_or_default()
+                    }
+                };
+                let reply = json!({ "id": command["id"], "result": { "frameTree": frame_tree } });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, url.clone()));
+        state
+            .iframe_sessions
+            .insert("f1".to_string(), "oopif-sid".to_string());
+        let mut scope = super::WaitScope::resolve(&state, "top", Some("f1"))
+            .await
+            .expect("the oopif resolves from the page frame tree");
+
+        state.iframe_sessions.clear();
+        assert!(!scope.rebind(&mut state).await);
+
+        server.abort();
     }
 
     #[tokio::test]
@@ -34236,7 +38892,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .unwrap();
 
         let (ff, _tx, _calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         settle_awaited_settings(&mut state, &mut outcome);
 
         assert_eq!(state.settings.user_agent().as_deref(), Some("ProbeUA/5"));
@@ -34259,7 +38915,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings.set(Key::Cdp, json!("9333"));
         state.settings.set(Key::Engine, json!("firefox"));
         let (ff, _tx, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (env, state, calls)
     }
 
@@ -34426,7 +39082,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.settings = Running::defaults();
         state.settings.set(Key::Cdp, json!("9333"));
         state.settings.set(Key::Engine, json!("firefox"));
-        state.attached_target = Some(AttachedTarget::Firefox("9333".to_string()));
+        state.attached_target = Some(AttachedTarget::BiDi("9333".to_string()));
         apply_settings_patch(
             &mut state,
             &patch_with(vec![(Key::Engine, Requested::Default)]),
@@ -34817,24 +39473,33 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         settings.set(Key::Provider, json!("browserbox"));
         let launch = json!({ "action": "launch", "plugins": provider_plugins() });
 
-        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&launch, "launch", false, None, None, &settings, None);
 
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         assert!(!actions.contains(&"plugin:stealth:launch.mutate".to_string()));
 
         // A local launch still gates the launch mutators.
-        let local =
-            policy_actions_for_command(&launch, "launch", false, None, None, &Running::defaults());
+        let local = policy_actions_for_command(
+            &launch,
+            "launch",
+            false,
+            None,
+            None,
+            &Running::defaults(),
+            None,
+        );
         assert!(local.contains(&"plugin:stealth:launch.mutate".to_string()));
         assert!(!local.contains(&"plugin:browserbox:browser.provider".to_string()));
 
         // A named target wins over the settings, and ios has no plugin provider.
         let named = json!({ "action": "launch", "cdpPort": 9222, "plugins": provider_plugins() });
-        let actions = policy_actions_for_command(&named, "launch", false, None, None, &settings);
+        let actions =
+            policy_actions_for_command(&named, "launch", false, None, None, &settings, None);
         assert!(!actions.contains(&"plugin:browserbox:browser.provider".to_string()));
         let mut ios = Running::defaults();
         ios.set(Key::Provider, json!("ios"));
-        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &ios);
+        let actions = policy_actions_for_command(&launch, "launch", false, None, None, &ios, None);
         assert!(!actions.iter().any(|a| a.starts_with("plugin:browserbox")));
     }
 
@@ -35177,8 +39842,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let launch = json!({ "action": "launch", "plugins": provider_plugins() });
 
         for (cmd, action, implicit) in [(&navigate, "navigate", true), (&launch, "launch", false)] {
-            let actions =
-                policy_actions_for_command(cmd, action, implicit, Some(&attached), None, &settings);
+            let actions = policy_actions_for_command(
+                cmd,
+                action,
+                implicit,
+                Some(&attached),
+                None,
+                &settings,
+                None,
+            );
             assert!(
                 actions.contains(&"plugin:browserbox:browser.provider".to_string()),
                 "{action}: {actions:?}"
@@ -35193,6 +39865,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             Some(&attached),
             None,
             &Running::defaults(),
+            None,
         );
         assert!(actions.contains(&"plugin:browserbox:browser.provider".to_string()));
     }
@@ -36442,11 +41115,20 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 while let Some(Ok(Message::Text(text))) = ws.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
-                    let refusal = json!({
-                        "id": request["id"],
-                        "error": { "code": -32601, "message": "no CDP on this port" },
-                    });
-                    if ws.send(Message::Text(refusal.to_string())).await.is_err() {
+                    let reply = match request["method"].as_str() {
+                        Some("browsingContext.getTree") => json!({
+                            "type": "error",
+                            "id": request["id"],
+                            "error": "invalid session id",
+                            "message": "no BiDi session on this endpoint",
+                        }),
+                        _ => json!({
+                            "type": "success",
+                            "id": request["id"],
+                            "result": { "ready": true, "message": "ready" },
+                        }),
+                    };
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
                         break;
                     }
                 }
@@ -36552,7 +41234,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let direct = json!({
             "id": "1",
             "action": "launch",
-            "cdpUrl": "ws://127.0.0.1:9/session?devtools=6080",
+            "cdpUrl": format!("ws://127.0.0.1:{port}/session"),
             "restoreKey": "next-session",
         });
         let probed =
@@ -36574,14 +41256,14 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 let previous = state.settings.clone();
                 let session_name = state.session_name.clone();
                 let (ff, _, calls) = bidi::session::tests::fake_session().await;
-                state.firefox = Some(ff);
+                state.bidi = Some(ff);
 
                 let resp = execute_command(cmd, &mut state).await;
 
                 assert_eq!(resp["success"], false, "{key:?} {resp}");
                 let error = resp["error"].as_str().unwrap_or("");
                 assert!(error.contains(expected), "{key:?} {resp}");
-                assert!(state.firefox.is_some(), "{key:?} {error}");
+                assert!(state.bidi.is_some(), "{key:?} {error}");
                 assert!(
                     !calls
                         .lock()
@@ -36601,40 +41283,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     }
 
     #[tokio::test]
-    async fn test_a_session_endpoint_is_parsed_while_a_port_is_detected_over_bidi() {
-        let parsed = detect_attach_connection(
-            "ws://127.0.0.1:9/session?devtools=6080",
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await
-        .unwrap();
-        let AttachConnection::Firefox(target) = parsed else {
-            panic!("a /session endpoint is Firefox without a probe");
-        };
-        assert_eq!(target.bidi_url, "ws://127.0.0.1:9/session");
-        assert!(target.devtools_explicit);
-
-        let (port, handshakes, server) = bidi_only_server().await;
-        let detected = detect_attach_connection(
-            &port.to_string(),
-            None,
-            &crate::tls::TrustOptions::default(),
-        )
-        .await
-        .unwrap();
-        let AttachConnection::Firefox(target) = detected else {
-            panic!("a port that refuses CDP but answers the BiDi handshake is Firefox");
-        };
-        assert_eq!(target.bidi_url, format!("ws://127.0.0.1:{port}/session"));
-        assert!(!target.devtools_explicit);
-        assert!(handshakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn test_a_positional_attach_carries_the_user_agent_and_ignores_launch_only_flags() {
-        use crate::native::bidi::session::tests::{fake_bidi_with, fake_devtools};
+        use crate::native::bidi::session::tests::fake_bidi_with;
 
         let (_env, mut state) = isolated_state();
         state.settings = Running::defaults();
@@ -36658,16 +41308,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 _ => json!({}),
             })
             .await;
-        let devtools_port = match fake_devtools().await {
-            bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
-            bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
-        };
 
         let resp = execute_command(
             &json!({
                 "id": "1",
                 "action": "launch",
-                "cdpUrl": format!("{bidi_url}/session?devtools={devtools_port}"),
+                "cdpUrl": format!("{bidi_url}/session"),
                 "settings": {
                     "user-agent": "CarriedUA/1.0",
                     "allow-file-access": true,
@@ -36752,7 +41398,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
     #[tokio::test]
     async fn test_a_local_session_attaching_to_firefox_ignores_launch_only_flags() {
-        use crate::native::bidi::session::tests::{fake_bidi_with, fake_devtools};
+        use crate::native::bidi::session::tests::fake_bidi_with;
 
         for (named, settings) in [
             (true, json!({ "allow-file-access": true, "webgpu": true })),
@@ -36778,11 +41424,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                     _ => json!({}),
                 })
                 .await;
-            let devtools_port = match fake_devtools().await {
-                bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
-                bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
-            };
-            let target = format!("{bidi_url}/session?devtools={devtools_port}");
+            let target = format!("{bidi_url}/session");
 
             let resp = execute_command(
                 &json!({
@@ -36796,8 +41438,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .await;
 
             assert_eq!(resp["success"], true, "{named} {resp}");
-            assert!(state.firefox.is_some(), "{named} {resp}");
-            assert_eq!(state.attached_target, Some(AttachedTarget::Firefox(target)));
+            assert!(state.bidi.is_some(), "{named} {resp}");
+            assert_eq!(state.attached_target, Some(AttachedTarget::BiDi(target)));
             let reported = |option: &str| -> Value {
                 resp["data"]["lifecycle"]["settings"]["changes"]
                     .as_array()
@@ -37047,7 +41689,7 @@ mod firefox_routing_tests {
         let mut state = DaemonState::new();
         let (ff, tx, calls) = fake_session().await;
         std::mem::forget(tx);
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         (state, calls)
     }
 
@@ -37079,7 +41721,7 @@ mod firefox_routing_tests {
             json!({"contexts": []}),
             json!({}),
         ]).await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         assert_eq!(handle_session_info(&state).await.unwrap()["pageCount"], 2);
         assert_eq!(handle_session_info(&state).await.unwrap()["pageCount"], 0);
         assert!(handle_session_info(&state)
@@ -37096,7 +41738,7 @@ mod firefox_routing_tests {
         state.settings.set(Key::NoAutoDialog, json!(true));
         state.auto_dialog = false;
         let (ff, events, calls) = fake_session().await;
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.start_dialog_handler();
         let task_id = state.dialog_handler_task.as_ref().unwrap().id();
         let accepts = || {
@@ -37130,7 +41772,7 @@ mod firefox_routing_tests {
         events.send(prompt("confirm")).unwrap();
         for _ in 0..3 {
             state
-                .firefox
+                .bidi
                 .as_ref()
                 .unwrap()
                 .auto_dialog_changed
@@ -37158,7 +41800,7 @@ mod firefox_routing_tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(accepts(), 1);
         assert_eq!(state.dialog_handler_task.as_ref().unwrap().id(), task_id);
-        let client = Arc::downgrade(&state.firefox.as_ref().unwrap().bidi);
+        let client = Arc::downgrade(&state.bidi.as_ref().unwrap().bidi);
         close_all_browser_backends(&mut state).await.unwrap();
         assert!(state.dialog_handler_task.is_none());
         assert!(client.upgrade().is_none());
@@ -37175,18 +41817,15 @@ mod firefox_routing_tests {
         .await;
         assert_eq!(resp["success"], false);
         let error = resp["error"].as_str().unwrap();
-        assert!(
-            error.contains("No Firefox WebDriver BiDi endpoint"),
-            "{error}"
-        );
-        assert!(state.firefox.is_none());
+        assert!(error.contains("No WebDriver BiDi endpoint"), "{error}");
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
     async fn pin_tab_is_refused_for_an_attached_firefox_before_anything_changes() {
         let _guard = clean_env();
         let (mut state, _calls) = firefox_state().await;
-        assert!(state.firefox.as_ref().unwrap().is_attached());
+        assert!(state.bidi.as_ref().unwrap().is_attached());
         let before = state.settings.clone();
         let patch = Patch::from_entries(vec![(Key::PinTab, Requested::Set(json!(true)))]);
 
@@ -37196,9 +41835,26 @@ mod firefox_routing_tests {
             Err(error) => error,
         };
 
-        assert_eq!(error, FIREFOX_ATTACH_PIN_TAB_ERROR);
+        assert_eq!(error, ATTACH_PIN_TAB_ERROR);
         assert!(!state.pin_tab);
         assert_eq!(state.settings, before);
+    }
+
+    #[tokio::test]
+    async fn set_session_pin_follows_whether_the_webdriver_session_is_owned() {
+        let _guard = clean_env();
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub());
+        assert_eq!(
+            set_session_pin(&mut state, true).unwrap_err(),
+            ATTACH_PIN_TAB_ERROR
+        );
+        assert!(!state.pin_tab);
+
+        let mut state = DaemonState::new();
+        state.webdriver = Some(WebDriverSession::stub_owned());
+        set_session_pin(&mut state, true).unwrap();
+        assert!(state.pin_tab);
     }
 
     #[tokio::test]
@@ -37215,7 +41871,7 @@ mod firefox_routing_tests {
             error.contains("--allowed-domains") && error.contains("--restore"),
             "{error}"
         );
-        assert!(state.firefox.is_some(), "the running Firefox was closed");
+        assert!(state.bidi.is_some(), "the running Firefox was closed");
     }
 
     #[tokio::test]
@@ -37253,7 +41909,7 @@ mod firefox_routing_tests {
             e.contains("--allowed-domains") && e.contains("--restore"),
             "{e}"
         );
-        assert!(state.firefox.is_none());
+        assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
@@ -37414,10 +42070,10 @@ mod firefox_routing_tests {
     }
 
     #[tokio::test]
-    async fn chrome_only_action_errors_after_checking_attached_firefox_liveness() {
+    async fn unsupported_action_errors_after_checking_attached_firefox_liveness() {
         let _guard = clean_env();
         let (mut state, calls) = firefox_state().await;
-        state.backend_type = BackendType::WebDriver;
+        state.webdriver = Some(WebDriverSession::stub());
         state.pending_dialog = Some(PendingDialog {
             dialog_type: "alert".into(),
             message: "hi".into(),
@@ -37426,13 +42082,16 @@ mod firefox_routing_tests {
         });
         let resp = execute_command(&json!({"id":"1","action":"trace_start"}), &mut state).await;
         let error = resp["error"].as_str().unwrap();
-        assert!(error.contains("`trace_start` is Chrome-only"), "{error}");
+        assert!(
+            error.contains("`trace_start` requires Chrome (CDP) and is not supported on BiDi"),
+            "{error}"
+        );
         assert!(!error.contains("WebDriver backend"), "{error}");
         let resp = execute_command(&json!({"id":"2","action":"vitals"}), &mut state).await;
         assert!(resp["error"]
             .as_str()
             .unwrap()
-            .contains("not supported on Firefox"));
+            .contains("not supported on BiDi"));
         assert!(calls.lock().unwrap().is_empty());
     }
 
@@ -37443,15 +42102,18 @@ mod firefox_routing_tests {
         state.engine = "firefox".into();
         state.settings.set(Key::Engine, json!("firefox"));
         let resp = execute_command(&json!({"id":"1","action":"vitals"}), &mut state).await;
-        assert_eq!(resp["error"], "`vitals` is not supported on Firefox");
-        assert!(state.firefox.is_none(), "no browser was launched");
+        assert_eq!(
+            resp["error"],
+            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
+        );
+        assert!(state.bidi.is_none(), "no browser was launched");
     }
 
     #[tokio::test]
     async fn dialog_on_a_background_tab_does_not_block_the_active_tab() {
         let _guard = clean_env();
         let (mut state, calls) = firefox_state().await;
-        let ff = state.firefox.as_mut().unwrap();
+        let ff = state.bidi.as_mut().unwrap();
         ff.contexts.record(&json!({"context": "ctx-background"}));
         state.pending_dialog = Some(PendingDialog {
             dialog_type: "confirm".into(),
@@ -37505,13 +42167,19 @@ mod firefox_routing_tests {
         guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
         let mut state = DaemonState::new();
         *state.domain_filter.write().await = Some(DomainFilter::new("blocked.test"));
+        let (bidi_url, _tx, _calls, _messages) =
+            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
+                Some("browsingContext.getTree") => json!({ "contexts": [] }),
+                _ => json!({}),
+            })
+            .await;
 
         let resp = execute_command(
             &json!({
                 "id": "1",
                 "action": "launch",
                 "settings": { "pin-tab": true },
-                "cdpUrl": "ws://127.0.0.1:9333/session"
+                "cdpUrl": format!("{bidi_url}/session")
             }),
             &mut state,
         )
@@ -37538,27 +42206,44 @@ mod firefox_routing_tests {
     #[tokio::test]
     async fn dead_attached_firefox_reattaches_when_in_place_settings_change() {
         let _guard = clean_env();
+        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created_in_mock = created.clone();
         let (bidi_url, _tx, _calls, messages) =
-            bidi::session::tests::fake_bidi_with(|v: &Value| match v["method"].as_str() {
-                Some("session.new") => json!({"capabilities": {"browserVersion": "150.0"}}),
-                Some("browsingContext.getTree") => json!({"contexts": [
-                    {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
-                    {"context": "ctx-2", "url": "https://b.example/", "userContext": "default"},
-                ]}),
-                Some("script.callFunction") => {
-                    json!({"type": "success", "result": {"type": "number", "value": 7}})
+            bidi::session::tests::fake_bidi_with_replies(move |v: &Value| {
+                match v["method"].as_str() {
+                    Some("session.status") => {
+                        bidi::session::tests::FakeReply::Result(json!({"ready": true, "message": ""}))
+                    }
+                    Some("session.new") => {
+                        created_in_mock.store(true, std::sync::atomic::Ordering::SeqCst);
+                        bidi::session::tests::FakeReply::Result(
+                            json!({"capabilities": {"browserName": "firefox", "browserVersion": "150.0"}}),
+                        )
+                    }
+                    Some("browsingContext.getTree") => {
+                        if !created_in_mock.load(std::sync::atomic::Ordering::SeqCst) {
+                            bidi::session::tests::FakeReply::Error {
+                                error: "invalid session id",
+                                message: "no session",
+                            }
+                        } else {
+                            bidi::session::tests::FakeReply::Result(json!({"contexts": [
+                                {"context": "ctx-1", "url": "https://a.example/", "userContext": "default"},
+                                {"context": "ctx-2", "url": "https://b.example/", "userContext": "default"},
+                            ]}))
+                        }
+                    }
+                    Some("script.callFunction") => bidi::session::tests::FakeReply::Result(
+                        json!({"type": "success", "result": {"type": "number", "value": 7}}),
+                    ),
+                    Some("script.evaluate") => bidi::session::tests::FakeReply::Result(
+                        json!({"type": "success", "result": {"type": "string", "value": "Reattached"}}),
+                    ),
+                    _ => bidi::session::tests::FakeReply::Result(json!({})),
                 }
-                Some("script.evaluate") => {
-                    json!({"type": "success", "result": {"type": "string", "value": "Reattached"}})
-                }
-                _ => json!({}),
             })
             .await;
-        let devtools_port = match bidi::session::tests::fake_devtools().await {
-            bidi::firefox::DevtoolsEndpoint::Tcp { port, .. } => port,
-            bidi::firefox::DevtoolsEndpoint::Unix(_) => unreachable!(),
-        };
-        let target = format!("{bidi_url}/session?devtools={devtools_port}");
+        let target = format!("{bidi_url}/session");
 
         let mut state = DaemonState::new();
         state.engine = "firefox".to_string();
@@ -37567,8 +42252,8 @@ mod firefox_routing_tests {
         state
             .settings
             .set(Key::UserAgent, json!("ReattachedAgent/1.0"));
-        state.attached_target = Some(AttachedTarget::Firefox(target));
-        state.firefox = Some(bidi::session::tests::fake_session_dead().await);
+        state.attached_target = Some(AttachedTarget::BiDi(target));
+        state.bidi = Some(bidi::session::tests::fake_session_dead().await);
 
         let resp = execute_command(
             &json!({
@@ -37616,11 +42301,11 @@ mod firefox_routing_tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             drop(listener);
-            format!("ws://127.0.0.1:{port}/session?devtools={port}")
+            format!("ws://127.0.0.1:{port}/session")
         };
         state.settings.set(Key::Cdp, json!(unreachable.clone()));
-        state.attached_target = Some(AttachedTarget::Firefox(unreachable));
-        state.firefox = Some(bidi::session::tests::fake_session_dead().await);
+        state.attached_target = Some(AttachedTarget::BiDi(unreachable));
+        state.bidi = Some(bidi::session::tests::fake_session_dead().await);
 
         let failed = execute_command(
             &json!({
@@ -37654,7 +42339,7 @@ mod firefox_routing_tests {
     async fn pin_tab_propagates_to_firefox_and_reports_structured_tab_gone() {
         let _guard = clean_env();
         let (mut state, calls) = firefox_state().await;
-        state.firefox.as_mut().unwrap().mark_owned();
+        state.bidi.as_mut().unwrap().mark_owned();
         let activity = Arc::new(IdleActivity::new());
         let (server, slot) =
             StreamServer::start_without_client(0, "firefox-pin-test".into(), true, activity)
@@ -37676,10 +42361,10 @@ mod firefox_routing_tests {
         .await;
         assert_eq!(resp["success"], true, "{resp}");
         assert!(state.pin_tab);
-        assert!(state.firefox.as_ref().unwrap().contexts.pinned());
+        assert!(state.bidi.as_ref().unwrap().contexts.pinned());
 
         {
-            let ff = state.firefox.as_mut().unwrap();
+            let ff = state.bidi.as_mut().unwrap();
             ff.contexts
                 .set_url("ctx-active", "https://u:p@app.test/timeout?secret=1");
             assert!(!ff.contexts.record(&json!({
@@ -37719,14 +42404,43 @@ mod firefox_routing_tests {
         .await;
         assert_eq!(resp["success"], true, "{resp}");
         assert!(!state.pin_tab);
-        assert!(!state.firefox.as_ref().unwrap().contexts.pinned());
-        assert_eq!(
-            state.firefox.as_ref().unwrap().contexts.active(),
-            "ctx-popup"
-        );
+        assert!(!state.bidi.as_ref().unwrap().contexts.pinned());
+        assert_eq!(state.bidi.as_ref().unwrap().contexts.active(), "ctx-popup");
         assert_eq!(
             server.firefox_live_context().await.as_deref(),
             Some("ctx-popup")
+        );
+    }
+
+    /// A Firefox session answers `poppy join` with the documented code instead of
+    /// a generic BiDi error.
+    #[tokio::test]
+    async fn poppy_join_on_a_firefox_session_returns_browser_not_owned() {
+        let _guard = clean_env();
+        let (mut state, _calls) = firefox_state().await;
+        state.engine = "firefox".to_string();
+
+        let resp = execute_command(
+            &json!({
+                "id": "1",
+                "action": "poppy_join",
+                "url": "https://example.com/",
+                "authorizer": "true",
+            }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["success"], json!(false), "{resp}");
+        assert_eq!(resp["code"], json!("browser_not_owned"), "{resp}");
+        assert_eq!(resp["data"]["experimental"], json!(true), "{resp}");
+        assert_eq!(resp["data"]["joined"], json!(false), "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Chrome browser launched by this session"),
+            "{resp}"
         );
     }
 
