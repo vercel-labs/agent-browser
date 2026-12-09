@@ -783,6 +783,14 @@ impl BidiSession {
             || self.bidi.is_closed()
     }
 
+    /// Whether this session drives a Gecko browser, which reports engine diagnostics as
+    /// `javascript` log entries.
+    pub fn is_gecko(&self) -> bool {
+        self.browser_name.eq_ignore_ascii_case("firefox")
+            || self.browser_name.eq_ignore_ascii_case("zen")
+            || self.browser_name.eq_ignore_ascii_case("zen browser")
+    }
+
     /// Returns whether this session attached to a browser someone else runs.
     pub(crate) fn is_attached(&self) -> bool {
         #[cfg(test)]
