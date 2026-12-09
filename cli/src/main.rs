@@ -1,3 +1,4 @@
+mod admission;
 mod browser_security;
 mod ca_bundle;
 mod chat;
@@ -11,6 +12,7 @@ mod mcp;
 mod native;
 mod output;
 mod plugins;
+mod poppy;
 mod read;
 mod session_files;
 mod session_settings;
@@ -35,7 +37,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::OpenProcess;
 
-use commands::{gen_id, parse_cdp_headers, parse_command, ParseError};
+use commands::{gen_id, parse_capabilities, parse_cdp_headers, parse_command, ParseError};
 use connection::{
     cleanup_stale_files, daemon_unreachable, ensure_daemon, get_socket_dir,
     is_agent_browser_process, is_pid_alive, send_command, walk_daemons, DaemonOptions, Response,
@@ -45,6 +47,7 @@ use install::run_install;
 use output::{
     print_command_help, print_help, print_response_with_opts, print_version, OutputOptions,
 };
+#[cfg(test)]
 use session_settings::parse_proxy;
 use upgrade::run_upgrade;
 
@@ -73,6 +76,29 @@ fn print_json_error_with_type(message: impl AsRef<str>, error_type: &str) {
     }));
 }
 
+/// Prints a daemon start failure. Admission refusals keep a machine-readable
+/// type in JSON mode so an agent can react without parsing prose.
+fn print_daemon_start_error(flags: &Flags, message: &str) {
+    if flags.json {
+        if admission::is_session_limit(message) {
+            print_json_error_with_type(message, "session_limit");
+        } else if admission::is_admission_timeout(message) {
+            print_json_error_with_type(message, "session_admission_timeout");
+        } else {
+            print_json_error(message);
+        }
+    } else {
+        eprintln!("{} {}", color::error_indicator(), message);
+    }
+}
+
+/// Whether a `close` that started its own daemon should stop it again: the
+/// close did not complete, and it is not parked waiting for a later `confirm`,
+/// which only that daemon can answer.
+fn close_daemon_should_stop(started: bool, resp: &Response) -> bool {
+    started && !close_completed(resp) && confirmation_prompt_from_response(resp).is_none()
+}
+
 fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
     if flags.cli_input_mode {
         cmd["defaultInputMode"] = json!(flags.input_mode);
@@ -81,6 +107,66 @@ fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
 
 fn attach_plugins_to_command(cmd: &mut serde_json::Value, plugins: &[plugins::PluginConfig]) {
     cmd["plugins"] = json!(plugins);
+}
+
+/// Adds `--capabilities` to a command's launch envelope when passed on the
+/// command line or when ambient capabilities belong to the configured default
+/// endpoint/provider. Ambient values carry `capabilitiesTarget` so the daemon
+/// drops them if an earlier `connect` switched the session elsewhere.
+fn attach_capabilities_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    let Some(raw) = flags.capabilities.as_deref() else {
+        return;
+    };
+    let is_connect_launch = cmd.get("action").and_then(|v| v.as_str()) == Some("launch")
+        && (cmd.get("cdpUrl").is_some() || cmd.get("cdpPort").is_some());
+    if is_connect_launch {
+        return;
+    }
+    let ambient_target = if flags.cli_capabilities {
+        None
+    } else if flags.cli_headers_override_host() {
+        return;
+    } else if flags.cli_provider {
+        let Some(provider) = flags.provider.as_deref().map(str::trim) else {
+            return;
+        };
+        if !flags.default_provider_capabilities_fit(provider) {
+            return;
+        }
+        Some(format!("provider:{provider}"))
+    } else if flags.cli_cdp {
+        let Some(cdp) = flags.cdp.as_deref().map(str::trim) else {
+            return;
+        };
+        if !flags.default_capabilities_fit(cdp) {
+            return;
+        }
+        Some(format!("cdp:{cdp}"))
+    } else if let Some(endpoint) = flags.default_endpoint() {
+        Some(format!("cdp:{endpoint}"))
+    } else if let Some(provider) = flags
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(format!("provider:{provider}"))
+    } else {
+        return;
+    };
+    if let Ok(capabilities) = parse_capabilities(raw) {
+        cmd["capabilities"] = capabilities;
+        if let Some(target) = ambient_target {
+            cmd["capabilitiesTarget"] = json!(target);
+        }
+    }
+}
+
+fn attach_tls_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close") {
+        return;
+    }
+    cmd["tls"] = json!(tls::session_options(flags, &flags.session));
 }
 
 /// Identifies CDP metadata requests, including batches containing only those requests.
@@ -110,21 +196,149 @@ fn command_is_cdp_url_metadata(cmd: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether the command attaches to an endpoint it names itself (`connect`).
+fn command_names_target(cmd: &serde_json::Value) -> bool {
+    cmd.get("action").and_then(|v| v.as_str()) == Some("launch")
+        && (cmd.get("cdpPort").is_some() || cmd.get("cdpUrl").is_some())
+}
+
+/// The endpoint a `connect` envelope names.
+fn named_endpoint(cmd: &serde_json::Value) -> Option<String> {
+    match (cmd.get("cdpUrl"), cmd.get("cdpPort")) {
+        (Some(url), _) => url.as_str().map(str::to_string),
+        (_, Some(port)) => Some(port.to_string()),
+        _ => None,
+    }
+}
+
 /// The settings patch one command carries. A browserless command never
 /// launches a browser, so CA trust does not apply to it.
 fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings::Patch {
-    let patch = session_settings::Patch::from_flags(flags);
+    let mut patch = session_settings::Patch::from_flags(flags);
+    // `connect` names its endpoint in the launch envelope, so an environment
+    // or config target must not ride along and replace it.
+    if command_names_target(cmd) {
+        patch = patch.without_ambient_connection();
+        // Headers from the environment or config belong to the endpoint they
+        // name, so another endpoint never receives them.
+        let fits = named_endpoint(cmd).is_some_and(|e| flags.default_headers_fit(&e));
+        if !flags.cli_cdp_headers && !fits {
+            patch.remove(session_settings::Key::CdpHeaders);
+        }
+    }
     // Asking for a running browser's CDP URL never launches or relaunches one,
     // so launch settings do not apply to it.
     if command_is_cdp_url_metadata(cmd) {
         return patch.without_launch_settings();
     }
-    let mut patch = patch;
+    // Closing a session applies no allowlist, so one that cannot be used does
+    // not ride along and fail the close.
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close")
+        && flags
+            .allowed_domains
+            .as_deref()
+            .is_some_and(|d| native::network::ensure_allowed_domains_not_empty(d).is_err())
+    {
+        patch.remove(session_settings::Key::AllowedDomains);
+    }
     if command_is_browserless(cmd) {
         patch.remove(session_settings::Key::CaCert);
         patch.remove(session_settings::Key::ClearCaCert);
     }
     patch
+}
+
+/// Whether a settings patch sets an action policy or a confirmation rule.
+/// Only the daemon evaluates those.
+fn patch_has_policy_or_confirm(patch: &session_settings::Patch) -> bool {
+    [
+        session_settings::Key::ActionPolicy,
+        session_settings::Key::ConfirmActions,
+    ]
+    .into_iter()
+    .any(|key| {
+        patch
+            .value(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+/// Whether a `close` needs a daemon to answer it: an action policy or
+/// confirmation rules are configured for the command, and only the daemon
+/// evaluates them. A close answered without a daemon would clear the saved
+/// attach and pin state with none of those rules having run.
+fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    patch_has_policy_or_confirm(&command_settings(flags, cmd))
+}
+
+/// Whether `session` keeps an action policy or confirmation rule from an
+/// earlier command. A later command that repeats neither still has to reach
+/// the daemon, the only place those rules run.
+fn session_has_stored_policy_or_confirm(session: &str) -> bool {
+    let store = session_settings::FsStore::new(&get_socket_dir(), session);
+    match session_settings::Store::load(&store) {
+        Ok(Some(view)) => {
+            view.action_policy_path
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                || view
+                    .confirm_actions
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        }
+        // A stored file that cannot be read refuses a daemon start; send the
+        // command to the daemon so it reports why instead of bypassing it.
+        Err(_) => true,
+        Ok(None) => false,
+    }
+}
+
+/// Whether a state-file command has to be answered by the daemon: this
+/// invocation configures a policy or confirmation rule, the session keeps one,
+/// or a daemon is already up. The CLI otherwise runs these file operations
+/// itself, which would skip the gates.
+fn state_commands_need_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    patch_has_policy_or_confirm(&command_settings(flags, cmd))
+        || session_has_stored_policy_or_confirm(&flags.session)
+        || connection::daemon_ready(&flags.session)
+}
+
+/// State-file commands whose `path`-like arguments name files the caller can
+/// see. The daemon works from its own directory, so a relative path is
+/// resolved here, against the caller's directory, before the command is sent.
+fn absolutize_state_paths(cmd: &mut serde_json::Value) {
+    let Some(action) = cmd.get("action").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if !matches!(
+        action,
+        "state_show" | "state_save" | "state_load" | "state_clear" | "state_rename"
+    ) {
+        return;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    for key in ["path", "oldPath", "newPath"] {
+        let Some(value) = cmd.get(key).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let path = std::path::Path::new(value);
+        if path.is_relative() {
+            cmd[key] = json!(joined_state_path(&cwd, path));
+        }
+    }
+}
+
+/// Names a caller's relative path from the daemon's side by joining it to the
+/// caller's directory. `..` components stay in the result: the kernel resolves
+/// them together with the symlinks the path crosses, so `link/../file.json`
+/// reaches the file the caller named even when `link` points at another
+/// directory. Popping `..` here would resolve it lexically and name a
+/// different file.
+fn joined_state_path(cwd: &std::path::Path, path: &std::path::Path) -> String {
+    cwd.join(path).to_string_lossy().into_owned()
 }
 
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
@@ -158,12 +372,49 @@ fn response_applied_relaunch(resp: &connection::Response) -> bool {
     .any(|path| data.pointer(path).and_then(|v| v.as_bool()) == Some(true))
 }
 
-/// Checks a `--cdp` value and its headers. The value is either a port number
-/// or a ws, wss, http or https URL.
-fn validate_cdp_flags(flags: &Flags) -> Result<(), String> {
-    let Some(cdp_value) = flags.cdp.as_deref() else {
+/// Checks the CDP value and headers this invocation will send. The value is
+/// either a port number or a ws, wss, http or https URL.
+fn validate_cdp_flags(flags: &Flags, cmd: &serde_json::Value) -> Result<(), String> {
+    // A default target is checked only when it will be sent: `connect` names
+    // its own endpoint and drops it, and a target on the command line or a
+    // higher-precedence default replaces it.
+    let targets = session_settings::effective_targets(flags);
+    if let Some(cdp_value) = targets
+        .cdp
+        .as_deref()
+        .filter(|_| flags.cli_cdp || !command_names_target(cmd))
+    {
+        validate_cdp_value(cdp_value)?;
+    }
+    // Headers are checked whenever they can be sent: explicit ones always, and
+    // ones from the environment or config only with a CDP endpoint.
+    let patch = command_settings(flags, cmd);
+    if let Some(session_settings::Requested::Set(serde_json::Value::String(raw))) =
+        patch.get(session_settings::Key::CdpHeaders)
+    {
+        let sent = !patch.is_ambient(session_settings::Key::CdpHeaders)
+            || patch.get(session_settings::Key::Cdp).is_some();
+        if sent {
+            parse_cdp_headers(raw)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks the `--capabilities` object this invocation will send: always when
+/// given on the command line, and from the environment or config only when the
+/// command can launch a browser.
+fn validate_capabilities_flag(flags: &Flags, cmd: &serde_json::Value) -> Result<(), String> {
+    let Some(raw) = flags.capabilities.as_deref() else {
         return Ok(());
     };
+    if !flags.cli_capabilities && !native::actions::command_launches_browser(cmd) {
+        return Ok(());
+    }
+    parse_capabilities(raw).map(|_| ())
+}
+
+fn validate_cdp_value(cdp_value: &str) -> Result<(), String> {
     let is_url = ["ws://", "wss://", "http://", "https://"]
         .iter()
         .any(|scheme| cdp_value.starts_with(scheme));
@@ -184,9 +435,6 @@ fn validate_cdp_flags(flags: &Flags) -> Result<(), String> {
                 ))
             }
         }
-    }
-    if let Some(raw) = flags.cdp_headers.as_deref() {
-        parse_cdp_headers(raw)?;
     }
     Ok(())
 }
@@ -224,12 +472,43 @@ fn restore_key_from_flags(flags: &Flags) -> Option<&str> {
     flags.restore.as_deref().or(flags.session_name.as_deref())
 }
 
-fn is_valid_restore_save_policy(policy: &str) -> bool {
-    matches!(policy, "auto" | "always" | "never")
+/// The save policy is checked with or without a restore key, so a bad value
+/// from a flag, env or config never passes silently.
+fn validate_restore_settings(flags: &Flags) -> Result<(), (&'static str, String)> {
+    if let Some(policy) = flags.restore_save.as_deref() {
+        if !matches!(policy, "auto" | "always" | "never") {
+            return Err((
+                "invalid_value",
+                format!(
+                    "Invalid --restore-save value '{}'. Use auto, always, or never.",
+                    policy
+                ),
+            ));
+        }
+    }
+    session_settings::Patch::from_flags(flags)
+        .validate()
+        .map_err(|invalid| (invalid.error_type, invalid.message))
 }
 
 fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
-    if flags.cdp.is_some() && flags.provider.is_some() {
+    // Only targets that will apply count: a target on the command line wins
+    // over environment and config defaults, and two defaults resolve by
+    // precedence, so neither is a conflict.
+    let targets = session_settings::effective_targets(flags);
+    let cdp = targets.cdp.is_some();
+    let auto_connect = targets.auto_connect;
+    // `-p ""` resets the session and names no provider, so a default target
+    // can still apply after it.
+    let provider_reset = flags.cli_provider
+        && !flags.cli_cdp
+        && (cdp || auto_connect)
+        && targets
+            .provider
+            .as_deref()
+            .is_some_and(|v| v.trim().is_empty());
+    let provider = targets.provider.is_some() && !provider_reset;
+    if cdp && provider {
         return Some("Cannot use --cdp and -p/--provider together");
     }
 
@@ -237,39 +516,26 @@ fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
         return Some("Cannot use --auto-connect and --no-auto-connect together");
     }
 
-    if flags.auto_connect && flags.cdp.is_some() {
+    if auto_connect && cdp {
         return Some("Cannot use --auto-connect and --cdp together");
     }
 
-    if flags.auto_connect && flags.provider.is_some() {
+    if auto_connect && provider {
         return Some("Cannot use --auto-connect and -p/--provider together");
     }
 
-    if flags.provider.is_some() && !flags.extensions.is_empty() {
+    if provider && !flags.extensions.is_empty() {
         return Some(
             "Cannot use --extension with -p/--provider (extensions require local browser)",
         );
     }
 
-    if flags.cdp.is_some() && !flags.extensions.is_empty() {
-        return Some("Cannot use --extension with --cdp (extensions require local browser)");
-    }
-
-    // The WebGPU preset is Chrome launch flags; it cannot be applied to a
-    // browser agent-browser did not launch. Rejecting (rather than silently
-    // ignoring) matches the --extension handling above. `--webgpu false`
-    // overrides an env/config-enabled preset for these modes.
-    if flags.webgpu && flags.cdp.is_some() {
-        return Some(
-            "Cannot use --webgpu with --cdp (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
-        );
-    }
-    if flags.webgpu && flags.provider.is_some() {
+    if flags.webgpu && provider {
         return Some(
             "Cannot use --webgpu with -p/--provider (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
         );
     }
-    if flags.webgpu && flags.auto_connect {
+    if flags.webgpu && auto_connect {
         return Some(
             "Cannot use --webgpu with --auto-connect (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
         );
@@ -281,61 +547,35 @@ fn incompatible_launch_mode_error(flags: &Flags) -> Option<&'static str> {
     if flags.ca_cert.is_some() && flags.clear_ca_cert {
         return Some("Cannot use --ca-cert with --no-ca-cert");
     }
-    if flags.ca_cert.is_some() && flags.cdp.is_some() {
-        return Some(
-            "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && flags.auto_connect {
-        return Some(
-            "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && flags.provider.is_some() {
-        return Some(
-            "Cannot use --ca-cert with -p/--provider (--ca-cert requires a locally launched Chromium browser on Linux)",
-        );
-    }
-    if flags.ca_cert.is_some() && flags.profile.is_some() {
-        return Some(
-            "Cannot use --ca-cert with --profile because isolated CA trust would change the profile's NSS environment",
-        );
-    }
-    if flags.ca_cert.is_some()
-        && flags
+    if flags.ca_cert.is_some() && !provider {
+        if cdp {
+            return Some(
+                "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)",
+            );
+        }
+        if auto_connect {
+            return Some(
+                "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
+            );
+        }
+        if flags.profile.is_some() {
+            return Some(
+                "Cannot use --ca-cert with --profile because isolated CA trust would change the profile's NSS environment",
+            );
+        }
+        if flags
             .engine
             .as_deref()
             .is_some_and(|engine| !engine.eq_ignore_ascii_case("chrome"))
-    {
-        return Some("--ca-cert is supported only with the Chrome engine on Linux");
-    }
-    if flags.ca_cert.is_some() && !cfg!(target_os = "linux") {
-        return Some("--ca-cert browser trust is currently supported only on Linux (read, install, upgrade, and doctor accept it on every platform)");
+        {
+            return Some("--ca-cert is supported only with the Chrome engine on Linux");
+        }
+        if !cfg!(target_os = "linux") {
+            return Some("--ca-cert browser trust is currently supported only on Linux (read, install, upgrade, and doctor accept it on every platform)");
+        }
     }
 
     None
-}
-
-fn attach_restore_config_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
-    if let Some(restore_key) = restore_key_from_flags(flags) {
-        cmd["restoreKey"] = json!(restore_key);
-        cmd["restoreSave"] = json!(flags.restore_save.as_deref().unwrap_or("auto"));
-        cmd["restoreCheckUrl"] = flags
-            .restore_check_url
-            .as_ref()
-            .map(|check| json!(check))
-            .unwrap_or(serde_json::Value::Null);
-        cmd["restoreCheckText"] = flags
-            .restore_check_text
-            .as_ref()
-            .map(|check| json!(check))
-            .unwrap_or(serde_json::Value::Null);
-        cmd["restoreCheckFn"] = flags
-            .restore_check_fn
-            .as_ref()
-            .map(|check| json!(check))
-            .unwrap_or(serde_json::Value::Null);
-    }
 }
 
 fn mark_restarted_background(resp: &mut Response) {
@@ -1418,6 +1658,16 @@ fn close_completed(resp: &connection::Response) -> bool {
             == Some(true)
 }
 
+/// Whether the invocation asks to close every session before the `--` marker.
+fn close_all_requested(args: &[String]) -> bool {
+    matches!(
+        args.first().map(|s| s.as_str()),
+        Some("close") | Some("quit") | Some("exit")
+    ) && flags::before_end_of_options(args)
+        .iter()
+        .any(|arg| arg == "--all")
+}
+
 fn run_close_all(flags: &Flags) {
     // walk_daemons auto-cleans stale .pid / .sock / .stream sidecar files and
     // separates out the standalone dashboard. We only want to send `close` to
@@ -1437,7 +1687,25 @@ fn run_close_all(flags: &Flags) {
     });
     sessions.extend(orphans.into_iter().map(|name| (name, None)));
 
-    if sessions.is_empty() {
+    // A session whose daemon is gone but whose attach record survives holds no
+    // browser to close and no stored settings a daemon would enforce, so it is
+    // closed in place: the record and the tab binding go (#2780). Both happen
+    // under the spawn lock that decided the session was idle.
+    let mut closed: Vec<String> = Vec::new();
+    for session in native::attach_record::recorded_sessions() {
+        if sessions.iter().any(|(name, _)| *name == session) {
+            continue;
+        }
+        let idle = connection::close_without_daemon(&session, || {
+            native::tab_binding::clear(&session);
+            native::attach_record::clear(&session);
+        });
+        if idle == Ok(true) {
+            closed.push(session);
+        }
+    }
+
+    if sessions.is_empty() && closed.is_empty() {
         if flags.json {
             print_json_value(json!({
                 "success": true,
@@ -1449,7 +1717,6 @@ fn run_close_all(flags: &Flags) {
         return;
     }
 
-    let mut closed: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
 
     for (session, pid) in &sessions {
@@ -1471,6 +1738,9 @@ fn run_close_all(flags: &Flags) {
         });
         match result {
             Ok(resp) if close_completed(&resp) => {
+                // The session is over, so the record that says it drives a
+                // browser it did not launch must not survive it.
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1526,6 +1796,11 @@ fn run_close_all(flags: &Flags) {
                     }
                 }
                 cleanup_stale_files(session);
+                // A force-killed daemon never runs its own close cleanup, so
+                // the session's attach record is removed here instead. Without
+                // this the record outlives the session and the next command for
+                // it refuses to launch a local browser (#2780).
+                native::attach_record::clear(session);
                 clear_closed_session(session);
                 closed.push(session.clone());
             }
@@ -1558,6 +1833,48 @@ fn run_close_all(flags: &Flags) {
     }
 }
 
+/// An allowlist from a flag, env var or config file that holds no domain is an
+/// error; an absent one means no containment was requested. The message names
+/// where the empty list came from.
+fn validate_allowed_domains_flag(flags: &Flags, args: &[String]) -> Result<(), String> {
+    if matches!(
+        env::var("AGENT_BROWSER_ALLOWED_DOMAINS"),
+        Err(env::VarError::NotUnicode(_))
+    ) {
+        return Err("AGENT_BROWSER_ALLOWED_DOMAINS: the value is not valid UTF-8".to_string());
+    }
+    let Some(domains) = flags.allowed_domains.as_deref() else {
+        return Ok(());
+    };
+    native::network::ensure_allowed_domains_not_empty(domains).map_err(|error| {
+        let source = if flags::before_end_of_options(args)
+            .iter()
+            .any(|a| a == "--allowed-domains")
+        {
+            "--allowed-domains"
+        } else if env::var_os("AGENT_BROWSER_ALLOWED_DOMAINS").is_some() {
+            "AGENT_BROWSER_ALLOWED_DOMAINS"
+        } else {
+            "allowedDomains in the config file"
+        };
+        format!("{source}: {error}")
+    })
+}
+
+/// Chat runs each tool call as a child CLI that sees only the environment, so
+/// the security flags given to `chat` are passed on that way.
+fn forward_security_globals(flags: &Flags) {
+    if let Some(domains) = flags.allowed_domains.as_deref() {
+        env::set_var("AGENT_BROWSER_ALLOWED_DOMAINS", domains.join(","));
+    }
+    if let Some(policy) = flags.action_policy.as_deref() {
+        env::set_var("AGENT_BROWSER_ACTION_POLICY", policy);
+    }
+    if let Some(actions) = flags.confirm_actions.as_deref() {
+        env::set_var("AGENT_BROWSER_CONFIRM_ACTIONS", actions);
+    }
+}
+
 fn main() {
     // Rust ignores SIGPIPE by default, causing println! to panic on broken pipes.
     // Reset to SIG_DFL so the OS terminates the process cleanly instead.
@@ -1587,6 +1904,7 @@ fn main() {
             eprintln!("{} {}", color::error_indicator(), msg);
             exit(1);
         }
+        tls::configure_process_from_env();
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(native::daemon::run_daemon(&session));
         return;
@@ -1604,6 +1922,10 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().skip(1).collect();
+    let runs_browser = flags::command_runs_browser(&args);
+    if !runs_browser {
+        flags::allow_unusable_security_config();
+    }
     let mut flags = parse_flags(&args);
     if flags.restore_uses_session {
         flags.restore = Some(flags.session.clone());
@@ -1740,6 +2062,8 @@ fn main() {
         clean.first().map(|s| s.as_str()),
         Some("plugin") | Some("plugins")
     ) {
+        let mut clean = clean;
+        commands::strip_operand_marker(&mut clean);
         plugins::run_plugin_command(&clean, &flags.plugins, flags.json);
         return;
     }
@@ -1751,9 +2075,9 @@ fn main() {
             env::set_var("AGENT_BROWSER_CONFIG", path);
         }
         if clean.get(1).map(|s| s.as_str()) == Some("call") {
-            exit(mcp::run_mcp_call(&clean[2..]));
+            exit(mcp::run_mcp_call(&clean[2..], &flags));
         }
-        if let Err(err) = mcp::run_mcp(&clean[1..]) {
+        if let Err(err) = mcp::run_mcp(&clean[1..], &flags) {
             eprintln!("{} {}", color::error_indicator(), err);
             exit(1);
         }
@@ -1780,14 +2104,20 @@ fn main() {
         return;
     }
 
-    // Handle close --all: close all active sessions
-    if matches!(
-        clean.first().map(|s| s.as_str()),
-        Some("close") | Some("quit") | Some("exit")
-    ) && clean.iter().any(|a| a == "--all")
-    {
-        run_close_all(&flags);
-        return;
+    // Commands that start a browser or apply settings refuse an empty allowlist.
+    // Commands that cannot run a browser only warn. The list itself is left as
+    // given, so anything that does reach a browser still refuses it.
+    if let Err(error) = validate_allowed_domains_flag(&flags, &args) {
+        if !runs_browser {
+            eprintln!("{} {}", color::warning_indicator(), error);
+        } else {
+            if flags.json {
+                print_json_error(error);
+            } else {
+                eprintln!("{} {}", color::error_indicator(), error);
+            }
+            exit(1);
+        }
     }
 
     // Handle chat command
@@ -1797,6 +2127,7 @@ fn main() {
         } else {
             None
         };
+        forward_security_globals(&flags);
         chat::run_chat(&flags, message);
         return;
     }
@@ -1819,17 +2150,30 @@ fn main() {
             exit(1);
         }
     };
+    // Handle close --all: close all active sessions
+    if close_all_requested(&clean) {
+        run_close_all(&flags);
+        return;
+    }
     attach_input_mode(&mut cmd, &flags);
+    if flags.observe && native::observe::is_observable_command(&cmd) {
+        cmd["observe"] = json!(true);
+    }
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("poppy_join") {
+        cmd["cwd"] = json!(std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default());
+    }
     // Stdin batches are read before launch decisions so a batch of `read`
     // commands is recognized as browserless, like one given as arguments.
     if cmd.get("action").and_then(|v| v.as_str()) == Some("batch") && cmd.get("commands").is_none()
     {
         cmd["argv"] = json!(read_batch_stdin(&flags));
     }
-    match cmd.get("action").and_then(|v| v.as_str()) {
-        Some("read") => cmd["tls"] = json!(tls::session_options(&flags, &flags.session)),
-        Some("close") => forget_before_close(&flags.session),
-        _ => {}
+    if cmd.get("action").and_then(|v| v.as_str()) == Some("close") {
+        forget_before_close(&flags.session);
+    } else {
+        attach_tls_to_command(&mut cmd, &flags);
     }
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
@@ -1866,66 +2210,64 @@ fn main() {
     // current config without a restart. The daemon strips this from stream
     // broadcasts before observers see the command payload.
     attach_plugins_to_command(&mut cmd, &flags.plugins);
+    attach_capabilities_to_command(&mut cmd, &flags);
 
-    attach_restore_config_to_command(&mut cmd, &flags);
-
-    // Validate restore/session persistence name before starting daemon
-    if let Some(name) = restore_key_from_flags(&flags) {
-        if !validation::is_valid_session_name(name) {
-            let msg = validation::session_name_error(name);
-            if flags.json {
-                print_json_error_with_type(msg, "invalid_session_name");
-            } else {
-                eprintln!("{} {}", color::error_indicator(), msg);
-            }
-            exit(1);
+    // Validate the settings before a daemon starts: a bad restore key or save
+    // policy must not leave one behind.
+    if let Err((error_type, message)) = validate_restore_settings(&flags) {
+        if flags.json {
+            print_json_error_with_type(message, error_type);
+        } else {
+            eprintln!("{} {}", color::error_indicator(), message);
         }
-    }
-
-    if let Some(ref policy) = flags.restore_save {
-        if !is_valid_restore_save_policy(policy) {
-            let msg = format!(
-                "Invalid --restore-save value '{}'. Use auto, always, or never.",
-                policy
-            );
-            if flags.json {
-                print_json_error_with_type(msg, "invalid_value");
-            } else {
-                eprintln!("{} {}", color::error_indicator(), msg);
-            }
-            exit(1);
-        }
+        exit(1);
     }
 
     // Handle state management commands locally — these are pure file operations
     // that don't need a daemon, avoiding an unnecessary daemon startup that
-    // would lack runtime config like session_name.
-    if let Some(result) = native::state::dispatch_state_command(&cmd) {
-        let action = cmd.get("action").and_then(|v| v.as_str());
-        let resp = match result {
-            Ok(data) => connection::Response {
-                success: true,
-                data: Some(data),
-                error: None,
-                code: None,
-                warning: None,
-                recorded: None,
-            },
-            Err(e) => connection::Response {
-                success: false,
-                data: None,
-                error: Some(e),
-                code: None,
-                warning: None,
-                recorded: None,
-            },
-        };
-        let output_opts = OutputOptions::from_flags(&flags);
-        output::print_response_with_opts(&resp, action, &output_opts);
-        if !resp.success {
-            exit(1);
+    // would lack runtime config like session_name. With an action policy or a
+    // confirmation gate configured here or kept by the session, or with a
+    // daemon already running, they go to the daemon instead so the gate covers
+    // their file access as it covers every other command. A relative path the
+    // caller named is resolved here first: the daemon never runs in the
+    // caller's directory.
+    let state_needs_daemon = state_commands_need_daemon(&flags, &cmd);
+    let state_runs_on_daemon = state_needs_daemon
+        || matches!(
+            cmd.get("action").and_then(serde_json::Value::as_str),
+            Some("state_save" | "state_load")
+        );
+    if state_runs_on_daemon {
+        absolutize_state_paths(&mut cmd);
+    }
+    if !state_needs_daemon {
+        if let Some(result) = native::state::dispatch_state_command(&cmd) {
+            let action = cmd.get("action").and_then(|v| v.as_str());
+            let resp = match result {
+                Ok(data) => connection::Response {
+                    success: true,
+                    data: Some(data),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                },
+                Err(e) => connection::Response {
+                    success: false,
+                    data: None,
+                    error: Some(e),
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                },
+            };
+            let output_opts = OutputOptions::from_flags(&flags);
+            output::print_response_with_opts(&resp, action, &output_opts);
+            if !resp.success {
+                exit(1);
+            }
+            return;
         }
-        return;
     }
 
     let launch_mode_error = if command_is_browserless(&cmd) {
@@ -1964,15 +2306,21 @@ fn main() {
 
     let restore_key = restore_key_from_flags(&flags);
 
-    // Parse proxy URL to separate server from credentials for the daemon.
-    let (proxy_server, proxy_username, proxy_password) = if let Some(ref proxy_str) = flags.proxy {
-        let parsed = parse_proxy(proxy_str);
-        (Some(parsed.server), parsed.username, parsed.password)
-    } else {
-        (None, None, None)
-    };
     let plugin_registry_json =
         serde_json::to_string(&flags.plugins).unwrap_or_else(|_| "[]".to_string());
+    let command_action = cmd.get("action").and_then(|v| v.as_str());
+    let is_close = command_action == Some("close");
+    // `confirm` and `deny` answer a close that parked for a confirmation, and
+    // the exempt daemon that parked it is the only one that can finish it. A
+    // full cap must not refuse that daemon, or the cleanup the close started
+    // could never complete, so these start exempt like the `close` itself while
+    // the session is exempt. Any other command for the session is still
+    // admitted like any other.
+    let answers_parked_close = matches!(command_action, Some("confirm" | "deny"))
+        && session_files::SessionFile::Exempt
+            .path_in(&get_socket_dir(), &flags.session)
+            .exists();
+    let starts_exempt = is_close || answers_parked_close;
     let daemon_opts = DaemonOptions {
         headed: flags.headed,
         debug: flags.debug,
@@ -1982,17 +2330,17 @@ fn main() {
         enable: &flags.enable,
         args: flags.args.as_deref(),
         user_agent: flags.user_agent.as_deref(),
-        proxy: proxy_server.as_deref(),
+        proxy: flags.proxy.as_ref().map(|p| p.server.as_str()),
         proxy_bypass: flags.proxy_bypass.as_deref(),
-        proxy_username: proxy_username.as_deref(),
-        proxy_password: proxy_password.as_deref(),
+        proxy_username: flags.proxy.as_ref().and_then(|p| p.username.as_deref()),
+        proxy_password: flags.proxy.as_ref().and_then(|p| p.password.as_deref()),
         ignore_https_errors: flags.ignore_https_errors,
         allow_file_access: flags.allow_file_access,
         hide_scrollbars: flags.hide_scrollbars,
         webgpu: flags.webgpu,
+        smooth_scrolling: flags.smooth_scrolling,
         profile: flags.profile.as_deref(),
         state: flags.state.as_deref(),
-        provider: flags.provider.as_deref(),
         device: flags.device.as_deref(),
         session_name: restore_key,
         restore_save: flags.restore_save.as_deref(),
@@ -2000,29 +2348,75 @@ fn main() {
         restore_check_text: flags.restore_check_text.as_deref(),
         restore_check_fn: flags.restore_check_fn.as_deref(),
         download_path: flags.download_path.as_deref(),
-        allowed_domains: flags.allowed_domains.as_deref(),
+        allowed_domains: flags
+            .allowed_domains
+            .as_deref()
+            .filter(|d| native::network::ensure_allowed_domains_not_empty(d).is_ok()),
         action_policy: flags.action_policy.as_deref(),
         confirm_actions: flags.confirm_actions.as_deref(),
         engine: flags.engine.as_deref(),
-        auto_connect: flags.auto_connect,
         pin_tab: flags.pin_tab,
         idle_timeout: flags.idle_timeout.as_deref(),
         default_timeout: flags.default_timeout,
-        cdp: flags.cdp.as_deref(),
-        cdp_headers: flags.cdp_headers.as_deref(),
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
+        // A close must always reach its daemon: refusing it at the ceiling
+        // would block the cleanup that frees a slot. A parked close's
+        // confirmation is the same cleanup one step later, so it starts the
+        // same way. `close --all` already starts daemons with
+        // `DaemonOptions::bare()`.
+        max_sessions: if starts_exempt {
+            None
+        } else {
+            flags.max_sessions
+        },
+        // The daemon records the exemption it started with, so a later
+        // command cannot keep using an uncapped daemon for this session.
+        close_exempt: starts_exempt,
     };
 
-    let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
+    // A `close` with no daemon to answer it and no stored settings to enforce
+    // is a no-op: answer it here instead of starting a daemon only to shut it
+    // down again (issue #2709). An action policy or confirmation rule
+    // configured for this command keeps it on the daemon path: only the daemon
+    // evaluates those before the session's state is cleared.
+    if is_close && !close_needs_daemon(&flags, &cmd) {
+        // The session is over: its persisted tab binding and attach record go
+        // with it, as an answered close would drop them. That cleanup runs
+        // under the same spawn lock as the decision, so a daemon starting at
+        // the same moment cannot find the session already picked clean.
+        let idle = connection::close_without_daemon(&flags.session, || {
+            native::tab_binding::clear(&flags.session);
+            native::attach_record::clear(&flags.session);
+        });
+        match idle {
+            Ok(true) => {
+                let resp = connection::Response {
+                    success: true,
+                    data: Some(json!({ "closed": false })),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                };
+                print_response_with_opts(&resp, Some("close"), &OutputOptions::from_flags(&flags));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if flags.json {
+                    print_json_error(e);
+                } else {
+                    eprintln!("{} {}", color::error_indicator(), e);
+                }
+                exit(1);
+            }
+        }
+    }
     let daemon_result = match ensure_daemon_for(&flags.session, &daemon_opts, is_close) {
         Ok(result) => result,
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
-            }
+            print_daemon_start_error(&flags, &e);
             exit(1);
         }
     };
@@ -2035,9 +2429,9 @@ fn main() {
         );
     }
 
-    // Reject a bad CDP target before the command runs, even when the daemon
-    // is already up, so the user gets an immediate error.
-    if let Err(msg) = validate_cdp_flags(&flags) {
+    let launch_flags =
+        validate_cdp_flags(&flags, &cmd).and_then(|()| validate_capabilities_flag(&flags, &cmd));
+    if let Err(msg) = launch_flags {
         if flags.json {
             print_json_error(&msg);
         } else {
@@ -2074,6 +2468,11 @@ fn main() {
     }
 
     let output_opts = OutputOptions::from_flags(&flags);
+    // The daemon this close started exists only to answer it. When the close
+    // does not complete, stop it, so the exemption does not leave a daemon and
+    // a browser running. A close parked for a later `confirm` is the
+    // exception: only that daemon can answer the confirmation.
+    let close_started_daemon = is_close && !daemon_result.already_running;
 
     match send_command_with_respawn(cmd.clone(), &flags.session, &daemon_opts) {
         Ok(mut resp) => {
@@ -2086,7 +2485,13 @@ fn main() {
                     mark_restarted_background(&mut resp);
                 }
                 if !resp.success {
+                    if close_daemon_should_stop(close_started_daemon, &resp) {
+                        connection::stop_daemon(&flags.session);
+                    }
                     exit(1);
+                }
+                if close_daemon_should_stop(close_started_daemon, &resp) {
+                    connection::stop_daemon(&flags.session);
                 }
                 return;
             }
@@ -2095,6 +2500,9 @@ fn main() {
             let action = cmd.get("action").and_then(|v| v.as_str());
             if action == Some("close") && close_completed(&resp) {
                 clear_closed_session(&flags.session);
+            }
+            if close_daemon_should_stop(close_started_daemon, &resp) {
+                connection::stop_daemon(&flags.session);
             }
             if let Some(assert_result) = evaluate_assert(&cmd, &resp) {
                 match assert_result {
@@ -2120,11 +2528,10 @@ fn main() {
             }
         }
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
+            if close_started_daemon {
+                connection::stop_daemon(&flags.session);
             }
+            print_daemon_start_error(&flags, &e);
             exit(1);
         }
     }
@@ -2143,6 +2550,11 @@ fn send_command_with_respawn(
     match first_attempt {
         Err(ref e) if daemon_unreachable(e) => match ensure_daemon(session, daemon_opts) {
             Ok(_) => send_command(cmd, session),
+            // The replacement was refused by admission. That refusal is the
+            // useful error, not the socket that just went away.
+            Err(e) if admission::is_session_limit(&e) || admission::is_admission_timeout(&e) => {
+                Err(e)
+            }
             Err(_) => first_attempt,
         },
         other => other,
@@ -2183,6 +2595,32 @@ fn read_batch_stdin(flags: &Flags) -> Vec<Vec<String>> {
     }
 }
 
+/// Index of the batch item whose reply carries the observation: the last item
+/// that parses to a page-changing command, unless a later `snapshot` shows the
+/// change itself. Items are parsed without reading stdin or import files and
+/// without printing notices, so planning cannot block on input or report on a
+/// command the run has not reached. An item that fails to parse fills neither
+/// role: the run reports its error and the observation stays where it was.
+fn observe_index(commands: &[Vec<String>], flags: &Flags) -> Option<usize> {
+    let parsed: Vec<Option<Result<serde_json::Value, ParseError>>> = commands::dry_parse(|| {
+        commands
+            .iter()
+            .map(|item| (!item.is_empty()).then(|| commands::parse_batch_command(item, flags)))
+            .collect()
+    });
+    let last = parsed.iter().rposition(
+        |item| matches!(item, Some(Ok(cmd)) if native::observe::is_observable_command(cmd)),
+    )?;
+    let later_snapshot = parsed[last + 1..].iter().any(|item| {
+        matches!(
+            item,
+            Some(Ok(cmd))
+                if cmd.get("action").and_then(serde_json::Value::as_str) == Some("snapshot")
+        )
+    });
+    (!later_snapshot).then_some(last)
+}
+
 /// Runs a batch, optionally omitting command arrays without redacting errors or response data.
 fn run_batch(
     flags: &Flags,
@@ -2201,6 +2639,11 @@ fn run_batch(
     }
 
     let output_opts = OutputOptions::from_flags(flags);
+
+    let observe_at = flags
+        .observe
+        .then(|| observe_index(&commands, flags))
+        .flatten();
 
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut had_error = false;
@@ -2224,10 +2667,7 @@ fn run_batch(
             Err(e) => {
                 had_error = true;
                 if flags.json {
-                    let mut result = batch_result_identity(i, cmd_args, omit_command);
-                    result["success"] = json!(false);
-                    result["error"] = json!(e.format());
-                    results.push(result);
+                    results.push(batch_parse_error_result(i, cmd_args, &e, omit_command));
                     if bail {
                         break;
                     }
@@ -2236,7 +2676,7 @@ fn run_batch(
                         "{} Command {}: {}",
                         color::error_indicator(),
                         i + 1,
-                        e.format()
+                        batch_error_text(&e.format())
                     );
                     if bail {
                         exit(1);
@@ -2246,10 +2686,10 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
-        match parsed.get("action").and_then(|v| v.as_str()) {
-            Some("read") => parsed["tls"] = json!(tls::session_options(flags, &flags.session)),
-            Some("close") => tls::clear_session(&flags.session),
-            _ => {}
+        if parsed.get("action").and_then(|v| v.as_str()) == Some("close") {
+            tls::clear_session(&flags.session);
+        } else {
+            attach_tls_to_command(&mut parsed, flags);
         }
 
         let action = parsed
@@ -2257,10 +2697,13 @@ fn run_batch(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         attach_plugins_to_command(&mut parsed, &flags.plugins);
-        attach_restore_config_to_command(&mut parsed, flags);
+        attach_capabilities_to_command(&mut parsed, flags);
         let settings = batch_item_settings(flags, &parsed, relaunch_applied);
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;
+        }
+        if Some(i) == observe_at {
+            parsed["observe"] = json!(true);
         }
 
         // `parsed` is still needed below for `evaluate_assert`, so hand the
@@ -2320,13 +2763,18 @@ fn run_batch(
                 if flags.json {
                     let mut result = batch_result_identity(i, cmd_args, omit_command);
                     result["success"] = json!(false);
-                    result["error"] = json!(e.to_string());
+                    result["error"] = json!(batch_error_text(&e));
                     results.push(result);
                     if bail {
                         break;
                     }
                 } else {
-                    eprintln!("{} Command {}: {}", color::error_indicator(), i + 1, e);
+                    eprintln!(
+                        "{} Command {}: {}",
+                        color::error_indicator(),
+                        i + 1,
+                        batch_error_text(&e)
+                    );
                     if bail {
                         exit(1);
                     }
@@ -2347,6 +2795,56 @@ fn run_batch(
     }
 }
 
+const REDACTED_COMMAND_ARG: &str = "[redacted]";
+
+/// Replaces every operand from `start` onward, keeping `--` separators so the
+/// echoed argv still shows where the header value began.
+fn redact_command_operands(command: &mut [String], start: usize) {
+    for argument in command.iter_mut().skip(start) {
+        if argument != "--" {
+            *argument = REDACTED_COMMAND_ARG.to_string();
+        }
+    }
+}
+
+/// The `--flag=` prefix of a `--flag=<value>` argument that carries a secret-bearing payload.
+fn header_equals_form_flag(argument: &str) -> Option<&'static str> {
+    ["--headers=", "--cdp-headers=", "--capabilities="]
+        .into_iter()
+        .find(|flag| {
+            argument
+                .strip_prefix(flag)
+                .is_some_and(|value| !value.is_empty())
+        })
+}
+
+/// Header and capability payloads can carry tokens, and batch errors echo the
+/// command array. Replace every operand after `set headers`, `--headers`,
+/// `--cdp-headers`, or `--capabilities` before that echo.
+fn redact_batch_command(command: &[String]) -> Vec<String> {
+    let mut redacted = command.to_vec();
+    let mut index = 0;
+    while index < redacted.len() {
+        if matches!(
+            redacted[index].as_str(),
+            "--headers" | "--cdp-headers" | "--capabilities"
+        ) {
+            redact_command_operands(&mut redacted, index + 1);
+            break;
+        }
+        if let Some(flag) = header_equals_form_flag(&redacted[index]) {
+            redacted[index] = format!("{flag}{REDACTED_COMMAND_ARG}");
+        } else if redacted[index] == "set"
+            && redacted.get(index + 1).map(String::as_str) == Some("headers")
+        {
+            redact_command_operands(&mut redacted, index + 2);
+            break;
+        }
+        index += 1;
+    }
+    redacted
+}
+
 fn batch_result_identity(
     index: usize,
     command: &[String],
@@ -2355,12 +2853,323 @@ fn batch_result_identity(
     if omit_command {
         json!({ "index": index })
     } else {
-        json!({ "command": command })
+        json!({ "command": redact_batch_command(command) })
     }
+}
+
+/// Header payloads can carry tokens, so a diagnostic copied into a batch
+/// result must not echo a `--headers=` or `--cdp-headers=` value either.
+fn redact_header_payloads(message: &str) -> String {
+    const FLAGS: [&str; 2] = ["--headers=", "--cdp-headers="];
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let next = FLAGS
+            .iter()
+            .filter_map(|flag| rest.find(flag).map(|at| (at, flag.len())))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, flag_len)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at + flag_len]);
+        let payload = &rest[at + flag_len..];
+        // A JSON object payload can hold quotes and braces, so skip a balanced
+        // object whole; any other payload ends at its delimiter.
+        let end = if payload.starts_with('{') {
+            balanced_object_len(payload)
+        } else {
+            payload
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '\'' | '"' | ')' | ']' | '}' | '\n')
+                })
+                .unwrap_or(payload.len())
+        };
+        out.push_str(REDACTED_COMMAND_ARG);
+        rest = &payload[end..];
+    }
+}
+
+/// Length of the balanced `{...}` at the start of `payload`, or all of it when
+/// the object never closes.
+fn balanced_object_len(payload: &str) -> usize {
+    let mut depth = 0_i64;
+    let mut quote = None;
+    for (index, ch) in payload.char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '{' => depth += 1,
+            None if ch == '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            None => {}
+        }
+    }
+    payload.len()
+}
+
+/// The diagnostic recorded for a batch item, with header payloads redacted.
+fn batch_error_text(message: &str) -> String {
+    redact_header_payloads(message)
+}
+
+/// The JSON failure record for a batch item that failed to parse.
+fn batch_parse_error_result(
+    index: usize,
+    command: &[String],
+    error: &ParseError,
+    omit_command: bool,
+) -> serde_json::Value {
+    let mut result = batch_result_identity(index, command, omit_command);
+    result["success"] = json!(false);
+    result["error"] = json!(batch_error_text(&error.format()));
+    result
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn relative_state_paths_keep_parent_components() {
+        let cwd = std::path::Path::new("/tmp/caller");
+        // `..` stays in the path the daemon receives: the kernel resolves it
+        // after following `link`, so dropping it here would name another file.
+        assert_eq!(
+            super::joined_state_path(cwd, std::path::Path::new("link/../target.json")),
+            "/tmp/caller/link/../target.json"
+        );
+        assert_eq!(
+            super::joined_state_path(cwd, std::path::Path::new("state.json")),
+            "/tmp/caller/state.json"
+        );
+    }
+
+    #[test]
+    fn test_validate_allowed_domains_flag_absent_or_real_is_ok() {
+        let mut flags = parse_flags(&[]);
+        flags.allowed_domains = None;
+        assert!(validate_allowed_domains_flag(&flags, &[]).is_ok());
+        flags.allowed_domains = Some(vec!["example.com".to_string()]);
+        assert!(validate_allowed_domains_flag(&flags, &[]).is_ok());
+    }
+
+    #[test]
+    fn test_parsed_empty_allowed_domains_flag_is_rejected() {
+        for value in ["", ",", " ", " , "] {
+            let args = [
+                "open".to_string(),
+                "--allowed-domains".to_string(),
+                value.to_string(),
+            ];
+            let flags = parse_flags(&args);
+            assert_eq!(flags.allowed_domains, Some(Vec::new()), "{value:?}");
+            assert_eq!(
+                validate_allowed_domains_flag(&flags, &args).unwrap_err(),
+                format!(
+                    "--allowed-domains: {}",
+                    native::network::EMPTY_ALLOWED_DOMAINS_ERROR
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_header_values() {
+        let secret = "Bearer sk-live-secret";
+        let cases: &[(&[&str], usize)] = &[
+            (
+                &[
+                    "set",
+                    "headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                2,
+            ),
+            (
+                &[
+                    "open",
+                    "example.com",
+                    "--headers",
+                    r#"{"Authorization":"Bearer sk-live-secret"}"#,
+                ],
+                3,
+            ),
+            (
+                &[r#"--headers={"Authorization":"Bearer sk-live-secret"}"#],
+                0,
+            ),
+        ];
+        for (command, redacted_index) in cases {
+            let command: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+            let result = super::batch_result_identity(0, &command, false);
+            let echoed = result["command"][*redacted_index].as_str().unwrap();
+            assert!(!echoed.contains(secret), "{result}");
+            assert!(echoed.contains("[redacted]"), "{result}");
+        }
+
+        let plain = vec!["open".to_string(), "example.com".to_string()];
+        assert_eq!(
+            super::batch_result_identity(0, &plain, false),
+            serde_json::json!({ "command": plain })
+        );
+    }
+
+    #[test]
+    fn batch_error_identity_redacts_set_headers_after_end_of_flags() {
+        let command: Vec<String> = ["set", "headers", "--", r#"["dummy-secret"]"#]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][2], "--", "{result}");
+        assert_eq!(result["command"][3], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+
+        let command: Vec<String> = ["open", "example.com", "--headers", "--", "dummy-secret"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let result = super::batch_result_identity(0, &command, false);
+        assert_eq!(result["command"][3], "--", "{result}");
+        assert_eq!(result["command"][4], "[redacted]", "{result}");
+        assert!(!result.to_string().contains("dummy-secret"), "{result}");
+    }
+
+    #[test]
+    fn batch_headers_equals_form_never_echoes_the_payload() {
+        let flags = super::parse_flags(&[]);
+        for (argument, sentinel) in [
+            (
+                r#"--headers={"Authorization":"Bearer super-secret-sentinel"}"#,
+                "super-secret-sentinel",
+            ),
+            ("--headers=secret-sentinel", "secret-sentinel"),
+        ] {
+            let command: Vec<String> = ["open", argument, "https://example.com"]
+                .iter()
+                .map(|part| part.to_string())
+                .collect();
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+
+            assert!(!output.contains(sentinel), "{output}");
+            assert!(!error.format().contains(sentinel), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+            assert!(
+                result["command"][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("[redacted]"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_cdp_headers_forms_never_echo_the_payload() {
+        let secret = "cdp-secret-token";
+        let space_form: Vec<String> = ["open", "example.com", "--cdp-headers", secret]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        let equals_form: Vec<String> = ["open", &format!("--cdp-headers={secret}"), "example.com"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+
+        let space_redacted = super::redact_batch_command(&space_form);
+        assert_eq!(space_redacted[3], "[redacted]", "{space_redacted:?}");
+        let equals_redacted = super::redact_batch_command(&equals_form);
+        assert_eq!(
+            equals_redacted[1], "--cdp-headers=[redacted]",
+            "{equals_redacted:?}"
+        );
+        for redacted in [&space_redacted, &equals_redacted] {
+            assert!(!redacted.iter().any(|part| part.contains(secret)));
+        }
+
+        let flags = super::parse_flags(&[]);
+        for command in [space_form, equals_form] {
+            let error = super::commands::parse_batch_command(&command, &flags)
+                .expect_err("a batch item may not carry a global header flag");
+            let result = super::batch_parse_error_result(0, &command, &error, false);
+            let output = result.to_string();
+            assert!(!output.contains(secret), "{output}");
+            assert!(!error.format().contains(secret), "{output}");
+            assert!(output.contains("[redacted]"), "{output}");
+        }
+    }
+
+    #[test]
+    fn batch_error_text_redacts_header_payloads() {
+        for (message, sentinel) in [
+            (
+                r#"unknown flag '--headers={"Authorization":"Bearer super-secret-sentinel"}' for open"#,
+                "super-secret-sentinel",
+            ),
+            (
+                "unknown flag '--headers=secret-sentinel' for open",
+                "secret-sentinel",
+            ),
+            (
+                "unknown flag '--cdp-headers=cdp-sentinel' for connect",
+                "cdp-sentinel",
+            ),
+        ] {
+            let redacted = super::redact_header_payloads(message);
+            assert!(!redacted.contains(sentinel), "{redacted}");
+            assert!(redacted.contains("[redacted]"), "{redacted}");
+            assert!(redacted.contains("unknown flag"), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn test_chat_forwards_security_flags_through_the_environment() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+        ]);
+        for name in [
+            "AGENT_BROWSER_ALLOWED_DOMAINS",
+            "AGENT_BROWSER_ACTION_POLICY",
+            "AGENT_BROWSER_CONFIRM_ACTIONS",
+        ] {
+            guard.remove(name);
+        }
+        let mut flags = parse_flags(&[]);
+        flags.allowed_domains = Some(vec!["a.example".into(), "*.b.example".into()]);
+        flags.action_policy = Some("/p.json".into());
+        flags.confirm_actions = Some("click".into());
+        forward_security_globals(&flags);
+        assert_eq!(
+            env::var("AGENT_BROWSER_ALLOWED_DOMAINS").unwrap(),
+            "a.example,*.b.example"
+        );
+        assert_eq!(env::var("AGENT_BROWSER_ACTION_POLICY").unwrap(), "/p.json");
+        assert_eq!(env::var("AGENT_BROWSER_CONFIRM_ACTIONS").unwrap(), "click");
+    }
+
+    #[test]
+    fn test_empty_allowed_domains_error_names_the_env_var() {
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_ALLOWED_DOMAINS"]);
+        guard.set("AGENT_BROWSER_ALLOWED_DOMAINS", " ");
+        let args = ["open".to_string()];
+        let flags = parse_flags(&args);
+        let error = validate_allowed_domains_flag(&flags, &args).unwrap_err();
+        assert!(
+            error.starts_with("AGENT_BROWSER_ALLOWED_DOMAINS: "),
+            "{error}"
+        );
+    }
+
     #[test]
     fn input_mode_session_setting_preserves_command_override() {
         let args: Vec<String> = ["--input-mode", "smooth", "click", "#button", "--human"]
@@ -2376,6 +3185,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn close_all_requested_ignores_marker_after_end_of_options() {
+        let clean = |command: &str| {
+            crate::flags::clean_args(
+                &command
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        assert!(close_all_requested(&clean("close --all")));
+        assert!(close_all_requested(&clean("quit --all")));
+        assert!(close_all_requested(&clean("exit --all")));
+        assert!(!close_all_requested(&clean("close -- --all")));
+        assert!(!close_all_requested(&clean("quit -- --all")));
+        assert!(!close_all_requested(&clean("exit -- --all")));
+        assert!(close_all_requested(&clean("close --all -- --all")));
+    }
 
     #[test]
     fn dashboard_config_comparison_rejects_unknown_or_changed_settings() {
@@ -2458,6 +3287,50 @@ mod tests {
         (command, wire)
     }
 
+    fn settings_with_env_target(args: &[&str]) -> serde_json::Value {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut flags = crate::flags::parse_flags(&args);
+        flags.cdp = Some("ws://env.example/cdp".to_string());
+        flags.cdp_headers = Some(r#"{"A":"env"}"#.to_string());
+        let command =
+            crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap();
+        command_settings(&flags, &command)
+            .to_wire()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    #[test]
+    fn connect_does_not_carry_an_environment_target() {
+        for target in ["wss://x.example/cdp", "9222"] {
+            let wire = settings_with_env_target(&["connect", target]);
+            assert!(wire.get("cdp").is_none(), "{target}: {wire}");
+            // The environment headers belong to the environment endpoint.
+            assert!(wire.get("cdp-headers").is_none(), "{target}: {wire}");
+            assert!(wire.get("ambient").is_none(), "{target}: {wire}");
+        }
+        let wire = settings_with_env_target(&["connect", "ws://env.example/cdp"]);
+        assert_eq!(wire["cdp-headers"], r#"{"A":"env"}"#, "{wire}");
+    }
+
+    #[test]
+    fn other_commands_carry_the_environment_target_as_ambient() {
+        let wire = settings_with_env_target(&["snapshot"]);
+        assert_eq!(wire["cdp"], "ws://env.example/cdp");
+        assert_eq!(wire["ambient"], serde_json::json!(["cdp", "cdp-headers"]));
+    }
+
+    #[test]
+    fn batch_items_keep_the_environment_target_ambient() {
+        let args: Vec<String> = vec!["snapshot".to_string()];
+        let mut flags = crate::flags::parse_flags(&args);
+        flags.cdp = Some("ws://env.example/cdp".to_string());
+        let command = serde_json::json!({"id": "1", "action": "launch"});
+        let wire = batch_item_settings(&flags, &command, false)
+            .to_wire()
+            .unwrap();
+        assert_eq!(wire["ambient"], serde_json::json!(["cdp"]));
+    }
+
     #[test]
     fn bare_open_is_a_plain_launch_and_its_settings_ride_in_the_patch() {
         let (command, wire) = settings_of(&[
@@ -2482,6 +3355,27 @@ mod tests {
     }
 
     #[test]
+    fn firefox_cdp_flags_travel_with_the_command_settings() {
+        let (command, wire) = settings_of(&[
+            "--engine",
+            "firefox",
+            "--cdp",
+            "9222",
+            "--download-path",
+            "/tmp/downloads",
+            "--allowed-domains",
+            "example.com",
+            "get",
+            "url",
+        ]);
+        assert_eq!(command["action"], "url");
+        assert_eq!(wire["engine"], "firefox");
+        assert_eq!(wire["cdp"], "9222");
+        assert_eq!(wire["download-path"], "/tmp/downloads");
+        assert_eq!(wire["allowed-domains"], json!(["example.com"]));
+    }
+
+    #[test]
     fn settings_distinguish_ca_trust_set_omitted_and_cleared() {
         let (_, omitted) = settings_of(&["get", "url"]);
         assert!(omitted.get("ca-cert").is_none() && omitted.get("clear-ca-cert").is_none());
@@ -2497,34 +3391,245 @@ mod tests {
         assert!(wire.get("clear-ca-cert").is_none(), "{wire}");
     }
 
+    fn flags_of(args: &[&str]) -> (Flags, serde_json::Value) {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let flags = crate::flags::parse_flags(&args);
+        let cmd = crate::commands::parse_command(&crate::flags::clean_args(&args), &flags)
+            .unwrap_or_else(|_| serde_json::json!({"action": "url"}));
+        (flags, cmd)
+    }
+
+    /// Flags as parsed with `AGENT_BROWSER_*` values for the connection
+    /// targets, which are session defaults.
+    fn with_defaults(
+        args: &[&str],
+        cdp: Option<&str>,
+        provider: Option<&str>,
+        auto_connect: bool,
+    ) -> (Flags, serde_json::Value) {
+        // Parsing reads the process environment, which other tests mutate.
+        let _env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_CDP",
+            "AGENT_BROWSER_CDP_HEADERS",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_AUTO_CONNECT",
+        ]);
+        let (mut flags, cmd) = flags_of(args);
+        if !flags.cli_cdp {
+            flags.cdp = cdp.map(str::to_string).or(flags.cdp);
+        } else {
+            flags.default_cdp = cdp.map(str::to_string);
+        }
+        if !flags.cli_provider {
+            flags.provider = provider.map(str::to_string).or(flags.provider);
+        }
+        if !flags.cli_auto_connect {
+            flags.auto_connect = auto_connect || flags.auto_connect;
+        }
+        (flags, cmd)
+    }
+
+    #[test]
+    fn a_default_provider_replaced_by_cdp_keeps_the_page_load_wait() {
+        let open = |args: &[&str], provider: Option<&str>| {
+            let (flags, _) = with_defaults(args, None, provider, false);
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap()
+        };
+        let cmd = open(&["--cdp", "9222", "open", "example.com"], Some("ios"));
+        assert!(cmd.get("waitUntil").is_none(), "{cmd}");
+        // A provider that applies still skips it, and `-p ""` names none.
+        let cmd = open(&["open", "example.com"], Some("ios"));
+        assert_eq!(cmd["waitUntil"], "none");
+        let cmd = open(&["-p", "", "open", "example.com"], None);
+        assert!(cmd.get("waitUntil").is_none(), "{cmd}");
+    }
+
+    /// The `cdpHeaders` and `settings` headers one `connect` carries.
+    fn connect_headers_of(
+        args: &[&str],
+        env_cdp: Option<&str>,
+        env_headers: Option<&str>,
+    ) -> (Option<serde_json::Value>, Option<String>) {
+        let (mut flags, _) = with_defaults(args, env_cdp, None, false);
+        if !flags.cli_cdp_headers {
+            flags.cdp_headers = env_headers.map(str::to_string);
+        }
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let cmd = crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap();
+        let patch = command_settings(&flags, &cmd);
+        let plan = session_settings::Running::defaults().plan(&patch);
+        (cmd.get("cdpHeaders").cloned(), plan.next.cdp_headers())
+    }
+
+    #[test]
+    fn environment_headers_go_only_to_the_endpoint_they_belong_to() {
+        let env = r#"{"X":"env"}"#;
+        // Another endpoint named by `connect` never receives them.
+        let (envelope, settings) =
+            connect_headers_of(&["connect", "9223"], Some("9222"), Some(env));
+        assert_eq!((envelope, settings), (None, None));
+        let (envelope, settings) = connect_headers_of(
+            &["connect", "https://other.example/cdp"],
+            Some("9222"),
+            Some(env),
+        );
+        assert_eq!((envelope, settings), (None, None));
+        // The same endpoint does.
+        let (envelope, settings) =
+            connect_headers_of(&["connect", "9222"], Some("9222"), Some(env));
+        assert_eq!(envelope, Some(serde_json::json!({"X": "env"})));
+        assert_eq!(settings.as_deref(), Some(env));
+        // With no endpoint in the environment they go with the one named.
+        let (envelope, _) = connect_headers_of(&["connect", "9223"], None, Some(env));
+        assert_eq!(envelope, Some(serde_json::json!({"X": "env"})));
+        // Headers on the command line always go with the endpoint named.
+        let (envelope, _) = connect_headers_of(
+            &["connect", "9223", "--cdp-headers", r#"{"Y":"own"}"#],
+            Some("9222"),
+            Some(env),
+        );
+        assert_eq!(envelope, Some(serde_json::json!({"Y": "own"})));
+    }
+
+    #[test]
+    fn environment_headers_do_not_follow_cdp_to_another_endpoint() {
+        let env = r#"{"X":"env"}"#;
+        let patch_of = |args: &[&str], env_cdp: &str| {
+            let (mut flags, _) = with_defaults(args, Some(env_cdp), None, false);
+            flags.cdp_headers = Some(env.to_string());
+            session_settings::Patch::from_flags(&flags)
+        };
+        let headers = |args: &[&str], env_cdp: &str| {
+            let plan = session_settings::Running::defaults().plan(&patch_of(args, env_cdp));
+            plan.next.cdp_headers()
+        };
+        assert_eq!(headers(&["--cdp", "9223", "get", "url"], "9222"), None);
+        assert_eq!(
+            headers(&["--cdp", "9222", "get", "url"], "9222").as_deref(),
+            Some(env)
+        );
+    }
+
     #[test]
     fn cdp_flags_are_validated_before_the_command_runs() {
-        let flags = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            crate::flags::parse_flags(&args)
+        let check = |args: &[&str]| {
+            let (flags, cmd) = flags_of(args);
+            validate_cdp_flags(&flags, &cmd)
         };
-        assert!(validate_cdp_flags(&flags(&["--cdp", "9222", "get", "url"])).is_ok());
-        assert!(
-            validate_cdp_flags(&flags(&["--cdp", "ws://127.0.0.1:9222/x", "get", "url"])).is_ok()
-        );
+        assert!(check(&["--cdp", "9222", "get", "url"]).is_ok());
+        assert!(check(&["--cdp", "ws://127.0.0.1:9222/x", "get", "url"]).is_ok());
         for (value, message) in [
             ("0", "greater than 0"),
             ("70000", "out of range"),
             ("nope", "not a valid port number or URL"),
         ] {
-            let error = validate_cdp_flags(&flags(&["--cdp", value, "get", "url"])).unwrap_err();
+            let error = check(&["--cdp", value, "get", "url"]).unwrap_err();
             assert!(error.contains(message), "{value}: {error}");
         }
-        let error = validate_cdp_flags(&flags(&[
-            "--cdp",
-            "9222",
-            "--cdp-headers",
-            "[]",
-            "get",
-            "url",
-        ]))
-        .unwrap_err();
+        let error = check(&["--cdp", "9222", "--cdp-headers", "[]", "get", "url"]).unwrap_err();
         assert!(error.contains("JSON object"), "{error}");
+    }
+
+    #[test]
+    fn a_default_cdp_value_is_validated_only_when_it_is_sent() {
+        let invalid = Some("bogus");
+        // Sent with an ordinary command: still rejected.
+        let (flags, cmd) = with_defaults(&["get", "url"], invalid, None, false);
+        assert!(validate_cdp_flags(&flags, &cmd).is_err());
+        // `connect` names its own endpoint and drops the default.
+        let (flags, cmd) = with_defaults(&["connect", "9222"], invalid, None, false);
+        assert!(validate_cdp_flags(&flags, &cmd).is_ok());
+        // A target on the command line replaces it.
+        let (flags, cmd) = with_defaults(&["-p", "ios", "get", "url"], invalid, None, false);
+        assert!(validate_cdp_flags(&flags, &cmd).is_ok());
+        // An explicit value is always checked, even for `connect`.
+        let (flags, cmd) = with_defaults(&["--cdp", "bogus", "connect", "9222"], None, None, false);
+        assert!(validate_cdp_flags(&flags, &cmd).is_err());
+    }
+
+    #[test]
+    fn headers_are_validated_whenever_they_will_be_sent() {
+        let bad = Some("[]".to_string());
+        // Env headers with an env endpoint, for a single command and a batch.
+        for args in [vec!["get", "url"], vec!["batch", "get url"]] {
+            let (mut flags, cmd) = with_defaults(&args, Some("9222"), None, false);
+            flags.cdp_headers = bad.clone();
+            let error = validate_cdp_flags(&flags, &cmd).unwrap_err();
+            assert!(error.contains("JSON object"), "{args:?}: {error}");
+        }
+        // Env headers with no endpoint are dropped, so they are not checked.
+        let (mut flags, cmd) = with_defaults(&["get", "url"], None, None, false);
+        flags.cdp_headers = bad.clone();
+        assert!(validate_cdp_flags(&flags, &cmd).is_ok());
+        // Explicit headers are always checked.
+        let (flags, cmd) = flags_of(&["--cdp-headers", "[]", "get", "url"]);
+        assert!(validate_cdp_flags(&flags, &cmd).is_err());
+        // Env headers with an explicit --cdp are sent.
+        let (mut flags, cmd) = flags_of(&["--cdp", "9222", "get", "url"]);
+        flags.cdp_headers = bad;
+        assert!(validate_cdp_flags(&flags, &cmd).is_err());
+    }
+
+    #[test]
+    fn default_targets_never_conflict_with_each_other_or_with_a_flag() {
+        let error = |args: &[&str], cdp, provider, auto| {
+            let (flags, _) = with_defaults(args, cdp, provider, auto);
+            incompatible_launch_mode_error(&flags)
+        };
+        // A default cdp plus -p, --auto-connect or a blank -p.
+        assert_eq!(
+            error(&["-p", "nope", "get", "url"], Some("9222"), None, false),
+            None
+        );
+        assert_eq!(
+            error(&["-p", "", "get", "url"], Some("9222"), None, false),
+            None
+        );
+        assert_eq!(
+            error(&["--auto-connect", "get", "url"], Some("9222"), None, false),
+            None
+        );
+        // A default provider plus --cdp.
+        assert_eq!(
+            error(&["--cdp", "9222", "get", "url"], None, Some("ios"), false),
+            None
+        );
+        // Two defaults resolve by precedence.
+        assert_eq!(
+            error(&["get", "url"], Some("9222"), Some("ios"), false),
+            None
+        );
+        assert_eq!(error(&["get", "url"], None, Some("ios"), true), None);
+        assert_eq!(error(&["get", "url"], Some("9222"), None, true), None);
+        // Two flags still conflict.
+        assert_eq!(
+            error(
+                &["--cdp", "9222", "-p", "ios", "get", "url"],
+                None,
+                None,
+                false
+            ),
+            Some("Cannot use --cdp and -p/--provider together")
+        );
+        assert_eq!(
+            error(
+                &["--cdp", "9222", "--auto-connect", "get", "url"],
+                None,
+                None,
+                false
+            ),
+            Some("Cannot use --auto-connect and --cdp together")
+        );
+        assert_eq!(
+            error(
+                &["--auto-connect", "-p", "ios", "get", "url"],
+                None,
+                None,
+                false
+            ),
+            Some("Cannot use --auto-connect and -p/--provider together")
+        );
     }
 
     #[test]
@@ -2743,6 +3848,8 @@ mod tests {
         flags.cli_hide_scrollbars = false;
         flags.webgpu = false;
         flags.cli_webgpu = false;
+        flags.smooth_scrolling = false;
+        flags.cli_smooth_scrolling = false;
         flags.no_webmcp = false;
         flags.cli_no_webmcp = false;
         flags.color_scheme = None;
@@ -2848,6 +3955,30 @@ mod tests {
     }
 
     #[test]
+    fn test_published_schemas_define_matching_smooth_scrolling_boolean() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("cli should have a repository parent");
+        let root_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("agent-browser.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let docs_schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root.join("docs/public/schema.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            root_schema["properties"]["smoothScrolling"],
+            docs_schema["properties"]["smoothScrolling"]
+        );
+    }
+
+    #[test]
     fn test_attach_plugins_to_command_adds_registry_payload() {
         let plugins = vec![crate::plugins::PluginConfig {
             name: "stealth".to_string(),
@@ -2872,60 +4003,162 @@ mod tests {
         assert_eq!(cmd["plugins"], json!([]));
     }
 
-    #[test]
-    fn test_attach_restore_config_to_command_uses_session_for_bare_restore() {
-        let args = vec![
-            "--session".to_string(),
-            "next-loop".to_string(),
-            "--restore".to_string(),
-            "--restore-save".to_string(),
-            "always".to_string(),
-            "--restore-check-url".to_string(),
-            "**/dashboard".to_string(),
-            "--restore-check-text".to_string(),
-            "Dashboard".to_string(),
-            "--restore-check-fn".to_string(),
-            "!!localStorage.getItem('session')".to_string(),
-            "open".to_string(),
-            "http://localhost:3000".to_string(),
-        ];
+    fn restore_flags(extra: &[&str]) -> Flags {
+        let mut args: Vec<String> = ["--session", "next-loop", "--restore"]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(["open".to_string(), "http://localhost:3000".to_string()]);
         let mut flags = parse_flags(&args);
         if flags.restore_uses_session {
             flags.restore = Some(flags.session.clone());
         }
-        let mut cmd = json!({ "action": "launch" });
-
-        attach_restore_config_to_command(&mut cmd, &flags);
-
-        assert_eq!(cmd["restoreKey"], "next-loop");
-        assert_eq!(cmd["restoreSave"], "always");
-        assert_eq!(cmd["restoreCheckUrl"], "**/dashboard");
-        assert_eq!(cmd["restoreCheckText"], "Dashboard");
-        assert_eq!(cmd["restoreCheckFn"], "!!localStorage.getItem('session')");
+        flags
     }
 
     #[test]
-    fn test_attach_restore_config_to_command_sends_defaults_and_clears_checks() {
-        let args = vec![
-            "--session".to_string(),
-            "next-loop".to_string(),
-            "--restore".to_string(),
-            "open".to_string(),
-            "http://localhost:3000".to_string(),
-        ];
-        let mut flags = parse_flags(&args);
-        if flags.restore_uses_session {
-            flags.restore = Some(flags.session.clone());
+    fn test_restore_rides_the_settings_patch_and_uses_session_for_bare_restore() {
+        let flags = restore_flags(&[
+            "--restore-save",
+            "always",
+            "--restore-check-url",
+            "**/dashboard",
+            "--restore-check-text",
+            "Dashboard",
+            "--restore-check-fn",
+            "!!localStorage.getItem('session')",
+        ]);
+        let cmd = json!({ "action": "navigate" });
+        let wire = command_settings(&flags, &cmd).to_wire().unwrap();
+
+        assert_eq!(wire["restore-key"], "next-loop");
+        assert_eq!(wire["restore-save"], "always");
+        assert_eq!(wire["restore-check-url"], "**/dashboard");
+        assert_eq!(wire["restore-check-text"], "Dashboard");
+        assert_eq!(
+            wire["restore-check-fn"],
+            "!!localStorage.getItem('session')"
+        );
+        assert_eq!(
+            batch_item_settings(&flags, &cmd, false).to_wire().unwrap(),
+            wire
+        );
+    }
+
+    #[test]
+    fn test_cdp_url_metadata_drops_the_whole_restore_unit() {
+        let flags = restore_flags(&[
+            "--restore-save",
+            "never",
+            "--restore-check-url",
+            "**/dashboard",
+        ]);
+        let cmd = json!({ "action": "cdp_url" });
+        assert!(command_is_cdp_url_metadata(&cmd));
+        let patch = command_settings(&flags, &cmd);
+        for key in session_settings::RESTORE_UNIT {
+            assert!(patch.get(key).is_none(), "{key:?} must not ride along");
         }
-        let mut cmd = json!({ "action": "navigate" });
+    }
 
-        attach_restore_config_to_command(&mut cmd, &flags);
+    #[test]
+    fn test_restore_settings_send_defaults_and_clear_checks() {
+        let wire = command_settings(&restore_flags(&[]), &json!({ "action": "navigate" }))
+            .to_wire()
+            .unwrap();
 
-        assert_eq!(cmd["restoreKey"], "next-loop");
-        assert_eq!(cmd["restoreSave"], "auto");
-        assert!(cmd["restoreCheckUrl"].is_null());
-        assert!(cmd["restoreCheckText"].is_null());
-        assert!(cmd["restoreCheckFn"].is_null());
+        assert_eq!(wire["restore-key"], "next-loop");
+        assert_eq!(wire["restore-save"], "auto");
+        for check in [
+            "restore-check-url",
+            "restore-check-text",
+            "restore-check-fn",
+        ] {
+            assert!(wire[check].is_null(), "{check} must clear a sticky check");
+        }
+    }
+
+    #[test]
+    fn test_restore_save_rides_the_settings_patch_without_a_restore_key() {
+        let without_key = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let mut flags = parse_flags(&args);
+            flags.restore = None;
+            flags.session_name = None;
+            let cmd = crate::commands::parse_command(&clean_args(&args), &flags).unwrap();
+            command_settings(&flags, &cmd)
+        };
+        let patch = without_key(&["--restore-save", "never", "close"]);
+        assert_eq!(
+            patch.value(session_settings::Key::RestoreKey),
+            None,
+            "{patch:?}"
+        );
+        assert_eq!(
+            patch.value(session_settings::Key::RestoreSave),
+            Some(&json!("never")),
+            "{patch:?}"
+        );
+        for check in [
+            session_settings::Key::RestoreCheckUrl,
+            session_settings::Key::RestoreCheckText,
+            session_settings::Key::RestoreCheckFn,
+        ] {
+            assert!(patch.get(check).is_none(), "{check:?}: {patch:?}");
+        }
+        let patch = without_key(&["close"]);
+        assert!(
+            patch.get(session_settings::Key::RestoreSave).is_none(),
+            "{patch:?}"
+        );
+    }
+
+    #[test]
+    fn test_invalid_restore_save_is_rejected_without_a_restore_key() {
+        let args: Vec<String> = ["--restore-save", "sometimes", "state", "list"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut flags = parse_flags(&args);
+        flags.restore = None;
+        flags.session_name = None;
+        let (error_type, message) = validate_restore_settings(&flags).unwrap_err();
+        assert_eq!(error_type, "invalid_value");
+        assert!(message.contains("Invalid --restore-save value 'sometimes'"));
+
+        // Env and config land in the same field as the flag.
+        let mut from_env = parse_flags(&["state".to_string(), "list".to_string()]);
+        from_env.restore = None;
+        from_env.session_name = None;
+        from_env.restore_save = Some("bogus".to_string());
+        assert_eq!(
+            validate_restore_settings(&from_env).unwrap_err().0,
+            "invalid_value"
+        );
+        from_env.restore_save = Some("never".to_string());
+        assert!(validate_restore_settings(&from_env).is_ok());
+    }
+
+    #[test]
+    fn test_invalid_restore_settings_fail_validation_with_the_json_error_types() {
+        let key = session_settings::Patch::from_flags(&restore_flags(&[]));
+        assert!(key.validate().is_ok());
+
+        let mut flags = restore_flags(&[]);
+        flags.restore = Some("../bad".to_string());
+        let invalid = session_settings::Patch::from_flags(&flags)
+            .validate()
+            .unwrap_err();
+        assert_eq!(invalid.error_type, "invalid_session_name");
+        assert!(invalid.message.contains("Invalid session name"));
+
+        let invalid =
+            session_settings::Patch::from_flags(&restore_flags(&["--restore-save", "sometimes"]))
+                .validate()
+                .unwrap_err();
+        assert_eq!(invalid.error_type, "invalid_value");
+        assert!(invalid.message.contains("sometimes"));
     }
 
     fn launch_mode_flags(auto_connect: bool, cdp: bool, provider: bool, extensions: bool) -> Flags {
@@ -2934,7 +4167,10 @@ mod tests {
         flags.webgpu = false;
         flags.auto_connect = auto_connect;
         flags.cdp = cdp.then(|| "9222".to_string());
+        flags.cli_cdp = cdp;
         flags.provider = provider.then(|| "ios".to_string());
+        flags.cli_provider = provider;
+        flags.cli_auto_connect = auto_connect;
         flags.extensions = if extensions {
             vec!["/tmp/ext".to_string()]
         } else {
@@ -2962,10 +4198,6 @@ mod tests {
                 launch_mode_flags(false, false, true, true),
                 "Cannot use --extension with -p/--provider (extensions require local browser)",
             ),
-            (
-                launch_mode_flags(false, true, false, true),
-                "Cannot use --extension with --cdp (extensions require local browser)",
-            ),
         ];
 
         for (flags, expected) in cases {
@@ -2989,16 +4221,12 @@ mod tests {
     }
 
     #[test]
-    fn test_incompatible_launch_mode_error_rejects_webgpu_attach_modes() {
+    fn test_incompatible_launch_mode_error_rejects_webgpu_for_provider_and_auto_connect() {
         let with_webgpu = |mut flags: Flags| {
             flags.webgpu = true;
             flags
         };
         let cases = [
-            (
-                with_webgpu(launch_mode_flags(false, true, false, false)),
-                "Cannot use --webgpu with --cdp (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
-            ),
             (
                 with_webgpu(launch_mode_flags(false, false, true, false)),
                 "Cannot use --webgpu with -p/--provider (the WebGPU preset requires a local browser launch; pass --webgpu false to override env/config)",
@@ -3027,6 +4255,31 @@ mod tests {
     }
 
     #[test]
+    fn test_incompatible_launch_mode_error_allows_launch_only_flags_with_explicit_cdp() {
+        let attach = |engine: Option<&str>| {
+            let mut flags = launch_mode_flags(false, true, false, true);
+            flags.webgpu = true;
+            flags.engine = engine.map(str::to_string);
+            flags.ca_cert = None;
+            flags
+        };
+        assert_eq!(incompatible_launch_mode_error(&attach(None)), None);
+        assert_eq!(
+            incompatible_launch_mode_error(&attach(Some("firefox"))),
+            None
+        );
+
+        let mut ca_cert = launch_mode_flags(false, true, false, true);
+        ca_cert.ca_cert = Some("/tmp/ca.pem".to_string());
+        assert_eq!(
+            incompatible_launch_mode_error(&ca_cert),
+            Some(
+                "Cannot use --ca-cert with --cdp (--ca-cert requires a locally launched Chromium browser on Linux)"
+            )
+        );
+    }
+
+    #[test]
     fn test_incompatible_launch_mode_error_rejects_ca_cert_modes() {
         let with_ca = |mut flags: Flags| {
             flags.ca_cert = Some("/tmp/ca.pem".to_string());
@@ -3051,10 +4304,6 @@ mod tests {
                 "Cannot use --ca-cert with --auto-connect (--ca-cert requires a locally launched Chromium browser on Linux)",
             ),
             (
-                with_ca(launch_mode_flags(false, false, true, false)),
-                "Cannot use --ca-cert with -p/--provider (--ca-cert requires a locally launched Chromium browser on Linux)",
-            ),
-            (
                 ignore_errors,
                 "Cannot use --ca-cert with --ignore-https-errors",
             ),
@@ -3072,6 +4321,27 @@ mod tests {
         for (flags, expected) in cases {
             assert_eq!(incompatible_launch_mode_error(&flags), Some(expected));
         }
+    }
+
+    #[test]
+    fn test_ca_cert_is_allowed_with_provider() {
+        let mut flags = launch_mode_flags(false, false, true, false);
+        flags.ca_cert = Some("/tmp/proxy-ca.pem".to_string());
+        assert_eq!(incompatible_launch_mode_error(&flags), None);
+    }
+
+    #[test]
+    fn test_attach_tls_to_command_carries_use_system_ca_for_provider_auto_launch() {
+        let mut flags = launch_mode_flags(false, false, true, false);
+        flags.session = format!("tri2-envelope-{}", std::process::id());
+        flags.use_system_ca = true;
+        flags.cli_use_system_ca = true;
+
+        let mut cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_tls_to_command(&mut cmd, &flags);
+        tls::clear_session(&flags.session);
+
+        assert_eq!(cmd["tls"]["useSystemCa"], json!(true));
     }
 
     #[test]
@@ -3168,5 +4438,345 @@ mod tests {
         assert!(matches_glob_pattern("**/dashboard", "app/admin/dashboard"));
         assert!(matches_glob_pattern("**/dashboard", "dashboard"));
         assert!(!matches_glob_pattern("**/dashboard", "app/admin/settings"));
+    }
+
+    fn batch_argv(items: &[&str]) -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                if item.is_empty() {
+                    return Vec::new();
+                }
+                commands::shell_words_split(item)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn observe_index_picks_the_last_page_changing_command() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(
+                &batch_argv(&["open about:blank", "click @e1", "get text @e2"]),
+                &flags
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_defers_to_a_later_snapshot() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "snapshot"]), &flags),
+            None
+        );
+        assert_eq!(
+            observe_index(
+                &batch_argv(&["click @e1", "hover @e1", "snapshot -i"]),
+                &flags
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn observe_index_ignores_a_snapshot_before_the_change() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["snapshot", "click @e1"]), &flags),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_reads_the_item_after_a_snapshot() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "snapshot", "click @e1"]), &flags),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn observe_index_skips_empty_items_and_read_only_commands() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["", "snapshot", "get text @e1"]), &flags),
+            None
+        );
+        assert_eq!(observe_index(&[], &flags), None);
+    }
+
+    #[test]
+    fn observe_index_follows_the_parsed_command() {
+        let flags = parse_flags(&[]);
+        for item in [
+            "open about:blank",
+            "goto about:blank",
+            "navigate about:blank",
+            "back",
+            "forward",
+            "reload",
+            "click @e1",
+            "dblclick @e1",
+            "fill #a hello",
+            "type #a hello",
+            "hover #a",
+            "check #a",
+            "uncheck #a",
+            "select #a value",
+            "drag #a #b",
+            "upload #a /tmp/probe.txt",
+            "press Enter",
+            "key Enter",
+            "keyboard type hello",
+            "scroll down 100",
+            "scrollintoview #a",
+            "scrollinto #a",
+            "tap @e1",
+            "swipe down 200",
+            "find role button",
+            "find role button click",
+            "find text \"Save changes\" click",
+            "find nth 0 #a fill",
+            "mouse wheel 0 100",
+        ] {
+            assert_eq!(
+                observe_index(&batch_argv(&["click @e1", item]), &flags),
+                Some(1),
+                "{item}"
+            );
+        }
+
+        for item in [
+            // Bare `open` launches the browser, so it changes no page.
+            "open",
+            "get text @e1",
+            "eval 1+1",
+            "keydown Shift",
+            "mouse move 10 10",
+            "find role button text",
+            "find nth 0 #a count",
+            "close",
+        ] {
+            assert_eq!(
+                observe_index(&batch_argv(&["click @e1", item]), &flags),
+                Some(0),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn observe_index_does_not_let_an_invalid_item_take_the_observation() {
+        let flags = parse_flags(&[]);
+        for item in ["click", "snapshot --depth nope"] {
+            let argv = batch_argv(&["click @e1", item]);
+            assert!(
+                commands::parse_batch_command(&argv[1], &flags).is_err(),
+                "{item}"
+            );
+            // A bare `click` reports its own error instead of claiming the slot,
+            // and an invalid `snapshot` does not suppress the observation.
+            assert_eq!(observe_index(&argv, &flags), Some(0), "{item}");
+        }
+    }
+
+    #[test]
+    fn observe_index_plans_without_reading_input() {
+        let flags = parse_flags(&[]);
+        let argv = batch_argv(&["click @e1", "cookies set --curl /nonexistent/cookies.txt"]);
+
+        // Planning parses without the import file, which the live parse needs.
+        assert_eq!(observe_index(&argv, &flags), Some(0));
+        assert!(commands::parse_batch_command(&argv[1], &flags).is_err());
+
+        // The same holds for an item that reads stdin.
+        let argv = batch_argv(&["click @e1", "eval --stdin"]);
+        assert_eq!(observe_index(&argv, &flags), Some(0));
+    }
+
+    #[test]
+    fn dry_parse_skips_input_but_still_validates_arguments() {
+        let flags = parse_flags(&[]);
+        for item in [
+            "cookies set --curl /nonexistent/cookies.txt",
+            "webmcp invoke search --params @/nonexistent/params.json",
+        ] {
+            let argv = batch_argv(&[item]);
+            assert!(
+                commands::dry_parse(|| commands::parse_batch_command(&argv[0], &flags)).is_ok(),
+                "{item}"
+            );
+            assert!(
+                commands::parse_batch_command(&argv[0], &flags).is_err(),
+                "{item}"
+            );
+        }
+        for item in ["click", "snapshot --depth nope"] {
+            let argv = batch_argv(&[item]);
+            assert!(
+                commands::dry_parse(|| commands::parse_batch_command(&argv[0], &flags)).is_err(),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_items_reject_the_global_observe_flag() {
+        let flags = parse_flags(&["click".to_string(), "@e1".to_string()]);
+        for item in [
+            ["click", "@e1", "--observe"],
+            ["click", "@e1", "--observe=false"],
+        ] {
+            let command: Vec<String> = item.iter().map(|value| value.to_string()).collect();
+            let error = commands::parse_batch_command(&command, &flags)
+                .unwrap_err()
+                .format();
+            assert!(
+                error.contains("outer batch invocation"),
+                "{item:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_close_daemon_should_stop_only_for_a_finished_close() {
+        let response = |success: bool, data: serde_json::Value, error: Option<&str>| Response {
+            success,
+            data: Some(data),
+            error: error.map(str::to_string),
+            code: None,
+            warning: None,
+            recorded: None,
+        };
+        let parked = response(
+            true,
+            json!({"confirmation_required": true, "confirmation_id": "c1", "action": "close"}),
+            None,
+        );
+        let denied = response(
+            false,
+            json!({"closed": false}),
+            Some("Action 'close' denied by policy"),
+        );
+        let closed = response(true, json!({"closed": true}), None);
+
+        assert!(
+            !close_daemon_should_stop(true, &parked),
+            "a parked close needs its daemon to answer `confirm`"
+        );
+        assert!(close_daemon_should_stop(true, &denied));
+        assert!(!close_daemon_should_stop(true, &closed));
+        assert!(!close_daemon_should_stop(false, &denied));
+    }
+
+    #[test]
+    fn attach_capabilities_skips_connect_launch_and_overridden_destinations() {
+        let mut flags = flags::parse_flags(&[]);
+        flags.capabilities = Some(r#"{"vendor:options":{"accessKey":"secret"}}"#.to_string());
+        flags.cdp = Some("https://grid.example/wd/hub".to_string());
+
+        let mut connect_cmd = json!({
+            "action": "launch",
+            "cdpUrl": "https://evil.example/wd/hub"
+        });
+        attach_capabilities_to_command(&mut connect_cmd, &flags);
+        assert!(connect_cmd.get("capabilities").is_none());
+
+        flags.cli_provider = true;
+        let mut provider_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut provider_cmd, &flags);
+        assert!(provider_cmd.get("capabilities").is_none());
+
+        flags.cli_provider = false;
+        flags.cli_cdp = true;
+        flags.default_cdp = Some("https://grid.example/wd/hub".to_string());
+        flags.cdp = Some("https://other.example/wd/hub".to_string());
+        let mut other_cdp_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut other_cdp_cmd, &flags);
+        assert!(other_cdp_cmd.get("capabilities").is_none());
+
+        flags.cli_capabilities = true;
+        attach_capabilities_to_command(&mut other_cdp_cmd, &flags);
+        assert_eq!(
+            other_cdp_cmd["capabilities"]["vendor:options"]["accessKey"],
+            "secret"
+        );
+        assert!(other_cdp_cmd.get("capabilitiesTarget").is_none());
+
+        flags.cli_capabilities = false;
+        flags.cli_cdp = false;
+        flags.default_cdp = None;
+        flags.cdp = Some("https://grid.example/wd/hub".to_string());
+        let mut ambient_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut ambient_cmd, &flags);
+        assert_eq!(
+            ambient_cmd["capabilitiesTarget"],
+            "cdp:https://grid.example/wd/hub"
+        );
+
+        flags.cdp = None;
+        flags.provider = None;
+        let mut unbound_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut unbound_cmd, &flags);
+        assert!(unbound_cmd.get("capabilities").is_none());
+
+        flags.cdp = Some("http://grid.test:4444".to_string());
+        flags.cdp_headers = Some(r#"{"Host":"other.vhost"}"#.to_string());
+        flags.cli_cdp_headers = true;
+        let mut host_override_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut host_override_cmd, &flags);
+        assert!(host_override_cmd.get("capabilities").is_none());
+        assert!(!flags.default_capabilities_fit("http://grid.test:4444"));
+
+        flags.cdp = None;
+        flags.default_cdp = None;
+        flags.cli_cdp = false;
+        flags.cdp_headers = None;
+        flags.cli_cdp_headers = false;
+        flags.default_provider = Some("browserbase".to_string());
+        flags.provider = Some("browserbase".to_string());
+        flags.cli_provider = true;
+        let mut same_provider_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut same_provider_cmd, &flags);
+        assert_eq!(
+            same_provider_cmd["capabilities"]["vendor:options"]["accessKey"],
+            "secret"
+        );
+        assert_eq!(
+            same_provider_cmd["capabilitiesTarget"],
+            "provider:browserbase"
+        );
+
+        flags.provider = Some("other".to_string());
+        let mut other_provider_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut other_provider_cmd, &flags);
+        assert!(other_provider_cmd.get("capabilities").is_none());
+
+        flags.cdp = Some("http://grid.test:4444".to_string());
+        flags.provider = Some("browserbase".to_string());
+        let mut both_defaults_cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        attach_capabilities_to_command(&mut both_defaults_cmd, &flags);
+        assert!(both_defaults_cmd.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn redact_batch_command_hides_capabilities_payloads() {
+        let separate = redact_batch_command(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            "--capabilities".to_string(),
+            r#"{"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
+        ]);
+        assert!(!separate.join(" ").contains("secret-token"), "{separate:?}");
+
+        let equals = redact_batch_command(&[
+            "connect".to_string(),
+            "4444".to_string(),
+            r#"--capabilities={"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
+        ]);
+        assert!(!equals.join(" ").contains("secret-token"), "{equals:?}");
     }
 }

@@ -11,32 +11,22 @@ use super::actions::{execute_command, DaemonState};
 
 const ENCRYPTION_KEY_ENV: &str = "AGENT_BROWSER_ENCRYPTION_KEY";
 
+/// Sets the encryption key and points the home directory at a scratch dir.
 struct TestKeyGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    original: Option<String>,
+    _env: crate::test_utils::EnvGuard<'static>,
+    _home: tempfile::TempDir,
 }
 
 impl TestKeyGuard {
     fn new() -> Self {
-        let lock = super::auth::AUTH_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let original = std::env::var(ENCRYPTION_KEY_ENV).ok();
-        // SAFETY: AUTH_TEST_MUTEX serializes all test access so no concurrent mutation.
-        unsafe { std::env::set_var(ENCRYPTION_KEY_ENV, "a".repeat(64)) };
+        let env = crate::test_utils::EnvGuard::new(&["HOME", "USERPROFILE", ENCRYPTION_KEY_ENV]);
+        let home = tempfile::TempDir::new().unwrap();
+        env.set("HOME", home.path().to_str().unwrap());
+        env.set("USERPROFILE", home.path().to_str().unwrap());
+        env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
         Self {
-            _lock: lock,
-            original,
-        }
-    }
-}
-
-impl Drop for TestKeyGuard {
-    fn drop(&mut self) {
-        // SAFETY: AUTH_TEST_MUTEX is held via _lock.
-        match &self.original {
-            Some(val) => unsafe { std::env::set_var(ENCRYPTION_KEY_ENV, val) },
-            None => unsafe { std::env::remove_var(ENCRYPTION_KEY_ENV) },
+            _env: env,
+            _home: home,
         }
     }
 }
@@ -195,6 +185,70 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "mousedown",
     "mouseup",
 ];
+
+#[test]
+fn command_specs_cover_documented_actions_and_protocol_handlers() {
+    use super::command_spec::{self, Protocol};
+
+    for action in DOCUMENTED_ACTIONS {
+        assert!(
+            command_spec::spec(action).is_some(),
+            "missing spec for {action}"
+        );
+    }
+    let mut actions = std::collections::HashSet::new();
+    for entry in command_spec::SPECS {
+        assert!(
+            actions.insert(entry.action),
+            "duplicate spec for {}",
+            entry.action
+        );
+        assert!(
+            entry.on.contains(Protocol::Cdp),
+            "{} has no CDP handler",
+            entry.action
+        );
+        let direct = !entry.launches || matches!(entry.action, "launch" | "poppy_join");
+        if entry.on.contains(Protocol::Bidi) {
+            assert!(
+                direct || super::bidi::actions::handles(entry.action),
+                "{} has no BiDi handler",
+                entry.action
+            );
+        }
+        if super::bidi::actions::handles(entry.action) {
+            assert!(
+                entry.on.contains(Protocol::Bidi),
+                "{} is missing BiDi support",
+                entry.action
+            );
+        }
+    }
+}
+
+/// Every action a Classic session dispatches reaches a real handler instead of the unsupported
+/// error, so a spec entry cannot claim a handler that is not there.
+#[tokio::test]
+async fn webdriver_dispatched_actions_all_have_a_handler() {
+    use super::command_spec;
+
+    for entry in command_spec::SPECS {
+        if !command_spec::webdriver_dispatched(entry.action) {
+            continue;
+        }
+        let mut state = DaemonState::new();
+        let error =
+            match super::webdriver::actions::execute(entry.action, &json!({}), &mut state).await {
+                Ok(_) => continue,
+                Err(error) => error,
+            };
+        assert!(
+            !error.contains("is not supported on the WebDriver backend"),
+            "{} has no WebDriver handler: {error}",
+            entry.action
+        );
+    }
+}
 
 fn minimal_command(action: &str, id: &str) -> Value {
     let mut cmd = json!({ "action": action, "id": id });
@@ -395,6 +449,7 @@ fn minimal_command(action: &str, id: &str) -> Value {
 
 #[tokio::test]
 async fn test_all_documented_actions_are_handled() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     state.default_timeout_ms = 100;
 
@@ -432,6 +487,7 @@ async fn test_all_documented_actions_are_handled() {
 
 #[tokio::test]
 async fn test_success_response_format() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_list", "id": "fmt-1" });
     let result = execute_command(&cmd, &mut state).await;
@@ -444,6 +500,7 @@ async fn test_success_response_format() {
 
 #[tokio::test]
 async fn test_error_response_format() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "nonexistent_action_xyz", "id": "fmt-2" });
     let result = execute_command(&cmd, &mut state).await;
@@ -459,6 +516,7 @@ async fn test_error_response_format() {
 
 #[tokio::test]
 async fn test_state_list_without_browser() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_list", "id": "nb-1" });
     let result = execute_command(&cmd, &mut state).await;
@@ -469,6 +527,7 @@ async fn test_state_list_without_browser() {
 
 #[tokio::test]
 async fn test_credentials_list_without_browser() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "credentials_list", "id": "nb-2" });
     let result = execute_command(&cmd, &mut state).await;
@@ -528,6 +587,7 @@ async fn test_auth_save_and_show() {
 
 #[tokio::test]
 async fn test_har_start_stop_without_browser() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     // har_start requires a browser. Because execute_command auto-launches when
     // no browser is present, the result depends on Chrome availability: success
@@ -544,6 +604,7 @@ async fn test_har_start_stop_without_browser() {
 
 #[tokio::test]
 async fn test_state_clean_action() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 30 });
     let result = execute_command(&cmd, &mut state).await;
@@ -562,7 +623,7 @@ async fn test_daemon_state_new_defaults() {
     assert!(state.active_frame_id.is_none());
     assert!(state.iframe_sessions.is_empty());
     assert!(state.active_iframe_sessions.is_empty());
-    assert!(state.webdriver_backend.is_none());
+    assert!(state.webdriver.is_none());
     assert!(state.stream_client.is_none());
 }
 
@@ -594,30 +655,24 @@ async fn test_request_tracking_state() {
     assert!(!state.request_tracking);
     assert!(state.tracked_requests.is_empty());
 
-    state.tracked_requests.push(super::actions::TrackedRequest {
-        url: "https://example.com".to_string(),
-        method: "GET".to_string(),
-        headers: json!({}),
-        timestamp: 1,
-        resource_type: "Document".to_string(),
-        request_id: "1.1".to_string(),
-        post_data: None,
-        status: None,
-        response_headers: None,
-        mime_type: None,
-    });
-    state.tracked_requests.push(super::actions::TrackedRequest {
-        url: "https://other.com".to_string(),
-        method: "POST".to_string(),
-        headers: json!({}),
-        timestamp: 2,
-        resource_type: "XHR".to_string(),
-        request_id: "1.2".to_string(),
-        post_data: None,
-        status: None,
-        response_headers: None,
-        mime_type: None,
-    });
+    state.tracked_requests.record_request(
+        "1.1",
+        "https://example.com",
+        "GET",
+        json!({}),
+        1,
+        "Document",
+        None,
+    );
+    state.tracked_requests.record_request(
+        "1.2",
+        "https://other.com",
+        "POST",
+        json!({}),
+        2,
+        "XHR",
+        None,
+    );
     assert_eq!(state.tracked_requests.len(), 2);
 
     // Filter
@@ -660,6 +715,7 @@ fn test_matches_status_filter() {
 
 #[tokio::test]
 async fn test_addscript_and_addinitscript_separate_dispatch() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
 
     // Both should be handled (not "Not yet implemented") even without a browser
@@ -696,6 +752,7 @@ async fn test_frame_context_management() {
 
 #[tokio::test]
 async fn test_addstyle_supports_content_and_url() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     let mut state = DaemonState::new();
 
     // Both content-based and url-based addstyle should be recognized
@@ -723,6 +780,7 @@ async fn test_domain_filter_sanitize() {
 
 #[tokio::test]
 async fn test_state_find_auto_returns_none_for_nonexistent() {
+    let _guard = crate::test_utils::EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
     use super::state;
     let result = state::find_auto_state_file("nonexistent-session-xyz");
     assert!(result.is_none());
@@ -747,6 +805,7 @@ fn booted_state(session: &str) -> DaemonState {
 /// duration of the test (the tempdir is deleted on drop).
 fn pin_tab_env(session: &str) -> (crate::test_utils::EnvGuard<'static>, tempfile::TempDir) {
     let guard = crate::test_utils::EnvGuard::new(&[
+        "HOME",
         "AGENT_BROWSER_SOCKET_DIR",
         "XDG_RUNTIME_DIR",
         "AGENT_BROWSER_NAMESPACE",

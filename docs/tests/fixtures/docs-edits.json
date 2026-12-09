@@ -2,6 +2,38 @@
   "pages": {
     "/commands": [
       {
+        "from": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--max-output <chars>     # Truncate page output to N characters",
+        "to": "--content-boundaries     # Wrap page output in boundary markers for LLM safety\n--observe                # Attach a delta snapshot to the reply of a command that changes the page (or AGENT_BROWSER_OBSERVE)\n--max-output <chars>     # Truncate page output to N characters"
+      },
+      {
+        "from": "--max-output <chars>     # Truncate page output to N characters\n--allowed-domains <list>",
+        "to": "--max-output <chars>     # Truncate page output to N characters\n--max-sessions <n>       # Refuse a new session daemon when n are running (0 = unlimited)\n--allowed-domains <list>"
+      },
+      {
+        "from": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key)",
+        "to": "agent-browser press <key>             # Press key (Enter, Tab, Control+a) (alias: key); dialogOpened: true if a dialog interrupts it"
+      },
+      {
+        "from": "agent-browser clipboard copy                      # Copy current selection (Ctrl+C)",
+        "to": "agent-browser clipboard copy                      # Copy current selection (Ctrl+C); dialogOpened: true if a dialog interrupts it"
+      },
+      {
+        "from": "agent-browser clipboard paste                     # Paste from clipboard (Ctrl+V)",
+        "to": "agent-browser clipboard paste                     # Paste from clipboard (Ctrl+V); dialogOpened: true if a dialog interrupts it"
+      },
+      {
+        "from": "agent-browser scroll <dir> [px]       # Scroll (up/down/left/right, --selector <sel>)",
+        "to": "agent-browser scroll <dir> [px]       # Scroll (up/down/left/right, --selector <sel>); reports the deltas that moved"
+      },
+      {
+        "from": "--engine <name>          # Browser engine: chrome (default), lightpanda, obscura (experimental)",
+        "to": "--engine <name>          # Browser engine: chrome (default), lightpanda, obscura, firefox"
+      },
+      {
+        "from": "agent-browser type <sel> <text>       # Type into element",
+        "to": "agent-browser type <sel> <text>       # Type without clearing"
+      },
+      {
         "from": "--auto-connect           # Auto-discover and connect to running Chrome",
         "to": "--auto-connect           # Auto-discover and connect to running Chrome\n--no-auto-connect        # Return an --auto-connect session to a local launch (overrides AGENT_BROWSER_AUTO_CONNECT)"
       },
@@ -12,6 +44,14 @@
       {
         "from": "# Clear CA trust retained by the running session",
         "to": "# Clear CA trust retained by the running session\n--use-system-ca          # Use the OS trust store for CLI requests (read, install, upgrade, doctor)"
+      },
+      {
+        "from": "agent-browser state clear [name]      # Clear states for session name",
+        "to": "agent-browser state clear <name>      # Clear saved states for one restore key"
+      },
+      {
+        "from": "agent-browser state clear --all       # Clear all saved states",
+        "to": "agent-browser state clear --all       # Clear all saved states (bare `state clear` is an error)"
       },
       {
         "from": "agent-browser batch \\\n  '[\"open\"]' \\\n  '[\"network\",\"route\",\"*\",\"--abort\",\"--resource-type\",\"script\"]' \\\n  '[\"cookies\",\"set\",\"--curl\",\"cookies.curl\",\"--domain\",\"localhost\"]' \\\n  '[\"navigate\",\"http://localhost:3000/target\"]'",
@@ -31,7 +71,15 @@
       },
       {
         "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--auto-connect",
-        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for --cdp discovery and WebSocket handshake (or AGENT_BROWSER_CDP_HEADERS env)\n--auto-connect"
+        "to": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional\n--cdp-headers <json>     # Headers for CDP discovery, WebSocket handshakes, and WebDriver HTTP requests; never cross-origin (or AGENT_BROWSER_CDP_HEADERS env)\n--capabilities <json>    # W3C WebDriver capabilities for a WebDriver server, such as Selenium Grid or Appium\n--auto-connect"
+      },
+      {
+        "from": "agent-browser connect <port|url>      # Connect to browser via CDP",
+        "to": "agent-browser connect <port|url>      # Connect via CDP, WebDriver BiDi, or WebDriver Classic"
+      },
+      {
+        "from": "--cdp <port|url>         # Connect via CDP; root WebSocket query slash is optional",
+        "to": "--cdp <port|url>         # Connect via CDP, WebDriver BiDi, or WebDriver Classic"
       },
       {
         "from": "agent-browser network route <url> --body <json>  # Mock response",
@@ -68,9 +116,81 @@
       {
         "from": "agent-browser click <sel> # Click element (--new-tab to open in new tab) agent-browser dblclick <sel> # Double-click",
         "to": "agent-browser click <sel> # Click element (--new-tab to open in new tab) agent-browser click <sel> --button right # Right-click (fires contextmenu) agent-browser click <sel> --modifiers control,shift # Hold keys during the click agent-browser dblclick <sel> # Double-click agent-browser dblclick <sel> --modifiers shift # Double-click with Shift held"
+      },
+      {
+        "from": "agent-browser select <sel> <val>      # Select dropdown by value or visible label",
+        "to": "agent-browser select <sel> <val> [--by value|label]  # Select dropdown by value or visible label"
+      },
+      {
+        "from": "Summaries contain only names, brief descriptions, origins, and frame IDs. Choose a relevant tool, then fetch its full schema with `agent-browser webmcp list <tool> --frame <frame-id> --json` before invoking it. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context.",
+        "to": "The announcement lists each tool's name, frame ID, and description, and tells you to use one when it fits, before driving the DOM. When every tool is listed and all share one frame, the call examples carry that frame ID; when the catalog is too large to show any tool, the announcement points to `agent-browser webmcp list --json`. If a description does not show the arguments, fetch the schema with `agent-browser webmcp list <tool> --frame <frame-id> --json` before invoking. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context."
+      },
+      {
+        "from": "Summaries contain only names, brief descriptions, origins, and frame IDs. Choose a relevant tool, then fetch its full schema with agent-browser webmcp list <tool> --frame <frame-id> --json before invoking it. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context.",
+        "to": "The announcement lists each tool's name, frame ID, and description, and tells you to use one when it fits, before driving the DOM. When every tool is listed and all share one frame, the call examples carry that frame ID; when the catalog is too large to show any tool, the announcement points to agent-browser webmcp list --json. If a description does not show the arguments, fetch the schema with agent-browser webmcp list <tool> --frame <frame-id> --json before invoking. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context."
+      },
+      {
+        "from": "agent-browser set viewport <w> <h> [scale]  # Set viewport size (scale for retina, e.g. 2)",
+        "to": "agent-browser set viewport <w> <h> [scale]  # Set viewport size (scale for retina, e.g. 2); kept across relaunches and new tabs"
+      },
+      {
+        "from": "agent-browser set device <name>       # Emulate device (\"iPhone 14\")",
+        "to": "agent-browser set device <name>       # Emulate a device (\"iPhone 14\"): viewport, user agent and touch input (touch events exist after the next navigation)"
+      },
+      {
+        "from": "not available with Safari or iOS WebDriver sessions",
+        "to": "not available with Safari, iOS, or Ladybird WebDriver sessions"
+      },
+      {
+        "from": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots",
+        "to": "--hide-scrollbars <bool> # Hide native scrollbars in headless Chromium screenshots\n--smooth-scrolling <bool> # Keep smooth scrolling so scroll and scrollintoview animate (default: false; applies in place on an attached browser)"
+      },
+      {
+        "from": "screenshots, JavaScript eval, close, tab basics, and profile discovery",
+        "to": "screenshots, JavaScript eval, JavaScript dialog recovery, close, tab basics, and profile discovery"
+      },
+      {
+        "from": "agent-browser set offline [on|off]    # Toggle offline mode",
+        "to": "agent-browser set offline [on|off]    # Toggle offline mode; also blocks browser-initiated downloads on every tab, popup and iframe"
+      },
+      {
+        "from": "agent-browser set media [dark|light]  # Emulate color scheme (persists for session)",
+        "to": "agent-browser set media [dark|light] [reduced-motion]  # Emulate color scheme or reduced motion (persists for session)"
+      },
+      {
+        "from": "- `browser.provider`: use the plugin with `--provider <name>` to return a CDP WebSocket URL",
+        "to": "- `browser.provider`: use the plugin with `--provider <name>` to return a CDP, direct WebDriver BiDi, or HTTP WebDriver endpoint; `directPage: true` forces CDP, and provider `capabilities` apply to HTTP WebDriver sessions"
+      },
+      {
+        "from": "browser.provider: use the plugin with --provider <name> to return a CDP WebSocket URL",
+        "to": "browser.provider: use the plugin with --provider <name> to return a CDP, direct WebDriver BiDi, or HTTP WebDriver endpoint; directPage: true forces CDP, and provider capabilities apply to HTTP WebDriver sessions"
+      },
+      {
+        "from": "- `launch.mutate`: append local launch args, extensions, or init scripts before Chrome starts",
+        "to": "- `launch.mutate`: append local launch args, extensions, or init scripts before a local Chrome launch starts"
+      },
+      {
+        "from": "launch.mutate: append local launch args, extensions, or init scripts before Chrome starts",
+        "to": "launch.mutate: append local launch args, extensions, or init scripts before a local Chrome launch starts"
       }
     ],
     "/configuration": [
+      {
+        "from": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`.",
+        "to": "This applies to boolean flags such as `--headed`, `--debug`, `--json`, `--ignore-https-errors`, `--allow-file-access`, `--hide-scrollbars`, `--smooth-scrolling`, `--auto-connect`, `--annotate`, `--content-boundaries`, `--confirm-interactive`, and `--no-auto-dialog`."
+      },
+      {
+        "from": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog.",
+        "to": "This applies to boolean flags such as --headed, --debug, --json, --ignore-https-errors, --allow-file-access, --hide-scrollbars, --smooth-scrolling, --auto-connect, --annotate, --content-boundaries, --confirm-interactive, and --no-auto-dialog."
+      },
+      {
+        "from": "Browser engine to use: chrome (default), lightpanda, obscura (experimental).",
+        "to": "Browser engine to use: chrome (default), lightpanda, firefox, obscura (experimental)."
+      },
+      {
+        "from": "<code>chrome</code> (default), <code>lightpanda</code>, <code>obscura</code> (experimental)",
+        "to": "<code>chrome</code> (default), <code>lightpanda</code>, <code>firefox</code>, <code>obscura</code> (experimental)"
+      },
       {
         "from": "This initial implementation does not support",
         "to": "Browser trust does not support"
@@ -176,8 +296,48 @@
         "to": "<tr><td><code>AGENT_BROWSER_AUTO_CONNECT</code></td><td>Auto-discover and connect to a running Chrome instance. <code>0</code>, <code>false</code>, <code>no</code> or an empty value leave it off.</td><td>(disabled)</td></tr>"
       },
       {
+        "from": "<tr><td><code>engine</code></td><td><code>--engine</code></td><td>string (<code>chrome</code>, <code>lightpanda</code>, <code>obscura</code>)</td></tr>",
+        "to": "<tr><td><code>engine</code></td><td><code>--engine</code></td><td>string (<code>chrome</code>, <code>lightpanda</code>, <code>firefox</code>, <code>obscura</code>)</td></tr>"
+      },
+      {
+        "from": "string (chrome, lightpanda, obscura)",
+        "to": "string (chrome, lightpanda, firefox, obscura)"
+      },
+      {
         "from": "anthropic/claude-sonnet-4.6",
         "to": "openai/gpt-6-luna-fast"
+      },
+      {
+        "from": "string[]; also disables WebRTC",
+        "to": "string[]; must list at least one domain (an empty array is rejected); also disables WebRTC"
+      },
+      {
+        "from": "Comma-separated allowed domain patterns (e.g., <code>example.com,*.example.com</code>). Requires",
+        "to": "Comma-separated allowed domain patterns (e.g., <code>example.com,*.example.com</code>). An empty value is rejected; unset the variable to run unrestricted. Requires"
+      },
+      {
+        "from": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). Requires",
+        "to": "Comma-separated allowed domain patterns (e.g., example.com,*.example.com). An empty value is rejected; unset the variable to run unrestricted. Requires"
+      },
+      {
+        "from": "    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP port or WebSocket URL.</td><td>(none)</td></tr>",
+        "to": "    <tr><td><code>AGENT_BROWSER_CDP</code></td><td>Connect the daemon to a CDP, WebDriver BiDi, or WebDriver Classic endpoint given as a port, HTTP(S) URL, or WebSocket URL. A bare port maps to <code>{\"http://127.0.0.1:{port}/\"}</code>.</td><td>(none)</td></tr>"
+      },
+      {
+        "from": "Connect the daemon to a CDP port or WebSocket URL.",
+        "to": "Connect the daemon to a CDP, WebDriver BiDi, or WebDriver Classic endpoint given as a port, HTTP(S) URL, or WebSocket URL. A bare port maps to http://127.0.0.1:{port}/."
+      },
+      {
+        "from": "    <tr><td><code>AGENT_BROWSER_IOS_UDID</code></td><td>Default iOS device UDID for the <code>ios</code> provider.</td><td>(none)</td></tr>\n",
+        "to": ""
+      },
+      {
+        "from": "AGENT_BROWSER_IOS_UDID",
+        "to": "AGENT_BROWSER_IOS_DEVICE"
+      },
+      {
+        "from": "Default iOS device UDID for the ios provider.",
+        "to": "Default iOS device name for the ios provider."
       }
     ],
     "/plugins": [
@@ -188,6 +348,22 @@
       {
         "from": "plugin add writes ./agent-browser.json by default. Use --global to write ~/.agent-browser/config.json instead.",
         "to": "plugin add writes ~/.agent-browser/config.json by default. Use --project to write ./agent-browser.json instead (only used with --config)."
+      },
+      {
+        "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic `plugin run` keeps plugin error text because it is a developer-facing command.",
+        "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Generic `plugin run` keeps plugin error text because it is a developer-facing command."
+      },
+      {
+        "from": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. Generic plugin run keeps plugin error text because it is a developer-facing command.",
+        "to": "Core integrations suppress plugin-provided error text in user-facing errors to reduce accidental secret exposure. A credential plugin that answers success: false may opt in to one public message with userMessage: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw error text and plugin stderr stay redacted. Generic plugin run keeps plugin error text because it is a developer-facing command."
+      },
+      {
+        "from": "A browser provider plugin receives `browser.launch` and returns a CDP URL:",
+        "to": "A browser provider plugin receives `browser.launch` and returns a browser endpoint:"
+      },
+      {
+        "from": "A browser provider plugin receives browser.launch and returns a CDP URL:",
+        "to": "A browser provider plugin receives browser.launch and returns a browser endpoint:"
       }
     ],
     "/security": [
@@ -202,6 +378,18 @@
       {
         "from": "All security features are opt-in. By default, agent-browser imposes no restrictions on navigation, actions, or output. Enable these features as needed for your deployment -- existing workflows are unaffected until you explicitly activate a feature.",
         "to": "Navigation, action, and output controls are opt-in. By default, agent-browser imposes no restrictions on navigation, actions, or output. Auto-discovered project config filtering applies by default; see Project config trust."
+      },
+      {
+        "from": "iOS, Safari, and direct-page provider plugins",
+        "to": "iOS, Safari, Ladybird, and direct-page provider plugins"
+      },
+      {
+        "from": "No-navigation mode requires an existing active top-level HTTP(S) page. It compares the page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and rechecks before each credential-bearing fill. Paths, queries, and fragments may differ. The flag suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.",
+        "to": "`auth login` checks the origin in both modes. Default navigation compares the loaded page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and `--no-navigate` applies the same check to the existing active top-level HTTP(S) page. Both recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. `--no-navigate` suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint."
+      },
+      {
+        "from": "No-navigation mode requires an existing active top-level HTTP(S) page. It compares the page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and rechecks before each credential-bearing fill. Paths, queries, and fragments may differ. The flag suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level --url takes precedence over profile or provider URL metadata and becomes the origin constraint.",
+        "to": "auth login checks the origin in both modes. Default navigation compares the loaded page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and --no-navigate applies the same check to the existing active top-level HTTP(S) page. Both recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. --no-navigate suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level --url takes precedence over profile or provider URL metadata and becomes the origin constraint."
       }
     ],
     "/init-scripts": [
@@ -262,6 +450,42 @@
       {
         "from": "pass it once and later commands and daemon restarts keep the strict semantics.",
         "to": "pass it once and later commands keep the strict semantics. Daemon restarts keep the pin; an explicit close releases it so other sessions can take the tab, and the next pinned command pins again."
+      },
+      {
+        "from": "    <tr><td><code>{\"--cdp <port|url>\"}</code></td><td>CDP connection (port or WebSocket URL)</td></tr>",
+        "to": "    <tr><td><code>--cdp &lt;port|url&gt;</code></td><td>CDP, WebDriver BiDi, or WebDriver Classic connection (port, <code>http(s)</code> URL, or WebSocket URL)</td></tr>"
+      },
+      {
+        "from": "CDP connection (port or WebSocket URL)",
+        "to": "CDP, WebDriver BiDi, or WebDriver Classic connection (port, http(s) URL, or WebSocket URL)"
+      },
+      {
+        "from": "Pin the session to its bound tab (strict tab binding)",
+        "to": "Pin the session to its bound tab (CDP, owned Firefox/BiDi and local Classic launches; rejected on attached external BiDi or WebDriver sessions)"
+      },
+      {
+        "from": "The `--cdp` flag accepts either:",
+        "to": "The `--cdp` flag and `connect` accept:"
+      },
+      {
+        "from": "The --cdp flag accepts either:",
+        "to": "The --cdp flag and connect accept:"
+      },
+      {
+        "from": "- A port number (e.g., `9222`) for local connections via `http://localhost:{port}`",
+        "to": "- A port number (e.g., `9222`), which maps to `http://127.0.0.1:{port}/`"
+      },
+      {
+        "from": "A port number (e.g., 9222) for local connections via http://localhost:{port}",
+        "to": "A port number (e.g., 9222), which maps to http://127.0.0.1:{port}/"
+      },
+      {
+        "from": "- A full WebSocket URL (e.g., `wss://...` or `ws://...`) for remote browser services",
+        "to": "- An `http://` or `https://` URL\n- A WebSocket URL (`ws://` or `wss://`) for remote browser services"
+      },
+      {
+        "from": "A full WebSocket URL (e.g., wss://... or ws://...) for remote browser services",
+        "to": "A WebSocket URL (ws:// or wss://) for remote browser services"
       }
     ],
     "/engines/chrome": [
@@ -298,6 +522,22 @@
       {
         "from": "Or in your agent-browser.json config:",
         "to": "Or in ~/.agent-browser/config.json or a file loaded with --config:"
+      },
+      {
+        "from": "Use the `--engine` flag to select Obscura:",
+        "to": "Set `--engine` on the command that launches the browser. Later commands in the same session use Obscura without the flag:"
+      },
+      {
+        "from": "Use the --engine flag to select Obscura:",
+        "to": "Set --engine on the command that launches the browser. Later commands in the same session use Obscura without the flag:"
+      },
+      {
+        "from": "agent-browser --engine obscura snapshot",
+        "to": "agent-browser snapshot"
+      },
+      {
+        "from": "agent-browser --engine obscura screenshot",
+        "to": "agent-browser screenshot"
       }
     ],
     "/eve": [
@@ -311,6 +551,26 @@
       }
     ],
     "/sessions": [
+      {
+        "from": "State files are stored in",
+        "to": "Automatically saved state files are stored in"
+      },
+      {
+        "from": "sessions/` and automatically loaded",
+        "to": "sessions/` as `v2@.<restore-key>.<session-id>.json` and automatically loaded"
+      },
+      {
+        "from": "sessions/ and automatically loaded",
+        "to": "sessions/ as v2@.<restore-key>.<session-id>.json and automatically loaded"
+      },
+      {
+        "from": "agent-browser state show my-session-default.json",
+        "to": "agent-browser state show ~/.agent-browser/sessions/v2@.my-session.default.json"
+      },
+      {
+        "from": "# Clear states for a specific session name",
+        "to": "# Clear states for a specific restore key"
+      },
       {
         "from": "Session and restore names must contain only alphanumeric characters, hyphens, and underscores. Use `agent-browser session id` to generate a valid key:",
         "to": "Session and restore names accept Unicode letters and numbers, hyphens, and underscores only. For example, `café-東京_7` is valid, while `my session` is rejected because it contains a space.\n\nUse `agent-browser session id` to generate a valid key:"
@@ -340,6 +600,16 @@
       {
         "from": "protected-vercel-deployments: Access and test Vercel deployments behind Vercel Authentication, SSO, or Deployment Protection with short-lived Trusted Sources OIDC tokens.",
         "to": "vercel: Access and test Vercel deployments behind Vercel Authentication, SSO, or Deployment Protection with short-lived Trusted Sources OIDC tokens, and view them at a different feature flag variant with a per-browser override cookie."
+      }
+    ],
+    "/streaming": [
+      {
+        "from": "Browser clients must load from `localhost`, `127.0.0.1`, `::1` or `file://`. Any other origin gets a 403 on the upgrade and needs a proxy.",
+        "to": "Browser clients are checked by the `Origin` and `Host` headers of the upgrade. The `Origin` must have the same host and port as the `Host` the client connected to, and that host must be `localhost`, `127.0.0.1` or `[::1]` (the server itself listens on 127.0.0.1). A page on another port, a `file://` page (browsers send `Origin: null`) and any other origin get a 403 on the upgrade. A custom viewer works when its page and the WebSocket share one authority, for example behind a reverse proxy that forwards the original `Host`; a proxy that rewrites `Host` to the stream address fails the check. Clients that send no `Origin` header, such as a server-side WebSocket client, are not restricted."
+      },
+      {
+        "from": "Browser clients must load from localhost, 127.0.0.1, ::1 or file://. Any other origin gets a 403 on the upgrade and needs a proxy.",
+        "to": "Browser clients are checked by the Origin and Host headers of the upgrade. The Origin must have the same host and port as the Host the client connected to, and that host must be localhost, 127.0.0.1 or [::1] (the server itself listens on 127.0.0.1). A page on another port, a file:// page (browsers send Origin: null) and any other origin get a 403 on the upgrade. A custom viewer works when its page and the WebSocket share one authority, for example behind a reverse proxy that forwards the original Host; a proxy that rewrites Host to the stream address fails the check. Clients that send no Origin header, such as a server-side WebSocket client, are not restricted."
       }
     ],
     "/webgpu": [
@@ -372,6 +642,56 @@
       {
         "from": "anthropic/claude-sonnet-4.6",
         "to": "openai/gpt-6-luna-fast"
+      },
+      {
+        "from": "it fetches a tool's input schema with `webmcp list <tool> --frame <frame-id> --json`, then calls `webmcp invoke` with the same `--frame`.",
+        "to": "it fetches a tool's input schema with `webmcp list <tool> --frame <frame-id> --json` when the announced description does not show the arguments, then calls `webmcp invoke` with the same `--frame`."
+      },
+      {
+        "from": "it fetches a tool's input schema with webmcp list <tool> --frame <frame-id> --json, then calls webmcp invoke with the same --frame.",
+        "to": "it fetches a tool's input schema with webmcp list <tool> --frame <frame-id> --json when the announced description does not show the arguments, then calls webmcp invoke with the same --frame."
+      }
+    ],
+    "/webmcp": [
+      {
+        "from": "Automatic summaries are limited to 16 tools and 4 KiB of JSON, with descriptions shortened to 160 bytes plus a truncation marker.",
+        "to": "Catalogs of up to four tools list full descriptions when they fit in 4 KiB of JSON. Larger catalogs are limited to 16 tools and 4 KiB, with descriptions shortened to 160 bytes plus a truncation marker, and the announcement says how many tools are listed."
+      },
+      {
+        "from": "Summaries contain only names, brief descriptions, origins, and frame IDs. Choose a relevant tool, then fetch its full schema with `agent-browser webmcp list <tool> --frame <frame-id> --json` before invoking it. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context.",
+        "to": "The announcement names the top-level page's origin and lists each tool's origin, name, frame ID, and description, and tells you to use one when it fits, before driving the DOM. Each record starts with the browser-reported origin that receives the tool's inputs: `[origin <origin>]` when it matches the page's origin, or `[cross-origin <origin>]` when the tool comes from an embedded frame on another origin. Direct `webmcp invoke` examples cover only tools from the page's own origin. Before invoking a cross-origin tool, confirm that its origin matches the user's task. When every tool is listed and the page's own tools share one frame, the call examples carry that frame ID; when the catalog is too large to show any tool, the announcement points to `agent-browser webmcp list --json`. If a description does not show the arguments, fetch the schema with `agent-browser webmcp list <tool> --frame <frame-id> --json` before invoking. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context."
+      },
+      {
+        "from": "Summaries contain only names, brief descriptions, origins, and frame IDs. Choose a relevant tool, then fetch its full schema with agent-browser webmcp list <tool> --frame <frame-id> --json before invoking it. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context.",
+        "to": "The announcement names the top-level page's origin and lists each tool's origin, name, frame ID, and description, and tells you to use one when it fits, before driving the DOM. Each record starts with the browser-reported origin that receives the tool's inputs: [origin <origin>] when it matches the page's origin, or [cross-origin <origin>] when the tool comes from an embedded frame on another origin. Direct webmcp invoke examples cover only tools from the page's own origin. Before invoking a cross-origin tool, confirm that its origin matches the user's task. When every tool is listed and the page's own tools share one frame, the call examples carry that frame ID; when the catalog is too large to show any tool, the announcement points to agent-browser webmcp list --json. If a description does not show the arguments, fetch the schema with agent-browser webmcp list <tool> --frame <frame-id> --json before invoking. Schemas and annotations are never included proactively. Unchanged catalogs and pages without tools add no context."
+      },
+      {
+        "from": "they fetch the selected tool's schema with `webmcp list <tool> --frame <frame-id> --json` and invoke it with the same `--frame`.",
+        "to": "they use an announced tool directly, fetch its schema with `webmcp list <tool> --frame <frame-id> --json` when the description does not show the arguments, and invoke it with the same `--frame`."
+      },
+      {
+        "from": "they fetch the selected tool's schema with webmcp list <tool> --frame <frame-id> --json and invoke it with the same --frame.",
+        "to": "they use an announced tool directly, fetch its schema with webmcp list <tool> --frame <frame-id> --json when the description does not show the arguments, and invoke it with the same --frame."
+      },
+      {
+        "from": "\"toolCount\": 1,\n      \"tools\": [{",
+        "to": "\"toolCount\": 1,\n      \"pageOrigin\": \"https://example.com\",\n      \"tools\": [{"
+      },
+      {
+        "from": "JSON exposes updates as `data.webmcp`; CLI and MCP text use the same summaries. An omitted field",
+        "to": "JSON exposes updates as `data.webmcp`; CLI and MCP text use the same summaries. `pageOrigin` is the browser-reported origin of the top-level page and is omitted until the browser reports it. Each tool's `origin` comes from the frame that registered it. A tool whose origin differs from `pageOrigin`, or any tool when `pageOrigin` is missing or opaque (`null`), is announced as cross-origin. An omitted field"
+      },
+      {
+        "from": "JSON exposes updates as data.webmcp; CLI and MCP text use the same summaries. An omitted field",
+        "to": "JSON exposes updates as data.webmcp; CLI and MCP text use the same summaries. pageOrigin is the browser-reported origin of the top-level page and is omitted until the browser reports it. Each tool's origin comes from the frame that registered it. A tool whose origin differs from pageOrigin, or any tool when pageOrigin is missing or opaque (null), is announced as cross-origin. An omitted field"
+      },
+      {
+        "from": "they use an announced tool directly, fetch its schema",
+        "to": "they use an announced tool from the page's own origin directly, check a cross-origin tool's origin against the request before using it, fetch its schema"
+      },
+      {
+        "from": "Lightpanda, Safari, iOS,",
+        "to": "Lightpanda, Safari, iOS, Ladybird,"
       }
     ],
     "/native-mode": [
@@ -379,12 +699,84 @@
         "from": "See the main [documentation](/) for current architecture and usage.",
         "to": "See the main [documentation](/introduction) for current architecture and usage."
       }
+    ],
+    "/snapshots": [
+      {
+        "from": "<td>Scope to CSS selector</td>",
+        "to": "<td>Scope to CSS selector (every match)</td>"
+      },
+      {
+        "from": "Re-snapshot after interactions to observe changes, and always after navigation:",
+        "to": "Using a ref issued for a document that has since been replaced, in the page or in its iframe (for example by a click that loads a new page), fails with \"Ref @eN is from a document that is no longer loaded\". A snapshot taken while the document is being replaced fails with \"The document changed while the snapshot was being captured\"; run it again. Re-snapshot after interactions to observe changes, and always after navigation:"
+      },
+      {
+        "from": "Only one level of iframe nesting is expanded. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted.",
+        "to": "Nested iframes are expanded up to 4 levels deep. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted."
+      }
+    ],
+    "/diffing": [
+      {
+        "from": "Without `--baseline`, the command automatically compares against the most recent snapshot taken in the current session.",
+        "to": "Without `--baseline`, the command automatically compares against the most recent snapshot taken on this tab."
+      },
+      {
+        "from": "Without --baseline, the command automatically compares against the most recent snapshot taken in the current session.",
+        "to": "Without --baseline, the command automatically compares against the most recent snapshot taken on this tab."
+      }
+    ],
+    "/recording": [
+      {
+        "from": "`record stop` reports `frames` written to the file and distinct `capturedFrames` received from Chrome.",
+        "to": "`record stop` reports `frames` written to the file, distinct `capturedFrames` received from Chrome, and `lateFrames`. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and `lateFrames` counts the frames written more than 500 ms after their slot."
+      },
+      {
+        "from": "record stop reports frames written to the file and distinct capturedFrames received from Chrome.",
+        "to": "record stop reports frames written to the file, distinct capturedFrames received from Chrome, and lateFrames. When a busy machine stalls the encoder, the video holds the last image through the stall instead of failing the take, and lateFrames counts the frames written more than 500 ms after their slot."
+      }
+    ],
+    "/ios": [
+      {
+        "from": "See all iOS simulators available on your system:",
+        "to": "See all iOS simulators and connected real devices available on your system:"
+      },
+      {
+        "from": "# Available iOS Simulators:",
+        "to": "# Connected Devices:\n#\n#   ● John's iPhone (iOS 18.0)\n#     00008120-001A2C3E0E91801E\n#\n# Simulators:"
+      },
+      {
+        "from": "# Close session (shuts down simulator)",
+        "to": "# Close session (deletes the WebDriver session)"
+      },
+      {
+        "from": "    <tr><td><code>AGENT_BROWSER_IOS_UDID</code></td><td>Device UDID (alternative to device name)</td></tr>\n",
+        "to": ""
+      },
+      {
+        "from": "AGENT_BROWSER_IOS_UDID",
+        "to": "AGENT_BROWSER_IOS_DEVICE"
+      },
+      {
+        "from": "Device UDID (alternative to device name)",
+        "to": "Device name (e.g., \"iPhone 16 Pro\")"
+      },
+      {
+        "from": "# Connect device via USB, then use the UDID\nagent-browser -p ios --device \"<DEVICE_UDID>\" open https://example.com\n\n# Or use the device name if unique",
+        "to": "# Connect device via USB, then use its name from `agent-browser device list`"
+      },
+      {
+        "from": "- **Close command:** Shuts down simulator and Appium server",
+        "to": "- **Close command:** Deletes the WebDriver session and stops Appium only when agent-browser started it; it does not shut down the simulator"
+      },
+      {
+        "from": "Close command: Shuts down simulator and Appium server",
+        "to": "Close command: Deletes the WebDriver session and stops Appium only when agent-browser started it; it does not shut down the simulator"
+      }
     ]
   },
   "resources": {
     "/schema.json": {
-      "size": 9813,
-      "sha256": "2b250f5cd22c2e91efc2d924be140efe6c4197c3e0e5b2bab3f439134b6dbe12"
+      "size": 10264,
+      "sha256": "c980fc46e7a4f121e93ac7ce2ec08c5c3a91512e1fbf89b9212dab3b14ff6883"
     }
   }
 }

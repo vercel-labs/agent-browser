@@ -11,6 +11,8 @@ Filter output to reduce size:
 
 Compact snapshots (`-c`) keep visible text, status text, and their direct ancestors. Empty sibling branches are removed. Interactive snapshots (`-i`) filter out noninteractive content. MCP snapshots default to interactive; set `interactive: false` to retain visible text and status text.
 
+While a visible modal dialog (`aria-modal="true"` on a `dialog` or `alertdialog`) is open, a snapshot without a selector shows only the content inside the topmost one, the way a screen reader ignores the page behind it. The topmost dialog is the one the browser paints last, so nesting depth, DOM order, and `z-index` do not decide it on their own. A dialog that is closed, hidden, transparent, off-canvas, clipped, or has no size does not hide the page, and `-s` keeps an explicit scope.
+
 ```bash
 agent-browser snapshot                    # Full accessibility tree
 agent-browser snapshot -i                 # Interactive elements only (recommended)
@@ -29,7 +31,7 @@ agent-browser snapshot -i -c -d 5         # Combine options
     <tr><td><code>-u, --urls</code></td><td>Include href URLs for link elements</td></tr>
     <tr><td><code>-c, --compact</code></td><td>Remove empty structural elements</td></tr>
     <tr><td><code>-d, --depth</code></td><td>Limit tree depth</td></tr>
-    <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector</td></tr>
+    <tr><td><code>-s, --selector</code></td><td>Scope to CSS selector (every match)</td></tr>
   </tbody>
 </table>
 
@@ -90,7 +92,7 @@ agent-browser get text @e1        # Get heading text
 
 ## Ref lifecycle
 
-Surviving DOM elements retain their refs across snapshots and same-document updates. Replacing an element or navigating its page or iframe invalidates its refs without recycling IDs. Virtual accessibility nodes have snapshot-local refs. Re-snapshot after interactions to observe changes, and always after navigation:
+Surviving DOM elements retain their refs across snapshots and same-document updates. Replacing an element or navigating its page or iframe invalidates its refs without recycling IDs. Virtual accessibility nodes have snapshot-local refs. Using a ref issued for a document that has since been replaced, in the page or in its iframe (for example by a click that loads a new page), fails with "Ref @eN is from a document that is no longer loaded". A snapshot taken while the document is being replaced fails with "The document changed while the snapshot was being captured"; run it again. Re-snapshot after interactions to observe changes, and always after navigation:
 
 ```bash
 agent-browser click @e4      # Navigates to new page
@@ -99,6 +101,10 @@ agent-browser click @e8      # Use a ref from the new snapshot
 ```
 
 A ref keeps pointing at its DOM node while that node exists. If the node was replaced, agent-browser falls back to the one element with the same role and name, but only when the ref was unique in its snapshot. When duplicates make the match ambiguous, the action fails without acting. Run `snapshot` again and use a fresh ref.
+
+If a snapshot fails because its scope matches nothing, you can still use refs from the last successful snapshot as long as the document has not changed.
+
+`back` and `forward` are the exception to that lifecycle. When Chrome restores a document you snapshotted earlier from its back/forward cache, or a step stays in the same document, the refs issued for that document stay valid, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab, and the command reports `refsValid` when earlier refs survived. A restored ref is checked when an action uses it, so a node the page removed or replaced after the restore fails as stale instead of matching by role and name. Any other navigation, such as a page sent with `Cache-Control: no-store`, replaces the refs and fails with "Ref @eN is from a document that is no longer loaded".
 
 ## Annotated screenshots
 
@@ -119,6 +125,8 @@ Headless Chromium screenshots hide native scrollbars for consistent image output
 
 Annotated screenshots also cache refs, so you can interact with elements immediately. This is useful when the text snapshot is insufficient for unlabeled icons, canvas content, or visual layout verification.
 
+If an annotated capture fails, the previous refs stay in place as long as the document has not changed.
+
 ## Iframes
 
 Presentational iframes use the same `Iframe` role for snapshots and stale-ref recovery.
@@ -136,7 +144,9 @@ agent-browser fill @e3 "4111111111111111"
 agent-browser click @e4
 ```
 
-Only one level of iframe nesting is expanded. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted.
+Nested iframes are expanded up to 4 levels deep. Cross-origin iframes that block accessibility tree access and empty iframes are silently omitted.
+
+A cross-origin frame can still share the page's renderer process, for example two ports on the same host. That frame has no CDP session of its own, so agent-browser takes the ref's press point from the browser's own box geometry, which stays correct across origin boundaries, frame nesting, and transformed frames. The browser then names the element and frame that would receive that exact point, and the click is refused unless the receiver is the ref itself, an element inside it, a label for it, or the frame the ref embeds.
 
 To scope a snapshot to a single iframe, switch into it first:
 
@@ -164,3 +174,13 @@ agent-browser snapshot --json
 ```
 
 Note: JSON uses more tokens than text output. The default text format is preferred for AI agents.
+
+## Post-action observations
+
+Pass `--observe` to a command that changes the page and its reply carries `data.observation` with the same full, unchanged, or delta body, so one call both acts and reports the change. In `batch`, each row keeps it under `result.observation`.
+
+```bash
+agent-browser --observe click @e3
+```
+
+See [Commands](/commands#post-action-observations) for the skip and error cases, frame-scoped snapshots, the `batch` rule, and the `AGENT_BROWSER_OBSERVE`, `observe` config, and `--observe=false` switches.

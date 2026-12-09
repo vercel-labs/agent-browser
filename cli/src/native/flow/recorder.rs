@@ -10,6 +10,9 @@ use super::{
 };
 use crate::native::actions::{HarEntry, FIND_ACTIONS};
 use crate::native::element::RefMap;
+use crate::native::interaction::{
+    is_non_printable_control_key, key_modifier_bit, modified_key_info, parse_key_chord,
+};
 
 /// Values `--capture` accepts.
 pub const CAPTURE_MODES: &[&str] = &["flow"];
@@ -76,6 +79,8 @@ pub struct FlowRecorder {
     key_buffer: String,
     /// The last entry of `secrets` is the current `key_buffer`.
     key_active: bool,
+    /// Modifier bitmask held by the daemon from `keydown`.
+    held_modifiers: i32,
     /// A typed step saved as a param before its field could be read.
     pub(super) needs_traits: Option<u64>,
     /// Sequence number the command being executed was recorded under.
@@ -126,7 +131,9 @@ impl FlowRecorder {
         refs: &RefMap,
         from_url: Option<String>,
         traits: Option<&FieldTraits>,
+        held_modifiers: i32,
     ) -> Option<u64> {
+        self.held_modifiers = held_modifiers;
         if self.records(action) {
             let stable = stable_command(action, cmd, refs);
             self.begin_command(action, &stable, from_url, traits)
@@ -136,6 +143,11 @@ impl FlowRecorder {
             }
             None
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_buffer(&self) -> &str {
+        &self.key_buffer
     }
 
     /// What the page must be asked after a command: the focused field's
@@ -595,6 +607,9 @@ impl FlowRecorder {
     /// the step and joined to the keys before it, so a request carrying the
     /// whole value is dropped at save.
     fn record_key(&mut self, action: &str, cmd: &mut Value, traits: Option<&FieldTraits>) {
+        if action != "press" && cmd["key"].as_str().and_then(key_modifier_bit).is_some() {
+            return;
+        }
         if !traits.is_some_and(FieldTraits::looks_secret) {
             self.reset_keys();
             return;
@@ -602,28 +617,23 @@ impl FlowRecorder {
         let Some(key) = cmd["key"].as_str().map(String::from) else {
             return;
         };
-        let (mods, last): (Vec<String>, String) = if key == "+" {
-            (Vec::new(), key.clone())
-        } else {
-            let mut parts: Vec<&str> = key.split('+').collect();
-            let last = parts.pop().unwrap_or("").to_string();
-            (parts.iter().map(|m| m.to_ascii_lowercase()).collect(), last)
-        };
-        // Only a bare key or Shift plus a key adds a character.
-        let plain = mods.iter().all(|m| m == "shift");
-        let has = |names: &[&str]| mods.iter().any(|m| names.contains(&m.as_str()));
-        let paste = (has(&["control", "ctrl", "meta", "command", "cmd"])
-            && last.eq_ignore_ascii_case("v"))
-            || (has(&["shift"]) && last.eq_ignore_ascii_case("insert"));
-        if plain && last.chars().count() == 1 {
+        let (actual_key, chord_mods) = parse_key_chord(&key);
+        let effective_mods = chord_mods.unwrap_or(0) | self.held_modifiers;
+        let mods_opt = (effective_mods != 0).then_some(effective_mods);
+        let (resolved_key, _, _, _, _) = modified_key_info(&actual_key, mods_opt);
+        let plain = effective_mods & (1 | 2 | 4) == 0;
+        let shift = effective_mods & 8 != 0;
+        let paste = ((effective_mods & (2 | 4) != 0) && resolved_key.eq_ignore_ascii_case("v"))
+            || (shift && resolved_key.eq_ignore_ascii_case("insert"));
+        if plain && resolved_key.chars().count() == 1 {
             if action != "keyup" {
                 let mut buffer = self.key_buffer.clone();
-                buffer.push_str(&last);
+                buffer.push_str(&resolved_key);
                 self.set_key_buffer(buffer);
             }
             cmd["key"] = json!(REDACTED);
             cmd["redacted"] = json!(true);
-        } else if plain && last == "Backspace" {
+        } else if plain && resolved_key == "Backspace" {
             if action != "keyup" {
                 let mut buffer = self.key_buffer.clone();
                 buffer.pop();
@@ -639,8 +649,18 @@ impl FlowRecorder {
             }
             cmd["key"] = json!(REDACTED);
             cmd["redacted"] = json!(true);
-        } else if action != "keyup" {
-            self.reset_keys();
+        } else if is_non_printable_control_key(&resolved_key)
+            || key_modifier_bit(&actual_key).is_some()
+        {
+            if action != "keyup" {
+                self.reset_keys();
+            }
+        } else {
+            if action != "keyup" {
+                self.reset_keys();
+            }
+            cmd["key"] = json!(REDACTED);
+            cmd["redacted"] = json!(true);
         }
     }
 
@@ -893,4 +913,76 @@ fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_never_reach_a_recorded_step_or_a_saved_flow() {
+        let mut recorder = FlowRecorder::default();
+        recorder.begin_capture(Some("https://app.example/".to_string()));
+        let cmd = json!({
+            "id": "1",
+            "action": "navigate",
+            "url": "https://app.example/",
+            "headers": { "X-Trace": "ordinary-arg" },
+            "capabilities": {
+                "vendor:options": {
+                    "deviceToken": "vendor-private-token",
+                    "nested": { "signingKey": "vendor-private-key" }
+                }
+            }
+        });
+        assert_eq!(
+            recorder.begin("navigate", &cmd, &RefMap::new(), None, None, 0),
+            Some(1)
+        );
+        let recorded = &recorder.commands[0].1;
+        assert_eq!(recorded["url"], json!("https://app.example/"));
+        assert_eq!(recorded["headers"]["X-Trace"], json!("ordinary-arg"));
+        assert!(recorded.get("capabilities").is_none());
+        assert!(!recorded.to_string().contains("vendor-private"));
+
+        recorder.tag_now("api");
+        recorder.end(
+            1,
+            true,
+            Some("https://app.example/".to_string()),
+            None,
+            None,
+        );
+        let entry = HarEntry {
+            request_id: "api".to_string(),
+            method: "GET".to_string(),
+            url: "https://app.example/api/items".to_string(),
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            mime_type: "application/json".to_string(),
+            response_body: Some(r#"{"items":[{"id":"one"}]}"#.to_string()),
+            ..HarEntry::default()
+        };
+        let (flow, _) = build_flow(SaveInput {
+            name: "t",
+            recorder: &recorder,
+            commands: &recorder.commands,
+            description: None,
+            entries: &[entry],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let persisted = serde_json::to_string(&flow).unwrap();
+        assert!(!persisted.contains("vendor-private"), "{persisted}");
+        assert!(flow.steps[0].command.get("capabilities").is_none());
+        assert_eq!(flow.steps[0].command["url"], json!("https://app.example/"));
+        assert_eq!(
+            flow.steps[0].command["headers"]["X-Trace"],
+            json!("ordinary-arg")
+        );
+    }
 }
