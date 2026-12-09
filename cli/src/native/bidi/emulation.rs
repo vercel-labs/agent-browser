@@ -1398,9 +1398,9 @@ mod tests {
 
     #[tokio::test]
     async fn empty_timezone_and_locale_send_null_and_are_not_replayed() {
-        let (ff, _, _, bidi, _) = fake_session_with_rdp().await;
+        let (ff, bidi) = message_session().await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         set_timezone(&json!({"timezoneId": "Asia/Tokyo"}), &mut state)
             .await
