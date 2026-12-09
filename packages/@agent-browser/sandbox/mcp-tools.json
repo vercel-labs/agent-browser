@@ -952,7 +952,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Diff screenshot against a baseline image.",
+      "description": "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic.",
       "inputSchema": {
         "properties": {
           "baseline": {
@@ -1027,7 +1027,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot.",
+      "description": "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot; it is not supported over WebDriver Classic. selector scopes snapshots only.",
       "inputSchema": {
         "properties": {
           "compact": {

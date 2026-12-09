@@ -605,6 +605,17 @@ pub async fn take_snapshot(
     result
 }
 
+/// Takes a staged snapshot, restoring the capture when it fails.
+pub(crate) async fn stage_snapshot(
+    state: &mut DaemonState,
+    options: &SnapshotOptions,
+    mut staged: RefMap,
+) -> Result<(SnapshotOutput, RefMap), String> {
+    let ff = state.bidi.as_mut().ok_or("Browser not launched")?;
+    let tree = Box::pin(take_snapshot(ff, options, &mut staged)).await?;
+    Ok((tree, staged))
+}
+
 /// Handles the `snapshot` action.
 pub async fn snapshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let options = chrome::snapshot_options(cmd);

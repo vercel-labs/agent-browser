@@ -10,7 +10,7 @@ use crate::native::actions::{pdf_save_path, DaemonState};
 use crate::native::screenshot::{
     annotation_overlay_js, annotation_removal_js, filter_annotations, parse_rect,
     project_annotations, save_screenshot, screenshot_format, screenshot_options, RawAnnotation,
-    Rect,
+    Rect, ScreenshotOptions,
 };
 use crate::native::snapshot::SnapshotOptions;
 
@@ -227,37 +227,25 @@ pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         (Vec::new(), Vec::new())
     };
 
-    let data = {
+    let overlay = if annotate && !overlay_annotations.is_empty() {
         let ff = session(state)?;
-        let context = capture_context.clone();
-        let overlay = if annotate && !overlay_annotations.is_empty() {
-            evaluate(ff, &context, &annotation_overlay_js(&overlay_annotations)).await?;
-            true
-        } else {
-            false
-        };
-        let mut params = screenshot_params(cmd, &context)?;
-        if !full_page {
-            if let Some(target) = &target {
-                params["origin"] = json!("document");
-                params["clip"] = element_clip(&target.shared_id);
-            }
-        }
-        let result = ff
-            .bidi
-            .send("browsingContext.captureScreenshot", params)
-            .await;
-        if overlay {
-            let _ = evaluate(ff, &context, &annotation_removal_js()).await;
-        }
-        let result = result?;
-        let data = result
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or("No screenshot data returned")?
-            .to_string();
-        data
+        evaluate(
+            ff,
+            &capture_context,
+            &annotation_overlay_js(&overlay_annotations),
+        )
+        .await?;
+        true
+    } else {
+        false
     };
+    let data = capture_base64(cmd, state, &options, target.as_ref(), &capture_context).await;
+    if overlay {
+        if let Ok(ff) = session(state) {
+            let _ = evaluate(ff, &capture_context, &annotation_removal_js()).await;
+        }
+    }
+    let data = data?;
 
     let mut response = json!({ "path": save_screenshot(&data, &options)? });
     if !annotations.is_empty() {
@@ -278,6 +266,50 @@ pub async fn screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
             .map_err(|e| format!("Failed to serialize annotations: {}", e))?;
     }
     Ok(response)
+}
+
+/// Captures a screenshot of `context`, or of `target` when it is given, as base64.
+async fn capture_base64(
+    cmd: &Value,
+    state: &mut DaemonState,
+    options: &ScreenshotOptions,
+    target: Option<&Target>,
+    context: &str,
+) -> Result<String, String> {
+    let mut params = screenshot_params(cmd, context)?;
+    if !options.full_page {
+        if let Some(target) = target {
+            params["origin"] = json!("document");
+            params["clip"] = element_clip(&target.shared_id);
+        }
+    }
+    let ff = session(state)?;
+    let result = ff
+        .bidi
+        .send("browsingContext.captureScreenshot", params)
+        .await?;
+    Ok(result
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or("No screenshot data returned")?
+        .to_string())
+}
+
+/// Captures the active page, or the `selector` element, as PNG bytes.
+pub(crate) async fn capture_png(cmd: &Value, state: &mut DaemonState) -> Result<Vec<u8>, String> {
+    let options = screenshot_options(cmd)?;
+    let target = match (options.full_page, options.selector.as_deref()) {
+        (false, Some(selector)) => Some(resolve_target(state, selector).await?),
+        _ => None,
+    };
+    let context = match (&target, options.full_page) {
+        (Some(target), false) => target.context.clone(),
+        _ => session(state)?.contexts.active_tab().to_string(),
+    };
+    let data = capture_base64(cmd, state, &options, target.as_ref(), &context).await?;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("Failed to decode screenshot: {}", e))
 }
 
 /// PDF of the active tab (`browsingContext.print`). Must return what Chrome's `handle_pdf` returns.

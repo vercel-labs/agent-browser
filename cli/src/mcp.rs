@@ -1797,14 +1797,14 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DIFF_SCREENSHOT,
             "Diff screenshot",
-            "Diff screenshot against a baseline image.",
+            "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic.",
             json!({ "baseline": { "type": "string" }, "output": { "type": "string" }, "threshold": number_schema(), "selector": { "type": "string" }, "fullPage": { "type": "boolean" } }),
             &[],
         ),
         tool(
             TOOL_DIFF_URL,
             "Diff URL",
-            "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot.",
+            "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot; it is not supported over WebDriver Classic. selector scopes snapshots only.",
             json!({ "url1": { "type": "string" }, "url2": { "type": "string" }, "screenshot": { "type": "boolean" }, "fullPage": { "type": "boolean" }, "waitUntil": { "type": "string" }, "selector": { "type": "string" }, "compact": { "type": "boolean" }, "depth": { "type": "integer" } }),
             &["url1", "url2"],
         ),
