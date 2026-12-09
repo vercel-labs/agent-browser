@@ -2767,6 +2767,16 @@ impl BrowserManager {
         self.tab_keep.get(target_id).copied().unwrap_or_default()
     }
 
+    /// CDP page sessions whose own `tab keep live` holds focus emulation. The
+    /// stream consults these before releasing viewer-scoped focus.
+    pub fn live_focus_sessions(&self) -> Vec<String> {
+        self.pages
+            .iter()
+            .filter(|p| self.tab_keep_of(&p.target_id) == TabKeep::Live)
+            .map(|p| p.session_id.clone())
+            .collect()
+    }
+
     /// Sets how a tab runs while it is in the background. `None` targets the
     /// active tab, which cannot be frozen. A change that fails leaves the tab
     /// in the mode it had.

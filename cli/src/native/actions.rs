@@ -2043,6 +2043,17 @@ impl DaemonState {
                 .bind_cdp_session_and_broadcast_tabs(session_id, &[])
                 .await;
         }
+        // The viewer-scoped stream override and `tab keep live` both drive focus
+        // emulation on the same CDP session. Tell the stream which page sessions
+        // already hold focus so it does not switch them off.
+        if let Some(server) = self.stream_server.as_ref() {
+            let sessions = self
+                .browser
+                .as_ref()
+                .map(|mgr| mgr.live_focus_sessions())
+                .unwrap_or_default();
+            server.set_focus_preserve(sessions).await;
+        }
     }
 
     /// Re-points the dashboard stream when the active Firefox session or tab differs from what
@@ -13722,7 +13733,14 @@ async fn handle_tab_keep(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     };
     check_tab_unlocked(state, tab_id)?;
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    mgr.set_tab_keep(tab_id, keep).await
+    let result = mgr.set_tab_keep(tab_id, keep).await;
+    // Re-register the focus owners the stream must not release. A `live` tab
+    // whose enable failed keeps its old recorded mode, so this is read back
+    // from the manager rather than assumed from the requested mode.
+    if let (Ok(_), Some(server)) = (&result, state.stream_server.as_ref()) {
+        server.set_focus_preserve(mgr.live_focus_sessions()).await;
+    }
+    result
 }
 
 /// Enables touch emulation on a target session, or disables it where it was

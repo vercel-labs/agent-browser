@@ -107,6 +107,146 @@ fn preserve_queued_non_frame_events(
     }
 }
 
+// Keep the exact connection and page session that accepted the override.
+// Capture epochs also rotate on resize, so they are not focus ownership IDs.
+// A valid same-page viewport restart must not toggle focus or visibility.
+// A direct-page connection binds the root actor as an empty session id.
+
+/// How long the event loop waits to confirm a freshly enabled override before
+/// treating the reply as merely late. On expiry the exact owner is retained and
+/// no cleanup is sent while viewers remain, because the enable may still apply.
+const FOCUS_ENABLE_SOFT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Bound on a cleanup disable so shutdown or retarget cannot hang on a dead
+/// connection. A disable that is still queued when this expires is best effort;
+/// the page may stay overridden, which is reported rather than retried forever.
+const FOCUS_DISABLE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a focus enable attempt turned into on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusEnable {
+    /// Chrome confirmed the override is on; the caller owns cleanup.
+    Applied,
+    /// The reply missed the soft deadline. It may still apply late, so the exact
+    /// owner is retained and nothing is disabled while viewers remain attached.
+    Uncertain,
+    /// Chrome confirmed it rejected the method. Nothing was applied, so no reset
+    /// is sent: a disable here would be a second rejected command.
+    Rejected,
+    /// Another owner (`tab keep live`) already holds focus on this session. The
+    /// stream adopts it for bookkeeping but never enables or disables it.
+    Skipped,
+}
+
+struct FocusOwner {
+    client: Arc<CdpClient>,
+    session_id: String,
+}
+
+impl FocusOwner {
+    fn matches(&self, client: &Arc<CdpClient>, session_id: Option<&str>) -> bool {
+        let current = session_id.unwrap_or("");
+        Arc::ptr_eq(&self.client, client) && current == self.session_id
+    }
+
+    /// The session argument to send with the CDP command; `""` means the root
+    /// actor, which is sent without a session id.
+    fn cdp_session(&self) -> Option<&str> {
+        if self.session_id.is_empty() {
+            None
+        } else {
+            Some(&self.session_id)
+        }
+    }
+
+    async fn set_enabled(&self, enabled: bool) -> bool {
+        matches!(
+            tokio::time::timeout(
+                FOCUS_DISABLE_BOUND,
+                self.client.send_command(
+                    "Emulation.setFocusEmulationEnabled",
+                    Some(json!({ "enabled": enabled })),
+                    self.cdp_session(),
+                ),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Enable focus on this exact owner unless another owner holds it, and say
+    /// what happened so the caller can decide whether to retain or release it.
+    ///
+    /// The reply deadline is soft: a late reply may still apply, so it is
+    /// reported as `Uncertain` and the caller keeps the exact owner rather than
+    /// sending a disable that could invert enable/disable on the wire.
+    async fn enable_unless_preserved(&self, preserve: &Mutex<super::FocusPreserve>) -> FocusEnable {
+        if preserve.lock().await.holds(&self.session_id) {
+            return FocusEnable::Skipped;
+        }
+        let outcome = tokio::time::timeout(
+            FOCUS_ENABLE_SOFT_DEADLINE,
+            self.client.send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": true })),
+                Some(&self.session_id),
+            ),
+        )
+        .await;
+        let result = match outcome {
+            // Chrome answered: a confirmed success, or a confirmed rejection
+            // (for example an unsupported method).
+            Ok(Ok(_)) => FocusEnable::Applied,
+            Ok(Err(error)) if is_cdp_rejection(&error) => FocusEnable::Rejected,
+            // Transport error or a closed response channel: the command may have
+            // applied, so the exact owner is retained for a later bounded reset.
+            Ok(Err(_)) => FocusEnable::Uncertain,
+            // Soft deadline missed: the enable may still land late.
+            Err(_) => FocusEnable::Uncertain,
+        };
+        // A `tab keep live` may have registered while the RPC was in flight. The
+        // tab now owns focus and wants it on, so adopt it without claiming an
+        // enable the stream must later undo.
+        if preserve.lock().await.holds(&self.session_id) {
+            return FocusEnable::Skipped;
+        }
+        result
+    }
+
+    async fn release(self, preserve: Option<&Mutex<super::FocusPreserve>>) {
+        // CDP has no getter for another controller's prior override. Reset is
+        // best effort, not restoration of foreign state or physical focus.
+        // Skip a connection/session that `tab keep live` also holds, because
+        // disabling would throttle a tab the user asked to keep live.
+        if let Some(preserve) = preserve {
+            let guard = preserve.lock().await;
+            if guard.holds(&self.session_id) {
+                return;
+            }
+        }
+        if !self.set_enabled(false).await {
+            eprintln!(
+                "Warning: stream focus emulation reset failed; page focus may remain overridden."
+            );
+        }
+    }
+}
+
+/// A CDP command error carries the method name and Chrome's rejection; anything
+/// else (a closed channel, a send failure) is transport uncertainty.
+fn is_cdp_rejection(error: &str) -> bool {
+    error.starts_with("CDP error (")
+}
+
+async fn release_focus(
+    owner: &mut Option<FocusOwner>,
+    preserve: Option<&Mutex<super::FocusPreserve>>,
+) {
+    if let Some(old) = owner.take() {
+        old.release(preserve).await;
+    }
+}
+
 /// Subscribes to the active page's CDP events and broadcasts stream updates.
 ///
 /// Frames use `frame_watch` so the latest value wins. Other messages stay on
@@ -121,6 +261,7 @@ pub(super) async fn cdp_event_loop(
     client_notify: Arc<tokio::sync::Notify>,
     screencasting: Arc<Mutex<bool>>,
     client_count: Arc<Mutex<usize>>,
+    focus_preserve: Arc<Mutex<super::FocusPreserve>>,
     cdp_session_id: Arc<RwLock<Option<String>>>,
     viewport_width: Arc<Mutex<u32>>,
     viewport_height: Arc<Mutex<u32>>,
@@ -133,13 +274,15 @@ pub(super) async fn cdp_event_loop(
     // while restarting a screencast on the same client so navigation events
     // emitted during the restart remain queued for the rebound session.
     let mut carried_events: Option<CarriedEvents> = None;
+    let mut focus_owner: Option<FocusOwner> = None;
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     let session_id = cdp_session_id.read().await.clone();
                     if *screencasting.lock().await {
-                        if let Some(ref client) = *client_slot.read().await {
+                        let client = client_slot.read().await.clone();
+                        if let Some(client) = client {
                             let _ = client
                                 .send_command_no_params("Page.stopScreencast", session_id.as_deref())
                                 .await;
@@ -147,6 +290,7 @@ pub(super) async fn cdp_event_loop(
                         let mut sc = screencasting.lock().await;
                         *sc = false;
                     }
+                    release_focus(&mut focus_owner, Some(&focus_preserve)).await;
                     return;
                 }
             }
@@ -176,6 +320,63 @@ pub(super) async fn cdp_event_loop(
                 let is_chrome = eng == "chrome";
                 let supports_screencast = is_chrome;
                 let supports_same_document_navigation = is_chrome;
+
+                if focus_owner.as_ref().is_some_and(|owner| {
+                    !is_chrome || !owner.matches(&client_arc, session_id.as_deref())
+                }) {
+                    release_focus(&mut focus_owner, Some(&focus_preserve)).await;
+                }
+                if is_chrome && focus_owner.is_none() {
+                    if let Some(session_id) = &session_id {
+                        let attempted = FocusOwner {
+                            client: Arc::clone(&client_arc),
+                            session_id: session_id.clone(),
+                        };
+                        // Hidden Chrome pages can stop producing frames.
+                        // Emulating focus also makes the page visible, before
+                        // capture starts, for the aggregate viewer lifetime on
+                        // this connection.
+                        match attempted.enable_unless_preserved(&focus_preserve).await {
+                            // Confirmed on, or a late reply we retain as the exact
+                            // owner: either way nothing is disabled while viewers
+                            // remain, so a reply that lands late cannot be undone.
+                            FocusEnable::Applied => focus_owner = Some(attempted),
+                            FocusEnable::Uncertain => {
+                                eprintln!("Warning: stream focus emulation not yet confirmed; retaining owner and continuing without toggling it.");
+                                focus_owner = Some(attempted);
+                            }
+                            // Chrome confirmed the method was rejected. Nothing
+                            // applied, so there is nothing to reset.
+                            FocusEnable::Rejected => {
+                                eprintln!("Warning: stream focus emulation unsupported; continuing without it.");
+                            }
+                            // Another owner already holds focus; adopt it so a
+                            // retarget releases nothing the stream did not take.
+                            FocusEnable::Skipped => focus_owner = Some(attempted),
+                        }
+                        // Binding/viewer changes can arrive while the RPC waits.
+                        // Do not start a stale cast or retain a stale override.
+                        let current_client = client_slot.read().await.clone();
+                        let current_session = cdp_session_id.read().await.as_ref().cloned();
+                        // A bound page is `Some(session)`; a direct-page
+                        // connection binds the root actor as `Some("")`. Only
+                        // `None` (no bound page yet) is invalid.
+                        let same_valid_page = current_client
+                            .as_ref()
+                            .is_some_and(|client| Arc::ptr_eq(client, &client_arc))
+                            && current_session == Some(session_id.clone());
+                        let has_viewers = *client_count.lock().await > 0;
+                        let shutting_down = *shutdown_rx.borrow();
+                        if !same_valid_page || !has_viewers || shutting_down {
+                            release_focus(&mut focus_owner, Some(&focus_preserve)).await;
+                            if shutting_down {
+                                return;
+                            }
+                            client_notify.notify_one();
+                            continue;
+                        }
+                    }
+                }
 
                 if supports_screencast {
                     let _ = client_arc
@@ -262,27 +463,25 @@ pub(super) async fn cdp_event_loop(
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 if supports_screencast {
-                                    let session_id = cdp_session_id.read().await.clone();
                                     let _ = client_arc
                                         .send_command_no_params("Page.stopScreencast", session_id.as_deref())
                                         .await;
                                 }
-                                let mut sc = screencasting.lock().await;
-                                *sc = false;
+                                *screencasting.lock().await = false;
+                                release_focus(&mut focus_owner, Some(&focus_preserve)).await;
                                 return;
                             }
                         }
                         _ = client_notify.notified() => {
                             let count = *client_count.lock().await;
-                            let new_session_id = cdp_session_id.read().await.clone();
                             if count == 0 {
                                 if supports_screencast {
                                     let _ = client_arc
                                         .send_command_no_params("Page.stopScreencast", session_id.as_deref())
                                         .await;
                                 }
-                                let mut sc = screencasting.lock().await;
-                                *sc = false;
+                                *screencasting.lock().await = false;
+                                release_focus(&mut focus_owner, Some(&focus_preserve)).await;
                                 break;
                             }
                             let client_changed = {
@@ -292,6 +491,7 @@ pub(super) async fn cdp_event_loop(
                                     .is_some_and(|c| Arc::ptr_eq(c, &client_arc));
                                 !same
                             };
+                            let new_session_id = cdp_session_id.read().await.clone();
                             let session_changed = new_session_id != session_id;
                             let new_vw = *viewport_width.lock().await;
                             let new_vh = *viewport_height.lock().await;
@@ -309,6 +509,10 @@ pub(super) async fn cdp_event_loop(
                                 }
                                 let mut sc = screencasting.lock().await;
                                 *sc = false;
+                                drop(sc);
+                                if client_changed || session_changed {
+                                    release_focus(&mut focus_owner, Some(&focus_preserve)).await;
+                                }
                                 if !client_changed {
                                     preserve_queued_non_frame_events(
                                         &mut event_rx,
@@ -538,20 +742,27 @@ pub(super) async fn cdp_event_loop(
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    release_focus(&mut focus_owner, Some(&focus_preserve)).await;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
             } else {
                 carried_events = None;
+                release_focus(&mut focus_owner, Some(&focus_preserve)).await;
                 drop(guard);
             }
         } else {
             carried_events = None;
+            let client = guard.clone();
+            drop(guard);
+            release_focus(&mut focus_owner, Some(&focus_preserve)).await;
             let was_screencasting = *screencasting.lock().await;
             if was_screencasting {
-                if let Some(ref client) = *guard {
+                if let Some(ref client) = client {
                     let session_id = cdp_session_id.read().await.clone();
                     let _ = client
                         .send_command_no_params("Page.stopScreencast", session_id.as_deref())
@@ -560,7 +771,6 @@ pub(super) async fn cdp_event_loop(
                 let mut sc = screencasting.lock().await;
                 *sc = false;
             }
-            drop(guard);
         }
     }
 }
@@ -820,6 +1030,9 @@ mod tests {
     }
 
     struct LoopHarness {
+        client_slot: Arc<RwLock<Option<Arc<CdpClient>>>>,
+        client_count: Arc<Mutex<usize>>,
+        focus_preserve: Arc<Mutex<super::super::FocusPreserve>>,
         events: mpsc::UnboundedSender<Value>,
         messages: broadcast::Receiver<String>,
         frames: watch::Receiver<Option<Arc<super::super::StreamFrame>>>,
@@ -862,6 +1075,7 @@ mod tests {
         let client_slot = Arc::new(RwLock::new(Some(client)));
         let client_notify = Arc::new(tokio::sync::Notify::new());
         let client_count = Arc::new(Mutex::new(1));
+        let focus_preserve = Arc::new(Mutex::new(super::super::FocusPreserve::default()));
         let cdp_session_id = Arc::new(RwLock::new(active_session.map(String::from)));
         let viewport_width = Arc::new(Mutex::new(1280));
         let last_tabs = Arc::new(RwLock::new(vec![
@@ -873,10 +1087,11 @@ mod tests {
             frame_tx,
             frame_watch,
             Arc::new(super::super::ScreencastConfig::default()),
-            client_slot,
+            client_slot.clone(),
             client_notify.clone(),
             Arc::new(Mutex::new(false)),
-            client_count,
+            client_count.clone(),
+            focus_preserve.clone(),
             cdp_session_id.clone(),
             viewport_width.clone(),
             Arc::new(Mutex::new(720)),
@@ -888,6 +1103,9 @@ mod tests {
         client_notify.notify_one();
 
         LoopHarness {
+            client_slot,
+            client_count,
+            focus_preserve,
             events,
             messages,
             frames,
@@ -1468,6 +1686,7 @@ mod tests {
             client_notify.clone(),
             Arc::new(Mutex::new(false)),
             Arc::new(Mutex::new(1)),
+            Arc::new(Mutex::new(super::super::FocusPreserve::default())),
             Arc::new(RwLock::new(Some("S-ACTIVE".to_string()))),
             Arc::new(Mutex::new(1280)),
             Arc::new(Mutex::new(720)),
@@ -1490,5 +1709,359 @@ mod tests {
             "shutdown waited for the default CDP command timeout"
         );
         assert_eq!(client.pending_len().await, 0);
+    }
+
+    // The mock page starts hidden and emits frames only while focus emulation
+    // is enabled. Record complete commands to verify exact connection/session
+    // ownership rather than inferring it from stream status.
+    async fn focus_mock(
+        reject_enable: bool,
+        reject_reset: bool,
+        enable_delay: std::time::Duration,
+    ) -> (Arc<CdpClient>, Arc<Mutex<Vec<Value>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/focus", listener.local_addr().unwrap());
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let recorded = commands.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut focused = false;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().await.push(command.clone());
+                let method = command["method"].as_str().unwrap();
+                let mut rejected = false;
+                if method == "Emulation.setFocusEmulationEnabled" {
+                    let enabled = command["params"]["enabled"].as_bool().unwrap();
+                    if enabled {
+                        tokio::time::sleep(enable_delay).await;
+                    }
+                    rejected = if enabled { reject_enable } else { reject_reset };
+                    if !rejected {
+                        focused = enabled;
+                    }
+                }
+                let response = if rejected {
+                    json!({"id": command["id"], "error": {"code": -32601, "message": "unsupported"}})
+                } else {
+                    json!({"id": command["id"], "result": {}})
+                };
+                if ws.send(Message::Text(response.to_string())).await.is_err() {
+                    break;
+                }
+                if method == "Page.startScreencast" && focused {
+                    let mut event = json!({"method": "Page.screencastFrame", "params": {
+                        "sessionId": 1, "data": "fresh-visible-frame", "metadata": {"timestamp": 1.0}
+                    }});
+                    if let Some(session) = command.get("sessionId") {
+                        event["sessionId"] = session.clone();
+                    }
+                    if ws.send(Message::Text(event.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (Arc::new(CdpClient::connect(&url).await.unwrap()), commands)
+    }
+
+    async fn focus_harness(
+        session: Option<&str>,
+        engine: &str,
+        reject_enable: bool,
+        reject_reset: bool,
+        delay: std::time::Duration,
+    ) -> (LoopHarness, Arc<Mutex<Vec<Value>>>) {
+        let (client, commands) = focus_mock(reject_enable, reject_reset, delay).await;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let harness = start_loop_with_client_and_engine(
+            session,
+            client,
+            events,
+            Arc::new(Mutex::new(Vec::new())),
+            engine,
+        )
+        .await;
+        (harness, commands)
+    }
+
+    async fn wait_commands(commands: &Mutex<Vec<Value>>, method: &str, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if commands
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|c| c["method"] == method)
+                    .count()
+                    >= count
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("missing mock command");
+    }
+
+    fn focus_commands(commands: &[Value]) -> Vec<(Value, Value)> {
+        commands
+            .iter()
+            .filter(|c| c["method"] == "Emulation.setFocusEmulationEnabled")
+            .map(|c| (c["sessionId"].clone(), c["params"]["enabled"].clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_focus_hidden_page_frames_and_aggregate_viewer_lifetime() {
+        let (mut h, commands) = focus_harness(
+            Some("PAGE"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), h.frames.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(h
+            .frames
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .json
+            .contains("fresh-visible-frame"));
+        {
+            let log = commands.lock().await;
+            assert_eq!(log[0]["method"], "Emulation.setFocusEmulationEnabled");
+            assert_eq!(log[0]["params"]["enabled"], true);
+            assert_eq!(log[0]["sessionId"], "PAGE");
+            let cast = log
+                .iter()
+                .find(|c| c["method"] == "Page.startScreencast")
+                .expect("screencast should start");
+            assert_eq!(cast["sessionId"], "PAGE");
+        }
+        *h.client_count.lock().await = 2;
+        h.client_notify.notify_one();
+        *h.client_count.lock().await = 1;
+        h.client_notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(focus_commands(&commands.lock().await).len(), 1);
+        *h.client_count.lock().await = 0;
+        h.client_notify.notify_one();
+        wait_commands(&commands, "Emulation.setFocusEmulationEnabled", 2).await;
+        stop_loop(h).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![(json!("PAGE"), json!(true)), (json!("PAGE"), json!(false))]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_same_page_rebind_does_not_toggle_but_new_session_releases() {
+        let (h, commands) = focus_harness(
+            Some("PAGE"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        // A retarget of the same session (e.g. a resize restart) reuses it.
+        h.client_notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![(json!("PAGE"), json!(true))]
+        );
+        // A different page session releases the old owner and enables the new.
+        *h.cdp_session_id.write().await = Some("OTHER".to_string());
+        h.client_notify.notify_one();
+        wait_commands(&commands, "Page.startScreencast", 2).await;
+        stop_loop(h).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![
+                (json!("PAGE"), json!(true)),
+                (json!("PAGE"), json!(false)),
+                (json!("OTHER"), json!(true)),
+                (json!("OTHER"), json!(false)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_preserved_live_tab_is_not_enabled_or_released() {
+        // Start with no viewer so `tab keep live` can register first.
+        let (h, commands) = focus_harness(
+            Some("LIVE"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        *h.client_count.lock().await = 0;
+        h.client_notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        h.focus_preserve.lock().await.add("LIVE");
+        *h.client_count.lock().await = 1;
+        h.client_notify.notify_one();
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        stop_loop(h).await;
+        // The stream neither enables focus (the tab's `tab keep live` owns it)
+        // nor releases it, because releasing would throttle the live tab.
+        assert!(focus_commands(&commands.lock().await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_focus_live_keep_added_after_enable_is_left_intact_on_shutdown() {
+        let (h, commands) = focus_harness(
+            Some("PAGE"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        // The stream enabled focus, then `tab keep live` on the same session took
+        // ownership. Shutdown must not switch it off.
+        h.focus_preserve.lock().await.add("PAGE");
+        stop_loop(h).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![(json!("PAGE"), json!(true))]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_retarget_to_plain_page_releases_new_owner() {
+        let (h, commands) = focus_harness(
+            Some("LIVE"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        h.focus_preserve.lock().await.add("LIVE");
+        // Retarget to a page without its own `tab keep live`. The old LIVE
+        // session stays live, and PLAIN is released on shutdown because
+        // nothing else holds it.
+        *h.cdp_session_id.write().await = Some("PLAIN".to_string());
+        h.client_notify.notify_one();
+        wait_commands(&commands, "Page.startScreencast", 2).await;
+        stop_loop(h).await;
+        let log = focus_commands(&commands.lock().await);
+        assert!(log.contains(&(json!("PLAIN"), json!(true))));
+        assert!(log.contains(&(json!("PLAIN"), json!(false))));
+        assert!(
+            !log.contains(&(json!("LIVE"), json!(false))),
+            "a preserved live tab must not be released: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_rejected_enable_resets_and_does_not_block_capture() {
+        let (mut h, commands) = focus_harness(
+            Some("PAGE"),
+            "chrome",
+            true,
+            true,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        next_message_of_type(&mut h.messages, "status").await;
+        // A rejected enable must not block capture: the screencast still starts.
+        // The mock only emits frames while focused, so no frame arrives here.
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        assert!(h.frames.borrow().is_none());
+        stop_loop(h).await;
+        // A confirmed rejection applied nothing, so the stream sends no reset:
+        // a disable would be a second rejected command. Only the enable attempt
+        // appears, never an owned reset on shutdown.
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![(json!("PAGE"), json!(true))]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_late_enable_reply_is_retained_and_not_disabled_while_watched() {
+        // The enable reply exceeds the 1s soft deadline. The stream must keep the
+        // exact owner instead of sending a disable that could invert the wire
+        // order and leave the page hidden.
+        let (h, commands) = focus_harness(
+            Some("PAGE"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::from_millis(1300),
+        )
+        .await;
+        // Past the soft deadline: no disable yet, and no screencast is started
+        // against an unconfirmed-but-pending enable frame stream.
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![(json!("PAGE"), json!(true))],
+            "a late enable reply must not trigger a disable while viewers remain"
+        );
+        // Capture still starts so the viewer is not starved.
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        // The final disable is the owned release on shutdown, not an inversion.
+        stop_loop(h).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![(json!("PAGE"), json!(true)), (json!("PAGE"), json!(false))]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_late_enable_completes_then_exact_owner_released_on_retarget() {
+        // A late enable lands while viewers remain; a retarget then releases the
+        // old owner exactly once and enables the new session.
+        let (h, commands) = focus_harness(
+            Some("OLD"),
+            "chrome",
+            false,
+            false,
+            std::time::Duration::from_millis(1200),
+        )
+        .await;
+        wait_commands(&commands, "Page.startScreencast", 1).await;
+        // Late enable has landed by now; retarget to a different page session.
+        *h.cdp_session_id.write().await = Some("NEW".to_string());
+        h.client_notify.notify_one();
+        wait_commands(&commands, "Page.startScreencast", 2).await;
+        stop_loop(h).await;
+        assert_eq!(
+            focus_commands(&commands.lock().await),
+            vec![
+                (json!("OLD"), json!(true)),
+                (json!("OLD"), json!(false)),
+                (json!("NEW"), json!(true)),
+                (json!("NEW"), json!(false)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_focus_skips_non_chrome_and_missing_binding() {
+        for (session, engine) in [(Some("PAGE"), "lightpanda"), (None, "chrome")] {
+            let (h, commands) =
+                focus_harness(session, engine, false, false, std::time::Duration::ZERO).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            stop_loop(h).await;
+            assert!(focus_commands(&commands.lock().await).is_empty());
+        }
     }
 }
