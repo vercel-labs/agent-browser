@@ -2559,6 +2559,7 @@ mod tests {
             resource_type: rtype.to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: Vec::new(),
             mime_type: mime.to_string(),

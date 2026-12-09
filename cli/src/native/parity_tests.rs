@@ -641,12 +641,14 @@ async fn test_tracked_request_struct() {
         status: Some(200),
         response_headers: None,
         mime_type: Some("text/html".to_string()),
+        error: None,
     };
     let serialized = serde_json::to_value(&tr).unwrap();
     assert_eq!(serialized["url"], "https://example.com/api");
     assert_eq!(serialized["method"], "GET");
     assert_eq!(serialized["resourceType"], "Document");
     assert_eq!(serialized["timestamp"], 12345);
+    assert!(serialized.get("error").is_none());
 }
 
 #[tokio::test]

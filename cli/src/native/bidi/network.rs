@@ -936,6 +936,7 @@ async fn apply_events(state: &mut DaemonState, events: Vec<Value>) {
                 request_body(state, request_id(p)).await;
                 har_body(state, request_id(p)).await;
             }
+            Some("network.fetchError") => request_failed(state, p),
             Some("log.entryAdded") => log_entry(state, p),
             _ => {}
         }
@@ -962,6 +963,11 @@ fn request_started(state: &mut DaemonState, p: &Value) {
     let millis = timestamp.map(|t| t as u64).unwrap_or_default();
     let resource_type = resource_type(request);
     if let Some(timestamp) = timestamp.filter(|_| state.har_recording) {
+        if let Some(prev) = last_har_entry(&mut state.har_entries, id) {
+            if prev.loading_finished_timestamp.is_none() {
+                prev.loading_finished_timestamp = Some(timestamp / 1000.0);
+            }
+        }
         state.record_har_entry(HarEntry {
             request_id: clip(id, MAX_REQUEST_LABEL_BYTES),
             wall_time: timestamp / 1000.0,
@@ -1020,6 +1026,7 @@ fn response_seen(state: &mut DaemonState, p: &Value, started: bool) {
                 entry.response_started_timestamp = timestamp;
             } else {
                 entry.response_completed_timestamp = timestamp;
+                entry.loading_finished_timestamp = timestamp.or(Some(0.0));
             }
         }
     }
@@ -1030,7 +1037,37 @@ fn response_seen(state: &mut DaemonState, p: &Value, started: bool) {
             Some(mime),
             Some(clip_bidi_header_object(&response["headers"])),
         );
+        if !started {
+            state.tracked_requests.mark_finished(id);
+        }
     }
+}
+
+fn request_failed(state: &mut DaemonState, p: &Value) {
+    let id = request_id(p);
+    let error = p["errorText"].as_str().unwrap_or("Failed");
+    let finished = p["timestamp"].as_f64().map(|timestamp| timestamp / 1000.0);
+    let mut entry = if state.har_recording {
+        state
+            .har_entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id && entry.loading_finished_timestamp.is_none())
+    } else {
+        None
+    };
+    if let (Some(entry), Some(finished)) = (entry.as_deref_mut(), finished) {
+        if entry.response_started_timestamp.is_none() {
+            entry.response_started_timestamp = Some(entry.wall_time);
+        }
+        entry.response_completed_timestamp = Some(finished);
+    }
+    let tracked = if state.request_tracking {
+        Some(&mut state.tracked_requests)
+    } else {
+        None
+    };
+    chrome::note_request_failure(entry, tracked, id, error, finished);
 }
 
 async fn data(bidi: &BidiClient, id: &str, data_type: &str) -> Result<(String, bool), String> {
@@ -2516,6 +2553,172 @@ mod tests {
         assert_eq!(state.har_entries.len(), 2);
         assert_eq!(state.har_entries[0].request_id, "active");
         assert_eq!(state.har_entries[1].request_id, "frame");
+    }
+
+    #[tokio::test]
+    async fn fetch_errors_mark_tracked_requests_and_har_entries_finished() {
+        let mut state = DaemonState::new();
+        state.request_tracking = true;
+        state.har_recording = true;
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {
+                        "timestamp": 1_800_000_000_000.0,
+                        "request": {
+                            "request": "r1",
+                            "url": "https://example.test/dead",
+                            "method": "GET",
+                            "headers": [],
+                            "bodySize": 0,
+                            "initiatorType": "fetch",
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.fetchError",
+                    "params": {
+                        "timestamp": 1_800_000_000_500.0,
+                        "request": {"request": "r1"},
+                        "errorText": "NS_ERROR_CONNECTION_REFUSED",
+                    },
+                }),
+            ],
+        )
+        .await;
+
+        let tracked = &state.tracked_requests.entries()[0];
+        assert_eq!(
+            tracked.error.as_deref(),
+            Some("NS_ERROR_CONNECTION_REFUSED")
+        );
+        assert_eq!(tracked.status, None);
+
+        let entry = &state.har_entries[0];
+        assert_eq!(entry.status, Some(0));
+        assert_eq!(entry.status_text, "NS_ERROR_CONNECTION_REFUSED");
+        assert_eq!(entry.error.as_deref(), Some("NS_ERROR_CONNECTION_REFUSED"));
+        assert_eq!(entry.loading_finished_timestamp, Some(1_800_000_000.5));
+        assert_eq!(entry.response_started_timestamp, Some(1_800_000_000.0));
+        assert_eq!(entry.response_completed_timestamp, Some(1_800_000_000.5));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_error_does_not_overwrite_a_finished_redirect_hop() {
+        let mut state = DaemonState::new();
+        state.request_tracking = true;
+        state.har_recording = true;
+        let request = json!({
+            "request": "r1",
+            "url": "https://example.test/old",
+            "method": "GET",
+            "headers": [],
+            "bodySize": 0,
+            "initiatorType": "fetch",
+        });
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {"timestamp": 1_800_000_000_000.0, "request": request},
+                }),
+                json!({
+                    "method": "network.responseCompleted",
+                    "params": {
+                        "timestamp": 1_800_000_000_100.0,
+                        "request": {"request": "r1"},
+                        "response": {
+                            "status": 302,
+                            "statusText": "Found",
+                            "mimeType": "text/html",
+                            "headers": [{"name": "Location", "value": {"type": "string", "value": "https://example.test/new"}}],
+                            "bodySize": 0,
+                        },
+                    },
+                }),
+            ],
+        )
+        .await;
+        apply_events(
+            &mut state,
+            vec![json!({
+                "method": "network.fetchError",
+                "params": {
+                    "timestamp": 1_800_000_000_200.0,
+                    "request": {"request": "r1"},
+                    "errorText": "NS_ERROR_CONNECTION_REFUSED",
+                },
+            })],
+        )
+        .await;
+
+        let entry = &state.har_entries[0];
+        assert_eq!(entry.status, Some(302));
+        assert_eq!(entry.status_text, "Found");
+        assert!(entry.error.is_none());
+        assert!(state.tracked_requests.entries()[0].error.is_none());
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {
+                        "timestamp": 1_800_000_000_300.0,
+                        "request": {
+                            "request": "r2",
+                            "url": "https://example.test/stream",
+                            "method": "GET",
+                            "headers": [],
+                            "bodySize": 0,
+                            "initiatorType": "fetch",
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.responseStarted",
+                    "params": {
+                        "timestamp": 1_800_000_000_400.0,
+                        "request": {"request": "r2"},
+                        "response": {
+                            "status": 200,
+                            "statusText": "OK",
+                            "mimeType": "text/plain",
+                            "headers": [],
+                            "bodySize": 0,
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.fetchError",
+                    "params": {
+                        "timestamp": 1_800_000_000_500.0,
+                        "request": {"request": "r2"},
+                        "errorText": "NS_ERROR_NET_PARTIAL_TRANSFER",
+                    },
+                }),
+            ],
+        )
+        .await;
+
+        let stream_har = &state.har_entries[1];
+        assert_eq!(stream_har.status, Some(200));
+        assert_eq!(
+            stream_har.error.as_deref(),
+            Some("NS_ERROR_NET_PARTIAL_TRANSFER")
+        );
+        assert_eq!(stream_har.loading_finished_timestamp, Some(1_800_000_000.5));
+        let stream_tracked = &state.tracked_requests.entries()[1];
+        assert_eq!(stream_tracked.status, Some(200));
+        assert_eq!(
+            stream_tracked.error.as_deref(),
+            Some("NS_ERROR_NET_PARTIAL_TRANSFER")
+        );
     }
 
     #[tokio::test]

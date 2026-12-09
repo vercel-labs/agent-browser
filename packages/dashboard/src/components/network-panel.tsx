@@ -24,6 +24,7 @@ interface NetworkRequest {
   resourceType: string;
   requestId: string;
   mimeType?: string;
+  error?: string;
   timestamp: number;
 }
 
@@ -150,13 +151,13 @@ export function NetworkPanel() {
     setDetail(null);
   }, [sessionName]);
 
-  const handleExpand = useCallback(async (requestId: string) => {
-    if (expanded === requestId) {
+  const handleExpand = useCallback(async (rowKey: string, requestId: string) => {
+    if (expanded === rowKey) {
       setExpanded(null);
       setDetail(null);
       return;
     }
-    setExpanded(requestId);
+    setExpanded(rowKey);
     setDetail(null);
     setDetailLoading(true);
     try {
@@ -276,17 +277,24 @@ export function NetworkPanel() {
             )}
           </div>
         ) : (
-          requests.map((r) => {
-            const isExpanded = expanded === r.requestId;
+          requests.map((r, index) => {
+            const rowKey = `${r.requestId}-${index}`;
+            const isExpanded = expanded === rowKey;
             return (
-              <div key={r.requestId} className="border-b border-border/50">
+              <div key={rowKey} className="border-b border-border/50">
                 <button
                   type="button"
-                  onClick={() => handleExpand(r.requestId)}
+                  onClick={() => handleExpand(rowKey, r.requestId)}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] hover:bg-muted/50"
                 >
-                  <span className={cn("w-7 shrink-0 text-right tabular-nums", statusColor(r.status))}>
-                    {r.status ?? "..."}
+                  <span
+                    className={cn(
+                      "w-7 shrink-0 text-right tabular-nums",
+                      r.error ? "text-destructive" : statusColor(r.status),
+                    )}
+                    title={r.error}
+                  >
+                    {r.status ?? (r.error ? "ERR" : "...")}
                   </span>
                   <span className="w-8 shrink-0 text-muted-foreground">{r.method}</span>
                   <span className="min-w-0 flex-1 truncate text-foreground" title={r.url}>
@@ -363,6 +371,7 @@ function RequestDetail({ detail, url }: { detail: Record<string, unknown>; url: 
       {host && <DetailRow label="Host" value={host} />}
       {detail.method && <DetailRow label="Method" value={String(detail.method)} />}
       {detail.status != null && <DetailRow label="Status" value={String(detail.status)} />}
+      {detail.error != null && <DetailRow label="Error" value={String(detail.error)} wrap />}
       {detail.mimeType && <DetailRow label="Type" value={String(detail.mimeType)} />}
 
       {headers && Object.keys(headers).length > 0 && (
