@@ -2393,8 +2393,12 @@ mod tests {
 
     #[test]
     fn test_max_sessions_precedence_is_flag_then_env_then_config() {
-        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_MAX_SESSIONS"]);
+        // Declared before the guard so it is dropped after it: the guard must
+        // restore AGENT_BROWSER_CONFIG before the file is deleted. Tests that
+        // call `parse_flags` without the env lock would otherwise see a
+        // missing config file and exit the whole test process.
         let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_MAX_SESSIONS"]);
         let config = dir.path().join("config.json");
         fs::write(&config, r#"{"maxSessions": 1}"#).unwrap();
         guard.set("AGENT_BROWSER_CONFIG", config.to_str().unwrap());
