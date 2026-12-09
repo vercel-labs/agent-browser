@@ -828,7 +828,8 @@ mod tests {
             walkers.lock().unwrap()[0]["arguments"][7],
             json!({"type": "boolean", "value": true})
         );
-        let (backend_id, name) = chrome::find_ax_node_by_role(&nodes, "main", None, false).unwrap();
+        let (backend_id, name) =
+            chrome::find_ax_node_by_role(&nodes, "main", None, false, None).unwrap();
         assert_eq!(name, "");
         assert_eq!(
             targets[backend_id as usize],

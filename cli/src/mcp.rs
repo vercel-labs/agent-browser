@@ -883,7 +883,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_FLOW_RUN,
             "Run saved flow",
-            "Experimental. Run a saved task by sending its requests directly, falling back to the page, then to a replay of the recorded commands. Prefer this over snapshot and click when a saved flow covers the task. Fails and marks the flow unverified when the site changed; continue with the UI then.",
+            "Experimental. Run a saved task by sending its requests directly, falling back to the page, then to a replay of the recorded commands. The in-page and replay tiers (and live session cookies for direct HTTP) need a Chrome DevTools Protocol session; on Firefox, Safari, Ladybird, iOS, and WebDriver sessions only direct HTTP without session cookies runs, the in-page tier is skipped, and the replay tier is refused. Prefer this over snapshot and click when a saved flow covers the task. Fails and marks the flow unverified when the site changed; continue with the UI then.",
             json!({
                 "name": { "type": "string" },
                 "params": { "type": "object", "additionalProperties": { "type": "string" } },

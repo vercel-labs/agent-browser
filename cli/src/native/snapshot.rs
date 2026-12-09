@@ -641,8 +641,17 @@ impl RoleNameTracker {
         }
     }
 
+    /// The tracker key for a role and accessible name, normalized to match AX role lookup.
+    fn key(role: &str, name: &str) -> String {
+        format!(
+            "{}:{}",
+            super::actions::normalize_ax_role(role),
+            super::actions::normalize_ws(name)
+        )
+    }
+
     fn track(&mut self, role: &str, name: &str, node_idx: usize) -> usize {
-        let key = format!("{}:{}", role, name);
+        let key = Self::key(role, name);
         let count = self.counts.entry(key.clone()).or_insert(0);
         let nth = *count;
         *count += 1;
@@ -1342,6 +1351,18 @@ fn assign_refs(
 
     for (idx, node) in tree_nodes.iter().enumerate() {
         let role = node.role.as_str();
+        if role.is_empty() {
+            continue;
+        }
+        let context = node
+            .backend_node_id
+            .and_then(|id| node_contexts.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        let nth = trackers
+            .entry(context)
+            .or_insert_with(RoleNameTracker::new)
+            .track(role, &node.name, idx);
         let mut should_ref =
             if INTERACTIVE_ROLES.contains(&role) || TABLE_CELL_ROLES.contains(&role) {
                 true
@@ -1360,15 +1381,6 @@ fn assign_refs(
         }
 
         if should_ref {
-            let context = node
-                .backend_node_id
-                .and_then(|id| node_contexts.get(&id))
-                .cloned()
-                .unwrap_or_default();
-            let nth = trackers
-                .entry(context)
-                .or_insert_with(RoleNameTracker::new)
-                .track(role, &node.name, idx);
             nodes_with_refs.push((idx, nth));
         }
     }
@@ -1380,7 +1392,7 @@ fn assign_refs(
 
     for (idx, nth) in &nodes_with_refs {
         let node = &tree_nodes[*idx];
-        let key = format!("{}:{}", node.role, node.name);
+        let key = RoleNameTracker::key(&node.role, &node.name);
         let context = node
             .backend_node_id
             .and_then(|id| node_contexts.get(&id))
