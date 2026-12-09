@@ -19525,7 +19525,7 @@ async fn handle_network_wait(cmd: &Value, state: &mut DaemonState) -> Result<Val
         match tokio::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(event)) => {
                 if event.method == "Network.requestWillBeSent"
-                    && event.session_id.as_deref() == Some(&session_id)
+                    && session_matches(Some(&session_id), event.session_id.as_deref())
                 {
                     if let (Some(request_id), Some(request)) = (
                         event.params.get("requestId").and_then(|v| v.as_str()),
@@ -19541,7 +19541,7 @@ async fn handle_network_wait(cmd: &Value, state: &mut DaemonState) -> Result<Val
                 }
 
                 if event.method == "Network.responseReceived"
-                    && event.session_id.as_deref() == Some(&session_id)
+                    && session_matches(Some(&session_id), event.session_id.as_deref())
                 {
                     let response = match event.params.get("response") {
                         Some(r) => r,
@@ -26374,6 +26374,51 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             json!({"hasDialog":false})
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn network_wait_matches_direct_page_events() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let events = if cmd["method"] == "Runtime.evaluate" {
+                    vec![
+                        json!({"sessionId":"other", "method":"Network.responseReceived", "params":{"requestId":"r0", "type":"Fetch", "response":{"url":"https://page.test/api/items", "status":500}}}),
+                        json!({"method":"Network.requestWillBeSent", "params":{"requestId":"r1", "request":{"url":"https://page.test/api/items", "method":"POST"}}}),
+                        json!({"method":"Network.responseReceived", "params":{"requestId":"r1", "type":"Fetch", "response":{"url":"https://page.test/api/items", "status":201}}}),
+                    ]
+                } else {
+                    vec![]
+                };
+                let response = json!({"id":cmd["id"], "result":{}});
+                for event in [response].into_iter().chain(events) {
+                    ws.send(event.to_string().into()).await.unwrap();
+                }
+            }
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::connect_cdp_direct(&url).await.unwrap());
+        state.request_tracking = true;
+        let client = state.browser.as_ref().unwrap().client.clone();
+        let cmd = json!({"urlPattern":"/api/items", "method":"POST", "timeout":3000});
+        let (result, _) = tokio::join!(handle_network_wait(&cmd, &mut state), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            client
+                .send_command_no_params("Runtime.evaluate", None)
+                .await
+        });
+        assert_eq!(
+            result.unwrap(),
+            json!({"url":"https://page.test/api/items", "method":"POST", "status":201, "resourceType":"Fetch"})
         );
         server.abort();
     }
