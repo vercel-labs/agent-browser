@@ -2482,7 +2482,7 @@
             "type": "array"
           },
           "capture": {
-            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on.",
+            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported.",
             "items": {
               "enum": [
                 "flow"
@@ -4351,7 +4351,7 @@
             "type": "array"
           },
           "capture": {
-            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on.",
+            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported.",
             "items": {
               "enum": [
                 "flow"
