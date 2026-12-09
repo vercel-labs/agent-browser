@@ -173,9 +173,9 @@ pub(super) async fn cdp_event_loop(
                 let vh = *viewport_height.lock().await;
 
                 let eng = last_engine.read().await.clone();
-                let is_chrome = eng == "chrome";
-                let supports_screencast = is_chrome;
-                let supports_same_document_navigation = is_chrome;
+                let supports_screencast =
+                    crate::native::actions::engine_has_chrome_extensions(&eng);
+                let supports_same_document_navigation = true;
 
                 if supports_screencast {
                     let _ = client_arc
@@ -343,13 +343,11 @@ pub(super) async fn cdp_event_loop(
                                                 evt.session_id.as_deref(),
                                             );
                                             if is_main && is_active_session {
-                                                if supports_screencast {
-                                                    pending_same_document.clear();
-                                                    active_main_frame_id = frame
-                                                        .get("id")
-                                                        .and_then(Value::as_str)
-                                                        .map(String::from);
-                                                }
+                                                pending_same_document.clear();
+                                                active_main_frame_id = frame
+                                                    .get("id")
+                                                    .and_then(Value::as_str)
+                                                    .map(String::from);
                                                 if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
                                                     publish_url(
                                                         &frame_tx,
