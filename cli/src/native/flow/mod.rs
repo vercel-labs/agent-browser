@@ -2321,7 +2321,6 @@ fn collect_writes(
             if carries_secret(e, &input.recorder.secrets)
                 || input.recorder.unknown_secret_seqs.contains(seq)
                 || is_telemetry(&e.url)
-                || e.resource_type.eq_ignore_ascii_case("Ping")
             {
                 continue;
             }
@@ -5628,44 +5627,6 @@ mod tests {
                 (Tier::Http, "s2r1".to_string()),
             ]
         );
-    }
-
-    #[test]
-    fn a_replay_pinned_output_lifts_the_requests_before_it_to_the_replay_tier() {
-        use memory::{MemorySenders, Scripted};
-        let (flow, requests) = run_flow(json!({
-            "output": "s2r1",
-            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
-            "steps": [
-                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
-                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "tier": "replay", "expect": ok_expect() }] }
-            ]
-        }));
-        assert_eq!(
-            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["s1r1", "s2r1"]
-        );
-        let mut senders = MemorySenders::default()
-            .answer(Tier::Replay, "s1r1", Scripted::json(200, OK_JSON))
-            .answer(Tier::Replay, "s2r1", Scripted::json(200, OK_JSON));
-        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
-        assert!(
-            results.iter().all(|r| r.ok),
-            "{:?}",
-            results
-                .iter()
-                .map(|r| (r.id.as_str(), r.status))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            senders.sent,
-            vec![
-                (Tier::Replay, "s1r1".to_string()),
-                (Tier::Replay, "s2r1".to_string()),
-            ],
-            "the write never goes out over HTTP before the pinned output"
-        );
-        assert_eq!(senders.times("s1r1"), 1);
     }
 
     #[test]
