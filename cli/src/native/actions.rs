@@ -4106,6 +4106,15 @@ async fn attach_probed_provider(
             provider
         ));
     }
+    if let Some(error) = flow_capture_launch_error(
+        &state.settings,
+        &state.settings.connection(),
+        Some(engine),
+        Some(&probe),
+    ) {
+        probe.close().await;
+        return Err(error);
+    }
     match probe {
         Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared)
             .await
@@ -7373,6 +7382,12 @@ async fn launch_browser_from_settings(
     }
     let engine = state.settings.engine();
     let connection = state.settings.connection();
+    if let Some(error) =
+        flow_capture_launch_error(&state.settings, &connection, engine.as_deref(), None)
+    {
+        close_prepared(prepared).await;
+        return Err(error);
+    }
     // A session attached to a browser it does not launch keeps that intent
     // across a daemon restart: without the flag that attached it, this launch
     // would silently drive a fresh local browser (#2780). The check comes
@@ -7445,6 +7460,15 @@ async fn launch_browser_from_settings(
                 .await?,
             );
         }
+    }
+    if let Some(error) = flow_capture_launch_error(
+        &state.settings,
+        &connection,
+        engine.as_deref(),
+        prepared.as_ref(),
+    ) {
+        close_prepared(prepared).await;
+        return Err(error);
     }
     let prepared_cdp = match prepared.take() {
         Some(Probe::Bidi { client, bound, .. }) => {
@@ -8474,6 +8498,9 @@ async fn start_flow_capture(state: &mut DaemonState) -> Result<(), String> {
     if !state.settings.captures_flow() || state.flow.active() {
         return Ok(());
     }
+    if state.protocol() != Some(Protocol::Cdp) {
+        return Err(FLOW_CAPTURE_PROTOCOL_ERROR.to_string());
+    }
     Box::pin(handle_har_start(&json!({}), state)).await?;
     let page_url = match state.browser.as_ref() {
         Some(mgr) => mgr.get_url().await.ok(),
@@ -8483,18 +8510,45 @@ async fn start_flow_capture(state: &mut DaemonState) -> Result<(), String> {
     Ok(())
 }
 
-/// Rejects capture modes the daemon cannot record, before they are stored.
-fn check_capture_setting(patch: &Patch) -> Result<(), String> {
-    match patch.value(Key::Capture) {
-        Some(Value::Array(modes)) => {
-            let modes: Vec<String> = modes
-                .iter()
-                .filter_map(|m| m.as_str().map(String::from))
-                .collect();
-            super::flow::parse_capture(&modes)
-        }
-        _ => Ok(()),
+/// Why a non-CDP backend cannot record a flow.
+const FLOW_CAPTURE_PROTOCOL_ERROR: &str = "--capture flow requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported";
+
+/// Why flow capture cannot run on this launch target, if it cannot.
+///
+/// Flow capture records through the Chrome DevTools Protocol, so every backend
+/// that does not speak CDP is refused before a browser or driver starts.
+fn flow_capture_launch_error(
+    next: &Running,
+    connection: &Connection,
+    engine: Option<&str>,
+    probe: Option<&Probe>,
+) -> Option<String> {
+    if !next.captures_flow() {
+        return None;
     }
+    let webdriver_provider = matches!(
+        connection,
+        Connection::Provider(provider) if is_webdriver_provider(&provider.to_ascii_lowercase())
+    );
+    let non_cdp = webdriver_provider
+        || engine == Some("firefox")
+        || matches!(probe, Some(Probe::Bidi { .. } | Probe::WebDriver));
+    non_cdp.then(|| FLOW_CAPTURE_PROTOCOL_ERROR.to_string())
+}
+
+/// Rejects capture modes the daemon cannot record, before they are stored or applied.
+///
+/// Protocol support is checked when a command actually launches or attaches, so
+/// a session setting alone never blocks a non-launching command.
+fn check_capture_setting(patch: &Patch) -> Result<(), String> {
+    if let Some(Value::Array(modes)) = patch.value(Key::Capture) {
+        let modes: Vec<String> = modes
+            .iter()
+            .filter_map(|m| m.as_str().map(String::from))
+            .collect();
+        super::flow::parse_capture(&modes)?;
+    }
+    Ok(())
 }
 
 /// Rejects an allowlist that lists no domain, before it is stored or applied.
@@ -8675,6 +8729,14 @@ async fn prepare_transition(
             !matches!(&connection, Connection::Local),
         )?;
     }
+    if let Some(error) = flow_capture_launch_error(
+        &plan.next,
+        &connection,
+        plan.next.engine().as_deref(),
+        prepared.as_ref(),
+    ) {
+        return Err(error);
+    }
     let bidi = matches!(engine, Some(Engine::Bidi))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
     if bidi {
@@ -8762,7 +8824,7 @@ fn check_firefox_launch_flags(
     connection: &Connection,
 ) -> Result<(), String> {
     if settings.captures_flow() {
-        return Err("--capture flow is not supported with --engine firefox".to_string());
+        return Err(FLOW_CAPTURE_PROTOCOL_ERROR.to_string());
     }
     bidi::firefox::validate_firefox_options(options, connection)?;
     bidi::firefox::validate_firefox_settings(
@@ -36771,45 +36833,108 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     #[tokio::test]
     async fn firefox_rejects_flow_capture_before_launch() {
         let mut state = DaemonState::new();
-        let capture = Patch::from_entries([(Key::Capture, Requested::Set(json!(["flow"])))]);
-        state.settings = state.settings.plan(&capture).next;
-        let error = launch_firefox(
+
+        let response = execute_command(
+            &json!({
+                "id": "capture",
+                "action": "launch",
+                "engine": "firefox",
+                "capture": ["flow"],
+            }),
             &mut state,
-            LaunchOptions::default(),
-            Vec::new(),
-            Connection::Local,
-            false,
-            false,
         )
-        .await
-        .unwrap_err();
+        .await;
+
         assert_eq!(
-            error,
-            "--capture flow is not supported with --engine firefox"
+            response["error"].as_str(),
+            Some(FLOW_CAPTURE_PROTOCOL_ERROR),
+            "{response}"
         );
         assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
-    async fn a_rejected_firefox_option_leaves_the_running_browser_open() {
-        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+    async fn a_rejected_capture_launch_leaves_the_running_bidi_session_open() {
+        let (ff, _, calls) = crate::native::bidi::session::tests::fake_session().await;
         let mut state = DaemonState::new();
         state.bidi = Some(ff);
-        let rejected = Patch::from_entries([
-            (Key::Engine, Requested::Set(json!("firefox"))),
-            (Key::Capture, Requested::Set(json!(["flow"]))),
-        ]);
-        state.settings = state.settings.plan(&rejected).next;
+        let before = calls.lock().unwrap().len();
 
-        let error = auto_launch_inner(&mut state, Vec::new(), &json!({}), false, None)
-            .await
-            .unwrap_err();
+        let response = execute_command(
+            &json!({
+                "id": "capture",
+                "action": "launch",
+                "engine": "firefox",
+                "capture": ["flow"],
+            }),
+            &mut state,
+        )
+        .await;
 
         assert_eq!(
-            error,
-            "--capture flow is not supported with --engine firefox"
+            response["error"].as_str(),
+            Some(FLOW_CAPTURE_PROTOCOL_ERROR),
+            "{response}"
         );
         assert!(state.bidi.is_some());
+        assert_eq!(calls.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn webdriver_providers_reject_flow_capture_before_launch() {
+        for provider in ["safari", "ios", "ladybird"] {
+            let mut state = DaemonState::new();
+            let command = json!({
+                "id": "capture-provider",
+                "action": "navigate",
+                "url": "data:text/html,<p>capture</p>",
+                "settings": {
+                    "provider": provider,
+                    "capture": ["flow"],
+                },
+            });
+            let response = execute_command(&command, &mut state).await;
+            assert!(
+                response["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(FLOW_CAPTURE_PROTOCOL_ERROR)),
+                "{provider}: {response}"
+            );
+            assert!(
+                state.browser.is_none(),
+                "{provider} must not launch a browser"
+            );
+            assert!(
+                state.webdriver.is_none(),
+                "{provider} must not open a WebDriver session"
+            );
+            assert!(
+                state.bidi.is_none(),
+                "{provider} must not open a BiDi session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_list_is_not_rejected_by_capture_with_a_webdriver_provider() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_CAPTURE",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_FLOWS_DIR",
+        ]);
+        guard.set("AGENT_BROWSER_CAPTURE", "flow");
+        guard.set("AGENT_BROWSER_PROVIDER", "safari");
+        guard.remove("AGENT_BROWSER_ENGINE");
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let mut state = DaemonState::new();
+
+        let response =
+            execute_command(&json!({ "id": "list", "action": "flow_list" }), &mut state).await;
+
+        assert_eq!(response["success"], true, "{response}");
+        assert!(state.browser.is_none() && state.webdriver.is_none() && state.bidi.is_none());
     }
 
     #[tokio::test]
