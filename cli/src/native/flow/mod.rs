@@ -12,6 +12,7 @@ use super::actions::HarEntry;
 mod hint;
 mod hosts;
 pub mod http;
+mod jar;
 #[cfg(test)]
 mod memory;
 mod model;
