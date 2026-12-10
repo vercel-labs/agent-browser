@@ -53,10 +53,20 @@ pub fn next_tier(
     attempts: &[TierResult],
     ledger: &WriteLedger,
 ) -> Option<Tier> {
+    next_tier_from(req, start_tier(flow, &req.id), attempts, ledger)
+}
+
+/// Like `next_tier`, from a start tier a run picked instead of the file's.
+fn next_tier_from(
+    req: &PreparedRequest,
+    start: Option<Tier>,
+    attempts: &[TierResult],
+    ledger: &WriteLedger,
+) -> Option<Tier> {
     if req.write && ledger.already_sent(&req.id) {
         return (attempts.is_empty() && ledger.replayed).then_some(Tier::Replay);
     }
-    let order = tiers_for(flow, &req.id);
+    let order = tiers_from(start);
     let Some(last) = attempts.last() else {
         return order.first().copied();
     };
@@ -85,14 +95,22 @@ pub fn starts_at_replay(flow: &Flow, id: &str) -> bool {
     tiers_for(flow, id).first() == Some(&Tier::Replay)
 }
 
+/// The tier a request starts on as the flow file records it.
+fn start_tier(flow: &Flow, id: &str) -> Option<Tier> {
+    flow.request(id).and_then(|r| r.tier)
+}
+
 /// Tiers to try for a request, starting from the one that last worked.
 pub(crate) fn tiers_for(flow: &Flow, id: &str) -> Vec<Tier> {
-    let preferred = flow
-        .request(id)
-        .and_then(|r| r.tier)
+    tiers_from(start_tier(flow, id))
+}
+
+/// Tiers to try, from `start` on; absent or unknown starts with HTTP.
+fn tiers_from(start: Option<Tier>) -> Vec<Tier> {
+    let at = start
         .and_then(|t| Tier::ALL.iter().position(|x| *x == t))
         .unwrap_or(0);
-    Tier::ALL[preferred..].to_vec()
+    Tier::ALL[at..].to_vec()
 }
 
 /// What a sender may look at besides the request.
@@ -144,6 +162,12 @@ pub async fn run_requests(
     let mut results = Vec::new();
     let mut bodies: HashMap<String, Value> = HashMap::new();
     let mut ledger = WriteLedger::default();
+    // A request pinned to the replay repeats every recorded command, so nothing
+    // before it goes out over HTTP first: that write would land twice, and the
+    // replay refuses to repeat a write the ledger already has.
+    let pinned = requests
+        .iter()
+        .position(|r| start_tier(flow, &r.id) == Some(Tier::Replay));
     for (index, prepared) in requests.iter().enumerate() {
         let req = &match prepared.resolve(&bodies) {
             Ok(r) => r,
@@ -162,8 +186,14 @@ pub async fn run_requests(
         // can find their captured answers.
         let filled: Vec<PreparedRequest> = requests[index..]
             .iter()
-            .filter(|r| r.id == req.id || r.write || starts_at_replay(flow, &r.id))
-            .map(|r| match r.id == req.id {
+            .enumerate()
+            .filter(|(offset, r)| {
+                r.id == req.id
+                    || r.write
+                    || pinned.is_some_and(|at| index + *offset < at)
+                    || starts_at_replay(flow, &r.id)
+            })
+            .map(|(_, r)| match r.id == req.id {
                 true => req.clone(),
                 false => r.resolve(&bodies).unwrap_or_else(|_| r.clone()),
             })
@@ -171,7 +201,11 @@ pub async fn run_requests(
         let wanted: Vec<&PreparedRequest> = filled.iter().collect();
         let first_attempt = results.len();
         let mut done = false;
-        while let Some(tier) = next_tier(flow, req, &results[first_attempt..], &ledger) {
+        let start = match pinned {
+            Some(at) if index < at => Some(Tier::Replay),
+            _ => start_tier(flow, &req.id),
+        };
+        while let Some(tier) = next_tier_from(req, start, &results[first_attempt..], &ledger) {
             let result = {
                 let ctx = SendCtx {
                     ledger: &ledger,
