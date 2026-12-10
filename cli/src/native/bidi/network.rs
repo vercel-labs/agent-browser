@@ -1094,27 +1094,76 @@ async fn har_body(state: &mut DaemonState, id: &str) {
     state.attach_har_response_body(id, body, base64);
 }
 
+/// Console severity for a BiDi level or method, in Chrome's naming.
+fn console_level(level: &str) -> &str {
+    match level {
+        "warn" => "warning",
+        other => other,
+    }
+}
+
+/// Whether a Gecko log message is an engine diagnostic. Gecko reports cookie, CSP, CORS,
+/// font, CSS, and network errors through `javascript` entries without a stack.
+fn is_gecko_diagnostic(text: &str) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "Cookie ",
+        "Cross-Origin Request Blocked:",
+        "Content-Security-Policy:",
+        "downloadable font:",
+        "Mixed Content:",
+        "Blocked ",
+        "Failed to load ",
+        "Expected ",
+        "Layout: ",
+        "CSS ",
+    ];
+    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Whether a `javascript` log entry reports a page exception rather than a browser diagnostic.
+fn is_page_exception(gecko: bool, level: &str, text: &str, frames: &[Value]) -> bool {
+    if level != "error" {
+        return false;
+    }
+    if !frames.is_empty() {
+        return true;
+    }
+    !(gecko && is_gecko_diagnostic(text))
+}
+
 fn log_entry(state: &mut DaemonState, p: &Value) {
     let text = p["text"].as_str().unwrap_or("");
+    let level = p["level"].as_str().unwrap_or("error");
     match p["type"].as_str() {
         Some("console") => {
-            let level = match p["method"].as_str().unwrap_or("log") {
-                "warn" => "warning",
-                other => other,
-            };
+            let method = p["method"].as_str().unwrap_or("log");
             let args = p["args"].as_array().map_or(&[][..], Vec::as_slice);
-            state.event_tracker.add_console(level, text, args);
+            state
+                .event_tracker
+                .add_console(console_level(method), text, args);
         }
         Some("javascript") => {
-            let frame = &p["stackTrace"]["callFrames"][0];
+            let frames = p["stackTrace"]["callFrames"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let gecko = state.bidi.as_ref().is_some_and(BidiSession::is_gecko);
+            if !is_page_exception(gecko, level, text, frames) {
+                state
+                    .event_tracker
+                    .add_console(console_level(level), text, &[]);
+                return;
+            }
+            let frame = frames.first();
             state.event_tracker.add_error(
                 text,
-                frame["url"].as_str(),
-                frame["lineNumber"].as_i64(),
-                frame["columnNumber"].as_i64(),
+                frame.and_then(|frame| frame["url"].as_str()),
+                frame.and_then(|frame| frame["lineNumber"].as_i64()),
+                frame.and_then(|frame| frame["columnNumber"].as_i64()),
             );
         }
-        _ => {}
+        _ => state
+            .event_tracker
+            .add_console(console_level(level), text, &[]),
     }
 }
 
@@ -2683,6 +2732,101 @@ mod tests {
         let errors = state.event_tracker.get_errors_json();
         assert_eq!(errors["errors"][0]["text"], "Error: boom");
         assert_eq!(errors["errors"][0]["line"], 3);
+    }
+
+    #[tokio::test]
+    async fn gecko_diagnostics_are_console_messages_not_page_errors() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        for (level, text) in [
+            (
+                "error",
+                "Cross-Origin Request Blocked: The Same Origin Policy disallows reading the remote resource at http://x/.",
+            ),
+            ("error", "Cookie “probe” has been rejected for invalid domain."),
+            ("error", "Content-Security-Policy: The page’s settings blocked an inline script"),
+            ("error", "downloadable font: rejected by sanitizer (font-family: \"Probe\")"),
+            ("warn", "Cookie “probe2” will be rejected soon."),
+        ] {
+            log_entry(
+                &mut state,
+                &json!({"type": "javascript", "level": level, "text": text}),
+            );
+        }
+
+        assert!(state.event_tracker.get_errors_json()["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let console = state.event_tracker.get_console_json();
+        let levels: Vec<&str> = console["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(levels, ["error", "error", "error", "error", "warning"]);
+    }
+
+    #[tokio::test]
+    async fn gecko_exceptions_without_a_stack_stay_page_errors() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        for text in [
+            "Error: rejection",
+            "uncaught exception: thrown string",
+            "SyntaxError: expected expression, got ';'",
+            "Abort: boom",
+        ] {
+            log_entry(
+                &mut state,
+                &json!({"type": "javascript", "level": "error", "text": text}),
+            );
+        }
+
+        let errors = state.event_tracker.get_errors_json();
+        let texts: Vec<&str> = errors["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Error: rejection",
+                "uncaught exception: thrown string",
+                "SyntaxError: expected expression, got ';'",
+                "Abort: boom"
+            ]
+        );
+        assert!(state.event_tracker.get_console_json()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stackless_exception_from_another_bidi_browser_stays_a_page_error() {
+        let (mut ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        ff.browser_name = "chrome".to_string();
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        log_entry(
+            &mut state,
+            &json!({"type": "javascript", "level": "error", "text": "Abort: boom"}),
+        );
+
+        assert_eq!(
+            state.event_tracker.get_errors_json()["errors"][0]["text"],
+            "Abort: boom"
+        );
+        assert!(state.event_tracker.get_console_json()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
