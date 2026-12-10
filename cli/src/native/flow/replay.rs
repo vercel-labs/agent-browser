@@ -1,6 +1,7 @@
 //! The replay tier: the recorded commands run once, requests read from what they sent.
 
 use super::*;
+use crate::native::command_spec::{self, Protocol};
 
 /// Tier 3: the recorded commands with the run's params swapped in. A param
 /// whose recorded value no command contains cannot be replayed: the browser
@@ -135,6 +136,14 @@ const INTERACTION_KEYS: &[&str] = &[
     "exact",
     "name",
     "role",
+    "locator",
+    "index",
+    "by",
+    "smooth",
+    "attribute",
+    "names",
+    "event",
+    "eventInit",
     "subaction",
     "label",
     "placeholder",
@@ -200,7 +209,7 @@ fn render_command(
 
 /// Commands a replay may send. Anything that runs page script, or that the
 /// recorder does not know to be a plain interaction, is left out.
-const REPLAY_ACTIONS: &[&str] = &[
+pub(super) const REPLAY_ACTIONS: &[&str] = &[
     "navigate",
     "click",
     "dblclick",
@@ -223,6 +232,7 @@ const REPLAY_ACTIONS: &[&str] = &[
     "getbyalttext",
     "getbytitle",
     "getbytestid",
+    "nth",
     "keyboard",
     "inserttext",
     "back",
@@ -230,6 +240,28 @@ const REPLAY_ACTIONS: &[&str] = &[
     "reload",
     "tab_new",
     "tab_switch",
+    "gettext",
+    "getattribute",
+    "isvisible",
+    "isenabled",
+    "ischecked",
+    "boundingbox",
+    "innertext",
+    "innerhtml",
+    "inputvalue",
+    "setvalue",
+    "count",
+    "styles",
+    "clear",
+    "selectall",
+    "highlight",
+    "tap",
+    "dispatch",
+    "multiselect",
+    "url",
+    "title",
+    "waitforurl",
+    "waitforloadstate",
 ];
 
 const SCRIPT_KEYS: &[&str] = &["script", "expression", "function", "fn", "js", "code"];
@@ -333,9 +365,13 @@ fn check_value(
     }
 }
 
-/// Check that every command a replay would send is a plain interaction and
-/// every URL in it stays on the flow's site.
-pub fn check_replay_commands(flow: &Flow, commands: &[Value]) -> Result<(), String> {
+/// Check that every command a replay would send is a plain interaction, is
+/// supported by the active protocol, and keeps every URL on the flow's site.
+pub fn check_replay_commands(
+    flow: &Flow,
+    commands: &[Value],
+    protocol: Option<Protocol>,
+) -> Result<(), String> {
     let policy = HostPolicy::of(flow);
     let base = url::Url::parse(&flow.start_url).ok();
     for cmd in commands {
@@ -345,6 +381,22 @@ pub fn check_replay_commands(flow: &Flow, commands: &[Value]) -> Result<(), Stri
                 "the recorded command '{}' is not allowed in a replay",
                 action
             ));
+        }
+        if let Some(protocol) = protocol {
+            if let Some(error) = command_spec::unsupported_error(action, protocol) {
+                return Err(error);
+            }
+        }
+        if cmd.get("locator").is_some_and(|v| !v.is_null()) {
+            if !super::recorder::LOCATOR_ACTIONS.contains(&action) {
+                return Err(format!("`{action}` does not accept a semantic locator"));
+            }
+            if protocol.is_some_and(|protocol| protocol != Protocol::Cdp) {
+                return Err(
+                    "recorded element locators require a Chrome DevTools Protocol session"
+                        .to_string(),
+                );
+            }
         }
         let mut scripts = false;
         check_value(&policy, base.as_ref(), cmd, None, &mut scripts)?;
@@ -668,7 +720,7 @@ pub(super) async fn capture(
             return Err(Ok(e));
         }
     };
-    if let Err(reason) = check_replay_commands(flow, &commands) {
+    if let Err(reason) = check_replay_commands(flow, &commands, browser.protocol()) {
         browser.end_capture().await;
         return Err(Ok(reason));
     }
@@ -703,10 +755,11 @@ pub(super) async fn capture(
                 Ok(resp) => resp,
                 Err(_) => json!({ "success": false, "error": TIME_UP }),
             };
-            let missing = resp
-                .get("error")
-                .and_then(|e| e.as_str())
-                .is_some_and(|e| e.contains("No element found") || e.contains("Element not found"));
+            let missing = resp.get("error").and_then(|e| e.as_str()).is_some_and(|e| {
+                e.contains("No element found")
+                    || e.contains("No element at index")
+                    || e.contains("Element not found")
+            });
             if !missing || Instant::now() >= deadline {
                 break resp;
             }

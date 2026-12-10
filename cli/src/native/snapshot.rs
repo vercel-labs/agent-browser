@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::{AXNode, AXProperty, AXValue, GetFullAXTreeResult};
+use super::dom_walk::DOM_ACCESS_JS;
 use super::element::{normalize_ax_role, resolve_ax_session, RefMap};
 
 #[cfg(test)]
@@ -640,8 +641,17 @@ impl RoleNameTracker {
         }
     }
 
+    /// The tracker key for a role and accessible name, normalized to match AX role lookup.
+    fn key(role: &str, name: &str) -> String {
+        format!(
+            "{}:{}",
+            super::actions::normalize_ax_role(role),
+            super::actions::normalize_ws(name)
+        )
+    }
+
     fn track(&mut self, role: &str, name: &str, node_idx: usize) -> usize {
-        let key = format!("{}:{}", role, name);
+        let key = Self::key(role, name);
         let count = self.counts.entry(key.clone()).or_insert(0);
         let nth = *count;
         *count += 1;
@@ -750,6 +760,247 @@ pub async fn take_snapshot(
     )
     .await?;
     Ok(finish_snapshot(lines, options))
+}
+
+/// Whether a modal dialog candidate is on screen. Chrome drops the dialogs it hides with
+/// `display: none` or `aria-hidden="true"`, but it keeps a closed, transparent, off-canvas,
+/// clipped, or sizeless one in the accessibility tree, so the element, its composited style,
+/// and the viewport decide together. A dialog that cannot be seen must never hide the page, so
+/// every ambiguous case answers "not visible".
+pub(crate) const MODAL_VISIBLE_BODY: &str = r#"
+    if (get(this, 'localName') === 'dialog' && !get(this, 'open')) return false;
+    const style = window.getComputedStyle(this);
+    if (style.display === 'none') return false;
+    if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    const self = this;
+    const check = get(self, 'checkVisibility');
+    if (typeof check === 'function') {
+        const options = { opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true };
+        if (!check.call(self, options)) return false;
+    } else {
+        for (let el = self; el; el = get(el, 'parentElement')) {
+            if (parseFloat(window.getComputedStyle(el).opacity) === 0) return false;
+        }
+    }
+    const rect = call(self, 'getBoundingClientRect');
+    if (!(rect.width > 0) || !(rect.height > 0)) return false;
+    const docEl = get(document, 'documentElement');
+    const viewWidth = get(docEl, 'clientWidth') || window.innerWidth;
+    const viewHeight = get(docEl, 'clientHeight') || window.innerHeight;
+    const screen = {
+        left: Math.max(rect.left, 0),
+        top: Math.max(rect.top, 0),
+        right: Math.min(rect.right, viewWidth),
+        bottom: Math.min(rect.bottom, viewHeight),
+    };
+    if (!(screen.right > screen.left) || !(screen.bottom > screen.top)) return false;
+    if (style.clipPath !== 'none' || style.clip !== 'auto') {
+        if (style.pointerEvents === 'none') return false;
+    }
+    let clipped = false;
+    let unsettled = false;
+    let visible = screen;
+    for (let el = self; el; el = get(el, 'parentElement') || get(call(el, 'getRootNode'), 'host')) {
+        const elStyle = window.getComputedStyle(el);
+        const clipsItsBox = elStyle.clipPath !== 'none' || elStyle.clip !== 'auto';
+        const clipsOverflow = elStyle.overflowX !== 'visible' || elStyle.overflowY !== 'visible';
+        if (!clipsItsBox && !clipsOverflow) continue;
+        const box = call(el, 'getBoundingClientRect');
+        visible = {
+            left: Math.max(visible.left, box.left),
+            top: Math.max(visible.top, box.top),
+            right: Math.min(visible.right, box.right),
+            bottom: Math.min(visible.bottom, box.bottom),
+        };
+        if (!(visible.right > visible.left) || !(visible.bottom > visible.top)) {
+            if (clipsItsBox) return false;
+            unsettled = true;
+            break;
+        }
+        clipped = clipped || clipsItsBox;
+    }
+    if (!clipped && !unsettled) return true;
+    const point = unsettled ? screen : visible;
+    const cx = (point.left + point.right) / 2;
+    const cy = (point.top + point.bottom) / 2;
+    const root = call(self, 'getRootNode');
+    const hits = typeof get(root, 'elementsFromPoint') === 'function'
+        ? call(root, 'elementsFromPoint', cx, cy)
+        : call(document, 'elementsFromPoint', cx, cy);
+    return hits.some(function(el) { return el === self || call(self, 'contains', el); });
+"#;
+
+/// The standalone visibility probe for the CDP path, with the shared accessors in scope.
+pub(crate) fn modal_visible_function() -> String {
+    ["function() {\n", DOM_ACCESS_JS, MODAL_VISIBLE_BODY, "\n}"].concat()
+}
+
+/// Render root for the topmost visible `aria-modal` dialog, if one is open. Content outside an
+/// open modal dialog is as unreachable for a screen reader as it is for the user, so it leaves
+/// the snapshot. A dialog that is closed or hidden never hides the page.
+async fn modal_dialog_scope(
+    client: &CdpClient,
+    session_id: &str,
+    nodes: &[AXNode],
+) -> Option<usize> {
+    let targets: Vec<(usize, i64)> = modal_dialog_candidates(nodes)
+        .into_iter()
+        .filter_map(|idx| {
+            nodes[idx]
+                .backend_d_o_m_node_id
+                .map(|backend_node_id| (idx, backend_node_id))
+        })
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let mut visible = HashSet::new();
+    let probe = modal_visible_function();
+    for (idx, shown) in call_on_nodes(client, session_id, &targets, &probe).await {
+        if shown.as_bool() == Some(true) {
+            visible.insert(idx);
+        }
+    }
+    // One visible dialog needs no ranking, and the paint order capture walks the whole document,
+    // so it only pays for itself once a page really stacks two dialogs.
+    if visible.len() < 2 {
+        return visible.into_iter().next();
+    }
+    let paint_orders = modal_dialog_paint_orders(client, session_id).await;
+    topmost_modal_dialog(nodes, &visible, &paint_orders)
+}
+
+/// Accessibility nodes that declare an open modal dialog, by position in the capture.
+fn modal_dialog_candidates(nodes: &[AXNode]) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            !node.ignored.unwrap_or(false)
+                && matches!(
+                    normalize_ax_role(extract_ax_string(&node.role)).as_str(),
+                    "dialog" | "alertdialog"
+                )
+                && node.properties.iter().flatten().any(|property| {
+                    property.name == "modal" && property.value.value == Some(Value::Bool(true))
+                })
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Paint order of every layout node in the frame, keyed by `backendNodeId`. `DOMSnapshot` lists
+/// the layout tree in paint order, so a node's place in that list is the browser's own answer to
+/// which element the user sees on top, whatever the DOM nesting or the `z-index` says. Empty when
+/// the capture is unavailable, which leaves the ranking its document order fallback.
+async fn modal_dialog_paint_orders(client: &CdpClient, session_id: &str) -> HashMap<i64, i64> {
+    let snapshot = client
+        .send_command(
+            "DOMSnapshot.captureSnapshot",
+            Some(serde_json::json!({ "computedStyles": [], "includePaintOrder": true })),
+            Some(session_id),
+        )
+        .await;
+    let Ok(snapshot) = snapshot else {
+        return HashMap::new();
+    };
+    let mut orders: HashMap<i64, i64> = HashMap::new();
+    for document in snapshot["documents"].as_array().into_iter().flatten() {
+        let Some(backend_ids) = document
+            .pointer("/nodes/backendNodeId")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let layout = document.get("layout");
+        let node_indices = layout
+            .and_then(|layout| layout.get("nodeIndex"))
+            .and_then(Value::as_array);
+        let paint_orders = layout
+            .and_then(|layout| layout.get("paintOrders"))
+            .and_then(Value::as_array);
+        let (Some(node_indices), Some(paint_orders)) = (node_indices, paint_orders) else {
+            continue;
+        };
+        for (entry, node_index) in node_indices.iter().enumerate() {
+            let backend_node_id = node_index
+                .as_u64()
+                .and_then(|index| backend_ids.get(index as usize))
+                .and_then(Value::as_i64);
+            let paint_order = paint_orders.get(entry).and_then(Value::as_i64);
+            let (Some(backend_node_id), Some(paint_order)) = (backend_node_id, paint_order) else {
+                continue;
+            };
+            orders
+                .entry(backend_node_id)
+                .and_modify(|known| *known = (*known).max(paint_order))
+                .or_insert(paint_order);
+        }
+    }
+    orders
+}
+
+/// The visible candidate painted last, which is the one the user sees on top. Paint order comes
+/// from the browser's layout tree, so a dialog nested deep in the DOM, a later sibling with a
+/// lower `z-index`, and a dialog portaled to `<body>` all rank the way they render. A candidate
+/// without a paint order (the capture failed, or the node has no layout box) leaves the last
+/// candidate in document order, the same tie-break a stack of equal `z-index` dialogs follows.
+fn topmost_modal_dialog(
+    nodes: &[AXNode],
+    candidates: &HashSet<usize>,
+    paint_orders: &HashMap<i64, i64>,
+) -> Option<usize> {
+    let mut painted: Option<(i64, usize)> = None;
+    let mut last_in_document = None;
+    for idx in ax_document_order(nodes) {
+        if !candidates.contains(&idx) {
+            continue;
+        }
+        last_in_document = Some(idx);
+        let order = nodes[idx]
+            .backend_d_o_m_node_id
+            .and_then(|backend_node_id| paint_orders.get(&backend_node_id).copied());
+        let Some(order) = order else {
+            continue;
+        };
+        if painted.is_none_or(|(best, _)| order >= best) {
+            painted = Some((order, idx));
+        }
+    }
+    painted.map(|(_, idx)| idx).or(last_in_document)
+}
+
+/// Every accessibility node in document order. A capture lists parents before children but not
+/// in document order, so the child ids decide the walk.
+fn ax_document_order(nodes: &[AXNode]) -> Vec<usize> {
+    let id_to_idx = ax_node_index_by_id(nodes);
+    let mut is_child = vec![false; nodes.len()];
+    for node in nodes {
+        for child in node.child_ids.iter().flatten() {
+            if let Some(&idx) = id_to_idx.get(child.as_str()) {
+                is_child[idx] = true;
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut seen = vec![false; nodes.len()];
+    let mut stack: Vec<usize> = (0..nodes.len())
+        .rev()
+        .filter(|&idx| !is_child[idx])
+        .collect();
+    while let Some(idx) = stack.pop() {
+        if seen[idx] {
+            continue;
+        }
+        seen[idx] = true;
+        order.push(idx);
+        for child in nodes[idx].child_ids.iter().flatten().rev() {
+            if let Some(&child_idx) = id_to_idx.get(child.as_str()) {
+                stack.push(child_idx);
+            }
+        }
+    }
+    order
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -882,6 +1133,16 @@ async fn take_snapshot_inner(
         scope.as_ref().map(|(_, matched_roots)| matched_roots),
     );
 
+    // Chrome prunes the page for a native `<dialog>.showModal()` but not for `aria-modal="true"`
+    // on another element, so an open modal dialog scopes the snapshot itself. An explicit
+    // selector keeps its own scope: a child frame keeps `options.selector` while its own
+    // `selector_backend_ids` are resolved per document, so the selector itself has to decide.
+    let modal_root = if options.selector.is_some() {
+        None
+    } else {
+        modal_dialog_scope(client, effective_session_id, &ax_tree.nodes).await
+    };
+
     // When a selector is given, render from the matched scope roots in page order.
     let effective_roots = if let Some((_, matched_roots)) = scope.as_ref() {
         let id_set = selector_backend_ids.expect("selector scope keeps its backend ids");
@@ -902,6 +1163,8 @@ async fn take_snapshot_inner(
             ));
         }
         roots
+    } else if let Some(root) = modal_root {
+        vec![root]
     } else {
         root_indices
     };
@@ -929,7 +1192,8 @@ async fn take_snapshot_inner(
         document_is_known,
     );
 
-    let rendered = selector_backend_ids.map(|_| reachable_indices(&tree_nodes, &effective_roots));
+    let rendered = (selector_backend_ids.is_some() || modal_root.is_some())
+        .then(|| reachable_indices(&tree_nodes, &effective_roots));
     let hint_nodes = hint_targets(&tree_nodes, rendered.as_deref());
     for (idx, hint) in call_on_nodes(client, effective_session_id, &hint_nodes, HINT_FUNCTION).await
     {
@@ -1087,6 +1351,18 @@ fn assign_refs(
 
     for (idx, node) in tree_nodes.iter().enumerate() {
         let role = node.role.as_str();
+        if role.is_empty() {
+            continue;
+        }
+        let context = node
+            .backend_node_id
+            .and_then(|id| node_contexts.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        let nth = trackers
+            .entry(context)
+            .or_insert_with(RoleNameTracker::new)
+            .track(role, &node.name, idx);
         let mut should_ref =
             if INTERACTIVE_ROLES.contains(&role) || TABLE_CELL_ROLES.contains(&role) {
                 true
@@ -1105,15 +1381,6 @@ fn assign_refs(
         }
 
         if should_ref {
-            let context = node
-                .backend_node_id
-                .and_then(|id| node_contexts.get(&id))
-                .cloned()
-                .unwrap_or_default();
-            let nth = trackers
-                .entry(context)
-                .or_insert_with(RoleNameTracker::new)
-                .track(role, &node.name, idx);
             nodes_with_refs.push((idx, nth));
         }
     }
@@ -1125,7 +1392,7 @@ fn assign_refs(
 
     for (idx, nth) in &nodes_with_refs {
         let node = &tree_nodes[*idx];
-        let key = format!("{}:{}", node.role, node.name);
+        let key = RoleNameTracker::key(&node.role, &node.name);
         let context = node
             .backend_node_id
             .and_then(|id| node_contexts.get(&id))
@@ -1520,10 +1787,10 @@ pub(crate) const CURSOR_DETECTION_JS: &str = r#"
 /// JS array of the elements matching `selector`, without matches nested in an earlier match.
 pub(super) fn outermost_matches_expression(selector: &str) -> String {
     format!(
-        "(function(){{ var last = null; \
-         return Array.from(document.querySelectorAll({})).filter(function(el){{ \
-         if (last && last.contains(el)) return false; last = el; return true; }}); }})()",
-        serde_json::to_string(selector).unwrap_or_default()
+        "(function(){{ {DOM_ACCESS_JS} var last = null; \
+         return Array.from(call(document, 'querySelectorAll', {selector})).filter(function(el){{ \
+         if (last && call(last, 'contains', el)) return false; last = el; return true; }}); }})()",
+        selector = serde_json::to_string(selector).unwrap_or_default()
     )
 }
 
@@ -1734,12 +2001,14 @@ async fn scan_cursor_interactive_elements(
     // explicit interactive role. Native controls whose implicit role is always
     // interactive are skipped here; the remaining native candidates are flagged
     // so the caller can drop the ones the AX pass already covers.
-    let js = r#"
-(function() {
+    let js = format!(
+        "(function() {{\n{access}{body}}})()",
+        access = DOM_ACCESS_JS,
+        body = r#"
     var infos = [];
     var els = [];
     var result = { infos: infos, els: els };
-    if (!document.body) return result;
+    if (!get(document, 'body')) return result;
 
     var interactiveRoles = {
         'button':1, 'link':1, 'textbox':1, 'checkbox':1, 'radio':1, 'combobox':1, 'listbox':1,
@@ -1751,8 +2020,8 @@ async fn scan_cursor_interactive_elements(
     };
 
     function hasInteractiveImplicitRole(el, tagName) {
-        if (tagName === 'a') return el.hasAttribute('href');
-        if (tagName === 'input') return el.type !== 'hidden';
+        if (tagName === 'a') return call(el, 'hasAttribute', 'href');
+        if (tagName === 'input') return get(el, 'type') !== 'hidden';
         return tagName === 'button' || tagName === 'select' || tagName === 'textarea';
     }
 
@@ -1762,23 +2031,23 @@ async fn scan_cursor_interactive_elements(
         '[role="menuitem"], [role="switch"], [role="textbox"], [role="combobox"]';
 
     function isVisible(el) {
-        if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+        if (call(el, 'closest', '[hidden], [aria-hidden="true"]')) return false;
         var style = getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden') return false;
         var rect;
         if (style.display === 'contents') {
             // Generates no box of its own; its rendered children decide.
-            var range = document.createRange();
+            var range = call(document, 'createRange');
             range.selectNodeContents(el);
             rect = range.getBoundingClientRect();
         } else {
-            rect = el.getBoundingClientRect();
+            rect = call(el, 'getBoundingClientRect');
         }
         return rect.width > 0 && rect.height > 0;
     }
 
     function hasVisibleControl(el) {
-        var found = el.querySelectorAll(interactiveDescendant);
+        var found = call(el, 'querySelectorAll', interactiveDescendant);
         for (var i = 0; i < found.length; i++) {
             if (isVisible(found[i])) return true;
         }
@@ -1786,15 +2055,15 @@ async fn scan_cursor_interactive_elements(
     }
 
     function scan(root) {
-        var all = root.querySelectorAll('*');
+        var all = call(root, 'querySelectorAll', '*');
         for (var i = 0; i < all.length; i++) {
             var el = all[i];
-            if (el.shadowRoot) scan(el.shadowRoot);
+            if (get(el, 'shadowRoot')) scan(get(el, 'shadowRoot'));
 
-            if (el.closest && el.closest('[hidden], [aria-hidden="true"]')) continue;
+            if (call(el, 'closest', '[hidden], [aria-hidden="true"]')) continue;
 
-            var tagName = el.tagName.toLowerCase();
-            var role = el.getAttribute('role');
+            var tagName = get(el, 'tagName').toLowerCase();
+            var role = call(el, 'getAttribute', 'role');
             var explicitRole = role ? role.trim().toLowerCase() : '';
             if (explicitRole && interactiveRoles[explicitRole]) continue;
 
@@ -1809,24 +2078,24 @@ async fn scan_cursor_interactive_elements(
 
             var computedStyle = getComputedStyle(el);
             var hasCursorPointer = computedStyle.cursor === 'pointer';
-            var hasOnClick = el.hasAttribute('onclick') || el.onclick !== null;
-            var tabIndex = el.getAttribute('tabindex');
+            var hasOnClick = call(el, 'hasAttribute', 'onclick') || get(el, 'onclick') !== null;
+            var tabIndex = call(el, 'getAttribute', 'tabindex');
             var hasTabIndex = tabIndex !== null && tabIndex !== '-1';
-            var ce = el.getAttribute('contenteditable');
+            var ce = call(el, 'getAttribute', 'contenteditable');
             var isEditable = ce === '' || ce === 'true';
 
             if (!hasCursorPointer && !hasOnClick && !hasTabIndex && !isEditable) continue;
 
             // Skip elements that only inherit cursor:pointer from an ancestor
             if (hasCursorPointer && !hasOnClick && !hasTabIndex && !isEditable) {
-                var parent = el.assignedSlot || el.parentElement ||
-                    (el.parentNode && el.parentNode.host);
+                var parent = get(el, 'assignedSlot') || get(el, 'parentElement') ||
+                    get(get(el, 'parentNode'), 'host');
                 if (parent && getComputedStyle(parent).cursor === 'pointer') continue;
             }
 
-            var text = (el.textContent || '').trim().slice(0, 100);
+            var text = (get(el, 'textContent') || '').trim().slice(0, 100);
 
-            var rect = el.getBoundingClientRect();
+            var rect = call(el, 'getBoundingClientRect');
             if (rect.width === 0 || rect.height === 0) continue;
 
             // Detect hidden radio/checkbox inputs inside this element (common pattern:
@@ -1836,13 +2105,13 @@ async fn scan_cursor_interactive_elements(
             // role="radio" without promotion.
             var hiddenInputType = null;
             var hiddenInputChecked = null;
-            var hiddenInput = el.querySelector('input[type="radio"], input[type="checkbox"]');
+            var hiddenInput = call(el, 'querySelector', 'input[type="radio"], input[type="checkbox"]');
             if (hiddenInput) {
                 var hiddenInputStyle = getComputedStyle(hiddenInput);
-                var isInputHidden = hiddenInputStyle.display === 'none' || hiddenInputStyle.visibility === 'hidden' || hiddenInput.hidden;
+                var isInputHidden = hiddenInputStyle.display === 'none' || hiddenInputStyle.visibility === 'hidden' || get(hiddenInput, 'hidden');
                 if (isInputHidden) {
-                    hiddenInputType = hiddenInput.type;
-                    hiddenInputChecked = hiddenInput.indeterminate ? 'mixed' : String(hiddenInput.checked);
+                    hiddenInputType = get(hiddenInput, 'type');
+                    hiddenInputChecked = get(hiddenInput, 'indeterminate') ? 'mixed' : String(get(hiddenInput, 'checked'));
                 }
             }
 
@@ -1861,10 +2130,10 @@ async fn scan_cursor_interactive_elements(
         }
     }
 
-    scan(document.body);
+    scan(get(document, 'body'));
     return result;
-})()
-"#;
+"#,
+    );
 
     // Matched elements stay in the page as a JS array. Their backendNodeIds are
     // resolved from remote object ids, so the DOM is left untouched.
@@ -4036,5 +4305,225 @@ mod cdp_scope_regressions {
             .await
             .0;
         assert_eq!(scoped.tree.trim(), "- StaticText \"World\"");
+    }
+}
+
+#[cfg(test)]
+mod modal_dialog_scope_selection {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, role: &str, modal: Option<bool>, children: &[&str]) -> AXNode {
+        AXNode {
+            node_id: id.to_string(),
+            role: Some(AXValue {
+                value_type: "role".to_string(),
+                value: Some(json!(role)),
+            }),
+            name: None,
+            value: None,
+            description: None,
+            properties: modal.map(|modal| {
+                vec![AXProperty {
+                    name: "modal".to_string(),
+                    value: AXValue {
+                        value_type: "boolean".to_string(),
+                        value: Some(json!(modal)),
+                    },
+                }]
+            }),
+            child_ids: Some(children.iter().map(|id| id.to_string()).collect()),
+            backend_d_o_m_node_id: None,
+            ignored: None,
+        }
+    }
+
+    fn painted(mut node: AXNode, backend_node_id: i64) -> AXNode {
+        node.backend_d_o_m_node_id = Some(backend_node_id);
+        node
+    }
+
+    fn ignored(mut node: AXNode) -> AXNode {
+        node.ignored = Some(true);
+        node
+    }
+
+    fn all_visible(nodes: &[AXNode]) -> HashSet<usize> {
+        modal_dialog_candidates(nodes).into_iter().collect()
+    }
+
+    fn paint(orders: &[(i64, i64)]) -> HashMap<i64, i64> {
+        orders.iter().copied().collect()
+    }
+
+    #[test]
+    fn single_modal_dialog_is_the_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "main", None, &["3", "4"]),
+            node("3", "button", None, &[]),
+            node("4", "dialog", Some(true), &["5"]),
+            node("5", "slider", None, &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(3),
+            "a visible aria-modal dialog is the render root"
+        );
+    }
+
+    #[test]
+    fn modal_alertdialog_is_the_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "alertdialog", Some(true), &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_dialog_without_the_modal_state_does_not_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "dialog", None, &[]),
+            node("3", "dialog", Some(false), &[]),
+        ];
+        assert!(modal_dialog_candidates(&nodes).is_empty());
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ignored_modal_dialog_does_not_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "button", None, &[]),
+            ignored(node("3", "dialog", Some(true), &[])),
+        ];
+        assert!(modal_dialog_candidates(&nodes).is_empty());
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dialog_without_a_box_does_not_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "button", None, &[]),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        assert_eq!(
+            modal_dialog_candidates(&nodes),
+            vec![2],
+            "the capture keeps a zero-size dialog, so only the DOM check rules it out"
+        );
+        let verified_nothing = HashSet::new();
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &verified_nothing, &HashMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dialog_inside_another_one_wins() {
+        // The capture lists these in breadth-first order, not document order.
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2"]),
+            node("2", "dialog", Some(true), &["4", "3"]),
+            node("3", "dialog", Some(true), &[]),
+            node("4", "button", None, &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(2),
+            "the inner dialog is painted above the one that contains it"
+        );
+    }
+
+    #[test]
+    fn the_later_of_two_sibling_dialogs_wins() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "dialog", Some(true), &[]),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &HashMap::new()),
+            Some(2),
+            "the dialog opened last is the one in front when nothing says otherwise"
+        );
+    }
+
+    #[test]
+    fn a_hidden_dialog_leaves_the_other_visible_one_in_scope() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            node("2", "dialog", Some(true), &[]),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        let visible = HashSet::from([1]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &visible, &HashMap::new()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_dialog_loses_to_the_higher_portaled_one() {
+        // The confirm dialog is a child of <body> with z-index 20; the filters dialog sits four
+        // levels down with z-index 10, so it is deeper but painted underneath.
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "6"]),
+            node("2", "main", None, &["3"]),
+            node("3", "div", None, &["4"]),
+            node("4", "div", None, &["5"]),
+            painted(node("5", "dialog", Some(true), &[]), 105),
+            painted(node("6", "dialog", Some(true), &[]), 106),
+        ];
+        let orders = paint(&[(105, 7), (106, 9)]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &orders),
+            Some(5),
+            "paint order beats tree depth"
+        );
+    }
+
+    #[test]
+    fn an_earlier_dialog_wins_on_a_higher_z_index() {
+        // The first dialog has z-index 10 and the later one z-index 1, so the later one is
+        // painted underneath even though it arrives last in the tree.
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            painted(node("2", "dialog", Some(true), &[]), 20),
+            painted(node("3", "dialog", Some(true), &[]), 21),
+        ];
+        let orders = paint(&[(20, 9), (21, 4)]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &orders),
+            Some(1),
+            "the higher z-index dialog is on top"
+        );
+    }
+
+    #[test]
+    fn the_one_candidate_with_a_paint_order_wins() {
+        let nodes = vec![
+            node("1", "RootWebArea", None, &["2", "3"]),
+            painted(node("2", "dialog", Some(true), &[]), 30),
+            node("3", "dialog", Some(true), &[]),
+        ];
+        let orders = paint(&[(30, 4)]);
+        assert_eq!(
+            topmost_modal_dialog(&nodes, &all_visible(&nodes), &orders),
+            Some(1),
+            "a candidate with no paint order cannot outrank one the browser placed"
+        );
     }
 }

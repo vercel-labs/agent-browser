@@ -495,7 +495,6 @@ pub struct DaemonOptions<'a> {
     pub smooth_scrolling: bool,
     pub profile: Option<&'a str>,
     pub state: Option<&'a str>,
-    pub provider: Option<&'a str>,
     pub device: Option<&'a str>,
     pub session_name: Option<&'a str>,
     pub restore_save: Option<&'a str>,
@@ -507,14 +506,20 @@ pub struct DaemonOptions<'a> {
     pub action_policy: Option<&'a str>,
     pub confirm_actions: Option<&'a str>,
     pub engine: Option<&'a str>,
-    pub auto_connect: bool,
     pub pin_tab: bool,
     pub idle_timeout: Option<&'a str>,
     pub default_timeout: Option<u64>,
-    pub cdp: Option<&'a str>,
-    pub cdp_headers: Option<&'a str>,
     pub no_auto_dialog: bool,
     pub plugins: Option<&'a str>,
+    /// Ceiling on live session daemons in the socket directory. `None` and
+    /// `Some(0)` both mean unlimited. Never part of the daemon config
+    /// fingerprint: changing the ceiling must not restart a running daemon.
+    pub max_sessions: Option<usize>,
+    /// Whether this start answers a `close`, which the ceiling never refuses
+    /// because refusing it would block the cleanup that frees a slot. The
+    /// daemon records the exemption, so a later command for the session
+    /// applies the ceiling again instead of using an uncapped daemon forever.
+    pub close_exempt: bool,
 }
 
 impl DaemonOptions<'static> {
@@ -540,7 +545,6 @@ impl DaemonOptions<'static> {
             smooth_scrolling: false,
             profile: None,
             state: None,
-            provider: None,
             device: None,
             session_name: None,
             restore_save: None,
@@ -552,14 +556,15 @@ impl DaemonOptions<'static> {
             action_policy: None,
             confirm_actions: None,
             engine: None,
-            auto_connect: false,
             pin_tab: false,
             idle_timeout: None,
             default_timeout: None,
-            cdp: None,
-            cdp_headers: None,
             no_auto_dialog: false,
             plugins: None,
+            max_sessions: None,
+            // A daemon started only to close its session is exempt from the
+            // ceiling, and it records that exemption while it runs.
+            close_exempt: true,
         }
     }
 }
@@ -630,9 +635,6 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(st) = opts.state {
         cmd.env("AGENT_BROWSER_STATE", st);
     }
-    if let Some(p) = opts.provider {
-        cmd.env("AGENT_BROWSER_PROVIDER", p);
-    }
     if let Some(d) = opts.device {
         cmd.env("AGENT_BROWSER_IOS_DEVICE", d);
     }
@@ -671,9 +673,6 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(engine) = opts.engine {
         cmd.env("AGENT_BROWSER_ENGINE", engine);
     }
-    if opts.auto_connect {
-        cmd.env("AGENT_BROWSER_AUTO_CONNECT", "1");
-    }
     if opts.pin_tab {
         cmd.env("AGENT_BROWSER_PIN_TAB", "1");
     }
@@ -683,17 +682,23 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
     }
-    if let Some(cdp) = opts.cdp {
-        cmd.env("AGENT_BROWSER_CDP", cdp);
-    }
-    if let Some(headers) = opts.cdp_headers {
-        cmd.env("AGENT_BROWSER_CDP_HEADERS", headers);
-    }
     if opts.no_auto_dialog {
         cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
     }
     if let Some(plugins) = opts.plugins {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
+    }
+    // The resolved ceiling is authoritative: a flag or config value must
+    // replace whatever the shell, MCP server, or config discovery passed down.
+    cmd.env_remove(crate::admission::MAX_SESSIONS_ENV);
+    if let Some(limit) = opts.max_sessions.filter(|limit| *limit > 0) {
+        cmd.env(crate::admission::MAX_SESSIONS_ENV, limit.to_string());
+    }
+    // A daemon started to answer a `close` runs without the ceiling and records
+    // that, so a later command for the session applies the ceiling again.
+    cmd.env_remove(crate::admission::CLOSE_EXEMPT_ENV);
+    if opts.close_exempt {
+        cmd.env(crate::admission::CLOSE_EXEMPT_ENV, "1");
     }
 }
 
@@ -997,24 +1002,50 @@ impl SpawnLock {
     }
 }
 
+/// Takes a session's spawn lock only if nothing else holds it. Used by
+/// admission reclamation, which must never wait for a command. The lock is
+/// released when the returned file is dropped.
+pub(crate) fn try_lock_session(dir: &Path, session: &str) -> Option<fs::File> {
+    let file = open_lock_file(&SessionFile::Lock.path_in(dir, session)).ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
+    }
+}
+
 /// Opens the lock file without following a symlink. On Unix the file must be
 /// a regular file owned by the current user; a wider mode left by an earlier
-/// version is narrowed to 0600 through the open descriptor.
-fn open_lock_file(path: &Path) -> Result<fs::File, String> {
+/// version is narrowed to 0600 through the open descriptor. `O_NONBLOCK` keeps
+/// a FIFO planted at the path from hanging the open before the check runs.
+pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, String> {
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|e| {
         #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return format!(
-                "Refusing session lock {}: it is a symbolic link",
-                path.display()
-            );
+        {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return format!(
+                    "Refusing session lock {}: it is a symbolic link",
+                    path.display()
+                );
+            }
+            // A FIFO with no reader fails the non-blocking open with ENXIO
+            // before the metadata check below can run.
+            if e.raw_os_error() == Some(libc::ENXIO)
+                && fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file())
+            {
+                return format!(
+                    "Refusing session lock {}: it is not a regular file",
+                    path.display()
+                );
+            }
         }
         format!("Failed to open session lock {}: {}", path.display(), e)
     })?;
@@ -1078,8 +1109,97 @@ pub fn ensure_daemon(session: &str, opts: &DaemonOptions) -> Result<DaemonResult
     ensure_daemon_locked(session, opts)
 }
 
+/// The longest prefix of `text` at most `max` bytes long, cut at a char
+/// boundary so the result can always be printed.
+fn bounded_message(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Refuses to stop a running daemon for a restart that would exceed the
+/// ceiling, so a refused replacement leaves the running session alone. The
+/// check is advisory and lock-free; the daemon-side check stays authoritative.
+fn check_session_limit_before_restart(session: &str, opts: &DaemonOptions) -> Result<(), String> {
+    let Some(limit) = opts.max_sessions.filter(|limit| *limit > 0) else {
+        return Ok(());
+    };
+    let live = crate::admission::live_sessions(&get_socket_dir(), session);
+    if live.len() >= limit {
+        return Err(format!(
+            "{}\nThe running session '{}' was left as is; it needs a restart to apply the requested settings.",
+            crate::admission::session_limit_message(limit, &live),
+            session
+        ));
+    }
+    Ok(())
+}
+
+/// Holds a session's slot for a whole restart.
+///
+/// Written before the running daemon is stopped and removed once the
+/// replacement is visible (or the restart gives up). Admission counts a marked
+/// session whose lock is held, so a concurrent start of another session cannot
+/// take the slot while this session has no daemon to count.
+struct RestartMarker {
+    path: PathBuf,
+}
+
+impl RestartMarker {
+    fn reserve(session: &str) -> Self {
+        let path = SessionFile::Restart.path_in(&get_socket_dir(), session);
+        let _ = fs::write(&path, std::process::id().to_string());
+        Self { path }
+    }
+}
+
+impl Drop for RestartMarker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Applies the ceiling to a session whose daemon was started by an exempt
+/// `close`: the command is refused when the session no longer fits, or the
+/// exemption is cleared because it does. Either way the daemon it can reach
+/// stops being an uncapped one for good.
+fn claim_close_exemption(session: &str, opts: &DaemonOptions) -> Result<(), String> {
+    if opts.close_exempt {
+        return Ok(());
+    }
+    let Some(limit) = opts.max_sessions.filter(|limit| *limit > 0) else {
+        return Ok(());
+    };
+    let socket_dir = get_socket_dir();
+    let marker = SessionFile::Exempt.path_in(&socket_dir, session);
+    if !marker.exists() {
+        return Ok(());
+    }
+    // The count decides, so it runs under the admission lock a starting daemon
+    // takes: a slot that is free here is still free when this command starts.
+    let guard = crate::admission::lock_admission(&socket_dir)?;
+    let live = crate::admission::live_sessions(&socket_dir, session);
+    if live.len() >= limit {
+        return Err(crate::admission::session_limit_message(limit, &live));
+    }
+    let _ = fs::remove_file(&marker);
+    drop(guard);
+    Ok(())
+}
+
 fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonResult, String> {
-    let mut restarted = false;
+    claim_close_exemption(session, opts)?;
+
+    // Set once this call stops a running daemon to replace it. The marker in it
+    // reserves the session's slot until this function returns, so a concurrent
+    // start of another session cannot take the slot while this session has no
+    // daemon to count.
+    let mut replacement: Option<RestartMarker> = None;
 
     // Socket connectivity is the sole liveness check — no PID check — so
     // callers in a different PID namespace (e.g. unshare) can still reuse
@@ -1093,24 +1213,29 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
     if daemon_ready(session) {
         // Check version: if the running daemon is from a different CLI
         // version (e.g. after an upgrade), kill it and start a fresh one.
-        if !daemon_version_matches(session) {
+        let version_mismatch = !daemon_version_matches(session);
+        if !version_mismatch {
+            // A changed daemon option needs a replacement as well.
+            if let Some(result) =
+                ready_existing_daemon_result(session, opts, Duration::from_secs(1))
+            {
+                return Ok(result);
+            }
+        }
+        // Reserve the slot before the advisory check and the stop, so the
+        // whole window from here until this function returns counts this
+        // session. A refused check drops the marker again.
+        replacement = Some(RestartMarker::reserve(session));
+        check_session_limit_before_restart(session, opts)?;
+        if version_mismatch {
             eprintln!(
                 "{} Daemon version mismatch detected, restarting...",
                 crate::color::warning_indicator()
             );
-            stop_existing_daemon_for_restart(session);
-            restarted = true;
-            // Fall through to spawn a new daemon below
-        } else {
-            match ready_existing_daemon_result(session, opts, Duration::from_secs(1)) {
-                Some(result) => return Ok(result),
-                None => {
-                    stop_existing_daemon_for_restart(session);
-                    restarted = true;
-                }
-            }
         }
+        stop_existing_daemon_for_restart(session);
     }
+    let restarted = replacement.is_some();
 
     // Clean up any stale socket/pid files before starting fresh
     cleanup_stale_files(session);
@@ -1250,16 +1375,27 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
                     }
                 }
 
+                // An admission refusal is a complete, machine-recognizable
+                // message. Report it whole: truncating it or wrapping it as a
+                // startup failure would hide the cause and the way out.
+                if crate::admission::is_admission_timeout(stderr_trimmed) {
+                    let mut message = bounded_message(stderr_trimmed, 4096).to_string();
+                    // The old daemon is already gone by now, so say so: the
+                    // retry this asks for starts the replacement.
+                    if restarted {
+                        message.push_str(&format!(
+                            "\nThe previous daemon for session '{}' was already stopped for this restart.",
+                            session
+                        ));
+                    }
+                    return Err(message);
+                }
+                if crate::admission::is_session_limit(stderr_trimmed) {
+                    return Err(bounded_message(stderr_trimmed, 4096).to_string());
+                }
+
                 if !stderr_trimmed.is_empty() {
-                    let msg = if stderr_trimmed.len() > 500 {
-                        let mut end = 500;
-                        while !stderr_trimmed.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        &stderr_trimmed[..end]
-                    } else {
-                        stderr_trimmed
-                    };
+                    let msg = bounded_message(stderr_trimmed, 500);
                     return Err(format!("Daemon process exited during startup:\n{}", msg));
                 }
                 return Err(
@@ -1442,6 +1578,16 @@ fn has_os_error(error: &str, code: u32) -> bool {
     error.contains(&format!("(os error {})", code))
 }
 
+/// Covers the version probe and IPC overhead that follow a cold-starting action.
+pub(crate) const COLD_START_MARGIN: Duration = Duration::from_secs(5);
+
+/// Whether the daemon can start a browser while handling `action`. `confirm`
+/// replays a parked command, so it can launch even though its own spec cannot.
+fn cold_starts_browser(action: &str) -> bool {
+    action == "confirm"
+        || crate::native::command_spec::spec(action).is_some_and(|spec| spec.launches)
+}
+
 /// Socket read timeout for one request. Ordinary commands get a 30s floor.
 /// Commands carrying an operation timeout (the wait family, which
 /// parse_command stamps with AGENT_BROWSER_DEFAULT_TIMEOUT when no explicit
@@ -1449,18 +1595,66 @@ fn has_os_error(error: &str, code: u32) -> bool {
 /// a proper operation timeout instead of the client dying with EAGAIN at 30s
 /// and a mutating command failing with outcome_unknown while it still runs.
 ///
+/// A command that can cold-start a browser also waits out the daemon's bounded
+/// Chrome startup and its navigation budget, which run in the same request.
+///
 /// The env var is deliberately NOT consulted here. Reading it would apply a
 /// long wait budget to every command, so a genuinely hung daemon on a simple
 /// `url`/`title`/`snapshot` call would take the full budget to surface
 /// instead of 30s. Only commands that actually carry a `timeout` field get
 /// the extended budget, and that field is set client-side per invocation,
 /// avoiding the daemon's spawn-time env snapshot drifting from the client.
-pub(crate) fn read_timeout_for(cmd: &Value) -> Duration {
+pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let mut op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
-    if cmd.get("action").and_then(Value::as_str) == Some("mousemove") {
+    if action == "mousemove" {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
-    Duration::from_millis(op_ms.saturating_add(10_000).max(30_000))
+    let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    if cold_starts_browser(action) {
+        budget = budget.max(cold_start_budget(cmd, session, op_ms));
+    }
+    if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
+        // The observation takes its own bounded snapshot after the action, so
+        // the client waits for it and receives the daemon's structured
+        // `data.observation.error` instead of dying on this read deadline.
+        // The settle step waits for the requests the action started before the
+        // snapshot runs, so both budgets ride on top of the command's own.
+        return budget
+            + crate::native::observe::OBSERVE_TIMEOUT
+            + crate::native::observe::NETWORK_SETTLE_CAP
+            + Duration::from_secs(1);
+    }
+    budget
+}
+
+/// Client budget for a command that can cold-start a browser: the daemon's
+/// bounded launch plus the command's own timeout or navigation budgets.
+fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
+    let load_wait_ms = wire_default_timeout(cmd)
+        .or_else(|| running_daemon_default_timeout(session))
+        .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS);
+    let navigations = if cmd.get("action").and_then(Value::as_str) == Some("diff_url") {
+        2
+    } else {
+        1
+    };
+    let work_ms = op_ms.max(load_wait_ms.saturating_mul(navigations));
+    crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+        + Duration::from_millis(work_ms)
+        + COLD_START_MARGIN
+}
+
+/// The load wait this invocation set, so the first command for a session waits
+/// as long as the daemon it is about to start will.
+fn wire_default_timeout(cmd: &Value) -> Option<u64> {
+    let key = crate::session_settings::spec(crate::session_settings::Key::DefaultTimeout).name;
+    cmd.get("settings")
+        .and_then(|settings| settings.get(key))
+        .and_then(Value::as_u64)
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
@@ -1469,7 +1663,9 @@ fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> 
 
     let stream = connect(session).map_err(SendError::NotSent)?;
 
-    stream.set_read_timeout(Some(read_timeout_for(cmd))).ok();
+    stream
+        .set_read_timeout(Some(read_timeout_for(cmd, session)))
+        .ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
     exchange(stream, json_str.as_bytes())
@@ -1721,9 +1917,190 @@ mod tests {
     #[test]
     fn long_mouse_movement_gets_its_requested_time_budget() {
         assert_eq!(
-            read_timeout_for(&json!({"action":"mousemove", "duration": 35_000})),
-            Duration::from_secs(45)
+            read_timeout_for(
+                &json!({"action":"mousemove", "duration": 70_000}),
+                "timeout-budget"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
         );
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action":"wait", "selector": "#ready", "timeout": 70_000}),
+                "timeout-budget"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// An observation adds its own budget, and a cold-starting command with an
+    /// explicit timeout stacks that timeout on top of the startup budget.
+    #[test]
+    fn observation_commands_wait_for_the_snapshot_budget() {
+        let plain = read_timeout_for(
+            &json!({ "action": "click", "selector": "#go" }),
+            "timeout-budget",
+        );
+        let observed = read_timeout_for(
+            &json!({ "action": "click", "selector": "#go", "observe": true }),
+            "timeout-budget",
+        );
+        assert_eq!(
+            observed,
+            plain
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
+        );
+        let waited = read_timeout_for(
+            &json!({
+                "action": "click",
+                "selector": "#go",
+                "timeout": 70_000,
+                "observe": true
+            }),
+            "timeout-budget",
+        );
+        assert_eq!(
+            waited,
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
+        );
+
+        let floored = read_timeout_for(
+            &json!({ "action": "auth_list", "observe": true }),
+            "timeout-budget",
+        );
+        assert_eq!(floored, Duration::from_millis(37_500));
+    }
+
+    /// A reply that arrives after the daemon has done real work is still read,
+    /// and the deadline the client applies outlasts the daemon's own bounds.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_cold_start_reply_reaches_the_client() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let session = "cold-start-reply";
+        let socket_path = get_socket_path(session);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            stream
+                .write_all(b"{\"success\":true,\"data\":{\"url\":\"https://example.com/\"}}\n")
+                .unwrap();
+        });
+
+        let cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        let started = Instant::now();
+        let response = send_command(cmd.clone(), session).expect("a late reply is still read");
+        let elapsed = started.elapsed();
+        daemon.join().unwrap();
+
+        assert!(response.success);
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "the client must wait for the reply, took {elapsed:?}"
+        );
+        assert!(
+            read_timeout_for(&cmd, session)
+                >= crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                    + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS),
+            "the deadline must cover the daemon's bounded launch and navigation"
+        );
+    }
+
+    /// The session's configured load wait decides the budget, and the wait a
+    /// command sets itself wins over a stored one on its first invocation.
+    #[test]
+    fn cold_start_budget_follows_the_session_load_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let session = "cold-start-configured";
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(90_000);
+        write_daemon_config(session, &started);
+
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "navigate", "url": "https://example.com" }),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(90_000)
+                + COLD_START_MARGIN
+        );
+
+        assert_eq!(
+            read_timeout_for(
+                &json!({
+                    "action": "navigate",
+                    "url": "https://example.com",
+                    "settings": { "default-timeout": 60_000 }
+                }),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(60_000)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// Every action the daemon can start a browser for gets the cold-start
+    /// budget, and one that cannot keeps the ordinary floor.
+    #[test]
+    fn only_browser_starting_actions_get_the_cold_start_budget() {
+        for action in [
+            "launch",
+            "navigate",
+            "snapshot",
+            "reload",
+            "back",
+            "forward",
+            "auth_login",
+            "confirm",
+        ] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
+                Duration::from_secs(60),
+                "{action} can start a browser"
+            );
+        }
+        for action in ["close", "deny", "auth_list", "unknown_future_action"] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
+                Duration::from_secs(30),
+                "{action} never starts a browser"
+            );
+        }
     }
 
     #[test]
@@ -1862,7 +2239,6 @@ mod tests {
             smooth_scrolling: false,
             profile: None,
             state: None,
-            provider: None,
             device: None,
             session_name: None,
             restore_save: None,
@@ -1874,14 +2250,13 @@ mod tests {
             action_policy: None,
             confirm_actions: None,
             engine: None,
-            auto_connect: false,
             pin_tab: false,
             idle_timeout,
             default_timeout: None,
-            cdp: None,
-            cdp_headers: None,
             no_auto_dialog,
             plugins: None,
+            max_sessions: None,
+            close_exempt: false,
         }
     }
 
@@ -1906,6 +2281,47 @@ mod tests {
             daemon_config_fingerprint(&domains_changed),
             "allowed domains are browser launch state, not daemon identity"
         );
+    }
+
+    #[test]
+    fn max_sessions_is_not_part_of_daemon_identity() {
+        let base = test_daemon_options(None, false, None);
+        let mut capped = test_daemon_options(None, false, None);
+        capped.max_sessions = Some(2);
+
+        assert_eq!(
+            daemon_config_fingerprint(&base),
+            daemon_config_fingerprint(&capped),
+            "changing the ceiling must never restart a running daemon"
+        );
+        assert_eq!(
+            daemon_config_json(&base),
+            daemon_config_json(&capped),
+            "changing the ceiling must never restart a running daemon"
+        );
+    }
+
+    #[test]
+    fn apply_daemon_env_makes_the_resolved_max_sessions_authoritative() {
+        let key = std::ffi::OsStr::new(crate::admission::MAX_SESSIONS_ENV);
+
+        let mut opts = test_daemon_options(None, false, None);
+        opts.max_sessions = Some(3);
+        let mut cmd = Command::new("agent-browser");
+        cmd.env(crate::admission::MAX_SESSIONS_ENV, "9");
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(envs.get(key), Some(&Some(std::ffi::OsStr::new("3"))));
+
+        // Unlimited overrides an inherited value instead of leaving it set.
+        for unlimited in [None, Some(0)] {
+            opts.max_sessions = unlimited;
+            let mut cmd = Command::new("agent-browser");
+            cmd.env(crate::admission::MAX_SESSIONS_ENV, "9");
+            apply_daemon_env(&mut cmd, "session", &opts);
+            let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(envs.get(key), Some(&None), "max_sessions={unlimited:?}");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod action_policy_cli;
 mod allowed_domains_cli;
 mod batch_cli;
 mod daemon_acquire_cli;
@@ -11,6 +12,7 @@ mod mcp_unknown_commands_cli;
 mod obscura_cli;
 mod pin_tab_cli;
 mod session_files_cli;
+mod session_limit_cli;
 mod session_settings_cli;
 mod session_validation_cli;
 mod skills_cli;
