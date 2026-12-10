@@ -758,33 +758,26 @@ pub async fn take_snapshot(
 /// clipped, or sizeless one in the accessibility tree, so the element, its composited style,
 /// and the viewport decide together. A dialog that cannot be seen must never hide the page, so
 /// every ambiguous case answers "not visible".
-const MODAL_DIALOG_VISIBLE_FUNCTION: &str = r#"function() {
-    // A native <dialog> that is not open paints nothing, whatever a stylesheet says about its
-    // display, because the terminal state of the dialog hides it from the user agent.
-    if (this.tagName === 'DIALOG' && !this.open) return false;
+pub(crate) const MODAL_VISIBLE_BODY: &str = r#"
+    if (get(this, 'localName') === 'dialog' && !get(this, 'open')) return false;
     const style = window.getComputedStyle(this);
     if (style.display === 'none') return false;
     if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
-    // checkVisibility covers the two cases this element's own computed style cannot: opacity
-    // composites through the ancestors, so an inherited transparent wrapper hides the dialog,
-    // and content-visibility: auto skips painting the whole subtree. The fallback walks the
-    // ancestor chain for opacity on its own when the method is missing.
     const self = this;
-    if (typeof self.checkVisibility === 'function') {
+    const check = get(self, 'checkVisibility');
+    if (typeof check === 'function') {
         const options = { opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true };
-        if (!self.checkVisibility(options)) return false;
+        if (!check.call(self, options)) return false;
     } else {
-        for (let el = self; el; el = el.parentElement) {
+        for (let el = self; el; el = get(el, 'parentElement')) {
             if (parseFloat(window.getComputedStyle(el).opacity) === 0) return false;
         }
     }
-    // Chrome keeps a sizeless dialog in the accessibility tree, so the box decides that case.
-    const rect = self.getBoundingClientRect();
+    const rect = call(self, 'getBoundingClientRect');
     if (!(rect.width > 0) || !(rect.height > 0)) return false;
-    // An off-canvas drawer (left: -10000px, transform: translateX(-100%)) has a box but no
-    // pixel inside the viewport, so part of the box has to land on screen.
-    const viewWidth = document.documentElement.clientWidth || window.innerWidth;
-    const viewHeight = document.documentElement.clientHeight || window.innerHeight;
+    const docEl = get(document, 'documentElement');
+    const viewWidth = get(docEl, 'clientWidth') || window.innerWidth;
+    const viewHeight = get(docEl, 'clientHeight') || window.innerHeight;
     const screen = {
         left: Math.max(rect.left, 0),
         top: Math.max(rect.top, 0),
@@ -792,26 +785,18 @@ const MODAL_DIALOG_VISIBLE_FUNCTION: &str = r#"function() {
         bottom: Math.min(rect.bottom, viewHeight),
     };
     if (!(screen.right > screen.left) || !(screen.bottom > screen.top)) return false;
-    // A clip keeps the box and drops the painted pixels (clip-path: inset(50%) leaves nothing,
-    // and clip: rect(0px, 1px, 1px, 0px) leaves a sliver), and no computed style reports the
-    // result as a size. A clip reaches a dialog from its own style or from any ancestor: a
-    // wrapper clipped to nothing takes every dialog laid out inside it off screen, so every
-    // clipping ancestor narrows the visible box. A shadow root hides the chain from
-    // parentElement, so its host carries the walk into the tree above it.
     if (style.clipPath !== 'none' || style.clip !== 'auto') {
-        // A clipped box with pointer-events: none cannot be hit-tested, so it counts as hidden.
         if (style.pointerEvents === 'none') return false;
     }
     let clipped = false;
-    // Overflow alone can empty the box, so whether that clip really lands is left to the hit test.
     let unsettled = false;
     let visible = screen;
-    for (let el = self; el; el = el.parentElement || el.getRootNode().host) {
+    for (let el = self; el; el = get(el, 'parentElement') || get(call(el, 'getRootNode'), 'host')) {
         const elStyle = window.getComputedStyle(el);
         const clipsItsBox = elStyle.clipPath !== 'none' || elStyle.clip !== 'auto';
         const clipsOverflow = elStyle.overflowX !== 'visible' || elStyle.overflowY !== 'visible';
         if (!clipsItsBox && !clipsOverflow) continue;
-        const box = el.getBoundingClientRect();
+        const box = call(el, 'getBoundingClientRect');
         visible = {
             left: Math.max(visible.left, box.left),
             top: Math.max(visible.top, box.top),
@@ -819,31 +804,27 @@ const MODAL_DIALOG_VISIBLE_FUNCTION: &str = r#"function() {
             bottom: Math.min(visible.bottom, box.bottom),
         };
         if (!(visible.right > visible.left) || !(visible.bottom > visible.top)) {
-            // clip-path and clip cut the dialog wherever they sit on the chain. Overflow only
-            // cuts the boxes laid out inside it, so a box that escapes it (position: fixed, or
-            // position: absolute below its containing block) still paints and leaves the hit
-            // test below to decide.
             if (clipsItsBox) return false;
             unsettled = true;
             break;
         }
         clipped = clipped || clipsItsBox;
     }
-    // Without a clip the narrowed box is on screen as it stands.
     if (!clipped && !unsettled) return true;
-    // elementsFromPoint lists every box painted at that point, so a dialog covered by another
-    // dialog is still on screen and only a dialog with nothing painted there is not. A dialog
-    // inside a shadow root has to ask its own tree, because document.elementsFromPoint stops at
-    // the shadow host and reports the host rather than the clipped dialog.
     const point = unsettled ? screen : visible;
     const cx = (point.left + point.right) / 2;
     const cy = (point.top + point.bottom) / 2;
-    const root = self.getRootNode();
-    const hits = typeof root.elementsFromPoint === 'function'
-        ? root.elementsFromPoint(cx, cy)
-        : document.elementsFromPoint(cx, cy);
-    return hits.some(function(el) { return el === self || self.contains(el); });
-}"#;
+    const root = call(self, 'getRootNode');
+    const hits = typeof get(root, 'elementsFromPoint') === 'function'
+        ? call(root, 'elementsFromPoint', cx, cy)
+        : call(document, 'elementsFromPoint', cx, cy);
+    return hits.some(function(el) { return el === self || call(self, 'contains', el); });
+"#;
+
+/// The standalone visibility probe for the CDP path, with the shared accessors in scope.
+pub(crate) fn modal_visible_function() -> String {
+    ["function() {\n", DOM_ACCESS_JS, MODAL_VISIBLE_BODY, "\n}"].concat()
+}
 
 /// Render root for the topmost visible `aria-modal` dialog, if one is open. Content outside an
 /// open modal dialog is as unreachable for a screen reader as it is for the user, so it leaves
@@ -865,9 +846,8 @@ async fn modal_dialog_scope(
         return None;
     }
     let mut visible = HashSet::new();
-    for (idx, shown) in
-        call_on_nodes(client, session_id, &targets, MODAL_DIALOG_VISIBLE_FUNCTION).await
-    {
+    let probe = modal_visible_function();
+    for (idx, shown) in call_on_nodes(client, session_id, &targets, &probe).await {
         if shown.as_bool() == Some(true) {
             visible.insert(idx);
         }
