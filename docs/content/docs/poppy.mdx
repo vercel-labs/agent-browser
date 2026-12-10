@@ -27,10 +27,18 @@ agent-browser poppy join <url> --authorizer <command> [--json]
 </table>
 
 ```bash
-agent-browser --session my-agent poppy join https://app.example.com \
+agent-browser --session my-agent --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' poppy join https://app.example.com \
   --authorizer "node /absolute/path/to/authorize.mjs" --json
 agent-browser --session my-agent snapshot -i
 ```
+
+For a session without allowed domains, opt in to WebRTC UDP confinement before launching its browser:
+
+```bash
+agent-browser --session poppy --args '--webrtc-ip-handling-policy=disable_non_proxied_udp' poppy join https://app.example.com --authorizer "node authorize.mjs"
+```
+
+If an existing browser lacks that policy, use a dedicated session instead. Poppy does not reconfigure or close an ordinary browser when this admission check fails.
 
 The command requires a Chrome browser launched by this session: it refuses `--auto-connect`, `--cdp`, provider, and direct-page connections, and other engines such as Firefox, Lightpanda, and Obscura. There is no MCP tool for `poppy join`, because it runs a local shell command.
 
@@ -104,5 +112,6 @@ The daemon passes `error` through as the command's `code`. A nonzero exit with n
 - Every connection the join tab makes goes through a local authenticated proxy in an isolated browser context. The proxy resolves each host once, checks every address it reaches, and connects to exactly those addresses, so a host whose DNS answer changes between a check and a connection is refused before any socket opens and the join fails with `request_blocked`. Only that context uses the proxy; the rest of the session keeps its own connection settings.
 - The proxy requires a secret generated for the join, and it stops when the browser closes. After a successful join the tab keeps using it, so its later requests are still pinned to validated public addresses and the session's allowed domains still apply; a refusal no longer fails a join that has ended. A join that started on a loopback host may use loopback and private addresses.
 - `poppy join` refuses `--ignore-https-errors`, because the join depends on certificate verification, and it refuses an external `--proxy`, which would bypass the pinned address checks. Both fail with `join_failed` before discovery.
+- WebRTC UDP confinement is required for a join, not imposed on every Chrome session. Domain-restricted sessions enforce it automatically. Otherwise, start a dedicated session with `--args '--webrtc-ip-handling-policy=disable_non_proxied_udp'`, including when using a persistent profile. Admission checks the owned browser's final launch arguments and fails with `join_failed` before discovery if confinement cannot be verified, leaving the browser running and unchanged. The policy stays in effect when the landing page regains native `RTCPeerConnection`. Ordinary sessions retain their WebRTC policy choice.
 - The join fails if the browser reports that it connected to a link-local or cloud metadata address, including on a join that started on a loopback host.
 - A session connected through `--cdp` straight to one page's DevTools endpoint, instead of the browser's, cannot hold popups to these rules.

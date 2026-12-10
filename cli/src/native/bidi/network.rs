@@ -5,9 +5,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 
-use super::client::BidiClient;
+use super::client::{BidiClient, BidiError};
 use super::daemon::session;
-use super::session::{DataCollectorMode, DataCollectorState, FirefoxSession};
+use super::session::{BidiSession, DataCollectorMode, DataCollectorState, EventGroup};
 use super::target::resolve_target;
 use crate::native::actions::{self as chrome, DaemonState, HarContentMode, HarEntry, RouteEntry};
 use crate::native::downloads::{DownloadLedger, DownloadState};
@@ -117,20 +117,162 @@ pub(crate) fn decide_request(
     }
 }
 
-/// BiDi events the session subscribes to for network, console and download handling.
-pub const NETWORK_EVENTS: [&str; 8] = [
-    "network.beforeRequestSent",
-    "network.responseStarted",
-    "network.responseCompleted",
-    "network.fetchError",
-    "network.authRequired",
-    "log.entryAdded",
+/// The event reporting a request before it is sent.
+pub const REQUEST_EVENT: &str = "network.beforeRequestSent";
+/// The event reporting a response's headers.
+pub const RESPONSE_STARTED_EVENT: &str = "network.responseStarted";
+/// The event reporting a request completed with a response.
+pub const RESPONSE_COMPLETED_EVENT: &str = "network.responseCompleted";
+/// The event reporting a request that ended in a network error.
+pub const FETCH_ERROR_EVENT: &str = "network.fetchError";
+
+/// Tracking-only network events a browser may refuse without affecting interception.
+pub const PASSIVE_NETWORK_EVENTS: &[&str] = &[
+    RESPONSE_STARTED_EVENT,
+    RESPONSE_COMPLETED_EVENT,
+    FETCH_ERROR_EVENT,
+];
+
+/// The intercept phase a request is paused in, which decides the command that releases it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InterceptPhase {
+    BeforeRequestSent,
+    AuthRequired,
+}
+
+impl InterceptPhase {
+    /// Every phase the session can intercept.
+    pub const ALL: [InterceptPhase; 2] = [Self::BeforeRequestSent, Self::AuthRequired];
+
+    /// The event that reports a request paused in this phase.
+    pub(super) fn event(self) -> &'static str {
+        match self {
+            Self::BeforeRequestSent => super::network::REQUEST_EVENT,
+            Self::AuthRequired => "network.authRequired",
+        }
+    }
+
+    /// The phase name `network.addIntercept` takes for this phase.
+    fn name(self) -> &'static str {
+        match self {
+            Self::BeforeRequestSent => "beforeRequestSent",
+            Self::AuthRequired => "authRequired",
+        }
+    }
+
+    /// The phase an event reports, when it reports a request an intercept paused.
+    fn of_event(method: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.event() == method)
+    }
+
+    /// The command that releases a request paused in this phase.
+    fn release(self, request: &str) -> (&'static str, Value) {
+        match self {
+            Self::BeforeRequestSent => ("network.continueRequest", json!({"request": request})),
+            Self::AuthRequired => (
+                "network.continueWithAuth",
+                json!({"request": request, "action": "default"}),
+            ),
+        }
+    }
+}
+
+/// Intercept events the browser accepted and the intercepts this session added, one per phase.
+#[derive(Default)]
+pub struct Intercepts {
+    subscribed: HashSet<InterceptPhase>,
+    installed: HashMap<InterceptPhase, Option<String>>,
+}
+
+impl Intercepts {
+    /// Records that the browser accepted this phase's event subscription.
+    pub(super) fn record_subscription(&mut self, phase: InterceptPhase) {
+        self.subscribed.insert(phase);
+    }
+
+    /// Takes the intercept ids still installed, so each one is removed once.
+    pub(super) fn take_ids(&mut self) -> Vec<String> {
+        self.installed.drain().filter_map(|(_, id)| id).collect()
+    }
+
+    /// A fake session for a browser that accepted every phase's event subscription.
+    #[cfg(test)]
+    pub(crate) fn subscribed_to_all() -> Self {
+        Self {
+            subscribed: InterceptPhase::ALL.into_iter().collect(),
+            installed: HashMap::new(),
+        }
+    }
+}
+
+/// Download events, subscribed separately since not every BiDi implementation reports them.
+pub const DOWNLOAD_EVENTS: &[&str] = &[
     "browsingContext.downloadWillBegin",
     "browsingContext.downloadEnd",
 ];
 
+/// Console events, subscribed separately so a browser without the log module still opens.
+pub const LOG_EVENTS: &[&str] = &["log.entryAdded"];
+
 const IDLE_WINDOW: Duration = Duration::from_millis(500);
 const DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
+
+/// Generation-tracked paused requests so an older resolver completing late never erases a newer
+/// pause phase recorded for the same request id.
+#[derive(Default)]
+pub struct PausedRequests {
+    entries: HashMap<String, (u64, InterceptPhase)>,
+    next_gen: u64,
+}
+
+impl PausedRequests {
+    /// Records a blocked request pause and returns its unique generation token.
+    pub(crate) fn record(&mut self, id: String, phase: InterceptPhase) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.entries.insert(id, (generation, phase));
+        generation
+    }
+
+    /// Removes `id` only when the tracked entry still has `generation`.
+    pub(crate) fn remove_if_gen(&mut self, id: &str, generation: u64) {
+        if self
+            .entries
+            .get(id)
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            self.entries.remove(id);
+        }
+    }
+
+    /// Removes `id` unconditionally when the browser reports the request finished.
+    pub(crate) fn remove_any(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    /// Snapshots all currently tracked paused requests with their generation and phase.
+    pub(crate) fn snapshot(&self) -> Vec<(String, u64, InterceptPhase)> {
+        self.entries
+            .iter()
+            .map(|(id, (generation, phase))| (id.clone(), *generation, *phase))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase_of(&self, id: &str) -> Option<InterceptPhase> {
+        self.entries.get(id).map(|(_, phase)| *phase)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// Shared state the dispatcher reads for every request; most `Arc`s are the daemon's own.
 #[derive(Clone, Default)]
@@ -146,6 +288,8 @@ pub struct NetContext {
     /// finished before the command arrived.
     pub downloads: Arc<Mutex<DownloadLedger>>,
     pub blank_contexts: Arc<RwLock<HashSet<String>>>,
+    /// Requests an intercept is holding, kept until the matching pause generation is acknowledged.
+    pub paused: Arc<Mutex<PausedRequests>>,
 }
 
 impl NetContext {
@@ -161,7 +305,7 @@ impl NetContext {
         }
     }
 
-    pub(super) async fn needs_request_intercept(&self) -> bool {
+    pub(crate) async fn needs_request_intercept(&self) -> bool {
         self.domain_filter.read().await.is_some()
             || self.proxy_credentials.read().await.is_some()
             || !self.routes.read().await.is_empty()
@@ -225,16 +369,32 @@ pub(super) fn is_websocket(url: &str) -> bool {
 
 /// Installs the request intercept the first time it is needed. Auth challenges are intercepted
 /// from the start of the session.
-pub async fn ensure_intercept(ff: &mut FirefoxSession) -> Result<(), String> {
-    if !ff.intercepting {
-        ff.bidi
-            .send(
-                "network.addIntercept",
-                json!({"phases": ["beforeRequestSent"]}),
-            )
-            .await?;
-        ff.intercepting = true;
+pub async fn ensure_intercept(ff: &mut BidiSession) -> Result<(), String> {
+    add_intercept(ff, InterceptPhase::BeforeRequestSent).await
+}
+
+/// Adds the intercept for `phase` once, refusing before the command when the browser never
+/// accepted that phase's event subscription.
+pub(super) async fn add_intercept(
+    ff: &mut BidiSession,
+    phase: InterceptPhase,
+) -> Result<(), String> {
+    if ff.intercepts.installed.contains_key(&phase) {
+        return Ok(());
     }
+    if !ff.intercepts.subscribed.contains(&phase) {
+        return Err(format!(
+            "Cannot intercept requests: the browser did not accept a subscription to {}",
+            phase.event()
+        ));
+    }
+    let created = ff
+        .bidi
+        .send("network.addIntercept", json!({ "phases": [phase.name()] }))
+        .await?;
+    ff.intercepts
+        .installed
+        .insert(phase, created["intercept"].as_str().map(str::to_owned));
     Ok(())
 }
 
@@ -305,6 +465,44 @@ fn request_completed(event: &Value) -> bool {
     )
 }
 
+/// The running dispatcher task and the signal that asks it to stop; dropping it aborts the task.
+pub struct Dispatcher {
+    task: AbortOnDrop,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Dispatcher {
+    /// Asks the dispatcher to record every blocked request still queued, then waits for it to exit
+    /// until `deadline`. Returns `false` if draining timed out or the dispatcher task panicked.
+    pub(super) async fn drain_and_stop(self, deadline: tokio::time::Instant) -> bool {
+        let Self { mut task, stop } = self;
+        let _ = stop.send(());
+        matches!(
+            tokio::time::timeout_at(deadline, &mut task.0).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// Records every blocked request still queued in `control` without releasing it, so a stopping
+/// dispatcher leaves no paused request untracked.
+async fn record_queued(control: &mut super::client::Events, paused: &Mutex<PausedRequests>) {
+    while let Ok(event) = control.try_recv() {
+        if let Some((id, phase)) = blocked_request(&event) {
+            paused.lock().await.record(id.to_string(), phase);
+        }
+    }
+}
+
+/// The request id and phase of an event that reports an intercept holding a request.
+fn blocked_request(event: &Value) -> Option<(&str, InterceptPhase)> {
+    if event["params"]["isBlocked"] != true {
+        return None;
+    }
+    let phase = InterceptPhase::of_event(event["method"].as_str()?)?;
+    Some((event["params"]["request"]["request"].as_str()?, phase))
+}
+
 /// Resolves intercepted requests, tracks downloads, and replays emulation on new tabs.
 pub fn spawn_dispatcher(
     bidi: Arc<BidiClient>,
@@ -312,13 +510,18 @@ pub fn spawn_dispatcher(
     mut events: DispatchEvents,
     emulation: Arc<super::emulation::Emulation>,
     permissions: Arc<Mutex<super::permissions::Grants>>,
-) -> AbortOnDrop {
-    AbortOnDrop(tokio::spawn(async move {
+) -> Dispatcher {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let task = AbortOnDrop(tokio::spawn(async move {
         let mut legacy_downloads = LegacyDownloadIds::default();
         let mut completions_open = true;
         loop {
             let mut e = tokio::select! {
                 biased;
+                _ = &mut stopped => {
+                    record_queued(&mut events.control, &net.paused).await;
+                    break;
+                }
                 event = events.control.recv() => {
                     let Some(event) = event else { break };
                     event
@@ -328,6 +531,7 @@ pub fn spawn_dispatcher(
                         Some(event) => {
                             if let Some(id) = event["params"]["request"]["request"].as_str() {
                                 net.proxy_auth_requests.write().await.remove(id);
+                                net.paused.lock().await.remove_any(id);
                             }
                         }
                         None if events.completed.has_lost_events() => {
@@ -375,40 +579,154 @@ pub fn spawn_dispatcher(
                     eprintln!("Warning: failed to grant Firefox permissions for {url}: {error}");
                 }
             }
-            if e["params"]["isBlocked"] == true {
-                tokio::spawn(resolve(bidi.clone(), net.clone(), e));
+            let blocked = blocked_request(&e).map(|(id, phase)| (id.to_string(), phase));
+            if let Some((id, phase)) = blocked {
+                let generation = net.paused.lock().await.record(id.clone(), phase);
+                tokio::spawn(resolve(bidi.clone(), net.clone(), id, generation, phase, e));
             }
         }
-    }))
+    }));
+    Dispatcher { task, stop }
 }
 
-async fn resolve(bidi: Arc<BidiClient>, net: NetContext, event: Value) {
-    let id = event["params"]["request"]["request"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let (result, fallback, fallback_params) = match event["method"].as_str() {
-        Some("network.beforeRequestSent") => (
+async fn resolve(
+    bidi: Arc<BidiClient>,
+    net: NetContext,
+    id: String,
+    generation: u64,
+    phase: InterceptPhase,
+    event: Value,
+) {
+    let result = match phase {
+        InterceptPhase::BeforeRequestSent => {
             before_request(
                 &bidi,
                 &net,
                 &event["params"]["request"],
                 event["params"]["context"].as_str(),
             )
-            .await,
-            "network.failRequest",
-            json!({"request": id}),
-        ),
-        Some("network.authRequired") => (
-            auth_required(&bidi, &net, &id, &event["params"]).await,
-            "network.continueWithAuth",
-            json!({"request": id, "action": "cancel"}),
-        ),
-        _ => return,
+            .await
+        }
+        InterceptPhase::AuthRequired => auth_required(&bidi, &net, &id, &event["params"]).await,
     };
-    if result.is_err() {
-        let _ = bidi.send(fallback, fallback_params).await;
+    if !acknowledged(&result) {
+        let fallback = match phase {
+            InterceptPhase::BeforeRequestSent => ("network.failRequest", json!({"request": id})),
+            InterceptPhase::AuthRequired => (
+                "network.continueWithAuth",
+                json!({"request": id, "action": "cancel"}),
+            ),
+        };
+        if !acknowledged(&bidi.send_raw(fallback.0, fallback.1).await) {
+            return;
+        }
     }
+    net.paused.lock().await.remove_if_gen(&id, generation);
+}
+
+/// True when the browser released the request, or reported it is no longer blocked.
+fn acknowledged<T>(result: &Result<T, BidiError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => error.code.as_deref() == Some("no such request"),
+    }
+}
+
+/// True when removing an intercept succeeded or the intercept was already gone.
+fn intercept_removed<T>(result: &Result<T, BidiError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(error) => error.code.as_deref() == Some("no such intercept"),
+    }
+}
+
+/// Removes `intercepts`, records the blocked requests still queued for `dispatcher`, and releases
+/// every paused request before `deadline`, reserving budget for request release and reporting
+/// any cleanup failures.
+pub(super) async fn release_interception(
+    bidi: &BidiClient,
+    net: &NetContext,
+    intercepts: Vec<String>,
+    dispatcher: Option<Dispatcher>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let now = tokio::time::Instant::now();
+    let total = deadline.saturating_duration_since(now);
+    let remove_deadline = now + total / 2;
+    let remove_results = futures_util::future::join_all(intercepts.into_iter().map(|intercept| {
+        tokio::time::timeout_at(
+            remove_deadline,
+            bidi.send_without_deadline_raw(
+                "network.removeIntercept",
+                json!({"intercept": intercept}),
+            ),
+        )
+    }))
+    .await;
+    let failed_intercepts = remove_results
+        .into_iter()
+        .filter(|reply| !matches!(reply, Ok(result) if intercept_removed(result)))
+        .count();
+    if failed_intercepts > 0 {
+        errors.push(format!("failed to remove {failed_intercepts} intercept(s)"));
+    }
+    if let Some(dispatcher) = dispatcher {
+        let drain_deadline = tokio::time::Instant::now()
+            + deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+        if !dispatcher.drain_and_stop(drain_deadline).await {
+            errors.push("timed out draining queued network events".to_string());
+        }
+    }
+    let paused = net.paused.lock().await.snapshot();
+    let released =
+        futures_util::future::join_all(paused.iter().map(|(id, generation, phase)| async move {
+            let (method, params) = phase.release(id);
+            let done = acknowledged_before(bidi, deadline, method, params).await
+                || acknowledged_before(
+                    bidi,
+                    deadline,
+                    "network.failRequest",
+                    json!({"request": id}),
+                )
+                .await;
+            (id.as_str(), *generation, done)
+        }))
+        .await;
+    let mut queued = net.paused.lock().await;
+    let mut failed_releases = 0usize;
+    for (id, generation, done) in released {
+        if done {
+            queued.remove_if_gen(id, generation);
+        } else {
+            failed_releases += 1;
+        }
+    }
+    if failed_releases > 0 {
+        errors.push(format!(
+            "failed to release {failed_releases} paused request(s)"
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "BiDi interception cleanup incomplete: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+/// Sends a release command and reports whether the browser acknowledged it before `deadline`.
+async fn acknowledged_before(
+    bidi: &BidiClient,
+    deadline: tokio::time::Instant,
+    method: &str,
+    params: Value,
+) -> bool {
+    tokio::time::timeout_at(deadline, bidi.send_without_deadline_raw(method, params))
+        .await
+        .is_ok_and(|result| acknowledged(&result))
 }
 
 async fn before_request(
@@ -416,7 +734,7 @@ async fn before_request(
     net: &NetContext,
     request: &Value,
     context: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), BidiError> {
     let id = request["request"].as_str().unwrap_or("");
     let url = request["url"].as_str().unwrap_or("");
     let blank = match context {
@@ -464,7 +782,7 @@ async fn before_request(
     };
     match decision {
         NetworkDecision::Fail => {
-            bidi.send("network.failRequest", json!({"request": id}))
+            bidi.send_raw("network.failRequest", json!({"request": id}))
                 .await?;
         }
         NetworkDecision::Fulfill {
@@ -472,7 +790,7 @@ async fn before_request(
             headers,
             body,
         } => {
-            bidi.send(
+            bidi.send_raw(
                 "network.provideResponse",
                 json!({
                     "request": id,
@@ -488,7 +806,7 @@ async fn before_request(
             if let Some(headers) = headers {
                 params["headers"] = bidi_headers(headers);
             }
-            bidi.send("network.continueRequest", params).await?;
+            bidi.send_raw("network.continueRequest", params).await?;
         }
     }
     Ok(())
@@ -502,7 +820,7 @@ async fn auth_required(
     net: &NetContext,
     id: &str,
     event: &Value,
-) -> Result<(), String> {
+) -> Result<(), BidiError> {
     let status = event["response"]["status"].as_i64().unwrap_or(0);
     let credentials = if status == 407 {
         net.proxy_credentials.read().await.clone()
@@ -518,7 +836,7 @@ async fn auth_required(
         false
     };
     let params = auth_response(id, status, credentials, may_retry);
-    bidi.send("network.continueWithAuth", params).await?;
+    bidi.send_raw("network.continueWithAuth", params).await?;
     Ok(())
 }
 
@@ -544,8 +862,8 @@ fn auth_response(
 /// Updates tab and prompt state before sending the active tab's events to the recorders, returning
 /// whether the active tab changed.
 pub async fn drain(state: &mut DaemonState) -> bool {
-    let active_changed = state.drain_firefox_events();
-    if let Some(ff) = state.firefox.as_mut() {
+    let active_changed = state.drain_bidi_events();
+    if let Some(ff) = state.bidi.as_mut() {
         let events = ff.drain_network_events();
         apply_events(state, events).await;
     }
@@ -556,7 +874,7 @@ pub async fn drain(state: &mut DaemonState) -> bool {
     } else {
         DataCollectorMode::Off
     };
-    if let Some(ff) = state.firefox.as_mut() {
+    if let Some(ff) = state.bidi.as_mut() {
         collect_bodies(ff, mode).await;
     }
     active_changed
@@ -564,7 +882,7 @@ pub async fn drain(state: &mut DaemonState) -> bool {
 
 /// Reconciles the Firefox BiDi data collector with `desired`, keeping request/response body
 /// buffering scoped to what the session is actually recording.
-async fn collect_bodies(ff: &mut FirefoxSession, desired: DataCollectorMode) {
+async fn collect_bodies(ff: &mut BidiSession, desired: DataCollectorMode) {
     if ff.data_collector.mode() == desired {
         return;
     }
@@ -605,7 +923,7 @@ fn event_context(event: &Value) -> Option<&str> {
 fn recorded_in_active_tab(state: &DaemonState, event: &Value) -> bool {
     event_context(event).is_none_or(|context| {
         state
-            .firefox
+            .bidi
             .as_ref()
             .is_some_and(|ff| ff.context_is_in_active_tab(context))
     })
@@ -627,6 +945,7 @@ async fn apply_events(state: &mut DaemonState, events: Vec<Value>) {
                 request_body(state, request_id(p)).await;
                 har_body(state, request_id(p)).await;
             }
+            Some("network.fetchError") => request_failed(state, p),
             Some("log.entryAdded") => log_entry(state, p),
             _ => {}
         }
@@ -653,6 +972,11 @@ fn request_started(state: &mut DaemonState, p: &Value) {
     let millis = timestamp.map(|t| t as u64).unwrap_or_default();
     let resource_type = resource_type(request);
     if let Some(timestamp) = timestamp.filter(|_| state.har_recording) {
+        if let Some(prev) = last_har_entry(&mut state.har_entries, id) {
+            if prev.loading_finished_timestamp.is_none() {
+                prev.loading_finished_timestamp = Some(timestamp / 1000.0);
+            }
+        }
         state.record_har_entry(HarEntry {
             request_id: clip(id, MAX_REQUEST_LABEL_BYTES),
             wall_time: timestamp / 1000.0,
@@ -711,6 +1035,7 @@ fn response_seen(state: &mut DaemonState, p: &Value, started: bool) {
                 entry.response_started_timestamp = timestamp;
             } else {
                 entry.response_completed_timestamp = timestamp;
+                entry.loading_finished_timestamp = timestamp.or(Some(0.0));
             }
         }
     }
@@ -721,7 +1046,37 @@ fn response_seen(state: &mut DaemonState, p: &Value, started: bool) {
             Some(mime),
             Some(clip_bidi_header_object(&response["headers"])),
         );
+        if !started {
+            state.tracked_requests.mark_finished(id);
+        }
     }
+}
+
+fn request_failed(state: &mut DaemonState, p: &Value) {
+    let id = request_id(p);
+    let error = p["errorText"].as_str().unwrap_or("Failed");
+    let finished = p["timestamp"].as_f64().map(|timestamp| timestamp / 1000.0);
+    let mut entry = if state.har_recording {
+        state
+            .har_entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id && entry.loading_finished_timestamp.is_none())
+    } else {
+        None
+    };
+    if let (Some(entry), Some(finished)) = (entry.as_deref_mut(), finished) {
+        if entry.response_started_timestamp.is_none() {
+            entry.response_started_timestamp = Some(entry.wall_time);
+        }
+        entry.response_completed_timestamp = Some(finished);
+    }
+    let tracked = if state.request_tracking {
+        Some(&mut state.tracked_requests)
+    } else {
+        None
+    };
+    chrome::note_request_failure(entry, tracked, id, error, finished);
 }
 
 async fn data(bidi: &BidiClient, id: &str, data_type: &str) -> Result<(String, bool), String> {
@@ -740,11 +1095,7 @@ async fn data(bidi: &BidiClient, id: &str, data_type: &str) -> Result<(String, b
 async fn request_body(state: &mut DaemonState, id: &str) {
     let har_wanted = state.har_needs_post_data(id);
     let tracked_wanted = state.request_tracking && state.tracked_requests.needs_post_data(id);
-    let Some(ff) = state
-        .firefox
-        .as_ref()
-        .filter(|_| har_wanted || tracked_wanted)
-    else {
+    let Some(ff) = state.bidi.as_ref().filter(|_| har_wanted || tracked_wanted) else {
         return;
     };
     let Ok((raw, base64)) = data(&ff.bidi, id, "request").await else {
@@ -780,7 +1131,7 @@ async fn har_body(state: &mut DaemonState, id: &str) {
                         HarContentMode::All => true,
                     }
             });
-    let Some(ff) = state.firefox.as_ref().filter(|_| wanted) else {
+    let Some(ff) = state.bidi.as_ref().filter(|_| wanted) else {
         return;
     };
     let Ok((body, base64)) = data(&ff.bidi, id, "response").await else {
@@ -789,27 +1140,76 @@ async fn har_body(state: &mut DaemonState, id: &str) {
     state.attach_har_response_body(id, body, base64);
 }
 
+/// Console severity for a BiDi level or method, in Chrome's naming.
+fn console_level(level: &str) -> &str {
+    match level {
+        "warn" => "warning",
+        other => other,
+    }
+}
+
+/// Whether a Gecko log message is an engine diagnostic. Gecko reports cookie, CSP, CORS,
+/// font, CSS, and network errors through `javascript` entries without a stack.
+fn is_gecko_diagnostic(text: &str) -> bool {
+    const PREFIXES: [&str; 10] = [
+        "Cookie ",
+        "Cross-Origin Request Blocked:",
+        "Content-Security-Policy:",
+        "downloadable font:",
+        "Mixed Content:",
+        "Blocked ",
+        "Failed to load ",
+        "Expected ",
+        "Layout: ",
+        "CSS ",
+    ];
+    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Whether a `javascript` log entry reports a page exception rather than a browser diagnostic.
+fn is_page_exception(gecko: bool, level: &str, text: &str, frames: &[Value]) -> bool {
+    if level != "error" {
+        return false;
+    }
+    if !frames.is_empty() {
+        return true;
+    }
+    !(gecko && is_gecko_diagnostic(text))
+}
+
 fn log_entry(state: &mut DaemonState, p: &Value) {
     let text = p["text"].as_str().unwrap_or("");
+    let level = p["level"].as_str().unwrap_or("error");
     match p["type"].as_str() {
         Some("console") => {
-            let level = match p["method"].as_str().unwrap_or("log") {
-                "warn" => "warning",
-                other => other,
-            };
+            let method = p["method"].as_str().unwrap_or("log");
             let args = p["args"].as_array().map_or(&[][..], Vec::as_slice);
-            state.event_tracker.add_console(level, text, args);
+            state
+                .event_tracker
+                .add_console(console_level(method), text, args);
         }
         Some("javascript") => {
-            let frame = &p["stackTrace"]["callFrames"][0];
+            let frames = p["stackTrace"]["callFrames"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let gecko = state.bidi.as_ref().is_some_and(BidiSession::is_gecko);
+            if !is_page_exception(gecko, level, text, frames) {
+                state
+                    .event_tracker
+                    .add_console(console_level(level), text, &[]);
+                return;
+            }
+            let frame = frames.first();
             state.event_tracker.add_error(
                 text,
-                frame["url"].as_str(),
-                frame["lineNumber"].as_i64(),
-                frame["columnNumber"].as_i64(),
+                frame.and_then(|frame| frame["url"].as_str()),
+                frame.and_then(|frame| frame["lineNumber"].as_i64()),
+                frame.and_then(|frame| frame["columnNumber"].as_i64()),
             );
         }
-        _ => {}
+        _ => state
+            .event_tracker
+            .add_console(console_level(level), text, &[]),
     }
 }
 
@@ -820,9 +1220,9 @@ pub async fn wait_idle(state: &mut DaemonState, timeout_ms: u64) -> Result<(), (
     loop {
         drain(state).await;
         let busy = state
-            .firefox
+            .bidi
             .as_ref()
-            .is_some_and(FirefoxSession::has_inflight_in_active_tab);
+            .is_some_and(BidiSession::has_inflight_in_active_tab);
         let now = tokio::time::Instant::now();
         if busy {
             idle_since = None;
@@ -928,9 +1328,14 @@ pub async fn credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
 /// `request_detail`: the tracked request plus its response body when one was collected.
 pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::Requests,
+        "request detail cannot be shown",
+    )?;
     let mut result = chrome::handle_request_detail(cmd, state).await?;
     if let (Some(ff), Some(id)) = (
-        state.firefox.as_ref(),
+        state.bidi.as_ref(),
         cmd.get("requestId").and_then(Value::as_str),
     ) {
         if let Ok((body, base64)) = data(&ff.bidi, id, "response").await {
@@ -946,6 +1351,11 @@ pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Valu
 
 /// `responsebody`: waits for the next response whose URL contains the pattern and returns its body.
 pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::ResponseBody,
+        "response bodies cannot be captured",
+    )?;
     let pattern = cmd
         .get("url")
         .and_then(Value::as_str)
@@ -984,8 +1394,62 @@ pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     }
 }
 
+/// Whether the command only clears a recorded log instead of reading it.
+fn clear_requested(cmd: &Value) -> bool {
+    cmd.get("clear").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Fails when the browser did not accept the events `group` needs for `feature`.
+fn require_event_group(
+    state: &DaemonState,
+    group: EventGroup,
+    feature: &str,
+) -> Result<(), String> {
+    state
+        .bidi
+        .as_ref()
+        .map_or(Ok(()), |ff| ff.require_event_group(group, feature))
+}
+
+/// `console`: recorded console messages, refused when the browser cannot report them.
+pub async fn console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(
+            state,
+            EventGroup::Log,
+            "console messages cannot be captured",
+        )?;
+    }
+    chrome::handle_console(cmd, state).await
+}
+
+/// `errors`: recorded page errors, refused when the browser cannot report them.
+pub async fn errors(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(state, EventGroup::Log, "page errors cannot be captured")?;
+    }
+    chrome::handle_errors(cmd, state).await
+}
+
+/// `requests`: tracked network requests, refused when the browser cannot report completions.
+pub async fn requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(
+            state,
+            EventGroup::Requests,
+            "network requests cannot be listed",
+        )?;
+    }
+    chrome::handle_requests(cmd, state).await
+}
+
 /// `har_start`: starts recording requests, with bodies per the `content` mode.
 pub async fn har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::Requests,
+        "HAR recording cannot capture requests",
+    )?;
     let mode = match cmd.get("content").and_then(Value::as_str) {
         Some(s) => HarContentMode::parse(s)?,
         None => HarContentMode::default(),
@@ -1049,6 +1513,7 @@ impl Drop for DownloadStage {
 /// `download`: clicks the ref or selector and saves the resulting file at `path`.
 /// Only an owned browser may name files on the daemon's filesystem.
 pub async fn download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(state, EventGroup::Downloads, "downloads cannot be captured")?;
     if session(state)?.is_attached() {
         return Err(
             "Saving downloads from an attached Firefox is not supported; launch Firefox with --engine firefox instead"
@@ -1056,7 +1521,7 @@ pub async fn download(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         );
     }
     let result = download_to_path(cmd, state).await;
-    if let Some(ff) = state.firefox.as_ref() {
+    if let Some(ff) = state.bidi.as_ref() {
         let behavior = match &ff.download_dir {
             Some(dir) => json!({"type": "allowed", "destinationFolder": dir}),
             None => Value::Null,
@@ -1151,6 +1616,7 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 /// `waitfordownload`: waits for the next finished download.
 /// Attached browsers report remote paths; never check or move those files locally.
 pub async fn waitfordownload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(state, EventGroup::Downloads, "downloads cannot be captured")?;
     let timeout_ms = cmd
         .get("timeout")
         .and_then(Value::as_u64)
@@ -1208,7 +1674,9 @@ pub async fn waitfordownload(cmd: &Value, state: &mut DaemonState) -> Result<Val
 mod tests {
     use super::*;
     use crate::native::actions::RouteResponse;
-    use crate::native::bidi::session::tests::{fake_session_with_replies, FakeReply};
+    use crate::native::bidi::session::tests::{
+        fake_bidi_with_replies, fake_session_with_replies, FakeReply,
+    };
 
     fn mock_route(pattern: &str, body: &str, status: u16) -> RouteEntry {
         RouteEntry {
@@ -1281,7 +1749,7 @@ mod tests {
             );
         }
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             waitfordownload(&json!({"timeout": 1000}), &mut state),
@@ -1311,7 +1779,7 @@ mod tests {
                 &json!({"download": "forged", "status": "complete", "filepath": saved}),
             );
             let mut state = DaemonState::new();
-            state.firefox = Some(ff);
+            state.bidi = Some(ff);
 
             let error = waitfordownload(&json!({"path": destination, "timeout": 1000}), &mut state)
                 .await
@@ -1338,7 +1806,7 @@ mod tests {
         let (mut ff, _tx, calls) = fake_session().await;
         ff.download_dir = Some(directory.path().to_string_lossy().into_owned());
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         let error = download(
             &json!({"selector": "#download", "path": destination}),
@@ -1384,7 +1852,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         let error = download_to_path(
             &json!({ "selector": "#dl", "path": dest.to_str().unwrap() }),
             &mut state,
@@ -1594,8 +2062,13 @@ mod tests {
 
     #[tokio::test]
     async fn blank_context_bypasses_abort_route() {
-        let (ff, _tx, _, messages, _) =
-            crate::native::bidi::session::tests::fake_session_with_rdp().await;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let (ff, _tx, _) = fake_session_with_replies(move |message: &Value| {
+            log.lock().unwrap().push(message.clone());
+            FakeReply::Result(json!({}))
+        })
+        .await;
         let net = NetContext::default();
         net.blank_contexts
             .write()
@@ -1613,15 +2086,20 @@ mod tests {
         )
         .await
         .unwrap();
-        let sent = messages.lock().unwrap().last().unwrap().clone();
+        let sent = sent.lock().unwrap().last().unwrap().clone();
         assert_eq!(sent["method"], "network.provideResponse");
         assert_eq!(sent["params"]["body"]["value"], "PGh0bWw+PC9odG1sPg==");
     }
 
     #[tokio::test]
     async fn mocked_responses_preserve_json_cors_and_base64_over_bidi() {
-        let (ff, _tx, _, messages, _) =
-            crate::native::bidi::session::tests::fake_session_with_rdp().await;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let (ff, _tx, _) = fake_session_with_replies(move |message: &Value| {
+            log.lock().unwrap().push(message.clone());
+            FakeReply::Result(json!({}))
+        })
+        .await;
         let net = NetContext::default();
         let mut route = mock_route("*", r#"{"mock":true}"#, 201);
         route.response.as_mut().unwrap().allow_origin = Some("https://page.example".to_string());
@@ -1662,7 +2140,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let sent = messages.lock().unwrap().last().unwrap().clone();
+            let sent = sent.lock().unwrap().last().unwrap().clone();
             assert_eq!(sent["method"], "network.provideResponse");
             let params = &sent["params"];
             assert_eq!(params["request"], "r1");
@@ -1758,6 +2236,144 @@ mod tests {
                 "response": {"status": 200, "headers": []},
             },
         })
+    }
+
+    /// Runs one paused request through `resolve`, answering its releases with `replies` in order.
+    async fn resolve_blocked(
+        phase: InterceptPhase,
+        replies: Vec<FakeReply>,
+    ) -> (NetContext, Vec<String>) {
+        let replies = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        let (url, _tx, calls, _) = fake_bidi_with_replies(move |_: &Value| {
+            replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(FakeReply::Result(json!({})))
+        })
+        .await;
+        let bidi = Arc::new(BidiClient::connect(&url).await.unwrap());
+        let net = NetContext::default();
+        let generation = net.paused.lock().await.record("req-1".to_string(), phase);
+        let event = request_event(phase.event(), "req-1", "https://example.com/", true);
+        resolve(
+            bidi,
+            net.clone(),
+            "req-1".to_string(),
+            generation,
+            phase,
+            event,
+        )
+        .await;
+        let calls = calls.lock().unwrap().clone();
+        (net, calls)
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_falls_back_to_failing_the_request() {
+        let (net, calls) = resolve_blocked(
+            InterceptPhase::BeforeRequestSent,
+            vec![
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "release failed",
+                },
+                FakeReply::Result(json!({})),
+            ],
+        )
+        .await;
+
+        assert_eq!(calls, ["network.continueRequest", "network.failRequest"]);
+        assert!(net.paused.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_release_and_fallback_both_fail_stays_paused() {
+        let (net, calls) = resolve_blocked(
+            InterceptPhase::BeforeRequestSent,
+            vec![
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "release failed",
+                },
+                FakeReply::Error {
+                    error: "unknown error",
+                    message: "failing the request failed",
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(calls, ["network.continueRequest", "network.failRequest"]);
+        assert_eq!(
+            net.paused.lock().await.phase_of("req-1"),
+            Some(InterceptPhase::BeforeRequestSent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_browser_no_longer_holds_counts_as_released() {
+        let (net, calls) = resolve_blocked(
+            InterceptPhase::BeforeRequestSent,
+            vec![FakeReply::Error {
+                error: "no such request",
+                message: "the request is no longer blocked",
+            }],
+        )
+        .await;
+
+        assert_eq!(calls, ["network.continueRequest"]);
+        assert!(net.paused.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopping_dispatcher_records_blocked_events_that_are_still_queued() {
+        let (ff, tx, _) = fake_session().await;
+        let mut events = subscribe_dispatcher(&ff.bidi);
+        let mut received = ff.bidi.subscribe_buffered();
+        for event in [
+            request_event(
+                "network.beforeRequestSent",
+                "queued",
+                "https://example.com/",
+                true,
+            ),
+            request_event("network.authRequired", "auth", "https://example.com/", true),
+            request_event(
+                "network.beforeRequestSent",
+                "open",
+                "https://example.com/",
+                false,
+            ),
+        ] {
+            tx.send(event).unwrap();
+        }
+        for _ in 0..3 {
+            received.recv().await.unwrap();
+        }
+
+        let net = NetContext::default();
+        record_queued(&mut events.control, &net.paused).await;
+
+        let paused = net.paused.lock().await;
+        assert_eq!(
+            paused.phase_of("queued"),
+            Some(InterceptPhase::BeforeRequestSent)
+        );
+        assert_eq!(paused.phase_of("auth"), Some(InterceptPhase::AuthRequired));
+        assert_eq!(paused.phase_of("open"), None);
+        assert_eq!(paused.len(), 2);
+    }
+
+    #[test]
+    fn a_stale_pause_generation_never_erases_a_newer_phase() {
+        let mut paused = PausedRequests::default();
+        let first = paused.record("req-1".to_string(), InterceptPhase::BeforeRequestSent);
+        let second = paused.record("req-1".to_string(), InterceptPhase::AuthRequired);
+        paused.remove_if_gen("req-1", first);
+        assert_eq!(paused.phase_of("req-1"), Some(InterceptPhase::AuthRequired));
+        paused.remove_if_gen("req-1", second);
+        assert!(paused.is_empty());
     }
 
     #[tokio::test]
@@ -1889,7 +2505,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.har_recording = true;
         state.request_tracking = true;
         state.har_content_mode = HarContentMode::All;
@@ -1987,7 +2603,7 @@ mod tests {
         )
         .unwrap();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.request_tracking = true;
         state.har_recording = true;
 
@@ -2015,6 +2631,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_errors_mark_tracked_requests_and_har_entries_finished() {
+        let mut state = DaemonState::new();
+        state.request_tracking = true;
+        state.har_recording = true;
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {
+                        "timestamp": 1_800_000_000_000.0,
+                        "request": {
+                            "request": "r1",
+                            "url": "https://example.test/dead",
+                            "method": "GET",
+                            "headers": [],
+                            "bodySize": 0,
+                            "initiatorType": "fetch",
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.fetchError",
+                    "params": {
+                        "timestamp": 1_800_000_000_500.0,
+                        "request": {"request": "r1"},
+                        "errorText": "NS_ERROR_CONNECTION_REFUSED",
+                    },
+                }),
+            ],
+        )
+        .await;
+
+        let tracked = &state.tracked_requests.entries()[0];
+        assert_eq!(
+            tracked.error.as_deref(),
+            Some("NS_ERROR_CONNECTION_REFUSED")
+        );
+        assert_eq!(tracked.status, None);
+
+        let entry = &state.har_entries[0];
+        assert_eq!(entry.status, Some(0));
+        assert_eq!(entry.status_text, "NS_ERROR_CONNECTION_REFUSED");
+        assert_eq!(entry.error.as_deref(), Some("NS_ERROR_CONNECTION_REFUSED"));
+        assert_eq!(entry.loading_finished_timestamp, Some(1_800_000_000.5));
+        assert_eq!(entry.response_started_timestamp, Some(1_800_000_000.0));
+        assert_eq!(entry.response_completed_timestamp, Some(1_800_000_000.5));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_error_does_not_overwrite_a_finished_redirect_hop() {
+        let mut state = DaemonState::new();
+        state.request_tracking = true;
+        state.har_recording = true;
+        let request = json!({
+            "request": "r1",
+            "url": "https://example.test/old",
+            "method": "GET",
+            "headers": [],
+            "bodySize": 0,
+            "initiatorType": "fetch",
+        });
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {"timestamp": 1_800_000_000_000.0, "request": request},
+                }),
+                json!({
+                    "method": "network.responseCompleted",
+                    "params": {
+                        "timestamp": 1_800_000_000_100.0,
+                        "request": {"request": "r1"},
+                        "response": {
+                            "status": 302,
+                            "statusText": "Found",
+                            "mimeType": "text/html",
+                            "headers": [{"name": "Location", "value": {"type": "string", "value": "https://example.test/new"}}],
+                            "bodySize": 0,
+                        },
+                    },
+                }),
+            ],
+        )
+        .await;
+        apply_events(
+            &mut state,
+            vec![json!({
+                "method": "network.fetchError",
+                "params": {
+                    "timestamp": 1_800_000_000_200.0,
+                    "request": {"request": "r1"},
+                    "errorText": "NS_ERROR_CONNECTION_REFUSED",
+                },
+            })],
+        )
+        .await;
+
+        let entry = &state.har_entries[0];
+        assert_eq!(entry.status, Some(302));
+        assert_eq!(entry.status_text, "Found");
+        assert!(entry.error.is_none());
+        assert!(state.tracked_requests.entries()[0].error.is_none());
+
+        apply_events(
+            &mut state,
+            vec![
+                json!({
+                    "method": "network.beforeRequestSent",
+                    "params": {
+                        "timestamp": 1_800_000_000_300.0,
+                        "request": {
+                            "request": "r2",
+                            "url": "https://example.test/stream",
+                            "method": "GET",
+                            "headers": [],
+                            "bodySize": 0,
+                            "initiatorType": "fetch",
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.responseStarted",
+                    "params": {
+                        "timestamp": 1_800_000_000_400.0,
+                        "request": {"request": "r2"},
+                        "response": {
+                            "status": 200,
+                            "statusText": "OK",
+                            "mimeType": "text/plain",
+                            "headers": [],
+                            "bodySize": 0,
+                        },
+                    },
+                }),
+                json!({
+                    "method": "network.fetchError",
+                    "params": {
+                        "timestamp": 1_800_000_000_500.0,
+                        "request": {"request": "r2"},
+                        "errorText": "NS_ERROR_NET_PARTIAL_TRANSFER",
+                    },
+                }),
+            ],
+        )
+        .await;
+
+        let stream_har = &state.har_entries[1];
+        assert_eq!(stream_har.status, Some(200));
+        assert_eq!(
+            stream_har.error.as_deref(),
+            Some("NS_ERROR_NET_PARTIAL_TRANSFER")
+        );
+        assert_eq!(stream_har.loading_finished_timestamp, Some(1_800_000_000.5));
+        let stream_tracked = &state.tracked_requests.entries()[1];
+        assert_eq!(stream_tracked.status, Some(200));
+        assert_eq!(
+            stream_tracked.error.as_deref(),
+            Some("NS_ERROR_NET_PARTIAL_TRANSFER")
+        );
+    }
+
+    #[tokio::test]
     async fn log_entries_exclude_background_tabs() {
         let (mut ff, _, _) =
             crate::native::bidi::session::tests::fake_session_with(|_| json!({})).await;
@@ -2023,7 +2805,7 @@ mod tests {
         )
         .unwrap();
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         for (context, text) in [
             (json!("active"), "from-active"),
@@ -2231,6 +3013,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gecko_diagnostics_are_console_messages_not_page_errors() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        for (level, text) in [
+            (
+                "error",
+                "Cross-Origin Request Blocked: The Same Origin Policy disallows reading the remote resource at http://x/.",
+            ),
+            ("error", "Cookie “probe” has been rejected for invalid domain."),
+            ("error", "Content-Security-Policy: The page’s settings blocked an inline script"),
+            ("error", "downloadable font: rejected by sanitizer (font-family: \"Probe\")"),
+            ("warn", "Cookie “probe2” will be rejected soon."),
+        ] {
+            log_entry(
+                &mut state,
+                &json!({"type": "javascript", "level": level, "text": text}),
+            );
+        }
+
+        assert!(state.event_tracker.get_errors_json()["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let console = state.event_tracker.get_console_json();
+        let levels: Vec<&str> = console["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(levels, ["error", "error", "error", "error", "warning"]);
+    }
+
+    #[tokio::test]
+    async fn gecko_exceptions_without_a_stack_stay_page_errors() {
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        for text in [
+            "Error: rejection",
+            "uncaught exception: thrown string",
+            "SyntaxError: expected expression, got ';'",
+            "Abort: boom",
+        ] {
+            log_entry(
+                &mut state,
+                &json!({"type": "javascript", "level": "error", "text": text}),
+            );
+        }
+
+        let errors = state.event_tracker.get_errors_json();
+        let texts: Vec<&str> = errors["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Error: rejection",
+                "uncaught exception: thrown string",
+                "SyntaxError: expected expression, got ';'",
+                "Abort: boom"
+            ]
+        );
+        assert!(state.event_tracker.get_console_json()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stackless_exception_from_another_bidi_browser_stays_a_page_error() {
+        let (mut ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        ff.browser_name = "chrome".to_string();
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+        log_entry(
+            &mut state,
+            &json!({"type": "javascript", "level": "error", "text": "Abort: boom"}),
+        );
+
+        assert_eq!(
+            state.event_tracker.get_errors_json()["errors"][0]["text"],
+            "Abort: boom"
+        );
+        assert!(state.event_tracker.get_console_json()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn data_collector_tracks_recording_lifetime() {
         let (ff, _, calls) = crate::native::bidi::session::tests::fake_session_with(|v| {
             if v["method"] == "network.addDataCollector" {
@@ -2241,7 +3118,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.har_recording = true;
 
         drain(&mut state).await;
@@ -2274,7 +3151,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
         state.request_tracking = true;
         state.har_recording = true;
         state.har_content_mode = HarContentMode::All;
@@ -2362,7 +3239,7 @@ mod tests {
         })
         .await;
         let mut state = DaemonState::new();
-        state.firefox = Some(ff);
+        state.bidi = Some(ff);
 
         state.request_tracking = true;
         drain(&mut state).await;
