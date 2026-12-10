@@ -9729,6 +9729,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ParseError::InvalidValue { .. }));
+        assert_eq!(
+            err.format(),
+            "poppy join cannot run inside batch\nUsage: agent-browser poppy join <url> --authorizer <command>"
+        );
     }
 
     #[test]
