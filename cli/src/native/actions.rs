@@ -1018,6 +1018,12 @@ fn record_har_entry_into(
     true
 }
 
+/// Whether an engine has the Chrome-only CDP extensions agent-browser relies on
+/// for screencasts and WebMCP.
+pub(crate) fn engine_has_chrome_extensions(engine: &str) -> bool {
+    engine.eq_ignore_ascii_case("chrome")
+}
+
 impl DaemonState {
     pub fn protocol(&self) -> Option<Protocol> {
         if self.bidi.is_some() {
@@ -1029,6 +1035,21 @@ impl DaemonState {
         } else {
             None
         }
+    }
+
+    /// Whether the active backend can evaluate inside a selected iframe.
+    pub fn supports_frame_scope(&self) -> bool {
+        self.protocol() == Some(Protocol::Cdp)
+    }
+
+    /// Whether the active backend exposes the Chrome-only WebMCP domain.
+    pub fn supports_webmcp(&self) -> bool {
+        self.protocol() == Some(Protocol::Cdp) && engine_has_chrome_extensions(&self.engine)
+    }
+
+    /// Whether the active backend can stream frames through `Page.startScreencast`.
+    pub fn supports_screencast(&self) -> bool {
+        self.protocol() == Some(Protocol::Cdp)
     }
 
     /// Fails when this session is attached through `--auto-connect`, which
@@ -8480,7 +8501,7 @@ async fn handle_launch_with_deadline_prepared(
     let cmd = resolved.as_ref().unwrap_or(cmd);
     let result = handle_launch_for_target(cmd, state, deadline, request).await;
     if result.is_ok() {
-        let is_bidi = state.protocol() == Some(Protocol::Bidi) || state.engine == "firefox";
+        let is_bidi = state.protocol() == Some(Protocol::Bidi);
         if let Some(target) = AttachedTarget::from_successful_launch(cmd, is_bidi) {
             state.attached_target = Some(target);
         } else if AttachedTarget::named_by(cmd).is_some() {
@@ -10745,7 +10766,7 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let frame_id = state
         .active_frame_id
         .clone()
-        .filter(|_| state.engine == "chrome");
+        .filter(|_| state.supports_frame_scope());
     let (result, origin) = match frame_id {
         Some(frame_id) => {
             let (session_id, host) = {
@@ -15483,11 +15504,7 @@ async fn handle_stream_status(state: &DaemonState) -> Result<Value, String> {
 async fn webmcp_page_context(
     state: &DaemonState,
 ) -> Result<(Arc<CdpClient>, String, String), String> {
-    if state
-        .protocol()
-        .is_some_and(|protocol| protocol != Protocol::Cdp)
-        || state.engine != "chrome"
-    {
+    if !state.supports_webmcp() {
         return Err(webmcp::unsupported_error(&format!(
             "active backend is {}",
             state.engine
@@ -15631,12 +15648,7 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
 /// Subscribe once per CDP page session. Ordinary actions then read the event
 /// cache without renderer evaluation, repeated CDP requests, or discovery waits.
 async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
-    if !state.webmcp_enabled
-        || state.engine != "chrome"
-        || state
-            .protocol()
-            .is_some_and(|protocol| protocol != Protocol::Cdp)
-    {
+    if !state.webmcp_enabled || !state.supports_webmcp() {
         return Err("WebMCP observation disabled".to_string());
     }
     let browser = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -15854,6 +15866,12 @@ async fn handle_screencast_start(cmd: &Value, state: &mut DaemonState) -> Result
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
+    if !state.supports_screencast() {
+        return Err(format!(
+            "Screencast is not supported on the {} backend",
+            state.engine
+        ));
+    }
     if state.screencasting {
         return Err("Screencast already active".to_string());
     }
@@ -21531,10 +21549,7 @@ fn includes_webmcp_context(action: &str) -> bool {
 
 async fn attach_webmcp_availability(resp: &mut Value, action: &str, state: &mut DaemonState) {
     if !includes_webmcp_context(action)
-        || state
-            .protocol()
-            .is_some_and(|protocol| protocol != Protocol::Cdp)
-        || state.engine != "chrome"
+        || !state.supports_webmcp()
         || !state.webmcp_enabled
         || state.browser.is_none()
     {
@@ -36935,6 +36950,104 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
 
         assert_eq!(response["success"], true, "{response}");
         assert!(state.browser.is_none() && state.webdriver.is_none() && state.bidi.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_chrome_cdp_sessions_keep_frame_scope() {
+        for engine in ["lightpanda", "obscura", "custom"] {
+            let (client, _) = mock_cdp(|_| Ok(json!({}))).await;
+            let mut state = DaemonState::new();
+            state.browser = Some(BrowserManager::for_test(client, "ws://test".to_string()));
+            state.engine = engine.to_string();
+
+            assert!(state.supports_frame_scope(), "{engine}");
+            assert!(!state.supports_webmcp(), "{engine}");
+            assert!(state.supports_screencast(), "{engine}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_chrome_cdp_sessions_evaluate_inside_the_selected_frame() {
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.getFrameTree") => Ok(json!({
+                "frameTree": {
+                    "frame": { "id": "top", "url": "https://frame.test/" },
+                    "childFrames": [
+                        { "frame": { "id": "frame-1", "parentId": "top", "url": "https://frame.test/" } }
+                    ]
+                }
+            })),
+            Some("Runtime.evaluate") => Ok(json!({ "result": { "type": "number", "value": 7 } })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://frame.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        state.engine = "lightpanda".to_string();
+        state.active_frame_id = Some("frame-1".to_string());
+        state
+            .frame_contexts
+            .insert(("session".to_string(), "frame-1".to_string()), 7);
+
+        let result = handle_evaluate(&json!({ "script": "6 + 1" }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(result["result"], 7, "{result}");
+        let evaluate = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == "Runtime.evaluate")
+            .cloned()
+            .expect("frame evaluation");
+        assert_eq!(evaluate["params"]["contextId"], 7);
+    }
+
+    #[tokio::test]
+    async fn chrome_cdp_sessions_keep_webmcp() {
+        let (client, _) = mock_cdp(|_| Ok(json!({}))).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, "ws://test".to_string()));
+        state.engine = "chrome".to_string();
+
+        assert!(state.supports_frame_scope());
+        assert!(state.supports_webmcp());
+        assert!(state.supports_screencast());
+    }
+
+    #[tokio::test]
+    async fn non_cdp_backends_have_no_frame_or_chrome_capabilities() {
+        let state = DaemonState::new();
+        assert!(!state.supports_frame_scope());
+        assert!(!state.supports_webmcp());
+        assert!(!state.supports_screencast());
+
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut bidi = DaemonState::new();
+        bidi.bidi = Some(ff);
+        bidi.engine = "firefox".to_string();
+        assert!(!bidi.supports_frame_scope());
+        assert!(!bidi.supports_webmcp());
+        assert!(!bidi.supports_screencast());
+
+        let mut webdriver = DaemonState::new();
+        webdriver.webdriver = Some(WebDriverSession::stub());
+        webdriver.engine = "chrome".to_string();
+        assert!(!webdriver.supports_frame_scope());
+        assert!(!webdriver.supports_webmcp());
+        assert!(!webdriver.supports_screencast());
     }
 
     #[tokio::test]
