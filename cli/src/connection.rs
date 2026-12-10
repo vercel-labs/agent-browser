@@ -1621,7 +1621,12 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
         // The observation takes its own bounded snapshot after the action, so
         // the client waits for it and receives the daemon's structured
         // `data.observation.error` instead of dying on this read deadline.
-        return budget + crate::native::observe::OBSERVE_TIMEOUT + Duration::from_secs(1);
+        // The settle step waits for the requests the action started before the
+        // snapshot runs, so both budgets ride on top of the command's own.
+        return budget
+            + crate::native::observe::OBSERVE_TIMEOUT
+            + crate::native::observe::NETWORK_SETTLE_CAP
+            + Duration::from_secs(1);
     }
     budget
 }
@@ -1945,9 +1950,11 @@ mod tests {
         );
         assert_eq!(
             observed,
-            plain + crate::native::observe::OBSERVE_TIMEOUT + Duration::from_secs(1)
+            plain
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
         );
-
         let waited = read_timeout_for(
             &json!({
                 "action": "click",
@@ -1963,6 +1970,7 @@ mod tests {
                 + Duration::from_millis(70_000)
                 + COLD_START_MARGIN
                 + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
                 + Duration::from_secs(1)
         );
 
@@ -1970,7 +1978,7 @@ mod tests {
             &json!({ "action": "auth_list", "observe": true }),
             "timeout-budget",
         );
-        assert_eq!(floored, Duration::from_secs(36));
+        assert_eq!(floored, Duration::from_millis(37_500));
     }
 
     /// A reply that arrives after the daemon has done real work is still read,

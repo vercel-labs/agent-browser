@@ -2159,12 +2159,50 @@ const SHARED_ARGUMENTS: &[&str] = &[
     "clearCaCert",
     "idleTimeout",
     "relaunch",
+    "observe",
     "extraArgs",
     "timeoutMs",
 ];
 
 /// Tools that usually start a session's browser, where launch-time arguments matter.
 const LAUNCH_TOOLS: &[&str] = &[TOOL_OPEN, TOOL_TAB_NEW];
+
+/// Tools whose CLI command changes the page, so `observe` can attach a delta
+/// snapshot. Each command dispatches a daemon action in
+/// `native::observe::OBSERVED_ACTIONS`, or a `find` subaction that does; `batch`
+/// observes its last such item.
+const OBSERVABLE_TOOLS: &[&str] = &[
+    TOOL_OPEN,
+    TOOL_BACK,
+    TOOL_FORWARD,
+    TOOL_RELOAD,
+    TOOL_CLICK,
+    TOOL_DBLCLICK,
+    TOOL_HOVER,
+    TOOL_FILL,
+    TOOL_TYPE,
+    TOOL_PRESS,
+    TOOL_KEYBOARD_TYPE,
+    TOOL_KEYBOARD_INSERT_TEXT,
+    TOOL_CHECK,
+    TOOL_UNCHECK,
+    TOOL_SELECT,
+    TOOL_FIND,
+    TOOL_SCROLL,
+    TOOL_SCROLL_INTO_VIEW,
+    TOOL_MOUSE_WHEEL,
+    TOOL_DRAG,
+    TOOL_UPLOAD,
+    TOOL_TAP,
+    TOOL_SWIPE,
+    TOOL_WAIT_MS,
+    TOOL_WAIT_FOR_SELECTOR,
+    TOOL_WAIT_FOR_TEXT,
+    TOOL_WAIT_FOR_LOAD,
+    TOOL_WAIT_FOR_URL,
+    TOOL_WAIT_FOR_FUNCTION,
+    TOOL_BATCH,
+];
 
 /// Tools that wait on navigation, page conditions, or scripts, where a per-call timeout matters.
 const WAITING_TOOLS: &[&str] = &[
@@ -2199,6 +2237,9 @@ fn advertised_shared_arguments(name: &str) -> Vec<&'static str> {
     }
     if WAITING_TOOLS.contains(&name) {
         keys.push("timeoutMs");
+    }
+    if OBSERVABLE_TOOLS.contains(&name) {
+        keys.push("observe");
     }
     keys
 }
@@ -2239,11 +2280,15 @@ fn shared_property(key: &str) -> Value {
             "default": DEFAULT_TIMEOUT_MS,
             "description": "Maximum time to wait for this tool call."
         }),
+        "observe" => json!({
+            "type": "boolean",
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set."
+        }),
         _ => unreachable!("shared argument {key} is not advertised"),
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name; scoped inside the server's own session when one is set, so two servers cannot share a browser), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser; flow capture requires a Chrome DevTools Protocol session, and Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), and relaunch (boolean, relaunch the session's browser even when no setting changed). Owned Firefox launches work on macOS, Linux, and Windows.";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name; scoped inside the server's own session when one is set, so two servers cannot share a browser), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser; flow capture requires a Chrome DevTools Protocol session, and Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), relaunch (boolean, relaunch the session's browser even when no setting changed), and observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set). Owned Firefox launches work on macOS, Linux, and Windows.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -2996,6 +3041,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--restore-check-url",
     "--restore-check-text",
     "--restore-check-fn",
+    "--observe",
     "--device",
     "--user-agent",
     "--color-scheme",
@@ -3062,6 +3108,9 @@ fn cli_tool_args_at(
         .get("restore")
         .and_then(Value::as_str)
         .map(|key| format!("--restore={key}"));
+    // The typed observe argument becomes this call's own `--observe=true|false`.
+    let own_observe =
+        optional_bool(arguments, "observe")?.map(|observe| format!("--observe={observe}"));
     for (index, token) in args.iter().enumerate().skip(1) {
         let global = crate::flags::is_global_flag(token)
             || crate::flags::is_global_flag(global_flag_name(token));
@@ -3071,7 +3120,9 @@ fn cli_tool_args_at(
         let in_value_slot = args
             .get(index - 1)
             .is_some_and(|prev| crate::flags::GLOBAL_FLAGS_WITH_VALUE.contains(&prev.as_str()));
-        let derived = (token.contains('=') && own_restore.as_ref() != Some(token))
+        let derived = (token.contains('=')
+            && own_restore.as_ref() != Some(token)
+            && own_observe.as_ref() != Some(token))
             || (in_value_slot && caller_values.contains(&token.as_str()));
         if global && derived {
             return Err(ProtocolError::invalid_params(format!(
@@ -5055,6 +5106,10 @@ fn append_common_global_args(
 
     if optional_bool(arguments, "relaunch")?.unwrap_or(false) {
         args.push("--relaunch".to_string());
+    }
+
+    if let Some(observe) = optional_bool(arguments, "observe")? {
+        args.push(format!("--observe={observe}"));
     }
 
     if let Some(restore) = arguments.get("restore") {
@@ -9170,6 +9225,160 @@ mod tests {
         let mut none = Vec::new();
         append_common_global_args(&mut none, &json!({ "relaunch": false }), None).unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn common_global_args_include_observe_true_and_false() {
+        let mut args = Vec::new();
+        append_common_global_args(&mut args, &json!({ "observe": true }), None).unwrap();
+        assert_eq!(args, vec!["--observe=true"]);
+        assert!(crate::flags::parse_flags(&args).observe);
+
+        let mut off = Vec::new();
+        append_common_global_args(&mut off, &json!({ "observe": false }), None).unwrap();
+        assert_eq!(off, vec!["--observe=false"]);
+        assert!(!crate::flags::parse_flags(&off).observe);
+
+        let mut none = Vec::new();
+        append_common_global_args(&mut none, &json!({}), None).unwrap();
+        assert!(none.is_empty());
+
+        let error = append_common_global_args(&mut Vec::new(), &json!({ "observe": "yes" }), None)
+            .unwrap_err();
+        assert!(
+            error.message.contains("observe must be a boolean"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn observable_tools_advertise_observe_and_reads_do_not() {
+        for name in [
+            TOOL_OPEN,
+            TOOL_CLICK,
+            TOOL_FILL,
+            TOOL_FIND,
+            TOOL_MOUSE_WHEEL,
+            TOOL_WAIT_FOR_TEXT,
+            TOOL_BATCH,
+        ] {
+            let tool = find_tool(name).unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert_eq!(props["observe"]["type"], "boolean", "{name}");
+            assert!(props["observe"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("--observe"));
+        }
+        for name in [
+            TOOL_SNAPSHOT,
+            TOOL_GET_TEXT,
+            TOOL_WAIT_FOR_DOWNLOAD,
+            TOOL_CLOSE,
+        ] {
+            let tool = find_tool(name).unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert!(!props.contains_key("observe"), "{name}");
+        }
+        let catalog = tools();
+        let names: Vec<&str> = catalog.iter().filter_map(|t| t["name"].as_str()).collect();
+        for name in OBSERVABLE_TOOLS {
+            assert!(names.contains(name), "{name} is not an MCP tool");
+        }
+        for tool in &catalog {
+            let name = tool["name"].as_str().unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert_eq!(
+                props.contains_key("observe"),
+                OBSERVABLE_TOOLS.contains(&name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_args_accept_observe_flag() {
+        for (arg, expected) in [("--observe", true), ("--observe=false", false)] {
+            let args = cli_tool_args(
+                &json!({ "selector": "#q", "extraArgs": [arg] }),
+                vec!["click".to_string(), "#q".to_string()],
+                None,
+            )
+            .unwrap();
+            assert!(args.iter().any(|token| token == arg), "{args:?}");
+            assert_eq!(crate::flags::parse_flags(&args).observe, expected, "{arg}");
+        }
+    }
+
+    #[test]
+    fn batch_tool_forwards_observe_flag() {
+        let args = cli_tool_args(
+            &json!({ "commands": [["click", "@e1"]], "observe": true }),
+            vec!["batch".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(args, vec!["--json", "--observe=true", "batch"]);
+        assert!(crate::flags::parse_flags(&args).observe);
+
+        let off = cli_tool_args(
+            &json!({ "commands": [["click", "@e1"]], "observe": false }),
+            vec!["batch".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(off, vec!["--json", "--observe=false", "batch"]);
+        assert!(!crate::flags::parse_flags(&off).observe);
+    }
+
+    #[test]
+    fn extra_args_observe_cannot_repeat_the_typed_argument() {
+        let err = cli_tool_args(
+            &json!({ "selector": "#q", "observe": false, "extraArgs": ["--observe"] }),
+            vec!["click".to_string(), "#q".to_string()],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("already set for this call"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn observe_operands_stay_literal_or_are_rejected() {
+        let arguments = json!({ "selector": "--observe=true", "observe": true });
+        let (command_args, literal_start) = click_command_args(&arguments, "click").unwrap();
+        assert_eq!(literal_start, Some(1));
+        assert_eq!(command_args, vec!["click", "--", "--observe=true"]);
+        let args = cli_tool_args_at(&arguments, command_args, literal_start, None).unwrap();
+        assert_eq!(
+            args,
+            vec!["--json", "--observe=true", "click", "--", "--observe=true"]
+        );
+        let flags = crate::flags::parse_flags(&args);
+        assert!(flags.observe);
+        let parsed =
+            crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap();
+        assert_eq!(parsed["selector"], "--observe=true");
+
+        let err = cli_tool_args(
+            &json!({ "url": "--observe=true", "observe": true }),
+            vec![
+                "wait".to_string(),
+                "--url".to_string(),
+                "--observe=true".to_string(),
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("may not set --observe"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
