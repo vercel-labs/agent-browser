@@ -291,10 +291,11 @@ pub async fn getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .ok_or_else(|| "Missing 'role' parameter".to_string())?;
     let name = cmd.get("name").and_then(Value::as_str);
     let exact = cmd.get("exact").and_then(Value::as_bool).unwrap_or(false);
+    let index = cmd.get("index").and_then(Value::as_i64);
     let ff = session(state)?;
     let context = ff.contexts.active().to_string();
     let target = if chrome::is_presentational_role(role) || role.eq_ignore_ascii_case("directory") {
-        let locator = chrome::build_presentational_role_locator_js(role, name, exact);
+        let locator = chrome::build_presentational_role_locator_js(role, name, exact, index);
         let js = format!("function() {{ return ({locator})(document); }}");
         let found = ff.bidi.call_function(&context, &js, None, vec![]).await?;
         found["sharedId"].as_str().map(|shared_id| Target {
@@ -303,7 +304,7 @@ pub async fn getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         })
     } else {
         let (nodes, mut targets) = super::snapshot::role_nodes(ff, &context).await?;
-        let (backend_node_id, _) = chrome::find_ax_node_by_role(&nodes, role, name, exact)?;
+        let (backend_node_id, _) = chrome::find_ax_node_by_role(&nodes, role, name, exact, index)?;
         let (context, shared_id) = targets.swap_remove(backend_node_id as usize);
         Some(Target { context, shared_id })
     };
@@ -718,6 +719,127 @@ mod tests {
         assert!(requests
             .iter()
             .any(|r| r["method"] == "browsingContext.getTree"));
+    }
+
+    #[tokio::test]
+    async fn getbyrole_reaches_child_iframe_elements_without_switching_frames() {
+        let dispatched = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = dispatched.clone();
+        let (mut ff, _tx, _calls) = super::super::session::tests::fake_session_with(move |request| {
+            let method = request["method"].as_str();
+            let params = &request["params"];
+            match method {
+                Some("script.callFunction") => {
+                    let ctx = params["target"]["context"].as_str().unwrap_or("");
+                    let js = params["functionDeclaration"].as_str().unwrap_or("");
+                    if js.contains("RootWebArea") {
+                        let nodes = if ctx == "ctx-active" {
+                            json!([
+                                {"type": "array", "value": [
+                                    {"type": "number", "value": -1},
+                                    {"type": "string", "value": "RootWebArea"},
+                                    {"type": "string", "value": "Top"},
+                                    {"type": "node", "sharedId": "top-doc"}
+                                ]},
+                                {"type": "array", "value": [
+                                    {"type": "number", "value": 0},
+                                    {"type": "string", "value": "Iframe"},
+                                    {"type": "string", "value": ""},
+                                    {"type": "node", "sharedId": "frame-el"},
+                                    {"type": "null"},
+                                    {"type": "null"},
+                                    {"type": "null"},
+                                    {"type": "null"},
+                                    {"type": "null"},
+                                    {"type": "window", "value": {"context": "ctx-child"}}
+                                ]}
+                            ])
+                        } else {
+                            json!([
+                                {"type": "array", "value": [
+                                    {"type": "number", "value": -1},
+                                    {"type": "string", "value": "RootWebArea"},
+                                    {"type": "string", "value": "Child"},
+                                    {"type": "node", "sharedId": "child-doc"}
+                                ]},
+                                {"type": "array", "value": [
+                                    {"type": "number", "value": 0},
+                                    {"type": "string", "value": "button"},
+                                    {"type": "string", "value": "Save"},
+                                    {"type": "node", "sharedId": "child-btn-0"}
+                                ]},
+                                {"type": "array", "value": [
+                                    {"type": "number", "value": 0},
+                                    {"type": "string", "value": "button"},
+                                    {"type": "string", "value": "Save"},
+                                    {"type": "node", "sharedId": "child-btn-1"}
+                                ]}
+                            ])
+                        };
+                        let doc_id = if ctx == "ctx-active" {
+                            "top-doc"
+                        } else {
+                            "child-doc"
+                        };
+                        return json!({"type": "success", "result": {"type": "object", "value": [
+                            ["nodes", {"type": "array", "value": nodes}],
+                            ["doc", {"type": "node", "sharedId": doc_id}],
+                            ["scoped", {"type": "array", "value": []}],
+                        ]}});
+                    }
+                    if js == "() => document" {
+                        let doc_id = if ctx == "ctx-active" {
+                            "top-doc"
+                        } else {
+                            "child-doc"
+                        };
+                        return json!({"type": "success", "result": {"type": "node", "sharedId": doc_id}});
+                    }
+                    if js.contains("shadowRoot") {
+                        return json!({"type": "success", "result": {"type": "array", "value": []}});
+                    }
+                    if let Some(shared) = params["this"]["sharedId"].as_str() {
+                        seen.lock()
+                            .unwrap()
+                            .push((ctx.to_string(), shared.to_string()));
+                        return json!({"type": "success", "result": {"type": "string", "value": shared}});
+                    }
+                    json!({"type": "success", "result": {"type": "undefined"}})
+                }
+                _ => json!({}),
+            }
+        })
+        .await;
+        ff.contexts.record(&json!({
+            "context": "ctx-child",
+            "parent": "ctx-active",
+            "url": "https://example.test/frame"
+        }));
+        let mut state = DaemonState::new();
+        state.bidi = Some(ff);
+
+        let first = getbyrole(
+            &json!({"role": "button", "name": "Save", "subaction": "text"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["text"], "child-btn-0");
+
+        let second = getbyrole(
+            &json!({"role": "button", "name": "Save", "index": 1, "subaction": "text"}),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["text"], "child-btn-1");
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![
+                ("ctx-child".to_string(), "child-btn-0".to_string()),
+                ("ctx-child".to_string(), "child-btn-1".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]

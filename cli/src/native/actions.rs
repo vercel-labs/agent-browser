@@ -4842,6 +4842,9 @@ fn policy_actions_for_command(
     {
         actions.push("evaluate".to_string());
     }
+    if cmd.get("locator").is_some_and(|v| !v.is_null()) {
+        actions.push("getbyrole".to_string());
+    }
     // `keyboard type` and `keyboard inserttext` type text, which the fill
     // category covers; every other keyboard command dispatches a raw key event,
     // which interacts with the page rather than typing into it. The two
@@ -5703,18 +5706,52 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    let mut located: Option<(Value, String)> = None;
+    if cmd.get("locator").is_some_and(|v| !v.is_null()) {
+        if !super::flow::LOCATOR_ACTIONS.contains(&action) {
+            let mut resp = error_response(
+                &id,
+                &format!("`{action}` does not accept a semantic locator"),
+            );
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+        match resolve_command_locator(cmd, state).await {
+            Ok(Some((selector, temp_ref))) => {
+                let mut owned = cmd.clone();
+                owned["selector"] = json!(selector);
+                if let Some(object) = owned.as_object_mut() {
+                    object.remove("locator");
+                }
+                located = Some((owned, temp_ref));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let mut resp = error_response(&id, &error);
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        }
+    }
+
     state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
 
+    let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
     let mut result = match action {
         _ if webdriver_routed => {
-            Box::pin(super::webdriver::actions::execute(action, cmd, state)).await
+            Box::pin(super::webdriver::actions::execute(
+                action,
+                dispatch_cmd,
+                state,
+            ))
+            .await
         }
         _ if firefox_routed => {
             let before = state
                 .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string());
-            let result = Box::pin(bidi::actions::execute(action, cmd, state)).await;
+            let result = Box::pin(bidi::actions::execute(action, dispatch_cmd, state)).await;
             if state
                 .bidi
                 .as_ref()
@@ -5746,7 +5783,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             let result = match applied {
                 Ok(()) => {
                     Box::pin(handle_launch_prepared(
-                        cmd,
+                        dispatch_cmd,
                         state,
                         LaunchRequest::Planned {
                             prepared: prepared.take(),
@@ -5775,8 +5812,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await),
             }
         }
-        _ => dispatch_cdp_action(action, cmd, state, run_flow.take()).await,
+        _ => dispatch_cdp_action(action, dispatch_cmd, state, run_flow.take()).await,
     };
+    if let Some((_, temp_ref)) = located {
+        if action != "snapshot" || result.is_err() {
+            state.ref_map.remove(&temp_ref);
+        }
+    }
 
     Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
 
@@ -8555,6 +8597,27 @@ fn flow_capture_launch_error(
         || engine == Some("firefox")
         || matches!(probe, Some(Probe::Bidi { .. } | Probe::WebDriver));
     non_cdp.then(|| FLOW_CAPTURE_PROTOCOL_ERROR.to_string())
+}
+
+/// Why a non-CDP backend cannot replay a flow's recorded commands.
+const FLOW_REPLAY_PROTOCOL_ERROR: &str = "flow run requires a Chrome DevTools Protocol session for its replay tier; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported";
+
+/// Why this session cannot replay a flow's recorded commands, if it cannot.
+fn flow_replay_launch_error(state: &DaemonState) -> Option<String> {
+    match state.protocol() {
+        Some(Protocol::Cdp) => None,
+        Some(_) => Some(FLOW_REPLAY_PROTOCOL_ERROR.to_string()),
+        None => {
+            let connection = state.settings.connection();
+            let webdriver_provider = matches!(
+                &connection,
+                Connection::Provider(provider)
+                    if is_webdriver_provider(&provider.to_ascii_lowercase())
+            );
+            (webdriver_provider || state.settings.engine().as_deref() == Some("firefox"))
+                .then(|| FLOW_REPLAY_PROTOCOL_ERROR.to_string())
+        }
+    }
 }
 
 /// Rejects capture modes the daemon cannot record, before they are stored or applied.
@@ -16381,6 +16444,7 @@ pub(crate) fn build_presentational_role_locator_js(
     role: &str,
     name: Option<&str>,
     exact: bool,
+    index: Option<i64>,
 ) -> String {
     let name_check = match name {
         Some(n) => {
@@ -16425,6 +16489,7 @@ pub(crate) fn build_presentational_role_locator_js(
             // aria-* attribute, triggers presentational-roles conflict resolution.
             const GLOBAL_ARIA = new Set(['aria-atomic','aria-busy','aria-controls','aria-current','aria-describedby','aria-description','aria-details','aria-disabled','aria-dropeffect','aria-errormessage','aria-flowto','aria-grabbed','aria-haspopup','aria-hidden','aria-invalid','aria-keyshortcuts','aria-label','aria-labelledby','aria-live','aria-owns','aria-relevant','aria-roledescription']);
             const isFocusable = el => get(el, 'tabIndex') >= 0 || call(el, 'hasAttribute', 'tabindex');
+            const matches = [];
             for (const el of call(root, 'querySelectorAll', '[role]')) {{
                 const tokens = (call(el, 'getAttribute', 'role') || '').trim().toLowerCase().split(/\s+/);
                 const operative = tokens.find(t => VALID_ROLES.has(t));
@@ -16435,10 +16500,13 @@ pub(crate) fn build_presentational_role_locator_js(
                 // answer a query for none/presentation.
                 if (isPresentational && (isFocusable(el) || call(el, 'getAttributeNames').some(a => GLOBAL_ARIA.has(a)))) continue;
                 {name_check}
-                return el;
+                matches.push(el);
             }}
-            return null;
-        }}"#
+            const index = {index};
+            const resolved = index < 0 ? matches.length + index : index;
+            return resolved >= 0 && resolved < matches.length ? matches[resolved] : null;
+        }}"#,
+        index = index.unwrap_or(0),
     )
 }
 
@@ -16448,8 +16516,9 @@ async fn handle_presentational_getbyrole(
     role: &str,
     name: Option<&str>,
     exact: bool,
+    index: Option<i64>,
 ) -> Result<Value, String> {
-    let locator = build_presentational_role_locator_js(role, name, exact);
+    let locator = build_presentational_role_locator_js(role, name, exact, index);
     let locate_body = format!(
         "(root) => {{ const el = ({locator})(root); if (!el) return false; el.setAttribute('data-agent-browser-located', 'true'); return true; }}"
     );
@@ -16522,26 +16591,16 @@ async fn run_marked_locator_subaction(
     action_result
 }
 
-async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+/// Resolves a role, name, and duplicate ordinal to its backend node id in the active frame.
+async fn resolve_ax_role_target(
+    state: &DaemonState,
+    role: &str,
+    name: Option<&str>,
+    exact: bool,
+    index: Option<i64>,
+) -> Result<(i64, String, Option<String>), String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    let role = cmd
-        .get("role")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'role' parameter")?;
-    let name = cmd.get("name").and_then(|v| v.as_str());
-    let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
-
-    // The AX tree cannot answer these, so they fall back to a DOM match on the
-    // explicit `role` attribute: none/presentation are pruned from the tree, and
-    // Chrome collapses `directory` into `list` (only the attribute tells them apart).
-    if is_presentational_role(role) || role.eq_ignore_ascii_case("directory") {
-        return handle_presentational_getbyrole(cmd, state, role, name, exact).await;
-    }
-
-    // Query the accessibility tree via CDP: the browser engine is the
-    // authoritative source for implicit roles (e.g. <h2> -> "heading",
-    // <a href> -> "link"), which a CSS selector cannot approximate.
     let host_session = match state.active_frame_id.as_deref() {
         Some(fid) => {
             super::element::find_frame_host_session(
@@ -16578,7 +16637,75 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         )
         .await?;
 
-    let (backend_node_id, actual_name) = find_ax_node_by_role(&ax_tree.nodes, role, name, exact)?;
+    let (backend_node_id, actual_name) =
+        find_ax_node_by_role(&ax_tree.nodes, role, name, exact, index)?;
+    Ok((backend_node_id, actual_name, current_loader))
+}
+
+/// Resolves a recorded semantic locator into a temporary ref on the active page.
+async fn resolve_command_locator(
+    cmd: &Value,
+    state: &mut DaemonState,
+) -> Result<Option<(String, String)>, String> {
+    let Some(locator) = cmd.get("locator") else {
+        return Ok(None);
+    };
+    if state.protocol() != Some(Protocol::Cdp) {
+        return Err(
+            "Recorded element locators require a Chrome DevTools Protocol session".to_string(),
+        );
+    }
+    let role = locator
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or("Missing 'role' in locator")?;
+    let name = locator
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("Missing 'name' in locator")?;
+    let exact = locator
+        .get("exact")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let index = locator.get("index").and_then(Value::as_i64);
+
+    let (backend_node_id, actual_name, current_loader) =
+        resolve_ax_role_target(state, role, Some(name), exact, index).await?;
+    let ref_num = state.ref_map.next_ref_num();
+    let temp_ref = format!("e{}", ref_num);
+    state.ref_map.add_with_frame(
+        temp_ref.clone(),
+        Some(backend_node_id),
+        role,
+        &actual_name,
+        None,
+        state.active_frame_id.as_deref(),
+    );
+    if let Some(loader) = current_loader.as_deref() {
+        state.ref_map.bind_document(&temp_ref, loader);
+    }
+    state.ref_map.set_next_ref_num(ref_num + 1);
+    Ok(Some((format!("@{temp_ref}"), temp_ref)))
+}
+
+async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let role = cmd
+        .get("role")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'role' parameter")?;
+    let name = cmd.get("name").and_then(|v| v.as_str());
+    let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let index = cmd.get("index").and_then(Value::as_i64);
+
+    // The AX tree cannot answer these, so they fall back to a DOM match on the
+    // explicit `role` attribute: none/presentation are pruned from the tree, and
+    // Chrome collapses `directory` into `list` (only the attribute tells them apart).
+    if is_presentational_role(role) || role.eq_ignore_ascii_case("directory") {
+        return handle_presentational_getbyrole(cmd, state, role, name, exact, index).await;
+    }
+
+    let (backend_node_id, actual_name, current_loader) =
+        resolve_ax_role_target(state, role, name, exact, index).await?;
 
     let ref_num = state.ref_map.next_ref_num();
     let temp_ref = format!("e{}", ref_num);
@@ -16610,6 +16737,7 @@ pub(crate) fn normalize_ax_role(role: &str) -> String {
     match lower.as_str() {
         "image" => "img".to_string(),
         "rootwebarea" => "document".to_string(),
+        "iframepresentational" => "iframe".to_string(),
         _ => lower,
     }
 }
@@ -16633,6 +16761,7 @@ pub(crate) fn find_ax_node_by_role(
     role: &str,
     name: Option<&str>,
     exact: bool,
+    index: Option<i64>,
 ) -> Result<(i64, String), String> {
     let mut matched_without_backend_id = false;
     // `names_seen` keeps first-seen order for the error message; `names_set` makes
@@ -16642,6 +16771,7 @@ pub(crate) fn find_ax_node_by_role(
     let mut names_set: HashSet<String> = HashSet::new();
     let mut role_match_count: usize = 0;
     let target_role = normalize_ax_role(role);
+    let mut matches: Vec<Option<(i64, String)>> = Vec::new();
 
     for node in nodes {
         if node.ignored.unwrap_or(false) {
@@ -16654,7 +16784,7 @@ pub(crate) fn find_ax_node_by_role(
         }
 
         let node_name = super::element::extract_ax_string(&node.name);
-        let matches = match name {
+        let name_matches = match name {
             Some(target_name) if exact => normalize_ws(&node_name) == normalize_ws(target_name),
             Some(target_name) => normalize_ws(&node_name)
                 .to_lowercase()
@@ -16662,7 +16792,7 @@ pub(crate) fn find_ax_node_by_role(
             None => true,
         };
 
-        if !matches {
+        if !name_matches {
             if name.is_some() {
                 role_match_count += 1;
                 if names_set.insert(node_name.clone()) {
@@ -16672,11 +16802,31 @@ pub(crate) fn find_ax_node_by_role(
             continue;
         }
 
-        if let Some(id) = node.backend_d_o_m_node_id {
-            return Ok((id, node_name));
+        matches.push(node.backend_d_o_m_node_id.map(|id| (id, node_name)));
+        if node.backend_d_o_m_node_id.is_none() {
+            matched_without_backend_id = true;
         }
+    }
 
-        matched_without_backend_id = true;
+    if !matches.is_empty() {
+        if let Some(requested) = index {
+            let resolved = if requested < 0 {
+                matches.len() as i64 + requested
+            } else {
+                requested
+            };
+            if resolved < 0 || resolved as usize >= matches.len() {
+                return Err(format!(
+                    "No element at index {requested} for {}",
+                    build_role_selector(role, name, exact)
+                ));
+            }
+            if let Some(found) = matches[resolved as usize].as_ref() {
+                return Ok(found.clone());
+            }
+        } else if let Some(found) = matches.iter().flatten().next() {
+            return Ok(found.clone());
+        }
     }
 
     if matched_without_backend_id {
@@ -18254,6 +18404,9 @@ fn flow_route_answer(routes: &[RouteEntry], url: &str) -> Option<super::flow::Ro
 }
 
 async fn flow_ensure_browser(state: &mut DaemonState) -> Result<(), String> {
+    if let Some(error) = flow_replay_launch_error(state) {
+        return Err(error);
+    }
     if state.browser.is_none() {
         auto_launch(state, Vec::new()).await?;
         state.webmcp_enabled = state.settings.webmcp();
@@ -18415,6 +18568,10 @@ impl super::flow::Browser for FlowWiring<'_> {
 
     fn write_approved(&self, write: &super::flow::Write) -> Result<(), String> {
         replay_write_approved(self.state, self.allow, write)
+    }
+
+    fn protocol(&self) -> Option<Protocol> {
+        self.state.protocol()
     }
 }
 
@@ -25246,12 +25403,12 @@ pub(crate) mod tests {
         ];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "link", Some("Services"), true)
+            find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
                 .expect("computed AX link role should match the anchor");
         assert_eq!(backend_id, 42);
         assert_eq!(actual_name, "Services");
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", None, false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", None, false, None)
             .expect("role-only lookup should match the implicit heading");
         assert_eq!(backend_id, 43);
     }
@@ -25262,9 +25419,9 @@ pub(crate) mod tests {
 
         for query in ["Skills", "skills", "SKILLS", "kill"] {
             let (backend_id, actual_name) =
-                find_ax_node_by_role(&nodes, "heading", Some(query), false).unwrap_or_else(|e| {
-                    panic!("expected case-insensitive match for {query:?}: {e}")
-                });
+                find_ax_node_by_role(&nodes, "heading", Some(query), false, None).unwrap_or_else(
+                    |e| panic!("expected case-insensitive match for {query:?}: {e}"),
+                );
             assert_eq!(backend_id, 43);
             assert_eq!(actual_name, "SKILLS");
         }
@@ -25274,11 +25431,11 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_exact_name_stays_case_sensitive() {
         let nodes = vec![ax_node("heading", "SKILLS", Some(43), false)];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Skills"), true)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Skills"), true, None)
             .expect_err("exact matching must not ignore case");
         assert!(err.contains("Names seen: \"SKILLS\""));
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", Some("SKILLS"), true)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", Some("SKILLS"), true, None)
             .expect("exact match with identical case should still succeed");
         assert_eq!(backend_id, 43);
     }
@@ -25287,7 +25444,7 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_matches_role_case_insensitively() {
         let nodes = vec![ax_node("heading", "Skills", Some(43), false)];
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "Heading", None, false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "Heading", None, false, None)
             .expect("role matching should ignore case, same as name matching");
         assert_eq!(backend_id, 43);
     }
@@ -25298,11 +25455,11 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_normalizes_ax_role_synonyms() {
         let nodes = vec![ax_node("image", "Logo", Some(51), false)];
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "img", Some("Logo"), false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "img", Some("Logo"), false, None)
             .expect("the ARIA role name must match Chrome's AX role");
         assert_eq!(backend_id, 51);
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "image", Some("Logo"), false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "image", Some("Logo"), false, None)
             .expect("the AX spelling keeps matching after normalization");
         assert_eq!(backend_id, 51);
     }
@@ -25313,12 +25470,14 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_normalizes_whitespace_in_names() {
         let nodes = vec![ax_node("button", "Save   changes", Some(52), false)];
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "button", Some("Save changes"), true)
-            .expect("exact matching must normalize internal whitespace");
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Save changes"), true, None)
+                .expect("exact matching must normalize internal whitespace");
         assert_eq!(backend_id, 52);
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "button", Some("save  changes"), false)
-            .expect("substring matching must normalize internal whitespace");
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("save  changes"), false, None)
+                .expect("substring matching must normalize internal whitespace");
         assert_eq!(backend_id, 52);
     }
 
@@ -25327,12 +25486,12 @@ pub(crate) mod tests {
         let nodes = vec![ax_node("button", "Submit form", Some(7), false)];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "button", Some("submit"), false)
+            find_ax_node_by_role(&nodes, "button", Some("submit"), false, None)
                 .expect("substring matching should be allowed without exact");
         assert_eq!(backend_id, 7);
         assert_eq!(actual_name, "Submit form");
 
-        let err = find_ax_node_by_role(&nodes, "button", Some("Submit"), true)
+        let err = find_ax_node_by_role(&nodes, "button", Some("Submit"), true, None)
             .expect_err("exact matching should reject partial names");
         assert!(err.contains("Names seen: \"Submit form\""));
     }
@@ -25344,7 +25503,7 @@ pub(crate) mod tests {
             ax_node("link", "Services", None, false),
         ];
 
-        let err = find_ax_node_by_role(&nodes, "link", Some("Services"), true)
+        let err = find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
             .expect_err("matching AX nodes must have a backend DOM node id");
         assert!(err.contains("no live DOM element"));
     }
@@ -25357,10 +25516,33 @@ pub(crate) mod tests {
         ];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "link", Some("Services"), true)
+            find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
                 .expect("lookup should continue past matching virtual AX nodes");
         assert_eq!(backend_id, 42);
         assert_eq!(actual_name, "Services");
+    }
+
+    #[test]
+    fn find_ax_node_by_role_selects_the_recorded_duplicate_index() {
+        let nodes = vec![
+            ax_node("button", "Delete", Some(41), false),
+            ax_node("button", "Delete", Some(42), false),
+            ax_node("button", "Delete", Some(43), false),
+        ];
+
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(1)).unwrap();
+        assert_eq!(backend_id, 42);
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(-1)).unwrap();
+        assert_eq!(backend_id, 43);
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, None).unwrap();
+        assert_eq!(backend_id, 41);
+
+        let err =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(3)).unwrap_err();
+        assert!(err.contains("No element at index 3"), "{err}");
     }
 
     #[test]
@@ -25370,7 +25552,7 @@ pub(crate) mod tests {
             ax_node("heading", "Experience", Some(44), false),
         ];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false, None)
             .expect_err("no node should match an unrelated name");
         assert!(err.contains("2 elements have role \"heading\""));
         assert!(err.contains("Nope"));
@@ -25386,7 +25568,7 @@ pub(crate) mod tests {
             ax_node("heading", "Skills", Some(45), false),
         ];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false, None)
             .expect_err("no node should match an unrelated name");
         // 3 elements share the same name, so names_seen dedupes to 1 entry;
         // the element count must still say 3, not 1.
@@ -25405,7 +25587,7 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_no_role_match_reports_role_selector() {
         let nodes = vec![ax_node("button", "Submit", Some(7), false)];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false, None)
             .expect_err("no node has this role at all");
         assert!(err.contains("getByRole('heading'"));
         assert!(err.contains("Nope"));
@@ -31207,6 +31389,60 @@ pub(crate) mod tests {
             actions(json!({ "action": "diff_url" })),
             ["diff_url", "navigate"]
         );
+        assert_eq!(
+            actions(json!({
+                "action": "wait",
+                "locator": { "role": "button", "name": "Secret", "exact": true }
+            })),
+            ["wait", "getbyrole"]
+        );
+    }
+
+    #[tokio::test]
+    async fn locator_metadata_is_denied_when_get_is_denied_and_refused_on_non_locator_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        fs::write(
+            &policy_path,
+            r#"{"default":"deny","allow":["wait","navigate","flow_run"],"deny":["get","snapshot"]}"#,
+        )
+        .unwrap();
+
+        let mut state = DaemonState::new();
+        state.policy = Some(ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+        let resp = execute_command(
+            &json!({
+                "id": "locator-policy-deny",
+                "action": "wait",
+                "locator": { "role": "button", "name": "Secret", "exact": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert!(
+            resp["error"].as_str().unwrap_or("").contains("denied"),
+            "{resp}"
+        );
+
+        let mut open_state = DaemonState::new();
+        let bad = execute_command(
+            &json!({
+                "id": "locator-non-element",
+                "action": "url",
+                "locator": { "role": "button", "name": "Secret", "exact": true }
+            }),
+            &mut open_state,
+        )
+        .await;
+        assert_eq!(bad["success"], false, "{bad}");
+        assert!(
+            bad["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not accept a semantic locator"),
+            "{bad}"
+        );
     }
 
     #[test]
@@ -36866,6 +37102,75 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "{response}"
         );
         assert!(state.bidi.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_locator_replays_the_duplicate_target() {
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.getFrameTree") => Ok(json!({
+                "frameTree": { "frame": { "id": "top", "url": "https://example.test/" } }
+            })),
+            Some("Accessibility.getFullAXTree") => Ok(json!({
+                "nodes": [
+                    {
+                        "nodeId": "1",
+                        "role": { "type": "role", "value": "button" },
+                        "name": { "type": "computedString", "value": "Delete" },
+                        "backendDOMNodeId": 41
+                    },
+                    {
+                        "nodeId": "2",
+                        "role": { "type": "role", "value": "button" },
+                        "name": { "type": "computedString", "value": "Delete" },
+                        "backendDOMNodeId": 42
+                    }
+                ]
+            })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(browser);
+        state
+            .ref_map
+            .add("e2".to_string(), Some(42), "button", "Delete", Some(1));
+
+        let recorded = crate::native::flow::stable_command(
+            "click",
+            &json!({ "action": "click", "selector": "@e2" }),
+            &state.ref_map,
+        );
+        assert_eq!(recorded["locator"]["index"], 1);
+
+        state.ref_map = RefMap::new();
+        let (selector, temp_ref) = resolve_command_locator(&recorded, &mut state)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(selector, format!("@{temp_ref}"));
+        assert_eq!(
+            state
+                .ref_map
+                .get(&temp_ref)
+                .and_then(|entry| entry.backend_node_id),
+            Some(42)
+        );
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request["method"] == "Accessibility.getFullAXTree"));
     }
 
     #[tokio::test]
@@ -42826,7 +43131,7 @@ mod firefox_routing_tests {
 
     #[test]
     fn role_locator_reads_dom_through_prototype_accessors() {
-        let js = build_presentational_role_locator_js("dialog", Some("Filters"), false);
+        let js = build_presentational_role_locator_js("dialog", Some("Filters"), false, None);
         assert!(js.contains(crate::native::dom_walk::DOM_ACCESS_JS));
         assert!(!js.contains("el.getAttribute("));
         assert!(!js.contains("root.getElementById("));

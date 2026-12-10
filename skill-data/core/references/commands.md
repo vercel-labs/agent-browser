@@ -330,7 +330,7 @@ agent-browser --capture flow open <url>               # Open a session that reco
 agent-browser flow steps [--json]                     # Recorded steps: seq, command, URL, request count, ok or failed
 agent-browser flow save <name> [--param k=v]... [--output <id>] [--description <text>] [--timeout <ms>]  # Keep first-party JSON requests, turn values into params; --output takes a saved id (s1r1, numbered within the range) or a capture id s<step>r<n>; an id that means two requests is refused
 agent-browser flow save <name> --from <seq> --to <seq>  # Save a range of steps
-agent-browser flow run <name> [--param k=v]... [--timeout <ms>]  # Send over HTTP, falling back to the page and then a replay; --timeout bounds the whole run
+agent-browser flow run <name> [--param k=v]... [--timeout <ms>]  # Send over HTTP, falling back to the page and then a replay (in-page, replay, and session cookies need a CDP session); --timeout bounds the whole run
 agent-browser flow run <name> --where field=value --fields a,b.c --limit 5  # Return only matching items and fields
 agent-browser flow list [--origin <host>]             # Saved flows, with params and verified state
 ```
