@@ -28,7 +28,7 @@ use super::cdp::client::{is_session_detached_error, is_target_crashed_error, Cdp
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
     DispatchMouseEventParams, ExceptionThrownEvent, GetFullAXTreeResult,
-    JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
+    JavascriptDialogOpeningEvent, PageError, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
     TargetInfoChangedEvent,
 };
 use super::command_spec::{self, Protocol};
@@ -194,6 +194,14 @@ impl HarContentMode {
 pub(crate) const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
 pub(crate) const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Records a page error for `errors` and for live viewers.
+fn record_page_error(tracker: &mut EventTracker, server: Option<&StreamServer>, error: &PageError) {
+    tracker.add_error(error.text, error.url, error.line, error.column);
+    if let Some(server) = server {
+        server.broadcast_page_error(error.text, error.url, error.line, error.column);
+    }
+}
 
 pub struct RouteEntry {
     pub url_pattern: String,
@@ -2413,25 +2421,11 @@ impl DaemonState {
             "Runtime.exceptionThrown" => {
                 if let Ok(ex_event) = serde_json::from_value::<ExceptionThrownEvent>(params.clone())
                 {
-                    let details = &ex_event.exception_details;
-                    let text = details
-                        .exception
-                        .as_ref()
-                        .and_then(|e| e.description.as_deref())
-                        .unwrap_or(&details.text);
-                    self.event_tracker.add_error(
-                        text,
-                        None,
-                        details.line_number,
-                        details.column_number,
+                    record_page_error(
+                        &mut self.event_tracker,
+                        self.stream_server.as_deref(),
+                        &ex_event.page_error(),
                     );
-                    if let Some(ref server) = self.stream_server {
-                        server.broadcast_page_error(
-                            text,
-                            details.line_number,
-                            details.column_number,
-                        );
-                    }
                 }
             }
             _ => {}
@@ -3504,25 +3498,11 @@ impl DaemonState {
                             if let Ok(ex_event) =
                                 serde_json::from_value::<ExceptionThrownEvent>(event.params.clone())
                             {
-                                let details = &ex_event.exception_details;
-                                let text = details
-                                    .exception
-                                    .as_ref()
-                                    .and_then(|e| e.description.as_deref())
-                                    .unwrap_or(&details.text);
-                                self.event_tracker.add_error(
-                                    text,
-                                    None,
-                                    details.line_number,
-                                    details.column_number,
+                                record_page_error(
+                                    &mut self.event_tracker,
+                                    self.stream_server.as_deref(),
+                                    &ex_event.page_error(),
                                 );
-                                if let Some(ref server) = self.stream_server {
-                                    server.broadcast_page_error(
-                                        text,
-                                        details.line_number,
-                                        details.column_number,
-                                    );
-                                }
                             }
                         }
                         "Network.requestWillBeSent"
