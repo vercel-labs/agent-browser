@@ -4298,49 +4298,96 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     match *locator {
         "role" | "text" | "label" | "placeholder" | "alt" | "title" | "testid" | "first"
         | "last" => {
+            let usage = match *locator {
+                "role" => "find role <role> [action] [--name <name>] [--exact]",
+                "text" => "find text <text> [action] [value] [--exact]",
+                "label" => "find label <label> [action] [text] [--exact]",
+                "placeholder" => "find placeholder <text> [action] [text] [--exact]",
+                "alt" => "find alt <text> [action] [value] [--exact]",
+                "title" => "find title <text> [action] [value] [--exact]",
+                "testid" => "find testid <id> [action] [text]",
+                "first" => "find first <selector> [action] [text]",
+                "last" => "find last <selector> [action] [text]",
+                _ => "find <locator> <value> [action] [text]",
+            };
             let value = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                 context: format!("find {}", locator),
-                usage: match *locator {
-                    "role" => "find role <role> [action] [--name <name>] [--exact]",
-                    "text" => "find text <text> [action] [value] [--exact]",
-                    "label" => "find label <label> [action] [text] [--exact]",
-                    "placeholder" => "find placeholder <text> [action] [text] [--exact]",
-                    "alt" => "find alt <text> [action] [value] [--exact]",
-                    "title" => "find title <text> [action] [value] [--exact]",
-                    "testid" => "find testid <id> [action] [text]",
-                    "first" => "find first <selector> [action] [text]",
-                    "last" => "find last <selector> [action] [text]",
-                    _ => "find <locator> <value> [action] [text]",
-                },
+                usage,
             })?;
-            let subaction = rest.get(2).unwrap_or(&"click");
             let mut name: Option<&str> = None;
             let mut exact = false;
             let mut fill_parts: Vec<&str> = Vec::new();
 
-            if rest.len() > 3 {
-                let mut i = 3;
-                while i < rest.len() {
-                    match rest[i] {
-                        "--exact" => {
-                            exact = true;
-                            i += 1;
-                        }
-                        "--name" => {
-                            let n =
-                                rest.get(i + 1)
-                                    .ok_or_else(|| ParseError::MissingArguments {
-                                        context: format!("find {}", locator),
-                                        usage:
-                                            "find role <role> [action] [--name <name>] [--exact]",
-                                    })?;
-                            name = Some(*n);
-                            i += 2;
-                        }
-                        token => {
-                            fill_parts.push(token);
-                            i += 1;
-                        }
+            // Flags may come before the action, in which case the action
+            // defaults to `click`. In that prefix, only `role` accepts `--name`
+            // and only the name-bearing locators accept `--exact`; any other use
+            // is rejected rather than dropped, and a find flag in the `--name`
+            // value slot is a missing operand, so a requested filter never turns
+            // into a plain click.
+            let accepts_name = *locator == "role";
+            let accepts_exact = matches!(
+                *locator,
+                "role" | "text" | "label" | "placeholder" | "alt" | "title"
+            );
+
+            let mut i = 2;
+            while i < rest.len() {
+                match rest[i] {
+                    "--exact" if accepts_exact => {
+                        exact = true;
+                        i += 1;
+                    }
+                    "--name" if accepts_name => {
+                        let n = rest
+                            .get(i + 1)
+                            .filter(|n| !matches!(**n, "--name" | "--exact"))
+                            .ok_or_else(|| ParseError::MissingArguments {
+                                context: format!("find {}", locator),
+                                usage,
+                            })?;
+                        name = Some(*n);
+                        i += 2;
+                    }
+                    flag @ ("--exact" | "--name") => {
+                        return Err(ParseError::InvalidValue {
+                            message: format!("unknown flag '{}' for find {}", flag, locator),
+                            usage,
+                        });
+                    }
+                    _ => break,
+                }
+            }
+
+            let subaction = match rest.get(i) {
+                Some(action) => {
+                    i += 1;
+                    *action
+                }
+                None => "click",
+            };
+
+            // After an explicit action, flags parse as they always have: both
+            // are accepted for every locator (the MCP `find` tool emits them
+            // there) and `--name` takes the next token literally.
+            while i < rest.len() {
+                match rest[i] {
+                    "--exact" => {
+                        exact = true;
+                        i += 1;
+                    }
+                    "--name" => {
+                        let n = rest
+                            .get(i + 1)
+                            .ok_or_else(|| ParseError::MissingArguments {
+                                context: format!("find {}", locator),
+                                usage: "find role <role> [action] [--name <name>] [--exact]",
+                            })?;
+                        name = Some(*n);
+                        i += 2;
+                    }
+                    token => {
+                        fill_parts.push(token);
+                        i += 1;
                     }
                 }
             }
@@ -8274,6 +8321,127 @@ mod tests {
         assert_eq!(cmd["subaction"], "fill");
         assert_eq!(cmd["name"], "username");
         assert_eq!(cmd["exact"], true);
+        assert_eq!(cmd["value"], "hello");
+    }
+
+    #[test]
+    fn test_find_role_flags_without_action_default_to_click() {
+        let cmd = parse_command(
+            &args("find role button --name Submit --exact"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "getbyrole");
+        assert_eq!(cmd["role"], "button");
+        assert_eq!(cmd["subaction"], "click");
+        assert_eq!(cmd["name"], "Submit");
+        assert_eq!(cmd["exact"], true);
+        assert!(cmd.get("value").is_none());
+    }
+
+    #[test]
+    fn test_find_text_exact_without_action_defaults_to_click() {
+        let cmd = parse_command(&args("find text Submit --exact"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "getbytext");
+        assert_eq!(cmd["text"], "Submit");
+        assert_eq!(cmd["subaction"], "click");
+        assert_eq!(cmd["exact"], true);
+        assert!(cmd.get("value").is_none());
+    }
+
+    #[test]
+    fn test_find_exact_without_action_defaults_to_click_for_name_bearing_locators() {
+        for (locator, lookup, action) in [
+            ("label", "label", "getbylabel"),
+            ("placeholder", "placeholder", "getbyplaceholder"),
+            ("alt", "text", "getbyalttext"),
+            ("title", "text", "getbytitle"),
+        ] {
+            let cmd = parse_command(
+                &args(&format!("find {locator} Target --exact")),
+                &default_flags(),
+            )
+            .unwrap();
+            assert_eq!(cmd["action"], action, "{locator}");
+            assert_eq!(cmd[lookup], "Target", "{locator}");
+            assert_eq!(cmd["subaction"], "click", "{locator}");
+            assert_eq!(cmd["exact"], true, "{locator}");
+            assert!(cmd.get("value").is_none(), "{locator}");
+        }
+    }
+
+    #[test]
+    fn test_find_text_rejects_name_flag_when_action_is_omitted() {
+        let err = parse_command(&args("find text Submit --name Cancel"), &default_flags())
+            .expect_err("--name is not valid for find text");
+        let message = err.format();
+        assert!(matches!(&err, ParseError::InvalidValue { .. }), "{message}");
+        assert!(message.contains("--name"), "{message}");
+    }
+
+    #[test]
+    fn test_find_first_rejects_exact_flag_when_action_is_omitted() {
+        let err = parse_command(&args("find first button --exact"), &default_flags())
+            .expect_err("--exact is not valid for find first");
+        let message = err.format();
+        assert!(matches!(&err, ParseError::InvalidValue { .. }), "{message}");
+        assert!(message.contains("--exact"), "{message}");
+    }
+
+    #[test]
+    fn test_find_role_rejects_flag_as_name_value_when_action_is_omitted() {
+        for input in [
+            "find role button --name --exact",
+            "find role button --name --name Submit",
+        ] {
+            let err = parse_command(&args(input), &default_flags())
+                .expect_err("a find flag is not a --name value");
+            assert!(
+                matches!(&err, ParseError::MissingArguments { .. }),
+                "{input}: {}",
+                err.format()
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_role_name_after_action_takes_next_token_literally() {
+        let cmd = parse_command(
+            &args("find role button click --name --exact"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["subaction"], "click");
+        assert_eq!(cmd["name"], "--exact");
+        assert_eq!(cmd["exact"], false);
+    }
+
+    #[test]
+    fn test_find_flags_after_action_are_accepted_for_every_locator() {
+        // Argv shape built by the MCP `find` tool: the action (explicit or a
+        // synthesized `click`) comes first, then text, `--name`, `--exact`.
+        for (input, action, subaction) in [
+            ("find testid fixture text --exact", "getbytestid", "text"),
+            ("find testid fixture click --exact", "getbytestid", "click"),
+            (
+                "find testid fixture fill hello --exact",
+                "getbytestid",
+                "fill",
+            ),
+            ("find first button click --exact", "nth", "click"),
+            ("find last button click --exact", "nth", "click"),
+            ("find text Submit click --name Cancel", "getbytext", "click"),
+        ] {
+            let cmd = parse_command(&args(input), &default_flags())
+                .unwrap_or_else(|e| panic!("{input}: {}", e.format()));
+            assert_eq!(cmd["action"], action, "{input}");
+            assert_eq!(cmd["subaction"], subaction, "{input}");
+        }
+        let cmd = parse_command(
+            &args("find testid fixture fill hello --exact"),
+            &default_flags(),
+        )
+        .unwrap();
         assert_eq!(cmd["value"], "hello");
     }
 
