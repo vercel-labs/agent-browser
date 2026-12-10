@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use tokio::sync::broadcast::error::RecvError;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::session_matches;
@@ -177,7 +178,14 @@ pub async fn trace_stop(
                     _ => {}
                 }
             }
-            Ok(Err(_)) => break,
+            Ok(Err(RecvError::Lagged(_))) => {
+                // The shared CDP event channel overflowed while Tracing.end was in
+                // flight, so some unrelated events were skipped. The tracing data
+                // itself is still delivered (usually through the IO stream), so keep
+                // waiting for Tracing.tracingComplete instead of aborting.
+                continue;
+            }
+            Ok(Err(RecvError::Closed)) => break,
             Err(_) => {
                 return Err("Tracing stop timed out after 30s".to_string());
             }
@@ -295,6 +303,7 @@ pub async fn profiler_stop(
 
     let mut events: Vec<Value> = Vec::new();
     let mut dropped = false;
+    let mut lagged = false;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
 
     loop {
@@ -321,7 +330,14 @@ pub async fn profiler_stop(
                     _ => {}
                 }
             }
-            Ok(Err(_)) => break,
+            Ok(Err(RecvError::Lagged(_))) => {
+                // The shared CDP event channel overflowed while Tracing.end was in
+                // flight: events were skipped, so record it and keep waiting for
+                // Tracing.tracingComplete rather than saving a silently truncated profile.
+                lagged = true;
+                continue;
+            }
+            Ok(Err(RecvError::Closed)) => break,
             Err(_) => {
                 return Err("Profiler stop timed out after 30s".to_string());
             }
@@ -359,7 +375,14 @@ pub async fn profiler_stop(
 
     let event_count = events.len();
     let mut result = json!({ "path": save_path, "eventCount": event_count });
-    if dropped {
+    if lagged {
+        result.as_object_mut().unwrap().insert(
+            "warning".to_string(),
+            Value::String(
+                "Tracing event buffer overflowed while stopping; some events dropped".to_string(),
+            ),
+        );
+    } else if dropped {
         result.as_object_mut().unwrap().insert(
             "warning".to_string(),
             Value::String(format!(
@@ -462,6 +485,18 @@ mod tests {
         fail_read: bool,
         collected_events: Vec<Value>,
     ) -> MockTracingServer {
+        mock_tracing_client_with_burst(chunks, fail_read, collected_events, 0).await
+    }
+
+    /// `burst` unrelated CDP events are emitted while `Tracing.end` is in flight,
+    /// before its response is written, so the shared broadcast channel (capacity
+    /// 4096) overflows and the subscriber observes `RecvError::Lagged`.
+    async fn mock_tracing_client_with_burst(
+        chunks: Vec<Value>,
+        fail_read: bool,
+        collected_events: Vec<Value>,
+        burst: usize,
+    ) -> MockTracingServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let closed = Arc::new(AtomicBool::new(false));
@@ -491,6 +526,22 @@ mod tests {
                         }
                         _ => json!({}),
                     };
+                }
+                if method == "Tracing.end" && burst > 0 {
+                    for _ in 0..burst {
+                        socket
+                            .send(
+                                json!({
+                                    "method": "Runtime.consoleAPICalled",
+                                    "sessionId": "test",
+                                    "params": { "type": "log", "args": [] },
+                                })
+                                .to_string()
+                                .into(),
+                            )
+                            .await
+                            .unwrap();
+                    }
                 }
                 socket.send(response.to_string().into()).await.unwrap();
                 if method == "Tracing.end" {
@@ -661,6 +712,58 @@ mod tests {
             true
         );
         assert_eq!(state.active, Some(Recorder::Trace));
+
+        server.client.close().await;
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn trace_stop_waits_past_lagged_events_and_reads_the_stream() {
+        let text = json!({ "traceEvents": [{ "name": "stream-event" }] }).to_string();
+        let chunks = vec![json!({ "data": text, "eof": true })];
+        let server = mock_tracing_client_with_burst(chunks, false, Vec::new(), 8_192).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.json");
+        let mut state = TracingState::new();
+
+        trace_start(&server.client, "test", &mut state)
+            .await
+            .unwrap();
+        let result = trace_stop(&server.client, "test", &mut state, path.to_str())
+            .await
+            .unwrap();
+
+        // The overflow must not end the wait before Tracing.tracingComplete, so the
+        // IO stream is still read and the saved trace is not empty.
+        assert_eq!(result["eventCount"], 1, "{result}");
+        assert!(server.closed.load(Ordering::SeqCst), "{result}");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["traceEvents"][0]["name"], "stream-event");
+
+        server.client.close().await;
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn profiler_stop_warns_when_events_lag_during_stop() {
+        let events = vec![json!({ "name": "profiler-event" })];
+        let server = mock_tracing_client_with_burst(Vec::new(), false, events, 8_192).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let mut state = TracingState::new();
+
+        profiler_start(&server.client, "test", &mut state, None)
+            .await
+            .unwrap();
+        let result = profiler_stop(&server.client, "test", &mut state, path.to_str())
+            .await
+            .unwrap();
+
+        // Events skipped by the overflow must surface as a warning instead of a
+        // silently truncated profile.
+        assert_eq!(result["eventCount"], 1, "{result}");
+        let warning = result["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("dropped"), "{result}");
 
         server.client.close().await;
         server.task.abort();

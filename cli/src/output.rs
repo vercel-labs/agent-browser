@@ -672,6 +672,30 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
     }
 }
 
+/// Human-readable `profiler stop` result: the saved-profile line for stdout and,
+/// when the daemon dropped events before writing the profile, the warning to
+/// print on stderr so a truncated profile is not mistaken for a complete one.
+fn format_profiler_stop_text(
+    data: &serde_json::Value,
+    opts: &OutputOptions,
+) -> (String, Option<String>) {
+    let event_count = data.get("eventCount").and_then(|c| c.as_u64()).unwrap_or(0);
+    let path = data.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let saved = format!(
+        "{} Profile saved to {} ({} events)",
+        color::success_indicator(),
+        color::green(path),
+        event_count
+    );
+    let warning = data
+        .get("warning")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|warning| !warning.is_empty())
+        .map(|warning| format_diagnostic(color::warning_indicator(), warning, opts));
+    (saved, warning)
+}
+
 fn format_webmcp_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     match action {
         Some("webmcp_list") => {
@@ -2829,12 +2853,13 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                     color::success_indicator(),
                     color::green(path)
                 ),
-                "profiler_stop" => println!(
-                    "{} Profile saved to {} ({} events)",
-                    color::success_indicator(),
-                    color::green(path),
-                    data.get("eventCount").and_then(|c| c.as_u64()).unwrap_or(0)
-                ),
+                "profiler_stop" => {
+                    let (saved, warning) = format_profiler_stop_text(data, opts);
+                    println!("{saved}");
+                    if let Some(warning) = warning {
+                        eprintln!("{warning}");
+                    }
+                }
                 "har_stop" => println!(
                     "{} HAR saved to {} ({} requests)",
                     color::success_indicator(),
@@ -6489,10 +6514,11 @@ mod tests {
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
         format_auth_result_text, format_diagnostic, format_get_attribute_text,
         format_network_request_line, format_observation, format_observation_with_nonce,
-        format_react_tree_text, format_request_detail_text, format_snapshot_delta,
-        format_snapshot_delta_body, format_snapshot_delta_hunks, format_started_text,
-        format_storage_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
-        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, OutputOptions,
+        format_profiler_stop_text, format_react_tree_text, format_request_detail_text,
+        format_snapshot_delta, format_snapshot_delta_body, format_snapshot_delta_hunks,
+        format_started_text, format_storage_text, format_vitals_text, format_webmcp_context,
+        format_webmcp_text, format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff,
+        OutputOptions,
     };
     use crate::color;
     use serde_json::json;
@@ -6850,6 +6876,47 @@ mod tests {
         let rendered = super::format_stream_status_text(Some("stream_status"), &data).unwrap();
 
         assert_eq!(rendered, "Streaming disabled");
+    }
+
+    #[test]
+    fn test_format_profiler_stop_text_reports_a_complete_profile() {
+        let data = json!({ "path": "/tmp/profile-1.json", "eventCount": 42 });
+
+        let (saved, warning) = format_profiler_stop_text(&data, &OutputOptions::default());
+
+        let expected = format!(
+            "{} Profile saved to {} (42 events)",
+            color::success_indicator(),
+            color::green("/tmp/profile-1.json")
+        );
+        assert_eq!(saved, expected);
+        assert_eq!(warning, None, "a complete profile must not warn");
+    }
+
+    #[test]
+    fn test_format_profiler_stop_text_surfaces_a_dropped_events_warning() {
+        let data = json!({
+            "path": "/tmp/profile-1.json",
+            "eventCount": 42,
+            "warning": "Tracing event buffer overflowed while stopping; some events dropped",
+        });
+
+        let (saved, warning) = format_profiler_stop_text(&data, &OutputOptions::default());
+
+        assert!(saved.contains("Profile saved to"), "{saved}");
+        let warning = warning.expect("a truncated profile must warn on stderr");
+        assert!(warning.contains("dropped"), "{warning}");
+
+        let blank = json!({
+            "path": "/tmp/profile-1.json",
+            "eventCount": 42,
+            "warning": "   ",
+        });
+        assert_eq!(
+            format_profiler_stop_text(&blank, &OutputOptions::default()).1,
+            None,
+            "a blank warning must stay quiet"
+        );
     }
 
     #[test]
