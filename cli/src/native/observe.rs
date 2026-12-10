@@ -404,6 +404,7 @@ struct SettleRules {
     grace: Duration,
     track_requests: bool,
     track_errors: bool,
+    auto_dialog: bool,
 }
 
 /// The in-flight requests, failures, and page errors seen between the action
@@ -435,9 +436,17 @@ impl SettleTracker<'_> {
         let params = &event.params;
         let session = event.session_id.clone();
         match event.method.as_str() {
-            // A dialog blocks the snapshot, so it is checked even when policy
-            // denies every signal this step could otherwise report.
-            "Page.javascriptDialogOpening" => Ingested::Dialog,
+            // A dialog that needs the agent blocks the snapshot, so it is checked
+            // even when policy denies every signal this step could report. Alerts
+            // and beforeunload dialogs auto-dismissed by `auto_dialog` do not.
+            "Page.javascriptDialogOpening" => {
+                let dialog_type = params.get("type").and_then(Value::as_str).unwrap_or("");
+                if super::interaction::dialog_needs_attention(dialog_type, self.rules.auto_dialog) {
+                    Ingested::Dialog
+                } else {
+                    Ingested::Ignored
+                }
+            }
             "Network.requestWillBeSent" if self.rules.track_requests => {
                 self.request_started(params, session)
             }
@@ -768,6 +777,7 @@ async fn settle_with_state(
         grace: NETWORK_SETTLE_GRACE,
         track_requests,
         track_errors,
+        auto_dialog: state.auto_dialog,
     };
     let page_url = if track_requests || track_errors {
         match state.browser.as_ref() {
@@ -799,6 +809,7 @@ pub(crate) async fn settle_tap_for_test(
             grace: NETWORK_SETTLE_GRACE,
             track_requests: true,
             track_errors: true,
+            auto_dialog: true,
         },
     )
     .await
@@ -1977,11 +1988,15 @@ mod tests {
         ))
     }
 
-    fn dialog_opening() -> CdpEvent {
+    fn dialog_opening_kind(kind: &str) -> CdpEvent {
         top(net_event(
             "Page.javascriptDialogOpening",
-            json!({ "message": "hi", "type": "alert" }),
+            json!({ "message": "hi", "type": kind }),
         ))
+    }
+
+    fn dialog_opening() -> CdpEvent {
+        dialog_opening_kind("confirm")
     }
 
     fn sessions(names: &[&str]) -> HashSet<String> {
@@ -1994,6 +2009,7 @@ mod tests {
             grace: NETWORK_SETTLE_GRACE,
             track_requests,
             track_errors,
+            auto_dialog: true,
         }
     }
 
@@ -2497,6 +2513,61 @@ mod tests {
     async fn a_dialog_during_the_settle_skips_the_snapshot() {
         tokio::time::pause();
         let resp = attach_with_tap(vec![dialog_opening()]).await;
+        assert_eq!(resp["data"]["observation"], json!({ "skipped": "dialog" }));
+    }
+
+    #[tokio::test]
+    async fn an_auto_dismissed_alert_during_settle_still_snapshots() {
+        tokio::time::pause();
+        for kind in ["alert", "beforeunload"] {
+            let mut state = DaemonState::new();
+            state.active_iframe_sessions.insert("top".to_string());
+            assert!(state.auto_dialog);
+            let mut resp = json!({ "success": true, "data": { "clicked": "#go" } });
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            for event in [
+                request_started("GET", "Fetch", "https://app.example/api/ping", "1"),
+                loading_finished("1"),
+                dialog_opening_kind(kind),
+            ] {
+                tx.try_send(event).expect("queued event");
+            }
+            attach_with(
+                &commands("click"),
+                &mut state,
+                &mut resp,
+                Some(ObserveNetworkTap {
+                    rx,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }),
+                OBSERVE_TIMEOUT,
+                |_cmd, _state| Box::pin(async { Ok(json!({ "tree": "- button \"ok\"" })) }),
+            )
+            .await;
+            drop(tx);
+            assert!(
+                resp["data"]["observation"].get("skipped").is_none(),
+                "{kind} should not skip with auto_dialog on: {resp}"
+            );
+            assert_eq!(
+                resp["data"]["observation"]["network"]["settled"],
+                json!(true),
+                "{kind} should still finish settling: {resp}"
+            );
+            assert_eq!(
+                resp["data"]["observation"]["tree"],
+                json!("- button \"ok\""),
+                "{kind} should keep its snapshot: {resp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alert_during_settle_skips_when_auto_dialog_is_off() {
+        tokio::time::pause();
+        let mut state = DaemonState::new();
+        state.auto_dialog = false;
+        let resp = attach_with_tap_state(&mut state, vec![dialog_opening_kind("alert")]).await;
         assert_eq!(resp["data"]["observation"], json!({ "skipped": "dialog" }));
     }
 
