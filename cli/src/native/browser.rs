@@ -257,20 +257,9 @@ fn active_page_index_after_add(
     }
 }
 
-/// Machine-readable codes for commands that reject an unmet precondition. An
-/// error message carries one as a `<code>: ` prefix.
-const PRECONDITION_CODES: [&str; 6] = [
-    "file_not_found",
-    "not_file_input",
-    "no_baseline",
-    "baseline_mismatch",
-    "no_har_recording",
-    "unsupported_event_group",
-];
-
+/// The precondition code an error declares, from the shared code list.
 pub fn precondition_code(error: &str) -> Option<&'static str> {
-    let (code, _) = error.split_once(": ")?;
-    PRECONDITION_CODES.iter().copied().find(|c| *c == code)
+    super::error_code::precondition_code(error)
 }
 
 const HTML_TAGS: &[&str] = &[
@@ -471,16 +460,13 @@ fn ensure_file_input(selector: &str, describe: &Value) -> Result<(), String> {
 
 /// Converts common error messages into AI-friendly, actionable descriptions.
 pub fn to_ai_friendly_error(error: &str) -> String {
-    if error.starts_with(TAB_GONE_PREFIX) || error.starts_with(PAGE_WEDGED_PREFIX) {
+    if super::error_code::declared_code(error).is_some() {
         return error.to_string();
     }
     if super::forms::form_error_code(error).is_some() {
         return error.to_string();
     }
     let lower = error.to_lowercase();
-    if precondition_code(error).is_some() {
-        return error.to_string();
-    }
     // Classify a genuine locator miss first: its anchored shape ("No element
     // found: ...") echoes the selector/name, which may itself contain a word like
     // "timeout" or "intercept". The broad substring checks below would otherwise
@@ -1117,7 +1103,7 @@ impl BrowserManager {
             }
             _ => {
                 return Err(format!(
-                    "Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
+                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
                     engine
                 ));
             }

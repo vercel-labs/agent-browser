@@ -30,7 +30,7 @@ impl AppiumManager {
         {
             WebDriverClient::wait_until_ready(&endpoint, startup_timeout)
                 .await
-                .map_err(|error| format!("Appium is not ready: {error}"))?;
+                .map_err(|error| format!("driver_failed_to_start: Appium is not ready: {error}"))?;
             return Ok((
                 Self {
                     appium_process: None,
@@ -47,7 +47,9 @@ impl AppiumManager {
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
             manager.kill_process();
-            return Err(format!("Appium failed to become ready: {error}"));
+            return Err(format!(
+                "driver_failed_to_start: Appium failed to become ready: {error}"
+            ));
         }
 
         Ok((manager, endpoint))
@@ -170,11 +172,12 @@ fn launch_appium(port: u16) -> Result<Child, String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| {
-                format!(
-                    "Failed to launch Appium. Install it with: npm install -g appium. Error: {}",
-                    e
-                )
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    "driver_not_installed: Appium not found. Install it with: npm install -g appium"
+                        .to_string()
+                }
+                _ => format!("driver_failed_to_start: Failed to launch Appium: {error}"),
             }),
     }
 }

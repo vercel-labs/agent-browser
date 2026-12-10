@@ -137,7 +137,7 @@ pub async fn launch_obscura(options: &ObscuraLaunchOptions) -> Result<ObscuraPro
     let binary_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_obscura().ok_or(
-            "Obscura not found. Install it from https://github.com/h4ckf0r0day/obscura or use --executable-path.",
+            "engine_not_installed: Obscura not found. Install it from https://github.com/h4ckf0r0day/obscura or use --executable-path.",
         )?,
     };
 
@@ -298,7 +298,7 @@ mod tests {
         .await
         .err()
         .expect("missing explicit executable must fail");
-        assert!(error.contains("Failed to launch Obscura"), "{error}");
+        assert!(error.contains("engine_not_installed"), "{error}");
         assert!(error.contains("missing-obscura"), "{error}");
     }
 

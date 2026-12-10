@@ -863,7 +863,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_OPEN,
             "Open page",
-            "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values.",
+            "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values. Engine and driver failures set response.code to engine_not_installed, engine_unsupported_version, driver_not_installed, driver_failed_to_start, remote_automation_disabled, unknown_engine, or unknown_provider, and a command the running backend cannot run sets action_unsupported.",
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
@@ -7345,6 +7345,24 @@ mod tests {
             "{} is out of date. Run `pnpm mcp-tools:sync`.",
             path.display()
         );
+    }
+
+    /// The open description names every engine and driver code the daemon can
+    /// return, so an agent reading the schema can branch on them.
+    #[test]
+    fn open_description_names_every_engine_error_code() {
+        let description = tools()
+            .into_iter()
+            .find(|tool| tool["name"] == TOOL_OPEN)
+            .and_then(|tool| tool["description"].as_str().map(str::to_string))
+            .unwrap();
+
+        for code in crate::native::error_code::ENGINE_CODES {
+            assert!(
+                description.contains(code),
+                "the open description must document `{code}`: {description}"
+            );
+        }
     }
 
     /// The connect description and the CLI's `attach_required` error agree: a

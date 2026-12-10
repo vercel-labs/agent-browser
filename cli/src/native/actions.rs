@@ -39,6 +39,7 @@ use super::diff;
 use super::dom_walk::DOM_ACCESS_JS;
 use super::downloads::{DownloadLedger, DownloadState};
 use super::element::RefMap;
+use super::error_code;
 use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
@@ -5514,7 +5515,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                         let next = state.settings.plan(patch).next;
                         let context =
                             auto_launch_error_context(&next.connection(), next.engine().as_deref());
-                        format!("{context}: {error}")
+                        error_code::wrap_preserving_code(context, error)
                     };
                     let mut resp = error_response(&id, &message);
                     attach_settings_outcome(&mut resp, &settings_outcome);
@@ -5651,7 +5652,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 let message = if e.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
                     e
                 } else {
-                    format!("{}: {}", context, e)
+                    error_code::wrap_preserving_code(context, e)
                 };
                 let mut resp = error_response(&id, &message);
                 attach_settings_outcome(&mut resp, &settings_outcome);
@@ -7825,7 +7826,10 @@ async fn launch_browser_from_settings(
                 Err(e) => {
                     let cleanup_error = close_active_provider_session(state).await.err();
                     return Err(combine_provider_failure(
-                        format!("Provider '{}' connection failed: {}", p, e),
+                        error_code::wrap_preserving_code(
+                            &format!("Provider '{}' connection failed", p),
+                            e,
+                        ),
                         cleanup_error,
                     ));
                 }
@@ -21885,15 +21889,9 @@ fn error_response(id: &str, error: &str) -> Value {
     });
     // Machine-readable code for "the bound tab no longer exists" so scripts
     // using --json can match on it instead of parsing the message.
-    if error.starts_with(super::browser::TAB_GONE_PREFIX) {
-        resp["code"] = json!("tab_gone");
-    } else if error.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
-        resp["code"] = json!("attach_required");
-    } else if error.starts_with(super::browser::PAGE_WEDGED_PREFIX) {
-        resp["code"] = json!("page_wedged");
-    } else if let Some(code) = forms::form_error_code(error) {
+    if let Some(code) = error_code::declared_code(error) {
         resp["code"] = json!(code);
-    } else if let Some(code) = super::browser::precondition_code(error) {
+    } else if let Some(code) = forms::form_error_code(error) {
         resp["code"] = json!(code);
     } else if let Some((code, _)) = error.split_once(": ") {
         if code.starts_with("webmcp_") {
@@ -22186,12 +22184,18 @@ pub(crate) mod tests {
         let error = bidi::actions::execute("unknown_action", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`unknown_action` is not supported on BiDi");
+        assert_eq!(
+            error,
+            "action_unsupported: `unknown_action` is not supported on BiDi"
+        );
         assert!(state.pending_confirmation.is_some());
         let error = bidi::actions::execute("confirm", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`confirm` is not supported on BiDi");
+        assert_eq!(
+            error,
+            "action_unsupported: `confirm` is not supported on BiDi"
+        );
         assert!(state.pending_confirmation.is_some());
 
         let response = execute_command(
@@ -22202,7 +22206,7 @@ pub(crate) mod tests {
         assert_eq!(response["success"], false);
         assert_eq!(
             response["error"],
-            "`webmcp_result` requires Chrome (CDP) and is not supported on BiDi"
+            "action_unsupported: `webmcp_result` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.pending_confirmation.is_some());
 
@@ -42717,7 +42721,7 @@ mod firefox_routing_tests {
         let resp = execute_command(&json!({"id":"1","action":"vitals"}), &mut state).await;
         assert_eq!(
             resp["error"],
-            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
+            "action_unsupported: `vitals` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.bidi.is_none(), "no browser was launched");
     }
@@ -43172,5 +43176,66 @@ mod port_selection_tests {
         ] {
             assert!(requested_driver_port(&refused).is_err(), "{refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod coded_launch_tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+
+    const ENV: &[&str] = &[
+        "AGENT_BROWSER_ENGINE",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_EXECUTABLE_PATH",
+    ];
+
+    #[tokio::test]
+    async fn an_explicit_launch_keeps_the_engine_code() {
+        let guard = EnvGuard::new(ENV);
+        for name in ENV {
+            guard.remove(name);
+        }
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "engine": "bogus" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["code"], "unknown_engine", "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("unknown_engine: ")),
+            "{resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_implicit_open_keeps_the_engine_code() {
+        let guard = EnvGuard::new(ENV);
+        for name in ENV {
+            guard.remove(name);
+        }
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Engine, json!("bogus"));
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "navigate", "url": "about:blank" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["code"], "unknown_engine", "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("unknown_engine: Auto-launch failed: ")),
+            "{resp}"
+        );
     }
 }

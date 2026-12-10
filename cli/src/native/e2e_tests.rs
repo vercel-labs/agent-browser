@@ -1318,13 +1318,21 @@ async fn test_obscura_launch_uses_request_proxy_bypass() {
     );
     env.remove("XDG_RUNTIME_DIR");
     env.remove("AGENT_BROWSER_NAMESPACE");
-    for (options, expected) in [
-        (json!({"proxyBypass": "localhost"}), "--proxy-bypass"),
-        (json!({"proxyBypass": null}), "Failed to launch Obscura"),
-        (json!({"proxy": {"bypass": "localhost"}}), "--proxy-bypass"),
+    for (options, expected, code) in [
+        (json!({"proxyBypass": "localhost"}), "--proxy-bypass", None),
+        (
+            json!({"proxyBypass": null}),
+            "engine_not_installed",
+            Some("engine_not_installed"),
+        ),
+        (
+            json!({"proxy": {"bypass": "localhost"}}),
+            "--proxy-bypass",
+            None,
+        ),
         // A launch that names no bypass defers to the running one; the CLI
         // clears it with an explicit null.
-        (json!({}), "--proxy-bypass"),
+        (json!({}), "--proxy-bypass", None),
     ] {
         let mut state = DaemonState::new();
         let mut request = json!({
@@ -1343,6 +1351,9 @@ async fn test_obscura_launch_uses_request_proxy_bypass() {
                 .is_some_and(|error| error.contains(expected)),
             "{resp}"
         );
+        if let Some(code) = code {
+            assert_eq!(resp["code"], code, "{resp}");
+        }
     }
 }
 

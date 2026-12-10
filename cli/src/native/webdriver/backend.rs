@@ -7,7 +7,7 @@ use url::Url;
 use super::super::bidi::client::BidiClient;
 use super::super::bidi::session::{BidiLink, SessionEnd, CORE_CONTEXT_EVENTS};
 use super::appium::AppiumManager;
-use super::client::{WebDriverClient, ELEMENT_KEY};
+use super::client::{ProtocolError, WebDriverClient, ELEMENT_KEY};
 use super::driver::DriverProcess;
 use crate::native::browser::format_tab_id;
 use crate::native::connect::{is_loopback_url, Endpoint};
@@ -16,6 +16,7 @@ use crate::native::dom_walk::DOM_ACCESS_JS;
 use crate::native::element::{
     actionability_js, blocker_at_js, intercepted_error, not_actionable_error, parse_ref, RefMap,
 };
+use crate::native::error_code;
 use crate::native::state::StorageEntry;
 
 const BIDI_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -180,6 +181,10 @@ pub(crate) enum OwnedDriver {
 }
 
 impl OwnedDriver {
+    fn is_safari(&self) -> bool {
+        matches!(self, OwnedDriver::Local(process) if process.driver.is_safari())
+    }
+
     fn owns_process(&self) -> bool {
         match self {
             OwnedDriver::Local(_) => true,
@@ -1254,14 +1259,15 @@ pub async fn open(
     owned_driver: Option<OwnedDriver>,
 ) -> Result<Opened, String> {
     let (retry_without_bidi, negotiated) = request_bidi(&capabilities);
+    let safari = owned_driver.as_ref().is_some_and(OwnedDriver::is_safari);
     let client = match WebDriverClient::new_session(endpoint, negotiated).await {
         Ok(client) => client,
         Err(error) if retry_without_bidi && error.rejects_bidi_capability() => {
             WebDriverClient::new_session(endpoint, capabilities)
                 .await
-                .map_err(String::from)?
+                .map_err(|error| session_creation_error(error, safari))?
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(session_creation_error(error, safari)),
     };
 
     if let Some(target) = bidi_target(
@@ -1301,6 +1307,16 @@ pub async fn open(
         client,
         owned_driver,
     )))
+}
+
+/// Reports a refused session, naming Safari's automation setting only when the
+/// refusal came from the Safari this launch started.
+fn session_creation_error(error: ProtocolError, safari: bool) -> String {
+    if safari && error.is_remote_automation_disabled() {
+        error_code::remote_automation_disabled()
+    } else {
+        error.to_string()
+    }
 }
 
 /// Proves the socket is bound to the HTTP session, and that the core context events this daemon
@@ -2578,5 +2594,23 @@ mod tests {
             panic!("no socket was offered");
         };
         assert!(!session.is_ios_appium());
+    }
+
+    #[tokio::test]
+    async fn an_automation_refusal_is_coded_only_for_safari() {
+        let server = spawn_http(|_| {
+            HttpReply::status(
+                "500 Internal Server Error",
+                r#"{"value":{"error":"session not created","message":"Could not create a session: You must enable the 'Allow Remote Automation' option in Safari's Develop menu to control Safari via WebDriver.","stacktrace":""}}"#,
+            )
+        })
+        .await;
+        let error = WebDriverClient::new_session(&endpoint(server.port, Vec::new()), json!({}))
+            .await
+            .err()
+            .expect("a refused session must fail");
+
+        assert!(session_creation_error(error.clone(), true).contains("remote_automation_disabled"));
+        assert!(!session_creation_error(error, false).contains("remote_automation_disabled"));
     }
 }
