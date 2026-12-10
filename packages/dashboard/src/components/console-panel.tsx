@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAtomValue, useSetAtom } from "jotai/react";
-import type { ConsoleEntry } from "@/types";
+import type { ConsoleEntry, PageErrorMessage } from "@/types";
 import { consoleLogsAtom, clearConsoleLogsAtom } from "@/store/stream";
 import { activeSessionNameAtom } from "@/store/sessions";
 import { execCommand, sessionArgs } from "@/lib/exec";
@@ -45,15 +45,16 @@ function entryLevel(e: ConsoleEntry): string {
   return e.type === "page_error" ? "error" : e.level;
 }
 
+function errorLocation(e: PageErrorMessage): string {
+  const position = [e.line, e.column].filter((value) => value != null).join(":");
+  if (e.url && position) return `${e.url}:${position}`;
+  return e.url ?? position;
+}
+
 function entryText(e: ConsoleEntry): string {
   if (e.type === "page_error") {
-    let text = e.text;
-    if (e.line != null) {
-      text += ` (${e.line}`;
-      if (e.column != null) text += `:${e.column}`;
-      text += ")";
-    }
-    return text;
+    const where = errorLocation(e);
+    return where ? `${e.text} (${where})` : e.text;
   }
   return e.text;
 }

@@ -3,9 +3,11 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
-use super::cdp::chrome::{auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions};
+use super::cdp::chrome::{
+    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
+};
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
 };
@@ -255,19 +257,9 @@ fn active_page_index_after_add(
     }
 }
 
-/// Machine-readable codes for commands that reject an unmet precondition. An
-/// error message carries one as a `<code>: ` prefix.
-const PRECONDITION_CODES: [&str; 5] = [
-    "file_not_found",
-    "not_file_input",
-    "no_baseline",
-    "baseline_mismatch",
-    "no_har_recording",
-];
-
+/// The precondition code an error declares, from the shared code list.
 pub fn precondition_code(error: &str) -> Option<&'static str> {
-    let (code, _) = error.split_once(": ")?;
-    PRECONDITION_CODES.iter().copied().find(|c| *c == code)
+    super::error_code::precondition_code(error)
 }
 
 const HTML_TAGS: &[&str] = &[
@@ -468,16 +460,13 @@ fn ensure_file_input(selector: &str, describe: &Value) -> Result<(), String> {
 
 /// Converts common error messages into AI-friendly, actionable descriptions.
 pub fn to_ai_friendly_error(error: &str) -> String {
-    if error.starts_with(TAB_GONE_PREFIX) || error.starts_with(PAGE_WEDGED_PREFIX) {
+    if super::error_code::declared_code(error).is_some() {
         return error.to_string();
     }
     if super::forms::form_error_code(error).is_some() {
         return error.to_string();
     }
     let lower = error.to_lowercase();
-    if precondition_code(error).is_some() {
-        return error.to_string();
-    }
     // Classify a genuine locator miss first: its anchored shape ("No element
     // found: ...") echoes the selector/name, which may itself contain a word like
     // "timeout" or "intercept". The broad substring checks below would otherwise
@@ -700,12 +689,28 @@ enum LifecycleWaitError {
     StreamClosed,
 }
 
+/// Page events that report a navigation's commit and its load completion. A
+/// dedicated tap for these keeps a heavy page's event volume from dropping them.
+const NAVIGATION_EVENTS: &[&str] = &[
+    "Page.frameNavigated",
+    "Page.loadEventFired",
+    "Page.domContentEventFired",
+];
+
 /// Error returned when a load-state wait exceeds the caller's timeout budget.
 pub(crate) fn load_state_timeout_error(wait_until: WaitUntil, timeout: Duration) -> String {
     format!(
         "Timed out after {}ms waiting for load state '{}'",
         timeout.as_millis(),
         wait_until.label()
+    )
+}
+
+/// Error returned when the navigation did not start within its budget.
+fn navigation_timeout_error(timeout: Duration) -> String {
+    format!(
+        "Timed out after {}ms waiting for the page to start navigating",
+        timeout.as_millis()
     )
 }
 
@@ -887,7 +892,6 @@ pub struct BrowserManager {
     /// pin and this session explicitly promotes the tab.
     observed_control_sessions: HashMap<String, String>,
     active_page_index: usize,
-    default_timeout_ms: u64,
     /// Stored download path from launch options, re-applied to new contexts (e.g., recording)
     pub download_path: Option<String>,
     /// Whether to ignore HTTPS certificate errors, re-applied to new contexts (e.g., recording)
@@ -1072,6 +1076,7 @@ impl BrowserManager {
 
     pub async fn launch(options: LaunchOptions, engine: Option<&str>) -> Result<Self, String> {
         let engine = engine.unwrap_or("chrome");
+        let deadline = Instant::now() + CHROME_STARTUP_BUDGET;
 
         match engine {
             "chrome" => {
@@ -1098,7 +1103,7 @@ impl BrowserManager {
             }
             _ => {
                 return Err(format!(
-                    "Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
+                    "unknown_engine: Unknown engine '{}'. Supported engines: chrome, lightpanda, obscura, firefox",
                     engine
                 ));
             }
@@ -1133,9 +1138,19 @@ impl BrowserManager {
                 (url, BrowserProcess::Obscura(ob))
             }
             _ => {
-                let chrome = tokio::task::spawn_blocking(move || launch_chrome(&options))
-                    .await
-                    .map_err(|e| format!("Chrome launch task failed: {}", e))??;
+                let mut launch =
+                    tokio::task::spawn_blocking(move || launch_chrome(&options, deadline));
+                let chrome = match tokio::time::timeout_at(deadline.into(), &mut launch).await {
+                    Ok(Ok(Ok(chrome))) => chrome,
+                    Ok(Ok(Err(error))) => return Err(error),
+                    Ok(Err(join)) => return Err(format!("Chrome launch task failed: {}", join)),
+                    Err(_) => {
+                        tokio::spawn(async move {
+                            let _ = launch.await;
+                        });
+                        return Err(chrome_startup_timeout());
+                    }
+                };
                 let url = chrome.ws_url.clone();
                 (url, BrowserProcess::Chrome(chrome))
             }
@@ -1146,7 +1161,8 @@ impl BrowserManager {
         } else if engine == "obscura" {
             initialize_obscura_manager(ws_url, process).await?
         } else {
-            let client = Arc::new(CdpClient::connect(&ws_url).await?);
+            let client =
+                Arc::new(within_launch_deadline(deadline, CdpClient::connect(&ws_url)).await?);
             let mut manager = Self {
                 client,
                 browser_process: Some(process),
@@ -1155,7 +1171,6 @@ impl BrowserManager {
                 tab_keep: HashMap::new(),
                 observed_control_sessions: HashMap::new(),
                 active_page_index: 0,
-                default_timeout_ms: 25_000,
                 download_path: download_path.clone(),
                 ignore_https_errors,
                 visited_origins: HashSet::new(),
@@ -1168,7 +1183,9 @@ impl BrowserManager {
                 headless,
                 product_checked: false,
             };
-            if let Err(error) = manager.discover_and_attach_targets().await {
+            if let Err(error) =
+                within_launch_deadline(deadline, manager.discover_and_attach_targets()).await
+            {
                 let _ = manager
                     .close_with_timeout(Some(FAILED_INITIALIZATION_CLOSE_TIMEOUT))
                     .await;
@@ -1188,39 +1205,55 @@ impl BrowserManager {
         };
 
         if ignore_https_errors {
-            let _ = manager
-                .client
-                .send_command(
-                    "Security.setIgnoreCertificateErrors",
-                    Some(json!({ "ignore": true })),
-                    Some(&session_id),
-                )
-                .await;
+            within_launch_deadline(deadline, async {
+                let _ = manager
+                    .client
+                    .send_command(
+                        "Security.setIgnoreCertificateErrors",
+                        Some(json!({ "ignore": true })),
+                        Some(&session_id),
+                    )
+                    .await;
+                Ok(())
+            })
+            .await?;
         }
 
         if let Some(ref ua) = user_agent {
-            let _ = manager
-                .client
-                .send_command(
-                    "Emulation.setUserAgentOverride",
-                    Some(json!({ "userAgent": ua })),
-                    Some(&session_id),
-                )
-                .await;
+            within_launch_deadline(deadline, async {
+                let _ = manager
+                    .client
+                    .send_command(
+                        "Emulation.setUserAgentOverride",
+                        Some(json!({ "userAgent": ua })),
+                        Some(&session_id),
+                    )
+                    .await;
+                Ok(())
+            })
+            .await?;
         }
 
         if let Some(ref scheme) = color_scheme {
-            let _ = manager
-                .client
-                .send_command(
-                    "Emulation.setEmulatedMedia",
-                    Some(json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] })),
-                    Some(&session_id),
-                )
-                .await;
+            within_launch_deadline(deadline, async {
+                let _ = manager
+                    .client
+                    .send_command(
+                        "Emulation.setEmulatedMedia",
+                        Some(json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] })),
+                        Some(&session_id),
+                    )
+                    .await;
+                Ok(())
+            })
+            .await?;
         }
 
-        manager.enable_download_events().await;
+        within_launch_deadline(deadline, async {
+            manager.enable_download_events().await;
+            Ok(())
+        })
+        .await?;
 
         Ok(manager)
     }
@@ -1435,7 +1468,6 @@ impl BrowserManager {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -2091,38 +2123,66 @@ impl BrowserManager {
         }
     }
 
-    pub async fn navigate(&mut self, url: &str, wait_until: WaitUntil) -> Result<Value, String> {
+    /// Navigates the active page and reports its url, title, and target.
+    ///
+    /// A same-document navigation returns without waiting, since no lifecycle
+    /// event follows it.
+    pub async fn navigate(
+        &mut self,
+        url: &str,
+        wait_until: WaitUntil,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
         let session_id = self.active_session_id()?.to_string();
-        let mut lifecycle_rx = self.client.subscribe();
+        let mut events = matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)
+            .then(|| self.client.subscribe_methods(NAVIGATION_EVENTS));
+        let network_events =
+            (wait_until == WaitUntil::NetworkIdle).then(|| self.client.subscribe());
+        let timeout = Duration::from_millis(timeout_ms);
+        let deadline = Instant::now() + timeout;
 
-        let nav_result: PageNavigateResult = self
-            .client
-            .send_command_typed(
+        let nav_result: PageNavigateResult = match tokio::time::timeout(
+            remaining_budget(deadline),
+            self.client.send_command_typed(
                 "Page.navigate",
                 &PageNavigateParams {
                     url: url.to_string(),
                     referrer: None,
                 },
                 Some(&session_id),
-            )
-            .await?;
+            ),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(navigation_timeout_error(timeout)),
+        };
 
         if let Some(ref error_text) = nav_result.error_text {
             return Err(format!("Navigation failed: {}", error_text));
         }
 
-        // Only wait for lifecycle events if Chrome created a new loader (full navigation).
-        // If loader_id is None, it was a same-document navigation (e.g., hash routing)
-        // which does not fire Page.loadEventFired or Page.domContentEventFired.
-        if nav_result.loader_id.is_some() && wait_until != WaitUntil::None {
-            let timeout = Duration::from_millis(self.default_timeout_ms);
-            self.wait_for_lifecycle(wait_until, &session_id, &mut lifecycle_rx, timeout)
-                .await
-                .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))?;
+        if let Some(loader_id) = nav_result.loader_id.as_deref() {
+            self.wait_for_lifecycle(
+                wait_until,
+                &session_id,
+                Some((nav_result.frame_id.as_str(), loader_id)),
+                events.as_mut(),
+                network_events,
+                deadline,
+            )
+            .await
+            .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))?;
         }
 
-        let page_url = self.get_url().await.unwrap_or_else(|_| url.to_string());
-        let title = self.get_title().await.unwrap_or_default();
+        let page_url = self
+            .navigation_read("location.href", deadline)
+            .await
+            .unwrap_or_else(|| url.to_string());
+        let title = self
+            .navigation_read("document.title", deadline)
+            .await
+            .unwrap_or_default();
 
         // Track visited origin for cross-origin localStorage collection in save_state
         if let Ok(parsed) = url::Url::parse(&page_url) {
@@ -2144,43 +2204,69 @@ impl BrowserManager {
         Ok(json!({ "url": page_url, "title": title, "targetId": target_id }))
     }
 
+    /// Waits until `session_id` reports `wait_until`, bounded by `deadline`.
+    ///
+    /// `commit` names the navigation the wait belongs to: its completion event
+    /// only counts after that navigation commits, so a load event from the
+    /// document being replaced cannot end the wait.
     async fn wait_for_lifecycle(
         &self,
         wait_until: WaitUntil,
         session_id: &str,
-        rx: &mut broadcast::Receiver<CdpEvent>,
-        timeout: Duration,
+        commit: Option<(&str, &str)>,
+        events: Option<&mut mpsc::UnboundedReceiver<CdpEvent>>,
+        network: Option<broadcast::Receiver<CdpEvent>>,
+        deadline: Instant,
     ) -> Result<(), LifecycleWaitError> {
-        let event_name = match wait_until {
+        let method = match wait_until {
+            WaitUntil::None => return Ok(()),
+            WaitUntil::NetworkIdle => {
+                let mut network = network.unwrap_or_else(|| self.client.subscribe());
+                return poll_network_idle(session_id, &mut network, remaining_budget(deadline))
+                    .await
+                    .map_err(|_| LifecycleWaitError::TimedOut);
+            }
             WaitUntil::Load => "Page.loadEventFired",
             WaitUntil::DomContentLoaded => "Page.domContentEventFired",
-            WaitUntil::NetworkIdle => {
-                return poll_network_idle(session_id, rx, timeout)
-                    .await
-                    .map_err(|_| LifecycleWaitError::TimedOut)
-            }
-            WaitUntil::None => return Ok(()),
         };
-
-        tokio::time::timeout(timeout, async {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if event.method == event_name
-                            && session_matches(Some(session_id), event.session_id.as_deref())
-                        {
-                            return Ok(());
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err(LifecycleWaitError::StreamClosed)
-                    }
-                }
+        let mut fallback;
+        let events = match events {
+            Some(events) => events,
+            None => {
+                fallback = self.client.subscribe_methods(NAVIGATION_EVENTS);
+                &mut fallback
             }
-        })
+        };
+        wait_for_lifecycle_event(method, session_id, commit, events, deadline).await
+    }
+
+    /// Reads a value for the navigation result within the navigation budget, so
+    /// a renderer that stops answering cannot hold the command past it.
+    async fn navigation_read(&self, expression: &str, deadline: Instant) -> Option<String> {
+        let session_id = self.active_session_id().ok()?.to_string();
+        let params = EvaluateParams {
+            expression: expression.to_string(),
+            return_by_value: Some(true),
+            await_promise: Some(false),
+        };
+        let result = tokio::time::timeout(
+            remaining_budget(deadline),
+            self.client
+                .send_command_typed::<EvaluateParams, EvaluateResult>(
+                    "Runtime.evaluate",
+                    &params,
+                    Some(&session_id),
+                ),
+        )
         .await
-        .map_err(|_| LifecycleWaitError::TimedOut)?
+        .ok()?
+        .ok()?;
+        result
+            .result
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_string)
     }
 
     pub async fn get_url(&self) -> Result<String, String> {
@@ -2333,13 +2419,10 @@ impl BrowserManager {
         self.evaluate(expression, None).await
     }
 
-    /// Wait for a page lifecycle state using the caller's timeout budget.
+    /// Waits for a page lifecycle state within the caller's timeout budget.
     ///
-    /// The caller owns the deadline: `wait --load` and `waitforloadstate` pass
-    /// the command timeout (explicit `--timeout` or the configured default)
-    /// instead of the browser's built-in default, so a larger budget is
-    /// actually waited out. The ready-state probe and the event wait share one
-    /// deadline, so a slow probe cannot extend the total wait past the budget.
+    /// The ready-state probe and the event wait share one deadline, so a slow
+    /// probe cannot extend the total wait past the budget.
     pub async fn wait_for_lifecycle_external(
         &self,
         wait_until: WaitUntil,
@@ -2350,7 +2433,8 @@ impl BrowserManager {
         let deadline = Instant::now() + timeout;
         // Subscribe before probing so a lifecycle event that fires between
         // the probe and the wait cannot be missed.
-        let mut rx = self.client.subscribe();
+        let mut events = matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)
+            .then(|| self.client.subscribe_methods(NAVIGATION_EVENTS));
 
         // `wait_for_lifecycle` waits for the NEXT lifecycle event, which is
         // right mid-navigation but wrong for a standalone `wait --load`: a
@@ -2392,9 +2476,16 @@ impl BrowserManager {
             }
         }
 
-        self.wait_for_lifecycle(wait_until, session_id, &mut rx, remaining_budget(deadline))
-            .await
-            .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))
+        self.wait_for_lifecycle(
+            wait_until,
+            session_id,
+            None,
+            events.as_mut(),
+            None,
+            deadline,
+        )
+        .await
+        .map_err(|error| lifecycle_wait_error(wait_until, timeout, error))
     }
 
     pub async fn close(&mut self) -> Result<(), String> {
@@ -2518,7 +2609,6 @@ impl BrowserManager {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -3943,6 +4033,59 @@ impl BrowserManager {
 /// How long the network must be quiet to count as idle.
 pub const NETWORK_IDLE_MS: u64 = 500;
 
+/// Waits for `method` on `session_id` from a dedicated tap, bounded by `deadline`.
+///
+/// The wait arms only when the navigation's own loader commits, so neither the
+/// document it replaces nor an older commit can satisfy it. A later commit for
+/// the same frame supersedes that document, and the wait then ends on the load
+/// of the document the frame actually holds.
+async fn wait_for_lifecycle_event(
+    method: &str,
+    session_id: &str,
+    commit: Option<(&str, &str)>,
+    events: &mut mpsc::UnboundedReceiver<CdpEvent>,
+    deadline: Instant,
+) -> Result<(), LifecycleWaitError> {
+    let mut armed = commit.is_none();
+    loop {
+        let event = match tokio::time::timeout(remaining_budget(deadline), events.recv()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => return Err(LifecycleWaitError::StreamClosed),
+            Err(_) => return Err(LifecycleWaitError::TimedOut),
+        };
+        if !session_matches(Some(session_id), event.session_id.as_deref()) {
+            continue;
+        }
+        if let Some((frame_id, loader_id)) = commit {
+            if event.method == "Page.frameNavigated" {
+                let (navigated_frame, navigated_loader) = frame_and_loader(&event.params);
+                if navigated_frame == Some(frame_id) {
+                    if navigated_loader == Some(loader_id) {
+                        armed = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        if armed && event.method == method {
+            return Ok(());
+        }
+    }
+}
+
+/// The frame and loader a `Page.frameNavigated` event reports.
+fn frame_and_loader(params: &Value) -> (Option<&str>, Option<&str>) {
+    let frame = params.get("frame");
+    (
+        frame
+            .and_then(|frame| frame.get("id"))
+            .and_then(Value::as_str),
+        frame
+            .and_then(|frame| frame.get("loaderId"))
+            .and_then(Value::as_str),
+    )
+}
+
 /// Core network-idle polling loop, extracted so it can be unit-tested without a
 /// full `BrowserManager` / CDP connection.
 ///
@@ -4068,7 +4211,6 @@ async fn initialize_lightpanda_manager(
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -4114,6 +4256,24 @@ async fn discover_and_attach_lightpanda_targets(
 
 fn remaining_until(deadline: Instant) -> Option<Duration> {
     deadline.checked_duration_since(Instant::now())
+}
+
+/// Runs one launch step inside the shared cold-start deadline.
+async fn within_launch_deadline<T>(
+    deadline: Instant,
+    step: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let remaining = remaining_until(deadline).ok_or_else(chrome_startup_timeout)?;
+    tokio::time::timeout(remaining, step)
+        .await
+        .map_err(|_| chrome_startup_timeout())?
+}
+
+fn chrome_startup_timeout() -> String {
+    format!(
+        "Timed out after {}ms waiting for Chrome to start",
+        CHROME_STARTUP_BUDGET.as_millis()
+    )
 }
 
 async fn run_with_lightpanda_deadline<F, T>(
@@ -4181,7 +4341,6 @@ async fn initialize_obscura_manager(
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -6061,7 +6220,6 @@ mod tests {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -6125,7 +6283,6 @@ mod tests {
             tab_keep: HashMap::new(),
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
-            default_timeout_ms: 25_000,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -6408,10 +6565,12 @@ mod tests {
     async fn test_failed_lightpanda_initialization_disconnects_before_retry() {
         let (url, server) = initialization_server("Network.enable", false, 2, false).await;
         let (dir, options) = initialization_process(&url);
-        let process = tokio::task::spawn_blocking(move || launch_chrome(&options))
-            .await
-            .unwrap()
-            .unwrap();
+        let process = tokio::task::spawn_blocking(move || {
+            launch_chrome(&options, Instant::now() + CHROME_STARTUP_BUDGET)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         let mut manager = tokio::time::timeout(
             Duration::from_secs(4),
             initialize_lightpanda_manager(url, BrowserProcess::Chrome(process)),
@@ -7653,54 +7812,194 @@ mod tests {
         );
     }
 
-    /// The caller's budget is the one that counts: a wait budget larger than
-    /// the manager default must be waited out instead of failing at the
-    /// built-in default.
+    fn lifecycle_tap() -> (
+        tokio::sync::mpsc::UnboundedSender<CdpEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<CdpEvent>,
+    ) {
+        tokio::sync::mpsc::unbounded_channel()
+    }
+
+    /// A completion event that arrives a little late still ends the wait.
     #[tokio::test]
-    async fn test_wait_for_lifecycle_uses_caller_budget_not_manager_default() {
-        let mut manager = test_manager(Vec::new()).await;
-        manager.default_timeout_ms = 100;
-        let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
+    async fn a_late_load_event_ends_the_wait() {
+        let (tx, mut events) = lifecycle_tap();
         tokio::spawn(async move {
-            sleep(Duration::from_millis(400)).await;
+            sleep(Duration::from_millis(300)).await;
             let _ = tx.send(cdp_event("Page.loadEventFired", "s1", json!({})));
         });
 
-        manager
-            .wait_for_lifecycle(WaitUntil::Load, "s1", &mut rx, Duration::from_secs(5))
-            .await
-            .expect("caller budget should outlast the manager default");
+        wait_for_lifecycle_event(
+            "Page.loadEventFired",
+            "s1",
+            None,
+            &mut events,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the wait should last until the event arrives");
     }
 
-    /// A short caller budget stops on its own schedule.
+    /// A deadline that passes without the event stops the wait.
     #[tokio::test]
-    async fn test_wait_for_lifecycle_reports_caller_timeout() {
-        let manager = test_manager(Vec::new()).await;
-        let (_tx, mut rx) = broadcast::channel::<CdpEvent>(16);
+    async fn a_short_deadline_stops_the_wait() {
+        let (_tx, mut events) = lifecycle_tap();
 
-        let start = Instant::now();
-        let error = manager
-            .wait_for_lifecycle(
-                WaitUntil::DomContentLoaded,
-                "s1",
-                &mut rx,
-                Duration::from_millis(150),
-            )
-            .await
-            .unwrap_err();
+        let started = Instant::now();
+        let error = wait_for_lifecycle_event(
+            "Page.domContentEventFired",
+            "s1",
+            None,
+            &mut events,
+            Instant::now() + Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
 
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(5),
             "wait should stop at the caller budget, took {:?}",
-            start.elapsed()
+            started.elapsed()
         );
         assert_eq!(error, LifecycleWaitError::TimedOut);
     }
 
-    /// Network idle honors the caller budget too.
+    /// A load event from the document being replaced must not end the wait for
+    /// the navigation that replaces it.
     #[tokio::test]
-    async fn test_wait_for_lifecycle_network_idle_reports_caller_timeout() {
-        let manager = test_manager(Vec::new()).await;
+    async fn a_load_event_from_the_replaced_document_does_not_end_the_wait() {
+        let (tx, mut events) = lifecycle_tap();
+        tx.send(cdp_event("Page.loadEventFired", "s1", json!({})))
+            .unwrap();
+        tx.send(cdp_event(
+            "Page.frameNavigated",
+            "s1",
+            json!({ "frame": { "id": "main", "loaderId": "loader-2" } }),
+        ))
+        .unwrap();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(cdp_event("Page.loadEventFired", "s1", json!({})));
+        });
+
+        let started = Instant::now();
+        wait_for_lifecycle_event(
+            "Page.loadEventFired",
+            "s1",
+            Some(("main", "loader-2")),
+            &mut events,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the new document's load event ends the wait");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "the replaced document's load event ended the wait"
+        );
+    }
+
+    /// Only the navigation's own commit arms the wait: a load from the document
+    /// it replaces cannot end it, and a superseding commit still ends on the
+    /// document the frame holds afterwards.
+    #[tokio::test]
+    async fn a_commit_from_another_document_does_not_arm_the_wait() {
+        let (tx, mut events) = lifecycle_tap();
+        let commit = |loader: &str| {
+            cdp_event(
+                "Page.frameNavigated",
+                "s1",
+                json!({ "frame": { "id": "main", "loaderId": loader } }),
+            )
+        };
+        tx.send(commit("loader-1")).unwrap();
+        tx.send(cdp_event("Page.loadEventFired", "s1", json!({})))
+            .unwrap();
+        tx.send(commit("loader-2")).unwrap();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(150)).await;
+            let _ = tx.send(cdp_event("Page.loadEventFired", "s1", json!({})));
+        });
+
+        let started = Instant::now();
+        wait_for_lifecycle_event(
+            "Page.loadEventFired",
+            "s1",
+            Some(("main", "loader-2")),
+            &mut events,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("the wait follows the frame's newest document");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "a load from the replaced document ended the wait"
+        );
+    }
+
+    /// A heavy page's event volume cannot drop the lifecycle event a wait needs.
+    ///
+    /// The client sends a command first, so its tap exists before the flood.
+    #[tokio::test]
+    async fn a_flood_of_unrelated_events_does_not_drop_the_lifecycle_event() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let event = |method: &str, params: Value| {
+                json!({ "method": method, "params": params, "sessionId": "s1" }).to_string()
+            };
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let reply = json!({ "id": command["id"], "result": {} });
+                let _ = ws.send(Message::Text(reply.to_string())).await;
+            }
+            for _ in 0..5000 {
+                let _ = ws
+                    .send(Message::Text(event("Network.dataReceived", json!({}))))
+                    .await;
+            }
+            let _ = ws
+                .send(Message::Text(event(
+                    "Page.frameNavigated",
+                    json!({ "frame": { "id": "main", "loaderId": "loader-2" } }),
+                )))
+                .await;
+            let _ = ws
+                .send(Message::Text(event("Page.loadEventFired", json!({}))))
+                .await;
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = CdpClient::connect(&format!("ws://{}", addr)).await.unwrap();
+        let mut events = client.subscribe_methods(NAVIGATION_EVENTS);
+        let wait = tokio::spawn(async move {
+            wait_for_lifecycle_event(
+                "Page.loadEventFired",
+                "s1",
+                Some(("main", "loader-2")),
+                &mut events,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let _ = client
+            .send_command_no_params("Browser.getVersion", None)
+            .await;
+        wait.await
+            .unwrap()
+            .expect("filtered taps keep the lifecycle event");
+        server.abort();
+    }
+
+    /// Network idle honors its budget while requests keep arriving.
+    #[tokio::test]
+    async fn network_idle_stops_at_the_budget_while_requests_arrive() {
         let (tx, mut rx) = broadcast::channel::<CdpEvent>(16);
         tokio::spawn(async move {
             for i in 0u64.. {
@@ -7717,22 +8016,15 @@ mod tests {
         });
 
         let start = Instant::now();
-        let error = manager
-            .wait_for_lifecycle(
-                WaitUntil::NetworkIdle,
-                "s1",
-                &mut rx,
-                Duration::from_millis(300),
-            )
+        poll_network_idle("s1", &mut rx, Duration::from_millis(300))
             .await
-            .unwrap_err();
+            .expect_err("a page that keeps requesting is not idle");
         assert!(start.elapsed() >= Duration::from_millis(300));
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "wait should stop at the caller budget, took {:?}",
             start.elapsed()
         );
-        assert_eq!(error, LifecycleWaitError::TimedOut);
     }
 
     /// The reported message keeps the configured budget and the state name.

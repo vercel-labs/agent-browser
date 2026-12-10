@@ -863,7 +863,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_OPEN,
             "Open page",
-            "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values.",
+            "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values. Engine and driver failures set response.code to engine_not_installed, engine_unsupported_version, driver_not_installed, driver_failed_to_start, remote_automation_disabled, unknown_engine, or unknown_provider, and a command the running backend cannot run sets action_unsupported.",
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
@@ -883,7 +883,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_FLOW_RUN,
             "Run saved flow",
-            "Experimental. Run a saved task by sending its requests directly, falling back to the page, then to a replay of the recorded commands. Prefer this over snapshot and click when a saved flow covers the task. Fails and marks the flow unverified when the site changed; continue with the UI then.",
+            "Experimental. Run a saved task by sending its requests directly, falling back to the page, then to a replay of the recorded commands. The in-page and replay tiers (and live session cookies for direct HTTP) need a Chrome DevTools Protocol session; on Firefox, Safari, Ladybird, iOS, and WebDriver sessions only direct HTTP without session cookies runs, the in-page tier is skipped, and the replay tier is refused. Prefer this over snapshot and click when a saved flow covers the task. Fails and marks the flow unverified when the site changed; continue with the UI then.",
             json!({
                 "name": { "type": "string" },
                 "params": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -1797,14 +1797,14 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_DIFF_SCREENSHOT,
             "Diff screenshot",
-            "Diff screenshot against a baseline image.",
+            "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic.",
             json!({ "baseline": { "type": "string" }, "output": { "type": "string" }, "threshold": number_schema(), "selector": { "type": "string" }, "fullPage": { "type": "boolean" } }),
             &[],
         ),
         tool(
             TOOL_DIFF_URL,
             "Diff URL",
-            "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot.",
+            "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot; it is not supported over WebDriver Classic. selector scopes snapshots only.",
             json!({ "url1": { "type": "string" }, "url2": { "type": "string" }, "screenshot": { "type": "boolean" }, "fullPage": { "type": "boolean" }, "waitUntil": { "type": "string" }, "selector": { "type": "string" }, "compact": { "type": "boolean" }, "depth": { "type": "integer" } }),
             &["url1", "url2"],
         ),
@@ -2263,7 +2263,7 @@ fn shared_property(key: &str) -> Value {
         "capture" => json!({
             "type": "array",
             "items": { "type": "string", "enum": ["flow"] },
-            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on."
+            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported."
         }),
         "relaunch" => json!({
             "type": "boolean",
@@ -2288,7 +2288,7 @@ fn shared_property(key: &str) -> Value {
     }
 }
 
-const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), relaunch (boolean, relaunch the session's browser even when no setting changed), and observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set). Owned Firefox launches work on macOS, Linux, and Windows.";
+const SHARED_ARGUMENTS_INSTRUCTIONS: &str = "Every tool accepts these optional arguments even when its schema does not list them: session (isolated browser session name), restore (true or a key; restores and auto-saves browser state when the call launches the browser; Firefox auto-save includes active iframe origins and preserves saved origins it cannot read), allowedDomains (domain patterns that restrict browser and read traffic when the call launches the browser; also disables RTCPeerConnection in Chromium sessions, and is rejected when the server environment or config already sets allowed domains), capture (set to flow to record the session so flow steps and flow save can turn it into a reusable flow, when the call launches the browser; flow capture requires a Chrome DevTools Protocol session, and Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported), extraArgs (extra CLI arguments such as --engine; global flags that change network, file, policy, or host access, such as --allowed-domains, --executable-path, --args, and --config, are rejected, so set those in the MCP server environment or config), timeoutMs (positive integer, maximum milliseconds to wait for the tool call), namespace (isolates daemon sockets and restore-state directories; refused when the server enforces a session cap, because a namespace keeps its own sessions), restoreSave (auto, always, or never), restoreCheckUrl, restoreCheckText, and restoreCheckFn (conditions restored state must satisfy), caCert (path to a CA certificate or PEM bundle for the CLI's HTTPS requests and locally launched Chromium on Linux), useSystemCa (boolean, use the OS trust store for the CLI's HTTPS requests), clearCaCert (boolean, clear CA trust retained by the session; cannot be combined with caCert), idleTimeout (such as 30s, 5m, 1h, or milliseconds; defaults to 1h, 0 disables idle shutdown), relaunch (boolean, relaunch the session's browser even when no setting changed), and observe (boolean, attach a post-action delta snapshot via --observe; set false to suppress when AGENT_BROWSER_OBSERVE=1 is set). Owned Firefox launches work on macOS, Linux, and Windows.";
 
 /// Levenshtein distance, for suggesting a close argument name.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -7400,6 +7400,24 @@ mod tests {
             "{} is out of date. Run `pnpm mcp-tools:sync`.",
             path.display()
         );
+    }
+
+    /// The open description names every engine and driver code the daemon can
+    /// return, so an agent reading the schema can branch on them.
+    #[test]
+    fn open_description_names_every_engine_error_code() {
+        let description = tools()
+            .into_iter()
+            .find(|tool| tool["name"] == TOOL_OPEN)
+            .and_then(|tool| tool["description"].as_str().map(str::to_string))
+            .unwrap();
+
+        for code in crate::native::error_code::ENGINE_CODES {
+            assert!(
+                description.contains(code),
+                "the open description must document `{code}`: {description}"
+            );
+        }
     }
 
     /// The connect description and the CLI's `attach_required` error agree: a
