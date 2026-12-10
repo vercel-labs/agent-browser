@@ -8378,16 +8378,31 @@ mod tests {
 
     #[test]
     fn test_poppy_join_inherits_default_timeout() {
+        use crate::test_utils::EnvGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
         let flags = flags_with_default_timeout(40000);
-        let cmd = parse_command(
+        let mut cmd = parse_command(
             &args("poppy join https://example.com --authorizer ./auth.sh"),
             &flags,
         )
         .unwrap();
         assert_eq!(cmd["timeout"], 40000);
+        cmd["settings"] = crate::command_settings(&flags, &cmd).to_wire().unwrap();
         assert_eq!(
-            crate::connection::read_timeout_for(&cmd),
-            std::time::Duration::from_millis(50_000)
+            crate::connection::read_timeout_for(&cmd, "poppy-join-timeout"),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + std::time::Duration::from_millis(40_000)
+                + crate::connection::COLD_START_MARGIN
         );
     }
 

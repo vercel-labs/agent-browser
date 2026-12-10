@@ -8,7 +8,7 @@ use super::{
     build_flow, carries_secret, classify_header, describe_command, dropped_name,
     may_become_candidate, save_start_url, write_flow, HeaderClass, HostPolicy, SaveInput,
 };
-use crate::native::actions::{HarEntry, FIND_ACTIONS};
+use crate::native::actions::HarEntry;
 use crate::native::element::RefMap;
 use crate::native::interaction::{
     is_non_printable_control_key, key_modifier_bit, modified_key_info, parse_key_chord,
@@ -768,13 +768,13 @@ pub(super) const SECRET_MARKERS: &[&str] = &[
 fn typed_field(cmd: &Value) -> Option<&'static str> {
     let action = cmd["action"].as_str().unwrap_or("");
     let sub = cmd["subaction"].as_str().unwrap_or("");
-    let kind = if matches!(action, "fill" | "type" | "inserttext") {
+    let kind = if matches!(action, "fill" | "setvalue" | "type" | "inserttext") {
         action
     } else {
         sub
     };
     let field = match kind {
-        "fill" => "value",
+        "fill" | "setvalue" => "value",
         "type" | "inserttext" | "insertText" => "text",
         _ => return None,
     };
@@ -821,6 +821,11 @@ fn redact_secret(cmd: &mut Value, traits: Option<&FieldTraits>) -> Option<String
     let mut target = ["selector", "name", "label", "placeholder"]
         .iter()
         .filter_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .chain(
+            obj.get("locator")
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+        )
         .collect::<Vec<_>>()
         .join(" ");
     if let Some(t) = traits {
@@ -880,31 +885,67 @@ fn is_recordable(action: &str) -> bool {
         ))
 }
 
-/// Snapshot refs only live until the next snapshot, so a recorded command
-/// that targets one is stored as the role and name the ref pointed at.
-fn stable_command(action: &str, cmd: &Value, refs: &RefMap) -> Value {
-    if !FIND_ACTIONS.contains(&action) {
+/// Top-level actions that target one element through `selector`, so a recorded
+/// `@ref` is stored as the role, name, and duplicate ordinal it stood for.
+pub(crate) const LOCATOR_ACTIONS: &[&str] = &[
+    "click",
+    "dblclick",
+    "fill",
+    "type",
+    "select",
+    "check",
+    "uncheck",
+    "hover",
+    "focus",
+    "scroll",
+    "scrollintoview",
+    "gettext",
+    "getattribute",
+    "isvisible",
+    "isenabled",
+    "ischecked",
+    "boundingbox",
+    "innertext",
+    "innerhtml",
+    "inputvalue",
+    "setvalue",
+    "count",
+    "styles",
+    "clear",
+    "selectall",
+    "highlight",
+    "tap",
+    "dispatch",
+    "multiselect",
+    "snapshot",
+    "wait",
+];
+
+/// Replaces a `@ref` target with the role and name it stood for, keeping every
+/// other field so options such as button, modifiers, and values survive a replay.
+pub(crate) fn stable_command(action: &str, cmd: &Value, refs: &RefMap) -> Value {
+    if !LOCATOR_ACTIONS.contains(&action) {
         return cmd.clone();
     }
     let Some(entry) = cmd
         .get("selector")
         .and_then(|v| v.as_str())
-        .and_then(|s| s.strip_prefix('@'))
-        .and_then(|r| refs.get(r))
-        .filter(|e| !e.role.is_empty() && !e.name.is_empty())
+        .and_then(crate::native::element::parse_ref)
+        .and_then(|r| refs.get(&r))
+        .filter(|entry| !entry.role.is_empty() && entry.frame_id.is_none())
     else {
         return cmd.clone();
     };
-    let mut out = json!({
-        "action": "getbyrole",
-        "role": entry.role,
-        "name": entry.name,
+    let mut locator = json!({
+        "role": entry.role.clone(),
+        "name": entry.name.clone(),
         "exact": true,
-        "subaction": action,
     });
-    if let Some(v) = cmd.get("value") {
-        out["value"] = v.clone();
+    if let Some(index) = entry.nth {
+        locator["index"] = json!(index);
     }
+    let mut out = cmd.clone();
+    out["locator"] = locator;
     out
 }
 
@@ -918,6 +959,62 @@ fn now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_commands_record_locators_options_and_edge_cases() {
+        let mut refs = RefMap::new();
+        refs.add("e1".to_string(), Some(1), "button", "Delete", Some(1));
+        refs.add("e2".to_string(), Some(2), "button", "", None);
+        refs.add_with_frame(
+            "e3".to_string(),
+            Some(3),
+            "button",
+            "Delete",
+            None,
+            Some("frame-1"),
+        );
+
+        let dbl = stable_command(
+            "dblclick",
+            &json!({ "action": "dblclick", "selector": "@e1", "button": "right", "modifiers": 2 }),
+            &refs,
+        );
+        assert_eq!(dbl["button"], "right");
+        assert_eq!(dbl["modifiers"], 2);
+        assert_eq!(
+            dbl["locator"],
+            json!({ "role": "button", "name": "Delete", "exact": true, "index": 1 })
+        );
+
+        for selector in ["@e2", "ref=e2", "e2", "  e2  "] {
+            let unnamed = stable_command(
+                "gettext",
+                &json!({ "action": "gettext", "selector": selector }),
+                &refs,
+            );
+            assert_eq!(
+                unnamed["locator"],
+                json!({ "role": "button", "name": "", "exact": true }),
+                "{selector}"
+            );
+        }
+
+        let framed = json!({ "action": "click", "selector": "@e3" });
+        assert_eq!(stable_command("click", &framed, &refs), framed);
+
+        let dead = json!({ "action": "text", "selector": "@e1" });
+        assert_eq!(stable_command("text", &dead, &refs), dead);
+    }
+
+    #[test]
+    fn every_locator_action_can_be_replayed() {
+        for action in LOCATOR_ACTIONS {
+            assert!(
+                crate::native::flow::replay::REPLAY_ACTIONS.contains(action),
+                "{action} is recorded with a locator but not replayable"
+            );
+        }
+    }
 
     #[test]
     fn capabilities_never_reach_a_recorded_step_or_a_saved_flow() {
