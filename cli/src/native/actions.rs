@@ -947,8 +947,12 @@ pub struct DaemonState {
     /// This is tracked separately from cleanup metadata because provider
     /// plugins are allowed to omit a close-session payload.
     active_provider_connection: bool,
-    /// Browser product already checked for an outdated build, so each product is checked once even when the fetch fails.
+    /// Browser product whose outdated check already decided, so each product is
+    /// decided once instead of on every command.
     browser_security_checked: Option<String>,
+    /// Product string of the connected browser, read once per browser process so
+    /// a pending security check can be retried without asking again.
+    browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
     confirmed_policy_actions: HashSet<String>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
@@ -1390,6 +1394,7 @@ impl DaemonState {
             active_provider_session: None,
             active_provider_connection: false,
             browser_security_checked: None,
+            browser_product: None,
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
@@ -5081,39 +5086,47 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     resp
 }
 
-/// Adds a warning to the response when the connected browser is outdated with known CVEs. Checks each browser product once and never fails.
+/// Adds a warning to the response when the connected browser is outdated with known CVEs. The check never waits on the network and never fails a command.
 async fn warn_if_browser_outdated(state: &mut DaemonState, response: &mut Value) {
     let disabled =
         env::var("AGENT_BROWSER_NO_VERSION_CHECK").is_ok_and(|v| v == "1" || v == "true");
     if state.active_provider_connection || disabled {
         return;
     }
-    let Some(mgr) = state.browser.as_mut() else {
+    let Some(product) = current_browser_product(state).await else {
         return;
     };
-    if mgr.product_checked() {
+    if state.browser_security_checked.as_deref() == Some(product.as_str()) {
         return;
     }
-    let Ok(Ok(version)) = tokio::time::timeout(
+    if let crate::browser_security::OutdatedCheck::Decided(warning) =
+        crate::browser_security::outdated_warning(&product).await
+    {
+        state.browser_security_checked = Some(product);
+        if let Some(warning) = warning {
+            append_warning(response, &warning);
+        }
+    }
+}
+
+/// The connected browser's product string, read once per browser process.
+async fn current_browser_product(state: &mut DaemonState) -> Option<String> {
+    if state.browser.as_ref()?.product_checked() {
+        return state.browser_product.clone();
+    }
+    let mgr = state.browser.as_mut()?;
+    let version = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         mgr.client
             .send_command_no_params("Browser.getVersion", None),
     )
     .await
-    else {
-        return;
-    };
+    .ok()?
+    .ok()?;
     mgr.mark_product_checked();
-    let Some(product) = version.get("product").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if state.browser_security_checked.as_deref() == Some(product) {
-        return;
-    }
-    state.browser_security_checked = Some(product.to_string());
-    if let Some(w) = crate::browser_security::outdated_warning(product).await {
-        append_warning(response, &w);
-    }
+    let product = version.get("product").and_then(|v| v.as_str())?.to_string();
+    state.browser_product = Some(product.clone());
+    Some(product)
 }
 
 async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
@@ -10533,8 +10546,9 @@ async fn navigate_active_page(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    let timeout_ms = state.default_timeout_ms;
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let result = mgr.navigate(url, wait_until).await?;
+    let result = mgr.navigate(url, wait_until, timeout_ms).await?;
     state.refresh_active_iframe_sessions().await;
 
     // The domain filter answers a blocked document with a 403 page, so a
@@ -11431,8 +11445,9 @@ async fn handle_click(
             state.drain_cdp_events_background().await?;
 
             if defer_url {
+                let timeout_ms = state.default_timeout_ms;
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-                mgr.navigate(&href, WaitUntil::Load).await?;
+                mgr.navigate(&href, WaitUntil::Load, timeout_ms).await?;
             }
 
             state.refresh_active_iframe_sessions().await;
@@ -13210,11 +13225,12 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     };
     state.ref_map.invalidate_page(&session_id);
 
+    let timeout_ms = state.default_timeout_ms;
     state
         .browser
         .as_mut()
         .ok_or("Browser not launched")?
-        .navigate(url1, wait_until)
+        .navigate(url1, wait_until, timeout_ms)
         .await?;
     state.drain_cdp_events_background().await?;
     ensure_same_active_target(state, &target_id, &session_id)?;
@@ -13248,7 +13264,7 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .browser
         .as_mut()
         .ok_or("Browser not launched")?
-        .navigate(url2, wait_until)
+        .navigate(url2, wait_until, timeout_ms)
         .await?;
     state.drain_cdp_events_background().await?;
     ensure_same_active_target(state, &target_id, &session_id)?;
@@ -13542,8 +13558,9 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     if defer_url {
         if let Some(url) = url {
             let nav = {
+                let timeout_ms = state.default_timeout_ms;
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-                mgr.navigate(url, WaitUntil::Load).await?
+                mgr.navigate(url, WaitUntil::Load, timeout_ms).await?
             };
             if let Some(obj) = result.as_object_mut() {
                 if let Some(value) = nav.get("url") {
@@ -14829,8 +14846,9 @@ async fn handle_vitals(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     // full page load the observers can capture.
     let target = cmd.get("url").and_then(|v| v.as_str()).map(String::from);
     if let Some(url) = target {
+        let timeout_ms = state.default_timeout_ms;
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        let _ = mgr.navigate(&url, WaitUntil::Load).await?;
+        let _ = mgr.navigate(&url, WaitUntil::Load, timeout_ms).await?;
     } else {
         handle_reload(state).await?;
     }
@@ -20058,8 +20076,12 @@ fn auth_login_transient_navigation_error(error: &str) -> bool {
 
 /// Navigate to the login page, folding transport and URL details into one fixed
 /// diagnostic.
-async fn auth_login_navigate(mgr: &mut BrowserManager, url: &str) -> Result<(), String> {
-    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL)
+async fn auth_login_navigate(
+    mgr: &mut BrowserManager,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL, timeout_ms)
         .await
         .map(|_| ())
         .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())
@@ -20456,7 +20478,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
             .await?,
         )
     } else {
-        auth_login_navigate(mgr, &url).await?;
+        auth_login_navigate(mgr, &url, auth_timeout_ms).await?;
         validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?;
         None
     };
@@ -22264,6 +22286,11 @@ pub(crate) mod tests {
                             .unwrap_or_default()
                             .to_string();
                         server_navs.lock().unwrap().push((session.clone(), nav_url));
+                        events.push(json!({
+                            "method": "Page.frameNavigated",
+                            "sessionId": session,
+                            "params": { "frame": { "id": "tab-diff", "loaderId": "loader-1" } }
+                        }));
                         events.push(json!({
                             "method": "Page.loadEventFired",
                             "sessionId": session,
@@ -38175,7 +38202,9 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             target_type: "page".to_string(),
         });
         assert_sanitized(
-            &auth_login_navigate(&mut mgr, secret).await.unwrap_err(),
+            &auth_login_navigate(&mut mgr, secret, 25_000)
+                .await
+                .unwrap_err(),
             AUTH_LOGIN_NAVIGATION_ERROR,
         );
         mgr.client.close().await;
