@@ -2393,8 +2393,8 @@ mod tests {
 
     #[test]
     fn test_max_sessions_precedence_is_flag_then_env_then_config() {
-        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_MAX_SESSIONS"]);
         let dir = tempfile::tempdir().unwrap();
+        let guard = EnvGuard::new(&["AGENT_BROWSER_CONFIG", "AGENT_BROWSER_MAX_SESSIONS"]);
         let config = dir.path().join("config.json");
         fs::write(&config, r#"{"maxSessions": 1}"#).unwrap();
         guard.set("AGENT_BROWSER_CONFIG", config.to_str().unwrap());
@@ -3497,6 +3497,18 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_explicit_observe_false_overrides_the_environment() {
+        let guard = EnvGuard::new(&["AGENT_BROWSER_OBSERVE"]);
+        guard.set("AGENT_BROWSER_OBSERVE", "1");
+        assert!(parse_flags(&args("click @e1")).observe);
+        assert!(!parse_flags(&args("click @e1 --observe=false")).observe);
+        assert!(!parse_flags(&args("click @e1 --observe false")).observe);
+        assert!(parse_flags(&args("click @e1 --observe")).observe);
+        guard.set("AGENT_BROWSER_OBSERVE", "0");
+        assert!(parse_flags(&args("click @e1 --observe=true")).observe);
     }
 
     #[test]
