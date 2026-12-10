@@ -163,6 +163,12 @@ pub async fn run_http(
                 .filter(|next| clients.admits(next))
             {
                 hops += 1;
+                // Strip request credentials and host-bound headers before any
+                // hop that leaves the original origin (scheme, host, or port),
+                // matching reqwest's built-in redirect policy.
+                if origin.as_ref() != Some(&next.origin()) {
+                    strip_cross_origin_headers(&mut headers);
+                }
                 // 303, and a 301 or 302 answered to a POST, become a GET.
                 if status == 303 || (matches!(status, 301 | 302) && method == reqwest::Method::POST)
                 {
@@ -304,6 +310,25 @@ pub(crate) fn http_client_with<R: reqwest::dns::Resolve + 'static>(
 }
 
 /// The browser's cookie header answers a hop only on the origin it was read
+/// Drops credentials and origin-bound headers before a redirect hop to a
+/// different origin (scheme, host, or port).
+fn strip_cross_origin_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| !is_sensitive_redirect_header(name));
+}
+
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "www-authenticate"
+            | "x-api-key"
+            | "host"
+    ) || matches!(classify_header(&lower), HeaderClass::Credential)
+}
+
 /// for: a redirect that changes scheme or port gets the run's own cookies
 /// alone, so an `https` header never follows a hop down to `http`.
 fn browser_header_for_hop<'a>(
@@ -526,6 +551,53 @@ mod tests {
                 "{}",
                 hop
             );
+        }
+    }
+
+    #[test]
+    fn a_cross_origin_redirect_drops_explicit_credentials() {
+        let (target_base, target_requests) = serve(&[PLAIN]);
+        let redirect_to_other_port: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nlocation: {}/dest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                target_base
+            )
+            .into_boxed_str(),
+        );
+        let (origin_base, origin_requests) = serve(&[redirect_to_other_port]);
+        let flow = flow_of(serde_json::json!({ "startUrl": format!("{}/", origin_base) }));
+        let client = block_on(http_client(None, &flow)).unwrap();
+        let mut req = request(&format!("{}/start", origin_base), "GET", false);
+        req.headers = vec![
+            ("Authorization".to_string(), "Bearer top-secret".to_string()),
+            (
+                "Proxy-Authorization".to_string(),
+                "Basic secret".to_string(),
+            ),
+            ("Cookie".to_string(), "manual=secret".to_string()),
+            ("X-Api-Key".to_string(), "key-123".to_string()),
+            ("X-CSRF-Token".to_string(), "csrf-123".to_string()),
+            ("Accept".to_string(), "application/json".to_string()),
+        ];
+        let result = block_on(run_http(&client, &req, None, None, deadline()));
+        assert!(result.ok, "{:?}", result.reason);
+        let first = seen(&origin_requests);
+        let second = seen(&target_requests);
+        assert!(
+            first.contains("authorization: bearer top-secret"),
+            "{}",
+            first
+        );
+        assert!(second.contains("accept: application/json"), "{}", second);
+        for forbidden in [
+            "authorization:",
+            "proxy-authorization:",
+            "cookie:",
+            "x-api-key:",
+            "x-csrf-token:",
+            "top-secret",
+        ] {
+            assert!(!second.contains(forbidden), "{forbidden} leaked:\n{second}");
         }
     }
 }
