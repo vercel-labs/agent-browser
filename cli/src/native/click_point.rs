@@ -605,7 +605,15 @@ const ELEMENT_RELATION_BODY_JS: &str = r#"
     const receiverLabel = receiver.closest ? receiver.closest('label') : null;
     if (receiverLabel && (receiverLabel.control === this || receiverLabel.contains(this))) return 'label';
     const refLabel = this.closest ? this.closest('label') : null;
-    return refLabel && refLabel.contains(receiver) ? 'label' : '';
+    if (refLabel && refLabel.contains(receiver)) return 'label';
+    // An overlay link to the same destination (same href and target) opens the
+    // same page as the link it covers.
+    if (this.matches && this.matches('a[href]')) {
+        const receiverLink = receiver.closest ? receiver.closest('a[href]') : null;
+        if (receiverLink && receiverLink.href === this.href && this.protocol !== 'javascript:'
+            && (receiverLink.getAttribute('target') || '') === (this.getAttribute('target') || '')) return 'self';
+    }
+    return '';
 "#;
 
 const FORM_CONTROL_RELATION_BODY_JS: &str = r#"
