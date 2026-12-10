@@ -66,6 +66,16 @@ enum HeaderClass {
     Kept,
 }
 
+/// The slot a header value is written in. A header that carries a URL holds
+/// percent-encoded text, so its placeholders bind the way a URL's do.
+fn header_slot(lower: &str) -> Slot {
+    if matches!(lower, "referer" | "origin") {
+        Slot::Url
+    } else {
+        Slot::Raw
+    }
+}
+
 fn classify_header(name: &str) -> HeaderClass {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
@@ -665,6 +675,51 @@ fn with_page_query_params(
     out
 }
 
+/// The first `--param` whose value never stood whole in a request the flow
+/// sends, with the reason. Such a param fills nothing, so a run would send the
+/// recorded value and the save refuses instead. Only the places a request
+/// carries data count: its URL, its body, and a header that is not the
+/// browser's `Referer` or `Origin`, which repeat a page rather than send a
+/// field. A placeholder in a recorded command is no use either, since the
+/// requests a run sends are what the param has to reach.
+fn unreached_param(flow: &Flow, explicit: &[(String, String)]) -> Option<String> {
+    let mut sent: Vec<String> = Vec::new();
+    for request in flow.requests() {
+        sent.push(request.url.clone());
+        sent.extend(
+            request
+                .headers
+                .iter()
+                .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "referer" | "origin"))
+                .map(|(_, v)| v.clone()),
+        );
+        sent.extend(request.body.clone());
+    }
+    for (name, value) in explicit {
+        let placeholder = format!("{{{{{}}}}}", name);
+        if sent.iter().any(|text| text.contains(&placeholder)) {
+            continue;
+        }
+        let encoded = urlencoding::encode(value).into_owned();
+        let inside = !value.is_empty()
+            && sent
+                .iter()
+                .any(|text| text.contains(value.as_str()) || text.contains(&encoded));
+        return Some(if inside {
+            format!(
+                "--param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would fill nothing; nothing was saved",
+                name
+            )
+        } else {
+            format!(
+                "--param {} was not recorded as a whole path segment, query value, header or field in any saved request, so it would fill nothing; nothing was saved",
+                name
+            )
+        });
+    }
+    None
+}
+
 /// The page a saved range starts on: its first `open`, else the page the
 /// first step ran on, else the page open when capture began.
 pub(super) fn save_start_url(commands: &[(u64, Value)], recorder: &FlowRecorder) -> Option<String> {
@@ -827,7 +882,10 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
                         v.clone(),
                     ));
                 }
-                headers.insert(k.clone(), template::templatize(v, &given, Slot::Raw));
+                headers.insert(
+                    k.clone(),
+                    template::templatize(v, &given, header_slot(&lower)),
+                );
             }
             let item_fields = item_fields(&parsed);
             let id = format!("s{}r{}", index + 1, requests.len() + 1);
@@ -948,7 +1006,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         for req in steps.iter_mut().flat_map(|s| s.requests.iter_mut()) {
             for (id, key, original) in &referers {
                 if *id == req.id {
-                    let kept = template::templatize(original, &given, Slot::Raw);
+                    let kept = template::templatize(
+                        original,
+                        &given,
+                        header_slot(&key.to_ascii_lowercase()),
+                    );
                     req.headers.insert(key.clone(), kept);
                 }
             }
@@ -1076,6 +1138,12 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     };
     let mut flow = flow;
     scrub(&mut flow, &input.recorder.secrets);
+    // A `--param` that no saved request or replayed command can carry would be
+    // dropped from the run, so the save refuses instead of writing a flow that
+    // quietly sends the recorded value.
+    if let Some(message) = unreached_param(&flow, input.params) {
+        return Err(message);
+    }
 
     let requests_report: Vec<Value> = flow
         .requests()
@@ -2172,8 +2240,8 @@ pub fn prepare_all(
             let headers = header_list
                 .iter()
                 .filter_map(|(k, v)| {
-                    let bound =
-                        template::bind_params(&template::parse(v), Slot::Raw, None, &params);
+                    let slot = header_slot(&k.to_ascii_lowercase());
+                    let bound = template::bind_params(&template::parse(v), slot, None, &params);
                     Some((k.clone(), template::show(&bound.ok()?)))
                 })
                 .collect();
@@ -7692,6 +7760,268 @@ mod tests {
             let saved = save_one_post(body.to_string(), true, &params);
             assert_eq!(saved["body"], "a={{q}}&b=2", "{body}");
         }
+    }
+
+    #[test]
+    fn save_swaps_a_param_into_a_whole_query_value_and_leaves_the_origin() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "http://127.0.0.1:43613/api/v1/items?qty=1" }),
+            None,
+            None,
+        );
+        r.tag_now("items");
+        let entries = vec![entry(
+            "items",
+            "http://127.0.0.1:43613/api/v1/items?qty=1",
+            "Fetch",
+            "application/json",
+            r#"{"items":[{"id":"kettle-1"}]}"#,
+        )];
+        let params = vec![("qty".to_string(), "1".to_string())];
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "items",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &entries,
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(
+            flow["steps"][0]["requests"][0]["url"],
+            "http://127.0.0.1:43613/api/v1/items?qty={{qty}}"
+        );
+        assert_eq!(report["params"], json!(["qty"]));
+    }
+
+    #[test]
+    fn a_replay_swaps_a_param_only_where_its_value_stands_whole() {
+        let flow = navigating_flow(
+            "http://127.0.0.1:43613/",
+            json!([{ "command": { "action": "navigate", "url": "http://127.0.0.1:43613/api/v1/items?qty=1" } }]),
+            json!([{ "name": "qty", "example": "1" }]),
+        );
+        let cmds = replay_commands(&flow, &[("qty".to_string(), "2".to_string())]).unwrap();
+        assert_eq!(cmds[0]["url"], "http://127.0.0.1:43613/api/v1/items?qty=2");
+        // A value that only stands inside a longer one cannot be swapped, so
+        // the replay refuses instead of sending the recorded value.
+        let inside = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "fill", "selector": "#t", "value": "14011" } }]),
+            json!([{ "name": "theater", "example": "401" }]),
+        );
+        let err =
+            replay_commands(&inside, &[("theater".to_string(), "402".to_string())]).unwrap_err();
+        assert!(err.contains("is not in the recorded commands"), "{err}");
+        let exact = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "fill", "selector": "#t", "value": "401" } }]),
+            json!([{ "name": "theater", "example": "401" }]),
+        );
+        let cmds = replay_commands(&exact, &[("theater".to_string(), "402".to_string())]).unwrap();
+        assert_eq!(cmds[1]["value"], "402");
+    }
+
+    #[test]
+    fn a_replay_probes_and_renders_the_same_swaps() {
+        // Two params share a value that stands twice in the path: the probe
+        // reads the whole swap list, so it sees the placeholders a replay fills.
+        let flow = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "navigate", "url": "https://a.test/route/NYC/NYC" } }]),
+            json!([
+                { "name": "from", "example": "NYC" },
+                { "name": "to", "example": "NYC" }
+            ]),
+        );
+        let cmds = replay_commands(
+            &flow,
+            &[
+                ("from".to_string(), "Boston".to_string()),
+                ("to".to_string(), "Denver".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cmds[0]["url"], "https://a.test/route/Boston/Denver");
+    }
+
+    #[test]
+    fn a_param_never_rewrites_the_verb_of_a_command() {
+        let flow = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "fill", "selector": "#q", "value": "fill" } }]),
+            json!([{ "name": "kind", "example": "fill" }]),
+        );
+        let cmds = replay_commands(&flow, &[("kind".to_string(), "click".to_string())]).unwrap();
+        assert_eq!(cmds[1]["action"], "fill");
+        assert_eq!(cmds[1]["value"], "click");
+    }
+
+    #[test]
+    fn a_referer_is_templatized_and_bound_as_a_url() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.tag_now("api");
+        let mut api = entry(
+            "api",
+            "https://app.test/api/search?q=hello%20world",
+            "Fetch",
+            "application/json",
+            r#"{"r":[]}"#,
+        );
+        api.request_headers.push((
+            "Referer".to_string(),
+            "https://app.test/search?q=hello%20world".to_string(),
+        ));
+        let params = vec![("q".to_string(), "hello world".to_string())];
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "t",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[api],
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(
+            flow["steps"][0]["requests"][0]["headers"]["Referer"],
+            "https://app.test/search?q={{q}}"
+        );
+        let sent = prepare_all(
+            &flow_of(flow),
+            &[("q".to_string(), "hello world".to_string())],
+        )
+        .unwrap();
+        let referer = sent[0]
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .unwrap();
+        assert_eq!(referer.1, "https://app.test/search?q=hello%20world");
+        assert!(!referer.1.contains(' '));
+    }
+
+    #[test]
+    fn a_save_refuses_a_param_that_fills_no_field() {
+        let save = |params: &[(String, String)]| {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://api.example.com.ar/items" }),
+                None,
+                None,
+            );
+            r.tag_now("items");
+            let entries = vec![entry(
+                "items",
+                "https://api.example.com.ar/items/kettle?q=kettle",
+                "Fetch",
+                "application/json",
+                r#"{"items":[]}"#,
+            )];
+            build_flow_value(SaveInput {
+                name: "items",
+                recorder: &r,
+                commands: &r.commands,
+                description: None,
+                entries: &entries,
+                params,
+                output: None,
+                created_at: String::new(),
+                login_wall: false,
+                local_names: &[],
+            })
+        };
+        let inside = save(&[("term".to_string(), "kett".to_string())]).unwrap_err();
+        assert!(
+            inside.contains("only recorded inside a longer value"),
+            "{inside}"
+        );
+        let missing = save(&[("term".to_string(), "zzz".to_string())]).unwrap_err();
+        assert!(
+            missing.contains("was not recorded as a whole path segment"),
+            "{missing}"
+        );
+        assert!(save(&[("q".to_string(), "kettle".to_string())]).is_ok());
+    }
+
+    #[test]
+    fn a_param_only_in_a_referer_or_a_command_fills_nothing() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "tea" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("search");
+        let mut search = entry(
+            "search",
+            "https://app.test/api/search",
+            "Fetch",
+            "application/json",
+            r#"{"hits":[]}"#,
+        );
+        search.method = "POST".to_string();
+        search.post_data = Some(r#"{"params":"query=tea&hitsPerPage=20"}"#.to_string());
+        search
+            .request_headers
+            .push(("Referer".to_string(), "https://app.test/?q=tea".to_string()));
+        let params = vec![("q".to_string(), "tea".to_string())];
+        let err = build_flow_value(SaveInput {
+            name: "search",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[search],
+            params: &params,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("only recorded inside a longer value"), "{err}");
+    }
+
+    #[test]
+    fn a_replay_keeps_a_recorded_value_where_the_run_leaves_it() {
+        let flow = navigating_flow(
+            "https://a.test/",
+            json!([{ "command": { "action": "navigate", "url": "https://a.test/route/NYC/NYC" } }]),
+            json!([
+                { "name": "from", "example": "NYC" },
+                { "name": "to", "example": "NYC" }
+            ]),
+        );
+        // Only `to` changes: `from` keeps the recorded value in its own segment.
+        let cmds = replay_commands(&flow, &[("to".to_string(), "Denver".to_string())]).unwrap();
+        assert_eq!(cmds[0]["url"], "https://a.test/route/NYC/Denver");
     }
 
     fn post_flow(headers: Value, body: &str) -> Flow {

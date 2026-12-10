@@ -8,16 +8,15 @@ use crate::native::command_spec::{self, Protocol};
 /// would answer with the recorded value instead.
 pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<Vec<Value>, String> {
     let given = |name: &str| cmd_params.iter().find(|(k, _)| k == name).map(|(_, v)| v);
-    // The params this run changes, as (name, recorded value): wherever the
-    // recorded value stands in a command it becomes the param's placeholder.
+    // Every param with a recorded example is a swap candidate, in the flow's
+    // order: a value that stands twice in a path keeps its own segment even
+    // when this run leaves the param alone.
     let swaps: Vec<(String, String)> = flow
         .params
         .iter()
         .filter_map(|p| {
-            let example = p.example.as_deref()?;
-            let value = given(&p.name)?;
-            (!example.is_empty() && example != value.as_str())
-                .then(|| (p.name.clone(), example.to_string()))
+            let example = p.example.as_deref().filter(|e| !e.is_empty())?;
+            Some((p.name.clone(), example.to_string()))
         })
         .collect();
     // Every placeholder takes the run's value, or the recorded example when
@@ -57,12 +56,13 @@ pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<V
             ));
         }
     }
-    let in_commands = |text: &str| {
-        recorded.contains(text) || recorded.contains(urlencoding::encode(text).as_ref())
-    };
-    if let Some((name, example)) = swaps.iter().find(|(name, example)| {
-        let named = recorded.contains(&format!("{{{{{}}}}}", name));
-        !named && !in_commands(example)
+    // Only a param this run changes has to be found back in the commands: one
+    // it leaves alone would send its recorded value anyway.
+    if let Some((name, example)) = flow.params.iter().find_map(|p| {
+        let example = p.example.as_deref().filter(|e| !e.is_empty())?;
+        let changed = given(&p.name).is_some_and(|value| value.as_str() != example);
+        (changed && !swap_in_commands(flow, &swaps, &p.name))
+            .then(|| (p.name.clone(), example.to_string()))
     }) {
         return Err(format!(
             "param '{}' is not in the recorded commands, so a replay would return the recorded value {}",
@@ -93,6 +93,43 @@ pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<V
         })
         .map(|cmd| render_command(&interaction_only(cmd), None, &swaps, &values))
         .collect())
+}
+
+/// Whether a swap finds its recorded value in a command a replay sends. Every
+/// command is templatized with the whole swap list, so the placeholders looked
+/// for are exactly the ones a replay would fill: a param that would stay
+/// recorded is refused, and one that fills a field is never reported missing.
+fn swap_in_commands(flow: &Flow, swaps: &[(String, String)], name: &str) -> bool {
+    let placeholder = format!("{{{{{}}}}}", name);
+    replayed_steps(flow).into_iter().any(|step| {
+        let cmd = match step {
+            Some(step) => step.command.clone(),
+            None => json!({ "action": "navigate", "url": flow.start_url }),
+        };
+        holds_placeholder(&interaction_only(cmd), None, &placeholder, swaps)
+    })
+}
+
+/// Whether a command holds the placeholder once its fields are templatized:
+/// the same fields, in the same slots, that `render_command` fills.
+fn holds_placeholder(
+    v: &Value,
+    key: Option<&str>,
+    placeholder: &str,
+    swaps: &[(String, String)],
+) -> bool {
+    match v {
+        Value::String(text) if fillable(key) => {
+            template::templatize(text, swaps, slot_of(key)).contains(placeholder)
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|i| holds_placeholder(i, key, placeholder, swaps)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, i)| holds_placeholder(i, Some(k), placeholder, swaps)),
+        _ => false,
+    }
 }
 
 /// The recorded step behind each command a replay sends, in order. The
@@ -169,6 +206,25 @@ fn interaction_only(mut cmd: Value) -> Value {
     cmd
 }
 
+/// Fields a replay never reads a param into. The verb of a command stays the
+/// command's own, so a param whose value reads `click` cannot turn a fill into
+/// one.
+const FIXED_KEYS: &[&str] = &["action"];
+
+/// Whether a command field takes a param at all.
+fn fillable(key: Option<&str>) -> bool {
+    !key.is_some_and(|k| FIXED_KEYS.contains(&k))
+}
+
+/// The slot a command field is written in.
+fn slot_of(key: Option<&str>) -> Slot {
+    if key.is_some_and(|k| URL_KEYS.contains(&k)) {
+        Slot::Url
+    } else {
+        Slot::Raw
+    }
+}
+
 /// One command with the run's values in place: every string is read once,
 /// the recorded values become placeholders, and each placeholder is filled
 /// with the value encoded for where it lands, a URL or plain text.
@@ -179,12 +235,8 @@ fn render_command(
     values: &HashMap<String, String>,
 ) -> Value {
     match v {
-        Value::String(text) => {
-            let slot = if key.is_some_and(|k| URL_KEYS.contains(&k)) {
-                Slot::Url
-            } else {
-                Slot::Raw
-            };
+        Value::String(text) if fillable(key) => {
+            let slot = slot_of(key);
             let templated = template::templatize(text, swaps, slot);
             Value::String(template::bind_known(
                 &template::parse(&templated),
