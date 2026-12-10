@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAtomValue } from "jotai/react";
 import { activeSessionNameAtom } from "@/store/sessions";
-import { execCommand, sessionArgs } from "@/lib/exec";
+import { execCommand, sessionArgs, type ExecResult } from "@/lib/exec";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -64,6 +64,15 @@ function truncateUrl(url: string, max: number): string {
   }
 }
 
+function failureText(res: ExecResult): string {
+  let message = res.stderr.trim();
+  try {
+    const parsed = JSON.parse(res.stdout);
+    if (typeof parsed?.error === "string") message = parsed.error;
+  } catch {}
+  return message || "command failed";
+}
+
 function urlHost(url: string): string {
   try {
     return new URL(url).host;
@@ -77,6 +86,7 @@ export function NetworkPanel() {
 
   const [requests, setRequests] = useState<NetworkRequest[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
@@ -100,7 +110,12 @@ export function NetworkPanel() {
         }
       }
       const res = await execCommand(args);
-      if (res.success && res.stdout) {
+      if (!res.success) {
+        setError(failureText(res));
+        return;
+      }
+      setError(null);
+      if (res.stdout) {
         try {
           const parsed = JSON.parse(res.stdout);
           const data = parsed.data ?? parsed;
@@ -145,7 +160,12 @@ export function NetworkPanel() {
 
   const handleClear = useCallback(async () => {
     if (!sessionName) return;
-    await execCommand(sessionArgs(sessionName, "network", "requests", "--clear"));
+    const res = await execCommand(sessionArgs(sessionName, "network", "requests", "--clear"));
+    if (!res.success) {
+      setError(failureText(res));
+      return;
+    }
+    setError(null);
     setRequests([]);
     setExpanded(null);
     setDetail(null);
@@ -177,7 +197,12 @@ export function NetworkPanel() {
 
   const handleHarStart = useCallback(async () => {
     if (!sessionName) return;
-    await execCommand(sessionArgs(sessionName, "network", "har", "start"));
+    const res = await execCommand(sessionArgs(sessionName, "network", "har", "start"));
+    if (!res.success) {
+      setError(failureText(res));
+      return;
+    }
+    setError(null);
     setHarRecording(true);
   }, [sessionName]);
 
@@ -185,7 +210,12 @@ export function NetworkPanel() {
     if (!sessionName) return;
     const path = harPath.trim() || "capture.har";
     setHarDialogOpen(false);
-    await execCommand(sessionArgs(sessionName, "network", "har", "stop", path));
+    const res = await execCommand(sessionArgs(sessionName, "network", "har", "stop", path));
+    if (!res.success) {
+      setError(failureText(res));
+      return;
+    }
+    setError(null);
     setHarRecording(false);
   }, [sessionName, harPath]);
 
@@ -262,6 +292,12 @@ export function NetworkPanel() {
         </div>
       </div>
       <Separator />
+
+      {error && (
+        <div className="shrink-0 truncate px-3 py-1.5 text-[10px] text-destructive" title={error}>
+          {error}
+        </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto font-mono">
         {!sessionName ? (

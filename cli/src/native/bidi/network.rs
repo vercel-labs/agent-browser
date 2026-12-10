@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::client::{BidiClient, BidiError};
 use super::daemon::session;
-use super::session::{BidiSession, DataCollectorMode, DataCollectorState};
+use super::session::{BidiSession, DataCollectorMode, DataCollectorState, EventGroup};
 use super::target::resolve_target;
 use crate::native::actions::{self as chrome, DaemonState, HarContentMode, HarEntry, RouteEntry};
 use crate::native::downloads::{DownloadLedger, DownloadState};
@@ -117,11 +117,20 @@ pub(crate) fn decide_request(
     }
 }
 
+/// The event reporting a request before it is sent.
+pub const REQUEST_EVENT: &str = "network.beforeRequestSent";
+/// The event reporting a response's headers.
+pub const RESPONSE_STARTED_EVENT: &str = "network.responseStarted";
+/// The event reporting a request completed with a response.
+pub const RESPONSE_COMPLETED_EVENT: &str = "network.responseCompleted";
+/// The event reporting a request that ended in a network error.
+pub const FETCH_ERROR_EVENT: &str = "network.fetchError";
+
 /// Tracking-only network events a browser may refuse without affecting interception.
 pub const PASSIVE_NETWORK_EVENTS: &[&str] = &[
-    "network.responseStarted",
-    "network.responseCompleted",
-    "network.fetchError",
+    RESPONSE_STARTED_EVENT,
+    RESPONSE_COMPLETED_EVENT,
+    FETCH_ERROR_EVENT,
 ];
 
 /// The intercept phase a request is paused in, which decides the command that releases it.
@@ -138,7 +147,7 @@ impl InterceptPhase {
     /// The event that reports a request paused in this phase.
     pub(super) fn event(self) -> &'static str {
         match self {
-            Self::BeforeRequestSent => "network.beforeRequestSent",
+            Self::BeforeRequestSent => super::network::REQUEST_EVENT,
             Self::AuthRequired => "network.authRequired",
         }
     }
@@ -1319,6 +1328,11 @@ pub async fn credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
 /// `request_detail`: the tracked request plus its response body when one was collected.
 pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::Requests,
+        "request detail cannot be shown",
+    )?;
     let mut result = chrome::handle_request_detail(cmd, state).await?;
     if let (Some(ff), Some(id)) = (
         state.bidi.as_ref(),
@@ -1337,6 +1351,11 @@ pub async fn request_detail(cmd: &Value, state: &mut DaemonState) -> Result<Valu
 
 /// `responsebody`: waits for the next response whose URL contains the pattern and returns its body.
 pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::ResponseBody,
+        "response bodies cannot be captured",
+    )?;
     let pattern = cmd
         .get("url")
         .and_then(Value::as_str)
@@ -1375,8 +1394,62 @@ pub async fn responsebody(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     }
 }
 
+/// Whether the command only clears a recorded log instead of reading it.
+fn clear_requested(cmd: &Value) -> bool {
+    cmd.get("clear").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Fails when the browser did not accept the events `group` needs for `feature`.
+fn require_event_group(
+    state: &DaemonState,
+    group: EventGroup,
+    feature: &str,
+) -> Result<(), String> {
+    state
+        .bidi
+        .as_ref()
+        .map_or(Ok(()), |ff| ff.require_event_group(group, feature))
+}
+
+/// `console`: recorded console messages, refused when the browser cannot report them.
+pub async fn console(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(
+            state,
+            EventGroup::Log,
+            "console messages cannot be captured",
+        )?;
+    }
+    chrome::handle_console(cmd, state).await
+}
+
+/// `errors`: recorded page errors, refused when the browser cannot report them.
+pub async fn errors(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(state, EventGroup::Log, "page errors cannot be captured")?;
+    }
+    chrome::handle_errors(cmd, state).await
+}
+
+/// `requests`: tracked network requests, refused when the browser cannot report completions.
+pub async fn requests(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    if !clear_requested(cmd) {
+        require_event_group(
+            state,
+            EventGroup::Requests,
+            "network requests cannot be listed",
+        )?;
+    }
+    chrome::handle_requests(cmd, state).await
+}
+
 /// `har_start`: starts recording requests, with bodies per the `content` mode.
 pub async fn har_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(
+        state,
+        EventGroup::Requests,
+        "HAR recording cannot capture requests",
+    )?;
     let mode = match cmd.get("content").and_then(Value::as_str) {
         Some(s) => HarContentMode::parse(s)?,
         None => HarContentMode::default(),
@@ -1440,6 +1513,7 @@ impl Drop for DownloadStage {
 /// `download`: clicks the ref or selector and saves the resulting file at `path`.
 /// Only an owned browser may name files on the daemon's filesystem.
 pub async fn download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(state, EventGroup::Downloads, "downloads cannot be captured")?;
     if session(state)?.is_attached() {
         return Err(
             "Saving downloads from an attached Firefox is not supported; launch Firefox with --engine firefox instead"
@@ -1542,6 +1616,7 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
 /// `waitfordownload`: waits for the next finished download.
 /// Attached browsers report remote paths; never check or move those files locally.
 pub async fn waitfordownload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    require_event_group(state, EventGroup::Downloads, "downloads cannot be captured")?;
     let timeout_ms = cmd
         .get("timeout")
         .and_then(Value::as_u64)
