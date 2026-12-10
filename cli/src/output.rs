@@ -1639,7 +1639,8 @@ fn observation_text(signals: &str, text: &str) -> String {
 
 /// One-line signals about the requests the settle step waited for, drawn from
 /// `observation.network`. Each value is escaped on its own so page-authored
-/// text cannot forge a marker or a line. Empty when the page stayed quiet.
+/// text cannot forge a marker or a line. Empty when the page stayed quiet and
+/// the settle finished.
 fn network_signal_lines(obs: &serde_json::Value) -> Vec<String> {
     let Some(network) = obs.get("network").filter(|network| network.is_object()) else {
         return Vec::new();
@@ -1657,6 +1658,17 @@ fn network_signal_lines(obs: &serde_json::Value) -> Vec<String> {
         lines.push(format!(
             "network: waited {waited}ms for {requests} request(s)"
         ));
+    }
+    let settled = network.get("settled").and_then(serde_json::Value::as_bool);
+    let pending_empty = network
+        .get("pending")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty);
+    // A settle that lost events, saw the stream close, or hit a cap cannot call
+    // itself settled. With nothing pending, saying so is the only thing that
+    // separates it from a page that made no requests at all.
+    if settled == Some(false) && pending_empty {
+        lines.push("network: settle incomplete".to_string());
     }
     if let Some(pending) = network.get("pending").and_then(serde_json::Value::as_array) {
         let more = count("pendingMore");
@@ -5927,7 +5939,14 @@ Options:
                              On an attached Firefox it applies to that browser and
                              close clears it.
   --content-boundaries       Wrap page output in boundary markers (or AGENT_BROWSER_CONTENT_BOUNDARIES)
-  --observe                  Attach a delta snapshot of the page to the reply of a command that changes it (or AGENT_BROWSER_OBSERVE)
+  --observe                  Attach a delta snapshot of the page to the reply of a command that changes it,
+                             after a best-effort Chrome/CDP wait for the XHR, fetch, script, and
+                             document requests the action started (or AGENT_BROWSER_OBSERVE)
+                             Policy gates the signals independently: request settling and metadata
+                             (waitedMs, settled, requests, pending, failed) need `network`, while
+                             pageErrors need `errors`. Text output adds network: and page error:
+                             lines, plus network: settle incomplete when nothing is pending and the
+                             settle could not vouch for the page
   --max-output <chars>       Truncate page output to N chars (or AGENT_BROWSER_MAX_OUTPUT)
                              Invalid values warn and leave the existing output limit unchanged.
   --max-sessions <n>         Refuse to start a new session daemon when n are running in the socket directory (0 = unlimited)
@@ -7053,6 +7072,86 @@ hydration: -  phases: 0  hydratedComponents: 0"
                 .count(),
             1,
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_format_observation_reports_an_incomplete_settle() {
+        let truncated = json!({
+            "snapshot": { "kind": "unchanged", "baseRevision": 0, "revision": 1 },
+            "network": {
+                "waitedMs": 0,
+                "settled": false,
+                "requests": 0,
+                "pending": [],
+                "failed": [],
+                "pageErrors": [],
+            },
+        });
+        let nonce = boundary_nonce();
+        let rendered = format_observation(&truncated, &bounded_observation())
+            .stdout
+            .unwrap();
+        assert!(
+            rendered.contains("network: settle incomplete"),
+            "{rendered}"
+        );
+        let begin = format!("--- AGENT_BROWSER_PAGE_CONTENT nonce={nonce}");
+        let end = format!("--- END_AGENT_BROWSER_PAGE_CONTENT nonce={nonce} ---");
+        let at = rendered.find(&begin).expect("opening boundary");
+        let incomplete = rendered
+            .find("network: settle incomplete")
+            .expect("settle line");
+        let close = rendered.find(&end).expect("closing boundary");
+        assert!(at < incomplete && incomplete < close, "{rendered}");
+        assert_eq!(rendered.matches(&begin).count(), 1, "{rendered}");
+        assert_eq!(rendered.matches(&end).count(), 1, "{rendered}");
+
+        // A settle that finished, and a reply with no `network` key at all, keep
+        // rendering exactly what they did before.
+        for obs in [
+            json!({
+                "snapshot": { "kind": "unchanged", "baseRevision": 0, "revision": 1 },
+                "network": {
+                    "waitedMs": 0,
+                    "settled": true,
+                    "requests": 0,
+                    "pending": [],
+                    "failed": [],
+                    "pageErrors": [],
+                },
+            }),
+            json!({ "snapshot": { "kind": "unchanged", "baseRevision": 0, "revision": 1 } }),
+        ] {
+            let quiet = format_observation(&obs, &bounded_observation())
+                .stdout
+                .unwrap();
+            assert!(!quiet.contains("settle incomplete"), "{quiet}");
+            assert_ne!(quiet, rendered, "{quiet}");
+        }
+
+        // A pending request already says the settle did not finish.
+        let pending = json!({
+            "snapshot": { "kind": "unchanged", "baseRevision": 0, "revision": 1 },
+            "network": {
+                "waitedMs": 5,
+                "settled": false,
+                "requests": 1,
+                "pending": [{ "method": "GET", "url": "/api/slow" }],
+                "failed": [],
+                "pageErrors": [],
+            },
+        });
+        let pending_rendered = format_observation(&pending, &OutputOptions::default())
+            .stdout
+            .unwrap();
+        assert!(
+            pending_rendered.contains("network: still loading GET /api/slow"),
+            "{pending_rendered}"
+        );
+        assert!(
+            !pending_rendered.contains("settle incomplete"),
+            "{pending_rendered}"
         );
     }
 

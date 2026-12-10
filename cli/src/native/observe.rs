@@ -142,6 +142,10 @@ const TRAILING_PUNCTUATION: &[char] = &['"', '\'', '`', ')', ']', '}', '>', ',',
 /// Stands in for a URL the reply may not show at all.
 const URL_REDACTION_PLACEHOLDER: &str = "[redacted-url]";
 
+/// Host a root-relative URL token is parsed against, so the token renders as the
+/// path it names rather than as a made-up absolute URL.
+const RELATIVE_URL_HOST: &str = "local.invalid";
+
 const OBSERVATION_TIMED_OUT: &str = "observation timed out";
 
 type SnapshotRunner =
@@ -311,6 +315,16 @@ impl ObserveNetworkTap {
 
 /// Scheme, host, and port of the page an action left behind.
 type OriginParts = (String, Option<String>, Option<u16>);
+
+/// The origin a root-relative token is parsed against: with it as the page
+/// origin, `sanitize_url` renders the token as the path it started with.
+fn relative_url_origin() -> OriginParts {
+    (
+        "https".to_string(),
+        Some(RELATIVE_URL_HOST.to_string()),
+        Some(443),
+    )
+}
 
 /// One request the settle step is waiting on, keyed by the session that made
 /// it so an identical request id on another session cannot collide.
@@ -653,11 +667,11 @@ async fn settle_network_events(
     // Everything the action queued while it ran is already here: a click handler
     // starts its request during the input settle window, before this step.
     let mut dialog = false;
+    let mut disconnected = false;
     let mut drained = 0;
     loop {
-        // A queue this deep, or a client that already dropped an event, means the
-        // count below cannot be trusted as complete.
-        if drained >= MAX_DRAIN_EVENTS || Instant::now() >= deadline || tap.lost_events() {
+        // A queue this deep means the count below cannot be trusted as complete.
+        if drained >= MAX_DRAIN_EVENTS || Instant::now() >= deadline {
             tracker.saturated = true;
             break;
         }
@@ -673,18 +687,26 @@ async fn settle_network_events(
             // The client is gone, so no further event can arrive.
             Err(TryRecvError::Disconnected) => {
                 tracker.saturated = true;
+                disconnected = true;
                 break;
             }
         }
     }
-    if !dialog && !tracker.saturated && tracker.rules.track_requests && tracker.requests > 0 {
+    // A drop the client recorded while the action ran makes the reply incomplete,
+    // but what it did deliver is still worth reading: a buffered 500 belongs in
+    // `failed` whether or not a later event went missing.
+    if tap.lost_events() {
+        tracker.saturated = true;
+    }
+    // A saturated stream still settles what it tracked: the caps bound how much
+    // this step remembers, not whether it waits for the quiet window.
+    if !dialog && !disconnected && tracker.rules.track_requests && tracker.requests > 0 {
         let mut quiet_since = Instant::now();
         loop {
-            // A drop the client recorded at any point makes this stream partial,
-            // so the quiet window can never end in a settled reply.
+            // A drop recorded at any point makes this stream partial, so the quiet
+            // window can never end in a settled reply. It does not end the wait.
             if tap.lost_events() {
                 tracker.saturated = true;
-                break;
             }
             if tracker.in_flight.is_empty() && quiet_since.elapsed() >= rules.grace {
                 break;
@@ -843,9 +865,11 @@ fn sanitize_method(raw: &str) -> String {
 /// URLs an agent can read, even inside free-form text such as an exception
 /// message or a transport error. Every whitespace-delimited token is inspected
 /// case-insensitively, so an uppercase scheme, a matrix parameter (`/p;a=1`), a
-/// query, or a fragment cannot slip through. `allow_url_host` is false when the
-/// policy denies `network`: the token then collapses to a placeholder, because
-/// even a host and path would leak.
+/// query, or a fragment cannot slip through. A token with no scheme is inspected
+/// too: a root-relative `/api/x?token=1`, a bare `api.example.com/x?token=1`, and
+/// a `localhost:3000/api?token=1` all lose everything past their path.
+/// `allow_url_host` is false when the policy denies `network`: the token then
+/// collapses to a placeholder, because even a host and path would leak.
 fn redact_urls_in_text(
     text: &str,
     page_origin: Option<&OriginParts>,
@@ -927,8 +951,27 @@ fn push_redacted_token(
         }
         output.push_str(leading);
         if allow_url_host {
-            let sanitized = if core.starts_with("//") {
+            let sanitized = if has_url_scheme(core) {
+                sanitize_url(core, page_origin)
+            } else if core.starts_with("//") {
                 sanitize_url(&format!("https:{core}"), None)
+            } else if core.starts_with('/') {
+                // A root-relative path keeps its own path and drops the query,
+                // fragment, or matrix parameters that follow it.
+                let origin = relative_url_origin();
+                sanitize_url(
+                    &format!("https://{}{core}", RELATIVE_URL_HOST),
+                    Some(&origin),
+                )
+            } else if looks_like_host_path(core) {
+                let valid_authority = core
+                    .split_once('/')
+                    .is_some_and(|(authority, _)| valid_scheme_less_authority(authority));
+                if valid_authority {
+                    sanitize_url(&format!("https://{core}"), None)
+                } else {
+                    URL_REDACTION_PLACEHOLDER.to_string()
+                }
             } else {
                 sanitize_url(core, page_origin)
             };
@@ -979,6 +1022,17 @@ fn looks_like_url(core: &str) -> bool {
     if lower.contains("://") {
         return true;
     }
+    // `/api/x?token=...`: a root-relative path only carries something a URL
+    // sanitizer must strip when it has a query, a fragment, or matrix parameters.
+    // A bare `/usr/bin/foo` in an error message stays untouched.
+    if core.starts_with('/') && core.len() > 1 && has_url_payload(core) {
+        return true;
+    }
+    // `api.example.com/x?token=...` or `localhost:3000/api?token=...`: an
+    // authority and a path, with no scheme.
+    if looks_like_host_path(core) {
+        return true;
+    }
     // `user:pass@host`: a colon in the userinfo half and a host after it.
     match core.split_once('@') {
         Some((userinfo, host)) => {
@@ -986,6 +1040,103 @@ fn looks_like_url(core: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether a token is a scheme-less `host/path` URL such as
+/// `api.example.com/x?token=1` or `localhost:3000/api?token=1`: an authority a
+/// browser could dial and a path after it. A token with no `/`, such as
+/// `foo.bar`, is not one.
+fn looks_like_host_path(core: &str) -> bool {
+    let Some((authority, _path)) = core.split_once('/') else {
+        return false;
+    };
+    if valid_scheme_less_authority(authority) {
+        return true;
+    }
+    // A recognizable host with a malformed port (such as `host:+8080/x?q=1` or
+    // `host:99999/x?q=1`) or a host-like authority carrying a query/fragment
+    // must still be redacted instead of passing through verbatim.
+    if let Some((host, _port)) = authority.rsplit_once(':') {
+        if valid_host(host, true) && has_url_payload(core) {
+            return true;
+        }
+    }
+    has_url_payload(core) && authority_is_hostish(authority)
+}
+
+/// Whether the part of a scheme-less URL before its first `/` is an authority a
+/// browser could use: a dotted hostname, or a single-label hostname that came
+/// with a port, plus an optional port within `1..=65535`.
+fn valid_scheme_less_authority(authority: &str) -> bool {
+    match authority.rsplit_once(':') {
+        Some((host, port)) => valid_port(port) && valid_host(host, true),
+        None => valid_host(authority, false),
+    }
+}
+
+/// A port a browser accepts: one to five decimal digits within `1..=65535`.
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// A hostname whose labels are valid ASCII hostname labels. A single label only
+/// counts when `allow_single` and an authority carried a port, so a bare
+/// `word/path` in prose is not read as a URL; a dotted hostname also needs a
+/// letter TLD.
+fn valid_host(host: &str, allow_single: bool) -> bool {
+    fn valid_label(label: &str) -> bool {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    }
+    if !host.contains('.') {
+        return allow_single && valid_label(host);
+    }
+    let mut labels = host.split('.');
+    let Some(tld) = labels.next_back() else {
+        return false;
+    };
+    if tld.len() < 2 || !tld.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    labels.all(valid_label)
+}
+
+/// Whether an authority is built from hostname and port characters at all, so a
+/// port the browser would reject still cannot let a query through.
+fn authority_is_hostish(authority: &str) -> bool {
+    !authority.is_empty()
+        && (authority.contains('.') || authority.contains(':'))
+        && authority.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b':' | b'_' | b'@' | b'[' | b']')
+        })
+}
+
+/// Whether a token names its own scheme at the start, so `://` inside a query
+/// string cannot make a relative or scheme-less URL look like an absolute one.
+fn has_url_scheme(core: &str) -> bool {
+    let lower = core.to_ascii_lowercase();
+    if URL_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    let Some((scheme, _)) = core.split_once("://") else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Whether a token carries a query, a fragment, or matrix parameters.
+fn has_url_payload(core: &str) -> bool {
+    core.contains('?') || core.contains('#') || core.contains(';')
 }
 
 /// Bounds `text` to `max` characters on a UTF-8 boundary.
@@ -2907,6 +3058,345 @@ mod tests {
             settle_rules(true, true),
         )
         .await;
+        assert!(!settle.settled);
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_lost_an_event_still_reports_what_it_delivered() {
+        tokio::time::pause();
+        // The client already said it dropped an event before this step ran, and a
+        // 500 for the request it did deliver is still buffered.
+        let dropped = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for event in [
+            request_started("POST", "Fetch", "https://app.example/api/comment", "1"),
+            response_received("1", 500),
+            loading_finished("1"),
+        ] {
+            tx.try_send(event).expect("tap event");
+        }
+        let mut tap = ObserveNetworkTap { rx, dropped };
+        let settle = settle_network_events(
+            &mut tap,
+            &sessions(&["top"]),
+            Some("https://app.example/"),
+            settle_rules(true, true),
+        )
+        .await;
+        assert_eq!(settle.requests, 1);
+        assert_eq!(settle.failed.len(), 1, "{:?}", settle.failed);
+        assert_eq!(settle.failed[0]["status"], 500);
+        assert_eq!(settle.failed[0]["url"], "/api/comment");
+        assert!(settle.pending.is_empty(), "{:?}", settle.pending);
+        assert!(!settle.settled);
+    }
+
+    #[tokio::test]
+    async fn a_page_past_the_request_bound_still_waits_for_what_it_tracks() {
+        tokio::time::pause();
+        // Every request arrives before any finish, so the tracked set fills before
+        // the drain ends. The reply must still wait them out, not return at once.
+        let total = MAX_TRACKED_REQUESTS + 1;
+        let queued: Vec<CdpEvent> = (0..total)
+            .map(|index| {
+                request_started(
+                    "GET",
+                    "XHR",
+                    &format!("https://app.example/api/{index}"),
+                    &format!("r{index}"),
+                )
+            })
+            .collect();
+        let timed: Vec<(Duration, CdpEvent)> = (0..total)
+            .map(|index| {
+                (
+                    Duration::from_millis(1),
+                    loading_finished(&format!("r{index}")),
+                )
+            })
+            .collect();
+        let settle = settle_script_events(
+            queued,
+            timed,
+            &sessions(&["top"]),
+            Some("https://app.example/"),
+            settle_rules(true, true),
+            total * 2 + 1,
+        )
+        .await;
+        assert_eq!(settle.requests, total);
+        assert!(
+            settle.waited_ms > 0,
+            "a capped drain must still settle what it tracks"
+        );
+        assert!(settle.pending.is_empty(), "{:?}", settle.pending);
+        assert_eq!(
+            settle.pending_more, 1,
+            "the reply must count the request it could not store"
+        );
+        assert!(!settle.settled);
+    }
+
+    #[test]
+    fn page_errors_redact_scheme_less_urls() {
+        let page_origin = page_origin_of(Some("https://app.example/"));
+        let params = |description: &str| {
+            json!({
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": { "description": description },
+                },
+            })
+        };
+        for (description, allowed, denied) in [
+            (
+                "Error: request to /api/x?token=secret#frag failed",
+                "Error: request to /api/x failed",
+                "Error: request to [redacted-url] failed",
+            ),
+            (
+                "Error: request to api.example.com/x?token=secret#frag failed",
+                "Error: request to api.example.com/x failed",
+                "Error: request to [redacted-url] failed",
+            ),
+            (
+                "Error: request to api.example.com:8443/x?token=secret failed",
+                "Error: request to api.example.com:8443/x failed",
+                "Error: request to [redacted-url] failed",
+            ),
+            (
+                "Error: request to host:8080/path?q=1 failed",
+                "Error: request to host:8080/path failed",
+                "Error: request to [redacted-url] failed",
+            ),
+            (
+                "Error: request to localhost:3000/api?token=secret failed",
+                "Error: request to localhost:3000/api failed",
+                "Error: request to [redacted-url] failed",
+            ),
+        ] {
+            assert_eq!(
+                page_error_message(&params(description), page_origin.as_ref(), true).as_deref(),
+                Some(allowed),
+                "{description}"
+            );
+            assert_eq!(
+                page_error_message(&params(description), page_origin.as_ref(), false).as_deref(),
+                Some(denied),
+                "{description}"
+            );
+        }
+        // A port the browser would reject still cannot let its query through.
+        for description in [
+            "Error: at host:99999/x?token=secret",
+            "Error: at host:abc/x?token=secret",
+            "Error: at host:/x?token=secret",
+        ] {
+            for allow_url_host in [true, false] {
+                let message =
+                    page_error_message(&params(description), page_origin.as_ref(), allow_url_host)
+                        .expect("message");
+                assert!(!message.contains("token=secret"), "{message}");
+                assert!(message.contains("Error: at "), "{message}");
+            }
+        }
+        // A path with nothing to strip and a dotted word are not URLs.
+        for text in ["Error: open /usr/bin/foo failed", "Error: foo.bar is set"] {
+            assert_eq!(
+                page_error_message(&params(text), page_origin.as_ref(), false).as_deref(),
+                Some(text),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_observation_redacts_scheme_less_urls_everywhere_it_quotes_them() {
+        tokio::time::pause();
+        let relative = "/api/x?token=secret#frag";
+        let bare = "api.example.com/x?token=secret#frag";
+        let resp = attach_with_tap_state(
+            &mut DaemonState::new(),
+            vec![
+                request_started("GET", "Fetch", "https://app.example/api/blocked", "1"),
+                loading_failed("1", &format!("net::ERR_BLOCKED {relative} {bare}"), false),
+                exception_thrown(&format!("Error: failed on {relative} and {bare}")),
+            ],
+        )
+        .await;
+        let json = resp.to_string();
+        assert!(!json.contains("token=secret"), "{json}");
+        assert!(!json.contains("frag"), "{json}");
+        assert_eq!(
+            resp["data"]["observation"]["network"]["failed"][0]["error"],
+            "net::ERR_BLOCKED /api/x api.example.com/x",
+            "{resp}"
+        );
+        assert_eq!(
+            resp["data"]["observation"]["network"]["pageErrors"][0],
+            "Error: failed on /api/x and api.example.com/x",
+            "{resp}"
+        );
+
+        // A policy that denies `network` collapses both forms entirely.
+        let mut denied = DaemonState::new();
+        denied.policy = Some(policy(json!({ "deny": ["network"] })));
+        let denied_resp = attach_with_tap_state(
+            &mut denied,
+            vec![exception_thrown(&format!(
+                "Error: failed on {relative} and {bare}"
+            ))],
+        )
+        .await;
+        assert_eq!(
+            denied_resp["data"]["observation"]["network"],
+            json!({ "pageErrors": ["Error: failed on [redacted-url] and [redacted-url]"] }),
+            "{denied_resp}"
+        );
+        assert!(
+            !denied_resp.to_string().contains("api.example.com"),
+            "{denied_resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_observation_redacts_scheme_less_urls_with_ports() {
+        tokio::time::pause();
+        let bare_port = "host:8080/path?q=1";
+        let dotted_port = "api.example.com:8443/x?token=secret";
+        let resp = attach_with_tap_state(
+            &mut DaemonState::new(),
+            vec![
+                request_started("GET", "Fetch", "https://app.example/api/blocked", "1"),
+                loading_failed(
+                    "1",
+                    &format!("net::ERR_BLOCKED {bare_port} {dotted_port}"),
+                    false,
+                ),
+                exception_thrown(&format!("Error: failed on {bare_port} and {dotted_port}")),
+            ],
+        )
+        .await;
+        let json = resp.to_string();
+        assert!(!json.contains("q=1"), "{json}");
+        assert!(!json.contains("token=secret"), "{json}");
+        assert_eq!(
+            resp["data"]["observation"]["network"]["failed"][0]["error"],
+            "net::ERR_BLOCKED host:8080/path api.example.com:8443/x",
+            "{resp}"
+        );
+        assert_eq!(
+            resp["data"]["observation"]["network"]["pageErrors"][0],
+            "Error: failed on host:8080/path and api.example.com:8443/x",
+            "{resp}"
+        );
+
+        // A policy that denies `network` collapses both forms entirely.
+        let mut denied = DaemonState::new();
+        denied.policy = Some(policy(json!({ "deny": ["network"] })));
+        let denied_resp = attach_with_tap_state(
+            &mut denied,
+            vec![exception_thrown(&format!(
+                "Error: failed on {bare_port} and {dotted_port}"
+            ))],
+        )
+        .await;
+        assert_eq!(
+            denied_resp["data"]["observation"]["network"],
+            json!({ "pageErrors": ["Error: failed on [redacted-url] and [redacted-url]"] }),
+            "{denied_resp}"
+        );
+        assert!(!denied_resp.to_string().contains("8080"), "{denied_resp}");
+        assert!(!denied_resp.to_string().contains("8443"), "{denied_resp}");
+
+        // Signed/malformed ports, bare root slashes, and nested `://` inside a
+        // relative query must all redact cleanly in both policy modes.
+        let signed_port = "host:+8080/path?q=secret1";
+        let root_slash = "host:8080/?q=secret2";
+        let bare_root = "api.example.com/";
+        let nested_query = "/api/redirect?next=https://evil.example/secret3";
+        let edge_resp = attach_with_tap_state(
+            &mut DaemonState::new(),
+            vec![exception_thrown(&format!(
+                "Error: {signed_port} {root_slash} {bare_root} {nested_query}"
+            ))],
+        )
+        .await;
+        let edge_json = edge_resp.to_string();
+        assert!(!edge_json.contains("secret1"), "{edge_json}");
+        assert!(!edge_json.contains("secret2"), "{edge_json}");
+        assert!(!edge_json.contains("secret3"), "{edge_json}");
+        assert_eq!(
+            edge_resp["data"]["observation"]["network"]["pageErrors"][0],
+            "Error: [redacted-url] host:8080/ api.example.com/ /api/redirect",
+            "{edge_resp}"
+        );
+
+        let mut denied_edge = DaemonState::new();
+        denied_edge.policy = Some(policy(json!({ "deny": ["network"] })));
+        let denied_edge_resp = attach_with_tap_state(
+            &mut denied_edge,
+            vec![exception_thrown(&format!(
+                "Error: {signed_port} {root_slash} {bare_root} {nested_query}"
+            ))],
+        )
+        .await;
+        assert_eq!(
+            denied_edge_resp["data"]["observation"]["network"],
+            json!({ "pageErrors": ["Error: [redacted-url] [redacted-url] [redacted-url] [redacted-url]"] }),
+            "{denied_edge_resp}"
+        );
+        assert!(
+            !denied_edge_resp.to_string().contains("8080"),
+            "{denied_edge_resp}"
+        );
+        assert!(
+            !denied_edge_resp.to_string().contains("api.example.com"),
+            "{denied_edge_resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loss_during_the_wait_still_records_a_later_failure() {
+        tokio::time::pause();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.try_send(request_started(
+            "POST",
+            "Fetch",
+            "https://app.example/api/comment",
+            "1",
+        ))
+        .expect("tap event");
+        // The client reports a drop while the settle step is waiting, then the
+        // request answers 500. The wait must not end at the drop.
+        let sender = tokio::spawn({
+            let tx = tx.clone();
+            let dropped = dropped.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                dropped.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if tx.send(response_received("1", 500)).await.is_err() {
+                    return;
+                }
+                let _ = tx.send(loading_finished("1")).await;
+            }
+        });
+        let mut tap = ObserveNetworkTap { rx, dropped };
+        let settle = settle_network_events(
+            &mut tap,
+            &sessions(&["top"]),
+            Some("https://app.example/"),
+            settle_rules(true, true),
+        )
+        .await;
+        sender.abort();
+        assert_eq!(settle.requests, 1);
+        assert_eq!(settle.failed.len(), 1, "{:?}", settle.failed);
+        assert_eq!(settle.failed[0]["status"], 500);
+        assert_eq!(settle.failed[0]["url"], "/api/comment");
+        assert!(settle.pending.is_empty(), "{:?}", settle.pending);
         assert!(!settle.settled);
     }
 }
