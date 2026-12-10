@@ -23,20 +23,23 @@ use super::auth;
 use super::bidi;
 use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
 use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
+use super::browser_process;
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
 use super::cdp::types::{
     session_matches, AttachToTargetParams, AttachToTargetResult, CdpEvent,
     DispatchMouseEventParams, ExceptionThrownEvent, GetFullAXTreeResult,
-    JavascriptDialogOpeningEvent, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
+    JavascriptDialogOpeningEvent, PageError, TargetCreatedEvent, TargetDestroyedEvent, TargetInfo,
     TargetInfoChangedEvent,
 };
 use super::command_spec::{self, Protocol};
 use super::connect::{self, Probe};
 use super::cookies;
 use super::diff;
+use super::dom_walk::DOM_ACCESS_JS;
 use super::downloads::{DownloadLedger, DownloadState};
 use super::element::RefMap;
+use super::error_code;
 use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
@@ -138,6 +141,8 @@ pub struct HarEntry {
     // Response fields — populated by `Network.responseReceived`
     pub status: Option<i64>,
     pub status_text: String,
+    /// Failure text when the request ended without a response.
+    pub error: Option<String>,
     /// Normalised from CDP `response.protocol` (e.g. `"h2"` → `"HTTP/2.0"`).
     pub http_version: String,
     pub response_headers: Vec<(String, String)>,
@@ -193,6 +198,14 @@ impl HarContentMode {
 pub(crate) const HAR_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Total budget for embedded bodies across one recording session.
 pub(crate) const HAR_MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Records a page error for `errors` and for live viewers.
+fn record_page_error(tracker: &mut EventTracker, server: Option<&StreamServer>, error: &PageError) {
+    tracker.add_error(error.text, error.url, error.line, error.column);
+    if let Some(server) = server {
+        server.broadcast_page_error(error.text, error.url, error.line, error.column);
+    }
+}
 
 pub struct RouteEntry {
     pub url_pattern: String,
@@ -946,8 +959,12 @@ pub struct DaemonState {
     /// This is tracked separately from cleanup metadata because provider
     /// plugins are allowed to omit a close-session payload.
     active_provider_connection: bool,
-    /// Browser product already checked for an outdated build, so each product is checked once even when the fetch fails.
+    /// Browser product whose outdated check already decided, so each product is
+    /// decided once instead of on every command.
     browser_security_checked: Option<String>,
+    /// Product string of the connected browser, read once per browser process so
+    /// a pending security check can be retried without asking again.
+    browser_product: Option<String>,
     /// Actions already approved while replaying a confirmed command.
     confirmed_policy_actions: HashSet<String>,
     /// Strict session-to-tab binding (`--pin-tab` / AGENT_BROWSER_PIN_TAB).
@@ -1002,6 +1019,12 @@ fn record_har_entry_into(
     true
 }
 
+/// Whether an engine has the Chrome-only CDP extensions agent-browser relies on
+/// for screencasts and WebMCP.
+pub(crate) fn engine_has_chrome_extensions(engine: &str) -> bool {
+    engine.eq_ignore_ascii_case("chrome")
+}
+
 impl DaemonState {
     pub fn protocol(&self) -> Option<Protocol> {
         if self.bidi.is_some() {
@@ -1013,6 +1036,21 @@ impl DaemonState {
         } else {
             None
         }
+    }
+
+    /// Whether the active backend can evaluate inside a selected iframe.
+    pub fn supports_frame_scope(&self) -> bool {
+        self.protocol() == Some(Protocol::Cdp)
+    }
+
+    /// Whether the active backend exposes the Chrome-only WebMCP domain.
+    pub fn supports_webmcp(&self) -> bool {
+        self.protocol() == Some(Protocol::Cdp) && engine_has_chrome_extensions(&self.engine)
+    }
+
+    /// Whether the active backend can stream frames through `Page.startScreencast`.
+    pub fn supports_screencast(&self) -> bool {
+        self.protocol() == Some(Protocol::Cdp)
     }
 
     /// Fails when this session is attached through `--auto-connect`, which
@@ -1389,6 +1427,7 @@ impl DaemonState {
             active_provider_session: None,
             active_provider_connection: false,
             browser_security_checked: None,
+            browser_product: None,
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
@@ -2407,25 +2446,11 @@ impl DaemonState {
             "Runtime.exceptionThrown" => {
                 if let Ok(ex_event) = serde_json::from_value::<ExceptionThrownEvent>(params.clone())
                 {
-                    let details = &ex_event.exception_details;
-                    let text = details
-                        .exception
-                        .as_ref()
-                        .and_then(|e| e.description.as_deref())
-                        .unwrap_or(&details.text);
-                    self.event_tracker.add_error(
-                        text,
-                        None,
-                        details.line_number,
-                        details.column_number,
+                    record_page_error(
+                        &mut self.event_tracker,
+                        self.stream_server.as_deref(),
+                        &ex_event.page_error(),
                     );
-                    if let Some(ref server) = self.stream_server {
-                        server.broadcast_page_error(
-                            text,
-                            details.line_number,
-                            details.column_number,
-                        );
-                    }
                 }
             }
             _ => {}
@@ -3498,25 +3523,11 @@ impl DaemonState {
                             if let Ok(ex_event) =
                                 serde_json::from_value::<ExceptionThrownEvent>(event.params.clone())
                             {
-                                let details = &ex_event.exception_details;
-                                let text = details
-                                    .exception
-                                    .as_ref()
-                                    .and_then(|e| e.description.as_deref())
-                                    .unwrap_or(&details.text);
-                                self.event_tracker.add_error(
-                                    text,
-                                    None,
-                                    details.line_number,
-                                    details.column_number,
+                                record_page_error(
+                                    &mut self.event_tracker,
+                                    self.stream_server.as_deref(),
+                                    &ex_event.page_error(),
                                 );
-                                if let Some(ref server) = self.stream_server {
-                                    server.broadcast_page_error(
-                                        text,
-                                        details.line_number,
-                                        details.column_number,
-                                    );
-                                }
                             }
                         }
                         "Network.requestWillBeSent"
@@ -3590,6 +3601,7 @@ impl DaemonState {
                                             resource_type,
                                             status: None,
                                             status_text: String::new(),
+                                            error: None,
                                             http_version: "HTTP/1.1".to_string(),
                                             response_headers: Vec::new(),
                                             mime_type: String::new(),
@@ -3614,6 +3626,7 @@ impl DaemonState {
                                             &request_id,
                                             redirect,
                                         );
+                                        self.tracked_requests.mark_finished(&request_id);
                                     }
                                     let headers =
                                         network::clip_cdp_header_object(request.get("headers"));
@@ -3679,61 +3692,67 @@ impl DaemonState {
                                 }
                             }
                         }
-                        "Network.loadingFinished" if self.har_recording => {
+                        "Network.loadingFinished"
+                            if self.har_recording || self.request_tracking =>
+                        {
                             let request_id = event
                                 .params
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
-                            let encoded_data_length = event
-                                .params
-                                .get("encodedDataLength")
-                                .and_then(|v| v.as_i64());
-                            if let Some(entry) = self
-                                .har_entries
-                                .iter_mut()
-                                .rev()
-                                .find(|e| e.request_id == request_id)
-                            {
-                                if let Some(ts) = timestamp {
-                                    entry.loading_finished_timestamp = Some(ts);
+                            if self.har_recording {
+                                let timestamp =
+                                    event.params.get("timestamp").and_then(|v| v.as_f64());
+                                let encoded_data_length = event
+                                    .params
+                                    .get("encodedDataLength")
+                                    .and_then(|v| v.as_i64());
+                                if let Some(entry) = self
+                                    .har_entries
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|e| e.request_id == request_id)
+                                {
+                                    if let Some(ts) = timestamp {
+                                        entry.loading_finished_timestamp = Some(ts);
+                                    }
+                                    if let Some(len) = encoded_data_length {
+                                        entry.response_body_size = len;
+                                    }
+                                    if self.har_content_mode != HarContentMode::None {
+                                        har_finished_requests.push((
+                                            request_id.to_string(),
+                                            event.session_id.clone(),
+                                        ));
+                                    }
                                 }
-                                if let Some(len) = encoded_data_length {
-                                    entry.response_body_size = len;
-                                }
-                                if self.har_content_mode != HarContentMode::None {
-                                    har_finished_requests
-                                        .push((request_id.to_string(), event.session_id.clone()));
-                                }
+                            }
+                            if self.request_tracking {
+                                self.tracked_requests.mark_finished(request_id);
                             }
                         }
-                        "Network.loadingFailed" if self.har_recording => {
+                        "Network.loadingFailed" if self.har_recording || self.request_tracking => {
                             let request_id = event
                                 .params
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
-                            let error_text = event
-                                .params
-                                .get("errorText")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Failed");
-                            if let Some(entry) = self
-                                .har_entries
-                                .iter_mut()
-                                .rev()
-                                .find(|e| e.request_id == request_id)
-                            {
-                                if entry.status.is_none() {
-                                    entry.status = Some(0);
-                                    entry.status_text = error_text.to_string();
-                                }
-                                if let Some(ts) = timestamp {
-                                    entry.loading_finished_timestamp = Some(ts);
-                                }
-                            }
+                            let error = loading_failure(&event.params);
+                            let entry = if self.har_recording {
+                                self.har_entries
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|e| e.request_id == request_id)
+                            } else {
+                                None
+                            };
+                            let tracked = if self.request_tracking {
+                                Some(&mut self.tracked_requests)
+                            } else {
+                                None
+                            };
+                            note_request_failure(entry, tracked, request_id, &error, timestamp);
                         }
                         // Frame broadcasting and acks are handled in real-time by the
                         // stream server's background CDP event loop. Here we just
@@ -4108,6 +4127,15 @@ async fn attach_probed_provider(
             "--allowed-domains is not supported with browser provider '{}' because its endpoint is not CDP and containment cannot be enforced",
             provider
         ));
+    }
+    if let Some(error) = flow_capture_launch_error(
+        &state.settings,
+        &state.settings.connection(),
+        Some(engine),
+        Some(&probe),
+    ) {
+        probe.close().await;
+        return Err(error);
     }
     match probe {
         Probe::Cdp(prepared) => BrowserManager::connect_cdp_prepared(prepared)
@@ -4815,6 +4843,9 @@ fn policy_actions_for_command(
     {
         actions.push("evaluate".to_string());
     }
+    if cmd.get("locator").is_some_and(|v| !v.is_null()) {
+        actions.push("getbyrole".to_string());
+    }
     // `keyboard type` and `keyboard inserttext` type text, which the fill
     // category covers; every other keyboard command dispatches a raw key event,
     // which interacts with the page rather than typing into it. The two
@@ -4920,6 +4951,54 @@ pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static st
         return Some("confirmation_required");
     }
     None
+}
+
+impl DaemonState {
+    /// Whether an observation may report the requests its command started. The
+    /// `network` category covers `requests`; a confirmation is honored only when
+    /// the client already approved it, and an observation never parks one.
+    pub(crate) fn observation_allows_network(&self) -> bool {
+        self.observation_allows("requests")
+    }
+
+    /// Whether an observation may report uncaught page exceptions.
+    pub(crate) fn observation_allows_errors(&self) -> bool {
+        self.observation_allows("errors")
+    }
+
+    /// The sessions an observation reports on: the active page and the
+    /// out-of-process frames in its own frame tree. A background tab's frames
+    /// are kept for a later tab switch but never reported here, so their
+    /// requests and exceptions cannot reach this reply.
+    pub(crate) fn active_observation_sessions(&self) -> HashSet<String> {
+        let mut sessions = self.active_iframe_sessions.clone();
+        if let Some(session) = self
+            .browser
+            .as_ref()
+            .and_then(|manager| manager.active_session_id().ok())
+        {
+            sessions.insert(session.to_string());
+        }
+        sessions
+    }
+
+    /// The same gate as [`observation_skip_reason`], without a reason: a denied
+    /// or unconfirmed signal is left out while the observation still runs.
+    fn observation_allows(&self, action: &str) -> bool {
+        let confirmed = self.confirmed_policy_actions.contains(action);
+        if let Some(policy) = self.policy.as_ref() {
+            match policy.check(action) {
+                PolicyResult::Allow => {}
+                PolicyResult::Deny(_) => return false,
+                PolicyResult::RequiresConfirmation if !confirmed => return false,
+                PolicyResult::RequiresConfirmation => {}
+            }
+        }
+        !self
+            .confirm_actions
+            .as_ref()
+            .is_some_and(|confirm| !confirmed && confirm.requires_confirmation(action))
+    }
 }
 
 /// Whether a lowercase provider name is driven over WebDriver instead of CDP.
@@ -5046,7 +5125,11 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     let outer = state.flow.enter();
     let previous_follow = state.follow_opened_tabs;
-    let mut resp = Box::pin(execute_command_inner(cmd, state)).await;
+    // Opened once, by the command itself, after any launch or relaunch has
+    // produced the final browser and before the action runs. It drops with this
+    // call, so the observation sees the requests the action itself started.
+    let mut observe_tap = None;
+    let mut resp = Box::pin(execute_command_inner(cmd, state, &mut observe_tap)).await;
     state.set_follow_opened_tabs(previous_follow);
     flush_tab_notices(state, &mut resp);
     if let Some(seq) = state.flow.exit(outer) {
@@ -5071,7 +5154,7 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     }
     // After the flow closes, so the observation is not recorded as a step, and
     // before version warnings, so the reply keeps its own top-level warning.
-    Box::pin(super::observe::attach(cmd, state, &mut resp)).await;
+    Box::pin(super::observe::attach(cmd, state, &mut resp, observe_tap)).await;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if !skip_launch_action(action) {
         warn_if_browser_outdated(state, &mut resp).await;
@@ -5080,42 +5163,85 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     resp
 }
 
-/// Adds a warning to the response when the connected browser is outdated with known CVEs. Checks each browser product once and never fails.
+/// Replaces the observation tap with one on the browser the command will act on.
+/// Called once, after any launch or relaunch, so a replaced client is never the
+/// one the observation listens to.
+fn subscribe_observation_tap(
+    cmd: &Value,
+    state: &DaemonState,
+    slot: &mut Option<super::observe::ObserveNetworkTap>,
+) {
+    *slot = observe_network_tap(cmd, state);
+}
+
+/// A bounded CDP method tap for the requests an observed action starts, when the
+/// command asked for an observation and runs over CDP. The receiver ends with the
+/// command, so nothing outlives the reply.
+fn observe_network_tap(
+    cmd: &Value,
+    state: &DaemonState,
+) -> Option<super::observe::ObserveNetworkTap> {
+    if cmd.get("observe").and_then(Value::as_bool) != Some(true)
+        || !super::observe::is_observable_command(cmd)
+        || state.protocol() != Some(Protocol::Cdp)
+    {
+        return None;
+    }
+    let manager = state.browser.as_ref()?;
+    let (rx, dropped) = manager
+        .client
+        .subscribe_methods_bounded_with_loss(super::observe::OBSERVE_NET_METHODS, 2048);
+    Some(super::observe::ObserveNetworkTap { rx, dropped })
+}
+
+/// Adds a warning to the response when the connected browser is outdated with known CVEs. The check never waits on the network and never fails a command.
 async fn warn_if_browser_outdated(state: &mut DaemonState, response: &mut Value) {
     let disabled =
         env::var("AGENT_BROWSER_NO_VERSION_CHECK").is_ok_and(|v| v == "1" || v == "true");
     if state.active_provider_connection || disabled {
         return;
     }
-    let Some(mgr) = state.browser.as_mut() else {
+    let Some(product) = current_browser_product(state).await else {
         return;
     };
-    if mgr.product_checked() {
+    if state.browser_security_checked.as_deref() == Some(product.as_str()) {
         return;
     }
-    let Ok(Ok(version)) = tokio::time::timeout(
+    if let crate::browser_security::OutdatedCheck::Decided(warning) =
+        crate::browser_security::outdated_warning(&product).await
+    {
+        state.browser_security_checked = Some(product);
+        if let Some(warning) = warning {
+            append_warning(response, &warning);
+        }
+    }
+}
+
+/// The connected browser's product string, read once per browser process.
+async fn current_browser_product(state: &mut DaemonState) -> Option<String> {
+    if state.browser.as_ref()?.product_checked() {
+        return state.browser_product.clone();
+    }
+    let mgr = state.browser.as_mut()?;
+    let version = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         mgr.client
             .send_command_no_params("Browser.getVersion", None),
     )
     .await
-    else {
-        return;
-    };
+    .ok()?
+    .ok()?;
     mgr.mark_product_checked();
-    let Some(product) = version.get("product").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if state.browser_security_checked.as_deref() == Some(product) {
-        return;
-    }
-    state.browser_security_checked = Some(product.to_string());
-    if let Some(w) = crate::browser_security::outdated_warning(product).await {
-        append_warning(response, &w);
-    }
+    let product = version.get("product").and_then(|v| v.as_str())?.to_string();
+    state.browser_product = Some(product.clone());
+    Some(product)
 }
 
-async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
+async fn execute_command_inner(
+    cmd: &Value,
+    state: &mut DaemonState,
+    observe_tap: &mut Option<super::observe::ObserveNetworkTap>,
+) -> Value {
     state.error_data = None;
     state.pending_action_warning = None;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -5476,7 +5602,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                         let next = state.settings.plan(patch).next;
                         let context =
                             auto_launch_error_context(&next.connection(), next.engine().as_deref());
-                        format!("{context}: {error}")
+                        error_code::wrap_preserving_code(context, error)
                     };
                     let mut resp = error_response(&id, &message);
                     attach_settings_outcome(&mut resp, &settings_outcome);
@@ -5613,7 +5739,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 let message = if e.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
                     e
                 } else {
-                    format!("{}: {}", context, e)
+                    error_code::wrap_preserving_code(context, e)
                 };
                 let mut resp = error_response(&id, &message);
                 attach_settings_outcome(&mut resp, &settings_outcome);
@@ -5639,6 +5765,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             }
         }
     }
+
+    // The action is about to run, and any implicit launch, relaunch, or page
+    // creation has finished.
+    subscribe_observation_tap(cmd, state, observe_tap);
 
     if let Some(mgr) = state.browser.as_mut() {
         let session = &state.session_id;
@@ -5668,18 +5798,52 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    let mut located: Option<(Value, String)> = None;
+    if cmd.get("locator").is_some_and(|v| !v.is_null()) {
+        if !super::flow::LOCATOR_ACTIONS.contains(&action) {
+            let mut resp = error_response(
+                &id,
+                &format!("`{action}` does not accept a semantic locator"),
+            );
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+        match resolve_command_locator(cmd, state).await {
+            Ok(Some((selector, temp_ref))) => {
+                let mut owned = cmd.clone();
+                owned["selector"] = json!(selector);
+                if let Some(object) = owned.as_object_mut() {
+                    object.remove("locator");
+                }
+                located = Some((owned, temp_ref));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let mut resp = error_response(&id, &error);
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        }
+    }
+
     state.set_follow_opened_tabs(!state.pin_tab && should_follow_opened_tabs(action, cmd));
 
+    let dispatch_cmd = located.as_ref().map(|(cmd, _)| cmd).unwrap_or(cmd);
     let mut result = match action {
         _ if webdriver_routed => {
-            Box::pin(super::webdriver::actions::execute(action, cmd, state)).await
+            Box::pin(super::webdriver::actions::execute(
+                action,
+                dispatch_cmd,
+                state,
+            ))
+            .await
         }
         _ if firefox_routed => {
             let before = state
                 .bidi
                 .as_ref()
                 .map(|ff| ff.contexts.active_tab().to_string());
-            let result = Box::pin(bidi::actions::execute(action, cmd, state)).await;
+            let result = Box::pin(bidi::actions::execute(action, dispatch_cmd, state)).await;
             if state
                 .bidi
                 .as_ref()
@@ -5711,7 +5875,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             let result = match applied {
                 Ok(()) => {
                     Box::pin(handle_launch_prepared(
-                        cmd,
+                        dispatch_cmd,
                         state,
                         LaunchRequest::Planned {
                             prepared: prepared.take(),
@@ -5740,8 +5904,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .await),
             }
         }
-        _ => dispatch_cdp_action(action, cmd, state, run_flow.take()).await,
+        _ => dispatch_cdp_action(action, dispatch_cmd, state, run_flow.take()).await,
     };
+    if let Some((_, temp_ref)) = located {
+        if action != "snapshot" || result.is_err() {
+            state.ref_map.remove(&temp_ref);
+        }
+    }
 
     Box::pin(super::scroll_settle::after_input(state, action, &result)).await;
 
@@ -7368,6 +7537,12 @@ async fn launch_browser_from_settings(
     }
     let engine = state.settings.engine();
     let connection = state.settings.connection();
+    if let Some(error) =
+        flow_capture_launch_error(&state.settings, &connection, engine.as_deref(), None)
+    {
+        close_prepared(prepared).await;
+        return Err(error);
+    }
     // A session attached to a browser it does not launch keeps that intent
     // across a daemon restart: without the flag that attached it, this launch
     // would silently drive a fresh local browser (#2780). The check comes
@@ -7440,6 +7615,15 @@ async fn launch_browser_from_settings(
                 .await?,
             );
         }
+    }
+    if let Some(error) = flow_capture_launch_error(
+        &state.settings,
+        &connection,
+        engine.as_deref(),
+        prepared.as_ref(),
+    ) {
+        close_prepared(prepared).await;
+        return Err(error);
     }
     let prepared_cdp = match prepared.take() {
         Some(Probe::Bidi { client, bound, .. }) => {
@@ -7733,7 +7917,10 @@ async fn launch_browser_from_settings(
                 Err(e) => {
                     let cleanup_error = close_active_provider_session(state).await.err();
                     return Err(combine_provider_failure(
-                        format!("Provider '{}' connection failed: {}", p, e),
+                        error_code::wrap_preserving_code(
+                            &format!("Provider '{}' connection failed", p),
+                            e,
+                        ),
                         cleanup_error,
                     ));
                 }
@@ -8451,7 +8638,7 @@ async fn handle_launch_with_deadline_prepared(
     let cmd = resolved.as_ref().unwrap_or(cmd);
     let result = handle_launch_for_target(cmd, state, deadline, request).await;
     if result.is_ok() {
-        let is_bidi = state.protocol() == Some(Protocol::Bidi) || state.engine == "firefox";
+        let is_bidi = state.protocol() == Some(Protocol::Bidi);
         if let Some(target) = AttachedTarget::from_successful_launch(cmd, is_bidi) {
             state.attached_target = Some(target);
         } else if AttachedTarget::named_by(cmd).is_some() {
@@ -8469,6 +8656,9 @@ async fn start_flow_capture(state: &mut DaemonState) -> Result<(), String> {
     if !state.settings.captures_flow() || state.flow.active() {
         return Ok(());
     }
+    if state.protocol() != Some(Protocol::Cdp) {
+        return Err(FLOW_CAPTURE_PROTOCOL_ERROR.to_string());
+    }
     Box::pin(handle_har_start(&json!({}), state)).await?;
     let page_url = match state.browser.as_ref() {
         Some(mgr) => mgr.get_url().await.ok(),
@@ -8478,18 +8668,66 @@ async fn start_flow_capture(state: &mut DaemonState) -> Result<(), String> {
     Ok(())
 }
 
-/// Rejects capture modes the daemon cannot record, before they are stored.
-fn check_capture_setting(patch: &Patch) -> Result<(), String> {
-    match patch.value(Key::Capture) {
-        Some(Value::Array(modes)) => {
-            let modes: Vec<String> = modes
-                .iter()
-                .filter_map(|m| m.as_str().map(String::from))
-                .collect();
-            super::flow::parse_capture(&modes)
-        }
-        _ => Ok(()),
+/// Why a non-CDP backend cannot record a flow.
+const FLOW_CAPTURE_PROTOCOL_ERROR: &str = "--capture flow requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported";
+
+/// Why flow capture cannot run on this launch target, if it cannot.
+///
+/// Flow capture records through the Chrome DevTools Protocol, so every backend
+/// that does not speak CDP is refused before a browser or driver starts.
+fn flow_capture_launch_error(
+    next: &Running,
+    connection: &Connection,
+    engine: Option<&str>,
+    probe: Option<&Probe>,
+) -> Option<String> {
+    if !next.captures_flow() {
+        return None;
     }
+    let webdriver_provider = matches!(
+        connection,
+        Connection::Provider(provider) if is_webdriver_provider(&provider.to_ascii_lowercase())
+    );
+    let non_cdp = webdriver_provider
+        || engine == Some("firefox")
+        || matches!(probe, Some(Probe::Bidi { .. } | Probe::WebDriver));
+    non_cdp.then(|| FLOW_CAPTURE_PROTOCOL_ERROR.to_string())
+}
+
+/// Why a non-CDP backend cannot replay a flow's recorded commands.
+const FLOW_REPLAY_PROTOCOL_ERROR: &str = "flow run requires a Chrome DevTools Protocol session for its replay tier; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported";
+
+/// Why this session cannot replay a flow's recorded commands, if it cannot.
+fn flow_replay_launch_error(state: &DaemonState) -> Option<String> {
+    match state.protocol() {
+        Some(Protocol::Cdp) => None,
+        Some(_) => Some(FLOW_REPLAY_PROTOCOL_ERROR.to_string()),
+        None => {
+            let connection = state.settings.connection();
+            let webdriver_provider = matches!(
+                &connection,
+                Connection::Provider(provider)
+                    if is_webdriver_provider(&provider.to_ascii_lowercase())
+            );
+            (webdriver_provider || state.settings.engine().as_deref() == Some("firefox"))
+                .then(|| FLOW_REPLAY_PROTOCOL_ERROR.to_string())
+        }
+    }
+}
+
+/// Rejects capture modes the daemon cannot record, before they are stored or applied.
+///
+/// Protocol support is checked when a command actually launches or attaches, so
+/// a session setting alone never blocks a non-launching command.
+fn check_capture_setting(patch: &Patch) -> Result<(), String> {
+    if let Some(Value::Array(modes)) = patch.value(Key::Capture) {
+        let modes: Vec<String> = modes
+            .iter()
+            .filter_map(|m| m.as_str().map(String::from))
+            .collect();
+        super::flow::parse_capture(&modes)?;
+    }
+    Ok(())
 }
 
 /// Rejects an allowlist that lists no domain, before it is stored or applied.
@@ -8670,6 +8908,14 @@ async fn prepare_transition(
             !matches!(&connection, Connection::Local),
         )?;
     }
+    if let Some(error) = flow_capture_launch_error(
+        &plan.next,
+        &connection,
+        plan.next.engine().as_deref(),
+        prepared.as_ref(),
+    ) {
+        return Err(error);
+    }
     let bidi = matches!(engine, Some(Engine::Bidi))
         || engine.is_none() && plan.next.engine().as_deref() == Some("firefox");
     if bidi {
@@ -8757,7 +9003,7 @@ fn check_firefox_launch_flags(
     connection: &Connection,
 ) -> Result<(), String> {
     if settings.captures_flow() {
-        return Err("--capture flow is not supported with --engine firefox".to_string());
+        return Err(FLOW_CAPTURE_PROTOCOL_ERROR.to_string());
     }
     bidi::firefox::validate_firefox_options(options, connection)?;
     bidi::firefox::validate_firefox_settings(
@@ -10386,33 +10632,31 @@ async fn launch_ios(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
     }))
 }
 
+/// The port a caller asked a local driver to use, when it asked for a usable one.
+fn requested_driver_port(cmd: &Value) -> Result<Option<u16>, String> {
+    let Some(value) = cmd.get("port") else {
+        return Ok(None);
+    };
+    match value.as_u64().and_then(|raw| u16::try_from(raw).ok()) {
+        Some(0) => Ok(None),
+        Some(port) => Ok(Some(port)),
+        None => Err(format!(
+            "Invalid port '{value}': expected an integer between 0 and 65535"
+        )),
+    }
+}
+
 async fn launch_local_driver(
     cmd: &Value,
     state: &mut DaemonState,
     local: LocalDriver,
     headless: bool,
 ) -> Result<Value, String> {
-    let port: u16 = cmd
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .map(|p| p as u16)
-        .unwrap_or(0);
-    let driver_port = if port > 0 { port } else { 0 };
-
-    // Find a free port if none specified
-    let actual_port = if driver_port > 0 {
-        driver_port
-    } else {
-        // Use any available high port
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Failed to find free port: {}", e))?;
-        listener
-            .local_addr()
-            .map_err(|e| format!("Failed to get local address: {}", e))?
-            .port()
-    };
-
-    let (driver, endpoint) = local.launch(actual_port, headless).await?;
+    let ((driver, endpoint), actual_port) =
+        browser_process::launch_with_fresh_port(requested_driver_port(cmd)?, |port| {
+            local.launch(port, headless)
+        })
+        .await?;
     let capabilities = requested_capabilities(state, cmd);
     let opened = open_webdriver(
         &endpoint,
@@ -10532,8 +10776,9 @@ async fn navigate_active_page(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    let timeout_ms = state.default_timeout_ms;
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-    let result = mgr.navigate(url, wait_until).await?;
+    let result = mgr.navigate(url, wait_until, timeout_ms).await?;
     state.refresh_active_iframe_sessions().await;
 
     // The domain filter answers a blocked document with a 403 page, so a
@@ -10679,7 +10924,7 @@ async fn handle_evaluate(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     let frame_id = state
         .active_frame_id
         .clone()
-        .filter(|_| state.engine == "chrome");
+        .filter(|_| state.supports_frame_scope());
     let (result, origin) = match frame_id {
         Some(frame_id) => {
             let (session_id, host) = {
@@ -11430,8 +11675,9 @@ async fn handle_click(
             state.drain_cdp_events_background().await?;
 
             if defer_url {
+                let timeout_ms = state.default_timeout_ms;
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-                mgr.navigate(&href, WaitUntil::Load).await?;
+                mgr.navigate(&href, WaitUntil::Load, timeout_ms).await?;
             }
 
             state.refresh_active_iframe_sessions().await;
@@ -13209,11 +13455,12 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     };
     state.ref_map.invalidate_page(&session_id);
 
+    let timeout_ms = state.default_timeout_ms;
     state
         .browser
         .as_mut()
         .ok_or("Browser not launched")?
-        .navigate(url1, wait_until)
+        .navigate(url1, wait_until, timeout_ms)
         .await?;
     state.drain_cdp_events_background().await?;
     ensure_same_active_target(state, &target_id, &session_id)?;
@@ -13247,7 +13494,7 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .browser
         .as_mut()
         .ok_or("Browser not launched")?
-        .navigate(url2, wait_until)
+        .navigate(url2, wait_until, timeout_ms)
         .await?;
     state.drain_cdp_events_background().await?;
     ensure_same_active_target(state, &target_id, &session_id)?;
@@ -13274,31 +13521,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         (snap2, shot2, snap2_ref_map)
     };
 
-    let before = diff::snapshot_comparison_text(&snap1.tree);
-    let after = diff::snapshot_comparison_text(&snap2.tree);
-    let result = diff::diff_text(&before, &after);
-    let snapshot_diff = diff::diff_snapshots(&before, &after);
     state.ref_map.commit_snapshot(snap2_ref_map, &session_id);
-    let mut data = json!({
-        "diff": result,
-        "snapshot": {
-            "diff": snapshot_diff.diff,
-            "additions": snapshot_diff.additions,
-            "removals": snapshot_diff.removals,
-            "unchanged": snapshot_diff.unchanged,
-            "changed": snapshot_diff.changed,
-        },
-        "url1": url1,
-        "url2": url2,
-        "snapshot1": snap1.tree,
-        "snapshot2": snap2.tree,
-    });
-    if let (Some(a), Some(b)) = (shot1, shot2) {
-        // Same default tolerance as `diff screenshot`.
-        let shot_diff = diff::diff_screenshot(&a, &b, 0.1)?;
-        data["screenshot"] = screenshot_diff_json(&shot_diff, None);
-    }
-    Ok(data)
+    diff_url_response(url1, url2, &snap1.tree, &snap2.tree, shot1, shot2)
 }
 
 /// PNG bytes of the current page for `diff url --screenshot`, or `None` when
@@ -13321,7 +13545,44 @@ async fn capture_diff_url_screenshot(
         .map_err(|e| format!("Failed to decode screenshot: {}", e))
 }
 
-fn screenshot_diff_json(d: &diff::ScreenshotDiffResult, diff_path: Option<&str>) -> Value {
+/// Builds the `diff url` response from two snapshots and optional screenshots.
+pub(crate) fn diff_url_response(
+    url1: &str,
+    url2: &str,
+    snapshot1: &str,
+    snapshot2: &str,
+    shot1: Option<Vec<u8>>,
+    shot2: Option<Vec<u8>>,
+) -> Result<Value, String> {
+    let before = diff::snapshot_comparison_text(snapshot1);
+    let after = diff::snapshot_comparison_text(snapshot2);
+    let result = diff::diff_text(&before, &after);
+    let snapshot_diff = diff::diff_snapshots(&before, &after);
+    let mut data = json!({
+        "diff": result,
+        "snapshot": {
+            "diff": snapshot_diff.diff,
+            "additions": snapshot_diff.additions,
+            "removals": snapshot_diff.removals,
+            "unchanged": snapshot_diff.unchanged,
+            "changed": snapshot_diff.changed,
+        },
+        "url1": url1,
+        "url2": url2,
+        "snapshot1": snapshot1,
+        "snapshot2": snapshot2,
+    });
+    if let (Some(a), Some(b)) = (shot1, shot2) {
+        let shot_diff = diff::diff_screenshot(&a, &b, 0.1)?;
+        data["screenshot"] = screenshot_diff_json(&shot_diff, None);
+    }
+    Ok(data)
+}
+
+pub(crate) fn screenshot_diff_json(
+    d: &diff::ScreenshotDiffResult,
+    diff_path: Option<&str>,
+) -> Value {
     json!({
         "match": d.matched,
         "mismatchPercentage": d.mismatch_percentage,
@@ -13541,8 +13802,9 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     if defer_url {
         if let Some(url) = url {
             let nav = {
+                let timeout_ms = state.default_timeout_ms;
                 let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-                mgr.navigate(url, WaitUntil::Load).await?
+                mgr.navigate(url, WaitUntil::Load, timeout_ms).await?
             };
             if let Some(obj) = result.as_object_mut() {
                 if let Some(value) = nav.get("url") {
@@ -14828,8 +15090,9 @@ async fn handle_vitals(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     // full page load the observers can capture.
     let target = cmd.get("url").and_then(|v| v.as_str()).map(String::from);
     if let Some(url) = target {
+        let timeout_ms = state.default_timeout_ms;
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
-        let _ = mgr.navigate(&url, WaitUntil::Load).await?;
+        let _ = mgr.navigate(&url, WaitUntil::Load, timeout_ms).await?;
     } else {
         handle_reload(state).await?;
     }
@@ -15413,11 +15676,7 @@ async fn handle_stream_status(state: &DaemonState) -> Result<Value, String> {
 async fn webmcp_page_context(
     state: &DaemonState,
 ) -> Result<(Arc<CdpClient>, String, String), String> {
-    if state
-        .protocol()
-        .is_some_and(|protocol| protocol != Protocol::Cdp)
-        || state.engine != "chrome"
-    {
+    if !state.supports_webmcp() {
         return Err(webmcp::unsupported_error(&format!(
             "active backend is {}",
             state.engine
@@ -15561,12 +15820,7 @@ async fn collect_webmcp_tools(state: &mut DaemonState) -> Result<Vec<webmcp::Too
 /// Subscribe once per CDP page session. Ordinary actions then read the event
 /// cache without renderer evaluation, repeated CDP requests, or discovery waits.
 async fn enable_webmcp_events(state: &mut DaemonState) -> Result<(), String> {
-    if !state.webmcp_enabled
-        || state.engine != "chrome"
-        || state
-            .protocol()
-            .is_some_and(|protocol| protocol != Protocol::Cdp)
-    {
+    if !state.webmcp_enabled || !state.supports_webmcp() {
         return Err("WebMCP observation disabled".to_string());
     }
     let browser = state.browser.as_ref().ok_or("Browser not launched")?;
@@ -15784,6 +16038,12 @@ async fn handle_screencast_start(cmd: &Value, state: &mut DaemonState) -> Result
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
+    if !state.supports_screencast() {
+        return Err(format!(
+            "Screencast is not supported on the {} backend",
+            state.engine
+        ));
+    }
     if state.screencasting {
         return Err("Screencast already active".to_string());
     }
@@ -16293,6 +16553,7 @@ pub(crate) fn build_presentational_role_locator_js(
     role: &str,
     name: Option<&str>,
     exact: bool,
+    index: Option<i64>,
 ) -> String {
     let name_check = match name {
         Some(n) => {
@@ -16316,40 +16577,45 @@ pub(crate) fn build_presentational_role_locator_js(
     // top document or a selected frame's document, not just the global one.
     format!(
         r#"(root) => {{
+{DOM_ACCESS_JS}
             const VALID_ROLES = new Set(['alert','alertdialog','application','article','banner','blockquote','button','caption','cell','checkbox','code','columnheader','combobox','complementary','contentinfo','definition','deletion','dialog','directory','document','emphasis','feed','figure','form','generic','grid','gridcell','group','heading','img','insertion','link','list','listbox','listitem','log','main','mark','marquee','math','meter','menu','menubar','menuitem','menuitemcheckbox','menuitemradio','navigation','none','note','option','paragraph','presentation','progressbar','radio','radiogroup','region','row','rowgroup','rowheader','scrollbar','search','searchbox','separator','slider','spinbutton','status','strong','subscript','superscript','switch','tab','table','tablist','tabpanel','term','textbox','time','timer','toolbar','tooltip','tree','treegrid','treeitem']);
             const norm = s => (s || '').replace(/\s+/g, ' ').trim();
             const nameOf = el => {{
-                const lb = el.getAttribute('aria-labelledby');
+                const lb = call(el, 'getAttribute', 'aria-labelledby');
                 if (lb) {{
                     const t = lb.trim().split(/\s+/)
-                        .map(id => {{ const r = root.getElementById(id); return r ? r.textContent : ''; }})
+                        .map(id => {{ const r = call(root, 'getElementById', id); return r ? get(r, 'textContent') : ''; }})
                         .join(' ');
                     if (norm(t)) return t;
                 }}
-                const al = el.getAttribute('aria-label');
+                const al = call(el, 'getAttribute', 'aria-label');
                 if (al !== null && norm(al)) return al;
-                return el.textContent || '';
+                return get(el, 'textContent') || '';
             }};
             const role = {role_json};
             const isPresentational = role === 'none' || role === 'presentation';
             // Global ARIA states/properties (WAI-ARIA 1.2); their presence, not any
             // aria-* attribute, triggers presentational-roles conflict resolution.
             const GLOBAL_ARIA = new Set(['aria-atomic','aria-busy','aria-controls','aria-current','aria-describedby','aria-description','aria-details','aria-disabled','aria-dropeffect','aria-errormessage','aria-flowto','aria-grabbed','aria-haspopup','aria-hidden','aria-invalid','aria-keyshortcuts','aria-label','aria-labelledby','aria-live','aria-owns','aria-relevant','aria-roledescription']);
-            const isFocusable = el => el.tabIndex >= 0 || el.hasAttribute('tabindex');
-            for (const el of root.querySelectorAll('[role]')) {{
-                const tokens = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/);
+            const isFocusable = el => get(el, 'tabIndex') >= 0 || call(el, 'hasAttribute', 'tabindex');
+            const matches = [];
+            for (const el of call(root, 'querySelectorAll', '[role]')) {{
+                const tokens = (call(el, 'getAttribute', 'role') || '').trim().toLowerCase().split(/\s+/);
                 const operative = tokens.find(t => VALID_ROLES.has(t));
                 if (operative !== role) continue;
                 // ARIA presentational-roles conflict resolution: none/presentation
                 // is ignored on a focusable element or one carrying global ARIA
                 // states/properties, so it keeps its implicit role and must not
                 // answer a query for none/presentation.
-                if (isPresentational && (isFocusable(el) || el.getAttributeNames().some(a => GLOBAL_ARIA.has(a)))) continue;
+                if (isPresentational && (isFocusable(el) || call(el, 'getAttributeNames').some(a => GLOBAL_ARIA.has(a)))) continue;
                 {name_check}
-                return el;
+                matches.push(el);
             }}
-            return null;
-        }}"#
+            const index = {index};
+            const resolved = index < 0 ? matches.length + index : index;
+            return resolved >= 0 && resolved < matches.length ? matches[resolved] : null;
+        }}"#,
+        index = index.unwrap_or(0),
     )
 }
 
@@ -16359,8 +16625,9 @@ async fn handle_presentational_getbyrole(
     role: &str,
     name: Option<&str>,
     exact: bool,
+    index: Option<i64>,
 ) -> Result<Value, String> {
-    let locator = build_presentational_role_locator_js(role, name, exact);
+    let locator = build_presentational_role_locator_js(role, name, exact, index);
     let locate_body = format!(
         "(root) => {{ const el = ({locator})(root); if (!el) return false; el.setAttribute('data-agent-browser-located', 'true'); return true; }}"
     );
@@ -16433,26 +16700,16 @@ async fn run_marked_locator_subaction(
     action_result
 }
 
-async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+/// Resolves a role, name, and duplicate ordinal to its backend node id in the active frame.
+async fn resolve_ax_role_target(
+    state: &DaemonState,
+    role: &str,
+    name: Option<&str>,
+    exact: bool,
+    index: Option<i64>,
+) -> Result<(i64, String, Option<String>), String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    let role = cmd
-        .get("role")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing 'role' parameter")?;
-    let name = cmd.get("name").and_then(|v| v.as_str());
-    let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
-
-    // The AX tree cannot answer these, so they fall back to a DOM match on the
-    // explicit `role` attribute: none/presentation are pruned from the tree, and
-    // Chrome collapses `directory` into `list` (only the attribute tells them apart).
-    if is_presentational_role(role) || role.eq_ignore_ascii_case("directory") {
-        return handle_presentational_getbyrole(cmd, state, role, name, exact).await;
-    }
-
-    // Query the accessibility tree via CDP: the browser engine is the
-    // authoritative source for implicit roles (e.g. <h2> -> "heading",
-    // <a href> -> "link"), which a CSS selector cannot approximate.
     let host_session = match state.active_frame_id.as_deref() {
         Some(fid) => {
             super::element::find_frame_host_session(
@@ -16489,7 +16746,75 @@ async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         )
         .await?;
 
-    let (backend_node_id, actual_name) = find_ax_node_by_role(&ax_tree.nodes, role, name, exact)?;
+    let (backend_node_id, actual_name) =
+        find_ax_node_by_role(&ax_tree.nodes, role, name, exact, index)?;
+    Ok((backend_node_id, actual_name, current_loader))
+}
+
+/// Resolves a recorded semantic locator into a temporary ref on the active page.
+async fn resolve_command_locator(
+    cmd: &Value,
+    state: &mut DaemonState,
+) -> Result<Option<(String, String)>, String> {
+    let Some(locator) = cmd.get("locator") else {
+        return Ok(None);
+    };
+    if state.protocol() != Some(Protocol::Cdp) {
+        return Err(
+            "Recorded element locators require a Chrome DevTools Protocol session".to_string(),
+        );
+    }
+    let role = locator
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or("Missing 'role' in locator")?;
+    let name = locator
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("Missing 'name' in locator")?;
+    let exact = locator
+        .get("exact")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let index = locator.get("index").and_then(Value::as_i64);
+
+    let (backend_node_id, actual_name, current_loader) =
+        resolve_ax_role_target(state, role, Some(name), exact, index).await?;
+    let ref_num = state.ref_map.next_ref_num();
+    let temp_ref = format!("e{}", ref_num);
+    state.ref_map.add_with_frame(
+        temp_ref.clone(),
+        Some(backend_node_id),
+        role,
+        &actual_name,
+        None,
+        state.active_frame_id.as_deref(),
+    );
+    if let Some(loader) = current_loader.as_deref() {
+        state.ref_map.bind_document(&temp_ref, loader);
+    }
+    state.ref_map.set_next_ref_num(ref_num + 1);
+    Ok(Some((format!("@{temp_ref}"), temp_ref)))
+}
+
+async fn handle_getbyrole(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let role = cmd
+        .get("role")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'role' parameter")?;
+    let name = cmd.get("name").and_then(|v| v.as_str());
+    let exact = cmd.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+    let index = cmd.get("index").and_then(Value::as_i64);
+
+    // The AX tree cannot answer these, so they fall back to a DOM match on the
+    // explicit `role` attribute: none/presentation are pruned from the tree, and
+    // Chrome collapses `directory` into `list` (only the attribute tells them apart).
+    if is_presentational_role(role) || role.eq_ignore_ascii_case("directory") {
+        return handle_presentational_getbyrole(cmd, state, role, name, exact, index).await;
+    }
+
+    let (backend_node_id, actual_name, current_loader) =
+        resolve_ax_role_target(state, role, name, exact, index).await?;
 
     let ref_num = state.ref_map.next_ref_num();
     let temp_ref = format!("e{}", ref_num);
@@ -16521,6 +16846,7 @@ pub(crate) fn normalize_ax_role(role: &str) -> String {
     match lower.as_str() {
         "image" => "img".to_string(),
         "rootwebarea" => "document".to_string(),
+        "iframepresentational" => "iframe".to_string(),
         _ => lower,
     }
 }
@@ -16544,6 +16870,7 @@ pub(crate) fn find_ax_node_by_role(
     role: &str,
     name: Option<&str>,
     exact: bool,
+    index: Option<i64>,
 ) -> Result<(i64, String), String> {
     let mut matched_without_backend_id = false;
     // `names_seen` keeps first-seen order for the error message; `names_set` makes
@@ -16553,6 +16880,7 @@ pub(crate) fn find_ax_node_by_role(
     let mut names_set: HashSet<String> = HashSet::new();
     let mut role_match_count: usize = 0;
     let target_role = normalize_ax_role(role);
+    let mut matches: Vec<Option<(i64, String)>> = Vec::new();
 
     for node in nodes {
         if node.ignored.unwrap_or(false) {
@@ -16565,7 +16893,7 @@ pub(crate) fn find_ax_node_by_role(
         }
 
         let node_name = super::element::extract_ax_string(&node.name);
-        let matches = match name {
+        let name_matches = match name {
             Some(target_name) if exact => normalize_ws(&node_name) == normalize_ws(target_name),
             Some(target_name) => normalize_ws(&node_name)
                 .to_lowercase()
@@ -16573,7 +16901,7 @@ pub(crate) fn find_ax_node_by_role(
             None => true,
         };
 
-        if !matches {
+        if !name_matches {
             if name.is_some() {
                 role_match_count += 1;
                 if names_set.insert(node_name.clone()) {
@@ -16583,11 +16911,31 @@ pub(crate) fn find_ax_node_by_role(
             continue;
         }
 
-        if let Some(id) = node.backend_d_o_m_node_id {
-            return Ok((id, node_name));
+        matches.push(node.backend_d_o_m_node_id.map(|id| (id, node_name)));
+        if node.backend_d_o_m_node_id.is_none() {
+            matched_without_backend_id = true;
         }
+    }
 
-        matched_without_backend_id = true;
+    if !matches.is_empty() {
+        if let Some(requested) = index {
+            let resolved = if requested < 0 {
+                matches.len() as i64 + requested
+            } else {
+                requested
+            };
+            if resolved < 0 || resolved as usize >= matches.len() {
+                return Err(format!(
+                    "No element at index {requested} for {}",
+                    build_role_selector(role, name, exact)
+                ));
+            }
+            if let Some(found) = matches[resolved as usize].as_ref() {
+                return Ok(found.clone());
+            }
+        } else if let Some(found) = matches.iter().flatten().next() {
+            return Ok(found.clone());
+        }
     }
 
     if matched_without_backend_id {
@@ -16651,23 +16999,23 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "label" => r#"
             for (const el of all) {
                 if (el.localName !== 'label') continue;
-                if (!matches(el.textContent)) continue;
-                const own = el.getRootNode ? el.getRootNode() : root;
-                const target = el.control || (el.htmlFor && own && own.getElementById
-                    ? own.getElementById(el.htmlFor)
+                if (!matches(get(el, 'textContent'))) continue;
+                const own = call(el, 'getRootNode') || root;
+                const target = get(el, 'control') || (get(el, 'htmlFor') && own
+                    ? call(own, 'getElementById', get(el, 'htmlFor'))
                     : null);
                 if (target) return target;
             }
             for (const el of all) {
-                if (matches(el.getAttribute && el.getAttribute('aria-label'))) return el;
+                if (matches(call(el, 'getAttribute', 'aria-label'))) return el;
             }
             for (const el of all) {
-                const ids = el.getAttribute && el.getAttribute('aria-labelledby');
+                const ids = call(el, 'getAttribute', 'aria-labelledby');
                 if (!ids) continue;
-                const own = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+                const own = call(el, 'getRootNode') || get(el, 'ownerDocument');
                 const text = ids.split(/\s+/).map((id) => {
-                    const referenced = own && own.getElementById ? own.getElementById(id) : null;
-                    return referenced ? referenced.textContent : '';
+                    const referenced = call(own, 'getElementById', id);
+                    return referenced ? get(referenced, 'textContent') : '';
                 }).join(' ');
                 if (matches(text)) return el;
             }
@@ -16677,9 +17025,9 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "placeholder" => format!(
             r#"
             for (const el of all) {{
-                const tag = el.localName;
+                const tag = get(el, 'localName');
                 if (tag !== 'input' && tag !== 'textarea') continue;
-                if (el.getAttribute('placeholder') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'placeholder') === {value_json}) return el;
             }}
             return null;
             "#
@@ -16687,7 +17035,7 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "alttext" => format!(
             r#"
             for (const el of all) {{
-                if (el.getAttribute('alt') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'alt') === {value_json}) return el;
             }}
             return null;
             "#
@@ -16695,7 +17043,7 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "title" => format!(
             r#"
             for (const el of all) {{
-                if (el.getAttribute('title') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'title') === {value_json}) return el;
             }}
             return null;
             "#
@@ -16703,15 +17051,15 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
         "testid" => format!(
             r#"
             for (const el of all) {{
-                if (el.getAttribute('data-testid') === {value_json}) return el;
+                if (call(el, 'getAttribute', 'data-testid') === {value_json}) return el;
             }}
             return null;
             "#
         ),
         _ => r#"
             for (const el of all) {
-                if (el.children.length !== 0) continue;
-                if (matches(el.textContent)) return el;
+                if (get(el, 'children').length !== 0) continue;
+                if (matches(get(el, 'textContent'))) return el;
             }
             return null;
             "#
@@ -16719,15 +17067,16 @@ fn semantic_locator_body(strategy: &str, value: &str, exact: bool) -> String {
     };
     format!(
         r#"(root) => {{
+{DOM_ACCESS_JS}
             const matches = {matches};
             const all = [];
             const stack = [root];
             while (stack.length) {{
                 const node = stack.pop();
-                if (node.nodeType === 1) all.push(node);
-                const children = node.children || [];
+                if (get(node, 'nodeType') === 1) all.push(node);
+                const children = get(node, 'children') || [];
                 for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
-                if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);
+                if (get(node, 'nodeType') === 1 && get(node, 'shadowRoot')) stack.push(get(node, 'shadowRoot'));
             }}
             {check}
         }}"#
@@ -17019,12 +17368,13 @@ async fn handle_find(cmd: &Value, state: &DaemonState) -> Result<Value, String> 
 
     let js = format!(
         r#"(() => {{
-            const els = document.querySelectorAll({});
+            {DOM_ACCESS_JS}
+            const els = call(document, 'querySelectorAll', {});
             return Array.from(els).map((el, i) => ({{
                 index: i,
-                tagName: el.tagName.toLowerCase(),
-                text: el.textContent?.trim().substring(0, 100) || '',
-                visible: el.offsetWidth > 0 && el.offsetHeight > 0,
+                tagName: get(el, 'tagName').toLowerCase(),
+                text: (get(el, 'textContent') || '').trim().substring(0, 100),
+                visible: get(el, 'offsetWidth') > 0 && get(el, 'offsetHeight') > 0,
             }}));
         }})()"#,
         serde_json::to_string(selector).unwrap_or_default()
@@ -18163,6 +18513,9 @@ fn flow_route_answer(routes: &[RouteEntry], url: &str) -> Option<super::flow::Ro
 }
 
 async fn flow_ensure_browser(state: &mut DaemonState) -> Result<(), String> {
+    if let Some(error) = flow_replay_launch_error(state) {
+        return Err(error);
+    }
     if state.browser.is_none() {
         auto_launch(state, Vec::new()).await?;
         state.webmcp_enabled = state.settings.webmcp();
@@ -18324,6 +18677,10 @@ impl super::flow::Browser for FlowWiring<'_> {
 
     fn write_approved(&self, write: &super::flow::Write) -> Result<(), String> {
         replay_write_approved(self.state, self.allow, write)
+    }
+
+    fn protocol(&self) -> Option<Protocol> {
+        self.state.protocol()
     }
 }
 
@@ -18488,7 +18845,7 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
         }
     }
 
-    json!({
+    let mut entry = json!({
         "startedDateTime": started_date_time,
         "time": total_time,
         "request": request,
@@ -18506,7 +18863,11 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
         "cache": {},
         "timings": timings,
         "_resourceType": e.resource_type,
-    })
+    });
+    if let Some(error) = &e.error {
+        entry["_error"] = json!(error);
+    }
+    entry
 }
 
 /// Convert a CDP headers object (`{ "Name": "value", ... }`) into a bounded flat
@@ -18638,6 +18999,61 @@ fn har_fill_response(entry: &mut HarEntry, response: &Value) {
                 .and_then(|p| u16::try_from(p).ok()),
         )
         .map(|(ip, port)| std::net::SocketAddr::new(ip, port));
+}
+
+/// The failure text a `Network.loadingFailed` event reports, from its error, block reason, CORS
+/// status, and cancellation.
+fn loading_failure(params: &Value) -> String {
+    let field = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let error = field("errorText");
+    let mut failure = error.unwrap_or("Failed").to_string();
+    if let Some(reason) = field("blockedReason") {
+        failure.push_str(&format!(" (blocked: {reason})"));
+    }
+    if let Some(cors) = params
+        .get("corsErrorStatus")
+        .and_then(|status| status.get("corsError"))
+        .and_then(Value::as_str)
+        .filter(|cors| !cors.is_empty())
+    {
+        failure.push_str(&format!(" ({cors})"));
+    }
+    if params
+        .get("canceled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && matches!(error, None | Some("net::ERR_ABORTED"))
+    {
+        failure.push_str(" (canceled)");
+    }
+    failure
+}
+
+/// Records a failed request on the HAR entry and tracked request that hold it.
+pub(crate) fn note_request_failure(
+    entry: Option<&mut HarEntry>,
+    tracked: Option<&mut RequestTracker>,
+    request_id: &str,
+    error: &str,
+    finished: Option<f64>,
+) {
+    if let Some(entry) = entry.filter(|entry| entry.loading_finished_timestamp.is_none()) {
+        let clipped = network::clip(error, network::MAX_REQUEST_LABEL_BYTES);
+        if entry.status.is_none() {
+            entry.status = Some(0);
+            entry.status_text = clipped.clone();
+        }
+        entry.error = Some(clipped);
+        entry.loading_finished_timestamp = finished.or(Some(0.0));
+    }
+    if let Some(tracked) = tracked {
+        tracked.attach_failure(request_id, error);
+    }
 }
 
 /// Compute HAR `timings` and total `time` (ms) from a CDP `ResourceTiming`
@@ -20054,8 +20470,12 @@ fn auth_login_transient_navigation_error(error: &str) -> bool {
 
 /// Navigate to the login page, folding transport and URL details into one fixed
 /// diagnostic.
-async fn auth_login_navigate(mgr: &mut BrowserManager, url: &str) -> Result<(), String> {
-    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL)
+async fn auth_login_navigate(
+    mgr: &mut BrowserManager,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    mgr.navigate(url, AUTH_LOGIN_WAIT_UNTIL, timeout_ms)
         .await
         .map(|_| ())
         .map_err(|_| AUTH_LOGIN_NAVIGATION_ERROR.to_string())
@@ -20452,7 +20872,7 @@ async fn handle_auth_login(cmd: &Value, state: &mut DaemonState) -> Result<Value
             .await?,
         )
     } else {
-        auth_login_navigate(mgr, &url).await?;
+        auth_login_navigate(mgr, &url, auth_timeout_ms).await?;
         validate_auth_login_live_page(mgr, &bound_page, &expected_origin, None).await?;
         None
     };
@@ -21395,10 +21815,7 @@ fn includes_webmcp_context(action: &str) -> bool {
 
 async fn attach_webmcp_availability(resp: &mut Value, action: &str, state: &mut DaemonState) {
     if !includes_webmcp_context(action)
-        || state
-            .protocol()
-            .is_some_and(|protocol| protocol != Protocol::Cdp)
-        || state.engine != "chrome"
+        || !state.supports_webmcp()
         || !state.webmcp_enabled
         || state.browser.is_none()
     {
@@ -21563,15 +21980,9 @@ fn error_response(id: &str, error: &str) -> Value {
     });
     // Machine-readable code for "the bound tab no longer exists" so scripts
     // using --json can match on it instead of parsing the message.
-    if error.starts_with(super::browser::TAB_GONE_PREFIX) {
-        resp["code"] = json!("tab_gone");
-    } else if error.starts_with(attach_record::ATTACH_REQUIRED_PREFIX) {
-        resp["code"] = json!("attach_required");
-    } else if error.starts_with(super::browser::PAGE_WEDGED_PREFIX) {
-        resp["code"] = json!("page_wedged");
-    } else if let Some(code) = forms::form_error_code(error) {
+    if let Some(code) = error_code::declared_code(error) {
         resp["code"] = json!(code);
-    } else if let Some(code) = super::browser::precondition_code(error) {
+    } else if let Some(code) = forms::form_error_code(error) {
         resp["code"] = json!(code);
     } else if let Some((code, _)) = error.split_once(": ") {
         if code.starts_with("webmcp_") {
@@ -21864,12 +22275,18 @@ pub(crate) mod tests {
         let error = bidi::actions::execute("unknown_action", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`unknown_action` is not supported on BiDi");
+        assert_eq!(
+            error,
+            "action_unsupported: `unknown_action` is not supported on BiDi"
+        );
         assert!(state.pending_confirmation.is_some());
         let error = bidi::actions::execute("confirm", &json!({}), &mut state)
             .await
             .unwrap_err();
-        assert_eq!(error, "`confirm` is not supported on BiDi");
+        assert_eq!(
+            error,
+            "action_unsupported: `confirm` is not supported on BiDi"
+        );
         assert!(state.pending_confirmation.is_some());
 
         let response = execute_command(
@@ -21880,7 +22297,7 @@ pub(crate) mod tests {
         assert_eq!(response["success"], false);
         assert_eq!(
             response["error"],
-            "`webmcp_result` requires Chrome (CDP) and is not supported on BiDi"
+            "action_unsupported: `webmcp_result` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.pending_confirmation.is_some());
 
@@ -22261,6 +22678,11 @@ pub(crate) mod tests {
                             .to_string();
                         server_navs.lock().unwrap().push((session.clone(), nav_url));
                         events.push(json!({
+                            "method": "Page.frameNavigated",
+                            "sessionId": session,
+                            "params": { "frame": { "id": "tab-diff", "loaderId": "loader-1" } }
+                        }));
+                        events.push(json!({
                             "method": "Page.loadEventFired",
                             "sessionId": session,
                             "params": { "timestamp": 1.0 }
@@ -22480,6 +22902,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_observation_tap_rebinds_to_the_replacement_client() {
+        let (url, _calls) = version_server().await;
+        let mut state = super::DaemonState::new();
+        let cmd = json!({ "id": "1", "action": "click", "selector": "#go", "observe": true });
+
+        let mut slot = None;
+        super::subscribe_observation_tap(&cmd, &state, &mut slot);
+        assert!(slot.is_none(), "a browserless state has nothing to tap");
+
+        let first = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        state.browser = Some(super::BrowserManager::for_test(first, url.clone()));
+        super::subscribe_observation_tap(&cmd, &state, &mut slot);
+        assert!(slot.is_some(), "a live CDP client gets a tap");
+        let replaced = state.browser.as_ref().unwrap().client.clone();
+
+        // A relaunch replaces the client. The next tap must follow the new one,
+        // and the replaced client's teardown must not end it.
+        let second = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        state.browser = Some(super::BrowserManager::for_test(second, url.clone()));
+        super::subscribe_observation_tap(&cmd, &state, &mut slot);
+        let tap = slot
+            .as_mut()
+            .expect("the replacement client gets its own tap");
+        replaced.close().await;
+        assert!(
+            matches!(
+                tap.rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the tap must belong to the replacement client, not the closed one"
+        );
+    }
+
+    #[tokio::test]
     async fn malformed_page_headers_are_rejected_before_any_browser_launch() {
         for cmd in [
             json!({
@@ -22593,6 +23053,7 @@ pub(crate) mod tests {
             resource_type: "Fetch".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: Vec::new(),
             mime_type: "application/json".to_string(),
@@ -25089,12 +25550,12 @@ pub(crate) mod tests {
         ];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "link", Some("Services"), true)
+            find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
                 .expect("computed AX link role should match the anchor");
         assert_eq!(backend_id, 42);
         assert_eq!(actual_name, "Services");
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", None, false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", None, false, None)
             .expect("role-only lookup should match the implicit heading");
         assert_eq!(backend_id, 43);
     }
@@ -25105,9 +25566,9 @@ pub(crate) mod tests {
 
         for query in ["Skills", "skills", "SKILLS", "kill"] {
             let (backend_id, actual_name) =
-                find_ax_node_by_role(&nodes, "heading", Some(query), false).unwrap_or_else(|e| {
-                    panic!("expected case-insensitive match for {query:?}: {e}")
-                });
+                find_ax_node_by_role(&nodes, "heading", Some(query), false, None).unwrap_or_else(
+                    |e| panic!("expected case-insensitive match for {query:?}: {e}"),
+                );
             assert_eq!(backend_id, 43);
             assert_eq!(actual_name, "SKILLS");
         }
@@ -25117,11 +25578,11 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_exact_name_stays_case_sensitive() {
         let nodes = vec![ax_node("heading", "SKILLS", Some(43), false)];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Skills"), true)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Skills"), true, None)
             .expect_err("exact matching must not ignore case");
         assert!(err.contains("Names seen: \"SKILLS\""));
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", Some("SKILLS"), true)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "heading", Some("SKILLS"), true, None)
             .expect("exact match with identical case should still succeed");
         assert_eq!(backend_id, 43);
     }
@@ -25130,7 +25591,7 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_matches_role_case_insensitively() {
         let nodes = vec![ax_node("heading", "Skills", Some(43), false)];
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "Heading", None, false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "Heading", None, false, None)
             .expect("role matching should ignore case, same as name matching");
         assert_eq!(backend_id, 43);
     }
@@ -25141,11 +25602,11 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_normalizes_ax_role_synonyms() {
         let nodes = vec![ax_node("image", "Logo", Some(51), false)];
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "img", Some("Logo"), false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "img", Some("Logo"), false, None)
             .expect("the ARIA role name must match Chrome's AX role");
         assert_eq!(backend_id, 51);
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "image", Some("Logo"), false)
+        let (backend_id, _) = find_ax_node_by_role(&nodes, "image", Some("Logo"), false, None)
             .expect("the AX spelling keeps matching after normalization");
         assert_eq!(backend_id, 51);
     }
@@ -25156,12 +25617,14 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_normalizes_whitespace_in_names() {
         let nodes = vec![ax_node("button", "Save   changes", Some(52), false)];
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "button", Some("Save changes"), true)
-            .expect("exact matching must normalize internal whitespace");
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Save changes"), true, None)
+                .expect("exact matching must normalize internal whitespace");
         assert_eq!(backend_id, 52);
 
-        let (backend_id, _) = find_ax_node_by_role(&nodes, "button", Some("save  changes"), false)
-            .expect("substring matching must normalize internal whitespace");
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("save  changes"), false, None)
+                .expect("substring matching must normalize internal whitespace");
         assert_eq!(backend_id, 52);
     }
 
@@ -25170,12 +25633,12 @@ pub(crate) mod tests {
         let nodes = vec![ax_node("button", "Submit form", Some(7), false)];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "button", Some("submit"), false)
+            find_ax_node_by_role(&nodes, "button", Some("submit"), false, None)
                 .expect("substring matching should be allowed without exact");
         assert_eq!(backend_id, 7);
         assert_eq!(actual_name, "Submit form");
 
-        let err = find_ax_node_by_role(&nodes, "button", Some("Submit"), true)
+        let err = find_ax_node_by_role(&nodes, "button", Some("Submit"), true, None)
             .expect_err("exact matching should reject partial names");
         assert!(err.contains("Names seen: \"Submit form\""));
     }
@@ -25187,7 +25650,7 @@ pub(crate) mod tests {
             ax_node("link", "Services", None, false),
         ];
 
-        let err = find_ax_node_by_role(&nodes, "link", Some("Services"), true)
+        let err = find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
             .expect_err("matching AX nodes must have a backend DOM node id");
         assert!(err.contains("no live DOM element"));
     }
@@ -25200,10 +25663,33 @@ pub(crate) mod tests {
         ];
 
         let (backend_id, actual_name) =
-            find_ax_node_by_role(&nodes, "link", Some("Services"), true)
+            find_ax_node_by_role(&nodes, "link", Some("Services"), true, None)
                 .expect("lookup should continue past matching virtual AX nodes");
         assert_eq!(backend_id, 42);
         assert_eq!(actual_name, "Services");
+    }
+
+    #[test]
+    fn find_ax_node_by_role_selects_the_recorded_duplicate_index() {
+        let nodes = vec![
+            ax_node("button", "Delete", Some(41), false),
+            ax_node("button", "Delete", Some(42), false),
+            ax_node("button", "Delete", Some(43), false),
+        ];
+
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(1)).unwrap();
+        assert_eq!(backend_id, 42);
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(-1)).unwrap();
+        assert_eq!(backend_id, 43);
+        let (backend_id, _) =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, None).unwrap();
+        assert_eq!(backend_id, 41);
+
+        let err =
+            find_ax_node_by_role(&nodes, "button", Some("Delete"), true, Some(3)).unwrap_err();
+        assert!(err.contains("No element at index 3"), "{err}");
     }
 
     #[test]
@@ -25213,7 +25699,7 @@ pub(crate) mod tests {
             ax_node("heading", "Experience", Some(44), false),
         ];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false, None)
             .expect_err("no node should match an unrelated name");
         assert!(err.contains("2 elements have role \"heading\""));
         assert!(err.contains("Nope"));
@@ -25229,7 +25715,7 @@ pub(crate) mod tests {
             ax_node("heading", "Skills", Some(45), false),
         ];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false, None)
             .expect_err("no node should match an unrelated name");
         // 3 elements share the same name, so names_seen dedupes to 1 entry;
         // the element count must still say 3, not 1.
@@ -25248,7 +25734,7 @@ pub(crate) mod tests {
     fn find_ax_node_by_role_no_role_match_reports_role_selector() {
         let nodes = vec![ax_node("button", "Submit", Some(7), false)];
 
-        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false)
+        let err = find_ax_node_by_role(&nodes, "heading", Some("Nope"), false, None)
             .expect_err("no node has this role at all");
         assert!(err.contains("getByRole('heading'"));
         assert!(err.contains("Nope"));
@@ -31050,6 +31536,60 @@ pub(crate) mod tests {
             actions(json!({ "action": "diff_url" })),
             ["diff_url", "navigate"]
         );
+        assert_eq!(
+            actions(json!({
+                "action": "wait",
+                "locator": { "role": "button", "name": "Secret", "exact": true }
+            })),
+            ["wait", "getbyrole"]
+        );
+    }
+
+    #[tokio::test]
+    async fn locator_metadata_is_denied_when_get_is_denied_and_refused_on_non_locator_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        fs::write(
+            &policy_path,
+            r#"{"default":"deny","allow":["wait","navigate","flow_run"],"deny":["get","snapshot"]}"#,
+        )
+        .unwrap();
+
+        let mut state = DaemonState::new();
+        state.policy = Some(ActionPolicy::load(policy_path.to_str().unwrap()).unwrap());
+        let resp = execute_command(
+            &json!({
+                "id": "locator-policy-deny",
+                "action": "wait",
+                "locator": { "role": "button", "name": "Secret", "exact": true }
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(resp["success"], false, "{resp}");
+        assert!(
+            resp["error"].as_str().unwrap_or("").contains("denied"),
+            "{resp}"
+        );
+
+        let mut open_state = DaemonState::new();
+        let bad = execute_command(
+            &json!({
+                "id": "locator-non-element",
+                "action": "url",
+                "locator": { "role": "button", "name": "Secret", "exact": true }
+            }),
+            &mut open_state,
+        )
+        .await;
+        assert_eq!(bad["success"], false, "{bad}");
+        assert!(
+            bad["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not accept a semantic locator"),
+            "{bad}"
+        );
     }
 
     #[test]
@@ -35406,6 +35946,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "XHR".to_string(),
             status: Some(201),
             status_text: "Created".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: vec![
                 ("content-type".to_string(), "application/json".to_string()),
@@ -35473,6 +36014,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "XHR".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: vec![],
             mime_type: "application/json".to_string(),
@@ -35573,6 +36115,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "Document".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/1.1".to_string(),
             response_headers: vec![(
                 "set-cookie".to_string(),
@@ -35636,6 +36179,18 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         );
         assert_eq!(error_response("1", &err)["code"], "no_har_recording");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn unsupported_event_group_is_a_precondition_code() {
+        let error = "unsupported_event_group: the browser did not accept a subscription to log.entryAdded; console messages cannot be captured";
+        assert_eq!(
+            super::super::browser::precondition_code(error),
+            Some("unsupported_event_group")
+        );
+        let response = error_response("1", error);
+        assert_eq!(response["success"], false);
+        assert_eq!(response["code"], "unsupported_event_group");
     }
 
     #[test]
@@ -35775,6 +36330,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "Document".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: vec![("content-type".to_string(), "text/html".to_string())],
             mime_type: "text/html".to_string(),
@@ -36675,45 +37231,275 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     #[tokio::test]
     async fn firefox_rejects_flow_capture_before_launch() {
         let mut state = DaemonState::new();
-        let capture = Patch::from_entries([(Key::Capture, Requested::Set(json!(["flow"])))]);
-        state.settings = state.settings.plan(&capture).next;
-        let error = launch_firefox(
+
+        let response = execute_command(
+            &json!({
+                "id": "capture",
+                "action": "launch",
+                "engine": "firefox",
+                "capture": ["flow"],
+            }),
             &mut state,
-            LaunchOptions::default(),
-            Vec::new(),
-            Connection::Local,
-            false,
-            false,
         )
-        .await
-        .unwrap_err();
+        .await;
+
         assert_eq!(
-            error,
-            "--capture flow is not supported with --engine firefox"
+            response["error"].as_str(),
+            Some(FLOW_CAPTURE_PROTOCOL_ERROR),
+            "{response}"
         );
         assert!(state.bidi.is_none());
     }
 
     #[tokio::test]
-    async fn a_rejected_firefox_option_leaves_the_running_browser_open() {
-        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+    async fn a_recorded_locator_replays_the_duplicate_target() {
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.getFrameTree") => Ok(json!({
+                "frameTree": { "frame": { "id": "top", "url": "https://example.test/" } }
+            })),
+            Some("Accessibility.getFullAXTree") => Ok(json!({
+                "nodes": [
+                    {
+                        "nodeId": "1",
+                        "role": { "type": "role", "value": "button" },
+                        "name": { "type": "computedString", "value": "Delete" },
+                        "backendDOMNodeId": 41
+                    },
+                    {
+                        "nodeId": "2",
+                        "role": { "type": "role", "value": "button" },
+                        "name": { "type": "computedString", "value": "Delete" },
+                        "backendDOMNodeId": 42
+                    }
+                ]
+            })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://example.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(browser);
+        state
+            .ref_map
+            .add("e2".to_string(), Some(42), "button", "Delete", Some(1));
+
+        let recorded = crate::native::flow::stable_command(
+            "click",
+            &json!({ "action": "click", "selector": "@e2" }),
+            &state.ref_map,
+        );
+        assert_eq!(recorded["locator"]["index"], 1);
+
+        state.ref_map = RefMap::new();
+        let (selector, temp_ref) = resolve_command_locator(&recorded, &mut state)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(selector, format!("@{temp_ref}"));
+        assert_eq!(
+            state
+                .ref_map
+                .get(&temp_ref)
+                .and_then(|entry| entry.backend_node_id),
+            Some(42)
+        );
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request["method"] == "Accessibility.getFullAXTree"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_capture_launch_leaves_the_running_bidi_session_open() {
+        let (ff, _, calls) = crate::native::bidi::session::tests::fake_session().await;
         let mut state = DaemonState::new();
         state.bidi = Some(ff);
-        let rejected = Patch::from_entries([
-            (Key::Engine, Requested::Set(json!("firefox"))),
-            (Key::Capture, Requested::Set(json!(["flow"]))),
-        ]);
-        state.settings = state.settings.plan(&rejected).next;
+        let before = calls.lock().unwrap().len();
 
-        let error = auto_launch_inner(&mut state, Vec::new(), &json!({}), false, None)
-            .await
-            .unwrap_err();
+        let response = execute_command(
+            &json!({
+                "id": "capture",
+                "action": "launch",
+                "engine": "firefox",
+                "capture": ["flow"],
+            }),
+            &mut state,
+        )
+        .await;
 
         assert_eq!(
-            error,
-            "--capture flow is not supported with --engine firefox"
+            response["error"].as_str(),
+            Some(FLOW_CAPTURE_PROTOCOL_ERROR),
+            "{response}"
         );
         assert!(state.bidi.is_some());
+        assert_eq!(calls.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn webdriver_providers_reject_flow_capture_before_launch() {
+        for provider in ["safari", "ios", "ladybird"] {
+            let mut state = DaemonState::new();
+            let command = json!({
+                "id": "capture-provider",
+                "action": "navigate",
+                "url": "data:text/html,<p>capture</p>",
+                "settings": {
+                    "provider": provider,
+                    "capture": ["flow"],
+                },
+            });
+            let response = execute_command(&command, &mut state).await;
+            assert!(
+                response["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(FLOW_CAPTURE_PROTOCOL_ERROR)),
+                "{provider}: {response}"
+            );
+            assert!(
+                state.browser.is_none(),
+                "{provider} must not launch a browser"
+            );
+            assert!(
+                state.webdriver.is_none(),
+                "{provider} must not open a WebDriver session"
+            );
+            assert!(
+                state.bidi.is_none(),
+                "{provider} must not open a BiDi session"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_list_is_not_rejected_by_capture_with_a_webdriver_provider() {
+        let guard = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_CAPTURE",
+            "AGENT_BROWSER_PROVIDER",
+            "AGENT_BROWSER_ENGINE",
+            "AGENT_BROWSER_FLOWS_DIR",
+        ]);
+        guard.set("AGENT_BROWSER_CAPTURE", "flow");
+        guard.set("AGENT_BROWSER_PROVIDER", "safari");
+        guard.remove("AGENT_BROWSER_ENGINE");
+        let dir = tempfile::tempdir().unwrap();
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let mut state = DaemonState::new();
+
+        let response =
+            execute_command(&json!({ "id": "list", "action": "flow_list" }), &mut state).await;
+
+        assert_eq!(response["success"], true, "{response}");
+        assert!(state.browser.is_none() && state.webdriver.is_none() && state.bidi.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_chrome_cdp_sessions_keep_frame_scope() {
+        for engine in ["lightpanda", "obscura", "custom"] {
+            let (client, _) = mock_cdp(|_| Ok(json!({}))).await;
+            let mut state = DaemonState::new();
+            state.browser = Some(BrowserManager::for_test(client, "ws://test".to_string()));
+            state.engine = engine.to_string();
+
+            assert!(state.supports_frame_scope(), "{engine}");
+            assert!(!state.supports_webmcp(), "{engine}");
+            assert!(state.supports_screencast(), "{engine}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_chrome_cdp_sessions_evaluate_inside_the_selected_frame() {
+        let (client, calls) = mock_cdp(|request| match request["method"].as_str() {
+            Some("Page.getFrameTree") => Ok(json!({
+                "frameTree": {
+                    "frame": { "id": "top", "url": "https://frame.test/" },
+                    "childFrames": [
+                        { "frame": { "id": "frame-1", "parentId": "top", "url": "https://frame.test/" } }
+                    ]
+                }
+            })),
+            Some("Runtime.evaluate") => Ok(json!({ "result": { "type": "number", "value": 7 } })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let mut browser = BrowserManager::for_test(client, "ws://test".to_string());
+        browser.add_page(super::super::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "page".to_string(),
+            session_id: "session".to_string(),
+            url: "https://frame.test/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.event_rx = Some(browser.client.subscribe());
+        state.browser = Some(browser);
+        state.engine = "lightpanda".to_string();
+        state.active_frame_id = Some("frame-1".to_string());
+        state
+            .frame_contexts
+            .insert(("session".to_string(), "frame-1".to_string()), 7);
+
+        let result = handle_evaluate(&json!({ "script": "6 + 1" }), &mut state)
+            .await
+            .unwrap();
+
+        assert_eq!(result["result"], 7, "{result}");
+        let evaluate = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["method"] == "Runtime.evaluate")
+            .cloned()
+            .expect("frame evaluation");
+        assert_eq!(evaluate["params"]["contextId"], 7);
+    }
+
+    #[tokio::test]
+    async fn chrome_cdp_sessions_keep_webmcp() {
+        let (client, _) = mock_cdp(|_| Ok(json!({}))).await;
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::for_test(client, "ws://test".to_string()));
+        state.engine = "chrome".to_string();
+
+        assert!(state.supports_frame_scope());
+        assert!(state.supports_webmcp());
+        assert!(state.supports_screencast());
+    }
+
+    #[tokio::test]
+    async fn non_cdp_backends_have_no_frame_or_chrome_capabilities() {
+        let state = DaemonState::new();
+        assert!(!state.supports_frame_scope());
+        assert!(!state.supports_webmcp());
+        assert!(!state.supports_screencast());
+
+        let (ff, _, _) = crate::native::bidi::session::tests::fake_session().await;
+        let mut bidi = DaemonState::new();
+        bidi.bidi = Some(ff);
+        bidi.engine = "firefox".to_string();
+        assert!(!bidi.supports_frame_scope());
+        assert!(!bidi.supports_webmcp());
+        assert!(!bidi.supports_screencast());
+
+        let mut webdriver = DaemonState::new();
+        webdriver.webdriver = Some(WebDriverSession::stub());
+        webdriver.engine = "chrome".to_string();
+        assert!(!webdriver.supports_frame_scope());
+        assert!(!webdriver.supports_webmcp());
+        assert!(!webdriver.supports_screencast());
     }
 
     #[tokio::test]
@@ -36770,6 +37556,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "XHR".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/1.1".to_string(),
             response_headers: vec![],
             mime_type: "application/json".to_string(),
@@ -36845,6 +37632,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "Document".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/1.1".to_string(),
             response_headers: vec![],
             mime_type: "text/html".to_string(),
@@ -37256,7 +38044,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         use super::selector_state_expression;
 
         let xpath = selector_state_expression("xpath=//a[@href]", "attached");
-        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("call(document, 'evaluate'"), "{xpath}");
         assert!(xpath.contains("//a[@href]"), "{xpath}");
         assert!(!xpath.contains("querySelector"), "{xpath}");
 
@@ -37265,7 +38053,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(!text.contains("querySelector(\"text="), "{text}");
 
         let css = selector_state_expression("#ready", "attached");
-        assert!(css.contains("querySelector(\"#ready\")"), "{css}");
+        assert!(
+            css.contains("call(document, 'querySelector', \"#ready\")"),
+            "{css}"
+        );
     }
 
     // Only a lookup the browser rejects as invalid syntax ends a wait at once.
@@ -37278,7 +38069,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let probe = selector_probe_expression("@invalid[", "visible");
         assert!(probe.contains("let waitElement;"), "{probe}");
         assert!(
-            probe.contains("document.querySelector(\"@invalid[\")"),
+            probe.contains("call(document, 'querySelector', \"@invalid[\")"),
             "{probe}"
         );
         // The predicate binds its own `el` from the probe's local, so the
@@ -37305,7 +38096,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         // XPath lookups get the same split, so a predicate throw cannot pass as
         // a bad expression.
         let xpath = selector_probe_expression("xpath=//a[", "hidden");
-        assert!(xpath.contains("document.evaluate"), "{xpath}");
+        assert!(xpath.contains("call(document, 'evaluate'"), "{xpath}");
         assert!(xpath.contains("InvalidExpressionError"), "{xpath}");
         assert!(xpath.contains("{ matched: false }"), "{xpath}");
     }
@@ -38168,7 +38959,9 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             target_type: "page".to_string(),
         });
         assert_sanitized(
-            &auth_login_navigate(&mut mgr, secret).await.unwrap_err(),
+            &auth_login_navigate(&mut mgr, secret, 25_000)
+                .await
+                .unwrap_err(),
             AUTH_LOGIN_NAVIGATION_ERROR,
         );
         mgr.client.close().await;
@@ -40765,6 +41558,184 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         srv.abort();
     }
 
+    #[test]
+    fn loading_failure_text_covers_blocks_cors_and_cancellation() {
+        assert_eq!(
+            loading_failure(&json!({
+                "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+                "blockedReason": "inspector"
+            })),
+            "net::ERR_BLOCKED_BY_CLIENT (blocked: inspector)"
+        );
+        assert_eq!(
+            loading_failure(&json!({
+                "errorText": "",
+                "corsErrorStatus": { "corsError": "MissingAllowOriginHeader" }
+            })),
+            "Failed (MissingAllowOriginHeader)"
+        );
+        assert_eq!(
+            loading_failure(&json!({ "errorText": "", "canceled": true })),
+            "Failed (canceled)"
+        );
+        assert_eq!(
+            loading_failure(&json!({ "errorText": "net::ERR_ABORTED", "canceled": true })),
+            "net::ERR_ABORTED (canceled)"
+        );
+    }
+
+    #[test]
+    fn har_entries_serialize_a_failure_as_error() {
+        let entry = HarEntry {
+            request_id: "r1".to_string(),
+            status: Some(0),
+            status_text: "net::ERR_FAILED".to_string(),
+            error: Some("net::ERR_FAILED".to_string()),
+            ..HarEntry::default()
+        };
+        assert_eq!(har_entry_to_json(&entry)["_error"], "net::ERR_FAILED");
+    }
+
+    #[tokio::test]
+    async fn test_loading_failed_marks_tracked_requests_without_har_recording() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = crate::native::cdp::client::CdpClient::connect(&ws_url)
+            .await
+            .unwrap();
+        let mut mgr = crate::native::browser::BrowserManager::for_test(client, ws_url);
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        state.request_tracking = true;
+        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
+        state.event_rx = Some(rx);
+
+        let send = |method: &str, params: Value| {
+            let _ = tx.send(crate::native::cdp::types::CdpEvent {
+                method: method.to_string(),
+                params,
+                session_id: Some("s1".to_string()),
+            });
+        };
+
+        send(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "r1",
+                "request": { "method": "GET", "url": "https://example.test/dead" },
+            }),
+        );
+        let _ = state.drain_cdp_events();
+        send(
+            "Network.loadingFailed",
+            json!({
+                "requestId": "r1",
+                "timestamp": 12.5,
+                "errorText": "net::ERR_CONNECTION_REFUSED",
+                "blockedReason": "inspector",
+            }),
+        );
+        let _ = state.drain_cdp_events();
+
+        let expected = "net::ERR_CONNECTION_REFUSED (blocked: inspector)";
+        let tracked = &state.tracked_requests.entries()[0];
+        assert_eq!(tracked.error.as_deref(), Some(expected));
+        assert_eq!(tracked.status, None);
+        assert!(state.har_entries.is_empty());
+
+        srv.abort();
+    }
+
+    #[test]
+    fn a_failure_does_not_overwrite_a_finished_redirect_hop() {
+        let mut tracked = RequestTracker::new();
+        tracked.record_request(
+            "r1",
+            "https://example.test/old",
+            "GET",
+            json!({}),
+            1,
+            "Fetch",
+            None,
+        );
+        tracked.attach_response("r1", Some(302), Some("text/html"), None);
+        tracked.mark_finished("r1");
+        tracked.attach_failure("r1", "net::ERR_CONNECTION_REFUSED");
+        assert!(tracked.entries()[0].error.is_none());
+
+        tracked.record_request(
+            "r2",
+            "https://example.test/stream",
+            "GET",
+            json!({}),
+            2,
+            "Fetch",
+            None,
+        );
+        tracked.attach_response("r2", Some(200), Some("text/plain"), None);
+
+        let mut entry = HarEntry {
+            request_id: "r1".to_string(),
+            status: Some(302),
+            status_text: "Found".to_string(),
+            loading_finished_timestamp: Some(2.0),
+            ..HarEntry::default()
+        };
+        note_request_failure(
+            Some(&mut entry),
+            None,
+            "r1",
+            "net::ERR_CONNECTION_REFUSED",
+            Some(5.0),
+        );
+        assert_eq!(entry.status, Some(302));
+        assert_eq!(entry.status_text, "Found");
+        assert!(entry.error.is_none());
+        assert_eq!(entry.loading_finished_timestamp, Some(2.0));
+
+        let mut mid_body = HarEntry {
+            request_id: "r2".to_string(),
+            status: Some(200),
+            status_text: "OK".to_string(),
+            ..HarEntry::default()
+        };
+        note_request_failure(
+            Some(&mut mid_body),
+            Some(&mut tracked),
+            "r2",
+            "net::ERR_INCOMPLETE_CHUNKED_ENCODING",
+            Some(5.0),
+        );
+        assert_eq!(mid_body.status, Some(200));
+        assert_eq!(mid_body.status_text, "OK");
+        assert_eq!(
+            mid_body.error.as_deref(),
+            Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING")
+        );
+        assert_eq!(mid_body.loading_finished_timestamp, Some(5.0));
+        assert_eq!(tracked.entries()[1].status, Some(200));
+        assert_eq!(
+            tracked.entries()[1].error.as_deref(),
+            Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING")
+        );
+    }
+
     #[tokio::test]
     async fn test_drain_cdp_events_filtered_preserves_unrelated_events_while_suppressing_replay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -41296,14 +42267,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                         "id": id,
                         "result": { "object": { "type": "object", "objectId": "OBJ-PRESSED" } },
                     })),
-                    "Runtime.callFunctionOn" if function.contains("this.isConnected") => {
-                        Some(json!({
-                            "id": id,
-                            "result": { "result": { "type": "object", "value": {
-                                "connected": true, "x": 10, "y": 10, "reason": null
-                            } } },
-                        }))
-                    }
+                    "Runtime.callFunctionOn" if function.contains("isConnected") => Some(json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "value": {
+                            "connected": true, "x": 10, "y": 10, "reason": null
+                        } } },
+                    })),
                     "Runtime.callFunctionOn" => Some(json!({
                         "id": id,
                         "result": { "result": { "type": "boolean", "value": false } },
@@ -41881,7 +42850,7 @@ mod firefox_routing_tests {
         let resp = execute_command(&json!({"id":"1","action":"vitals"}), &mut state).await;
         assert_eq!(
             resp["error"],
-            "`vitals` requires Chrome (CDP) and is not supported on BiDi"
+            "action_unsupported: `vitals` requires Chrome (CDP) and is not supported on BiDi"
         );
         assert!(state.bidi.is_none(), "no browser was launched");
     }
@@ -42231,18 +43200,19 @@ mod firefox_routing_tests {
         assert!(body.starts_with("(root) => {"));
         assert!(body.contains("const stack = [root];"));
         assert!(body.contains("while (stack.length)"));
-        assert!(body.contains("if (node.nodeType === 1) all.push(node);"));
+        assert!(body.contains("if (get(node, 'nodeType') === 1) all.push(node);"));
         assert!(body
             .contains("for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);"));
-        assert!(body
-            .contains("if (node.nodeType === 1 && node.shadowRoot) stack.push(node.shadowRoot);"));
+        assert!(body.contains(
+            "if (get(node, 'nodeType') === 1 && get(node, 'shadowRoot')) stack.push(get(node, 'shadowRoot'));"
+        ));
         // A shadow root is pushed after the light children, so the stack pops
         // it first: the shadow subtree is visited before the host's light
         // children and before later siblings.
         let children = body.find("stack.push(children[i])").unwrap();
-        let shadow = body.find("stack.push(node.shadowRoot)").unwrap();
+        let shadow = body.find("stack.push(get(node, 'shadowRoot'))").unwrap();
         assert!(children < shadow, "shadow root must be popped first");
-        assert!(body.contains("el.children.length !== 0"));
+        assert!(body.contains("get(el, 'children').length !== 0"));
         assert!(body.contains("s.includes"));
     }
 
@@ -42265,11 +43235,11 @@ mod firefox_routing_tests {
     fn campaign_semantic_locator_label_uses_control_and_root_local_ids() {
         let body = semantic_locator_body("label", "Name", false);
         assert!(body.contains("if (el.localName !== 'label') continue;"));
-        assert!(body.contains("const target = el.control || (el.htmlFor"));
-        assert!(body.contains("own.getElementById(el.htmlFor)"));
+        assert!(body.contains("const target = get(el, 'control') || (get(el, 'htmlFor')"));
+        assert!(body.contains("call(own, 'getElementById', get(el, 'htmlFor'))"));
         assert!(body.contains("if (target) return target;"));
-        assert!(body.contains("el.getRootNode ? el.getRootNode() : el.ownerDocument"));
-        assert!(body.contains("own.getElementById"));
+        assert!(body.contains("call(el, 'getRootNode') || get(el, 'ownerDocument')"));
+        assert!(body.contains("call(own, 'getElementById'"));
         assert!(
             !body.contains("root.getElementById"),
             "label and ARIA ID references must stay root-local"
@@ -42291,7 +43261,7 @@ mod firefox_routing_tests {
         let detached = selector_state_expression("text=Sign in", "detached");
         assert!(detached.starts_with("!("));
         let css = selector_state_expression("#go", "visible");
-        assert!(css.contains("document.querySelector(\"#go\")"));
+        assert!(css.contains("call(document, 'querySelector', \"#go\")"));
     }
 
     #[test]
@@ -42304,5 +43274,97 @@ mod firefox_routing_tests {
             );
         }
         assert_eq!(selector_state_expression("text=", "attached"), "!!(null)");
+    }
+
+    #[test]
+    fn role_locator_reads_dom_through_prototype_accessors() {
+        let js = build_presentational_role_locator_js("dialog", Some("Filters"), false, None);
+        assert!(js.contains(crate::native::dom_walk::DOM_ACCESS_JS));
+        assert!(!js.contains("el.getAttribute("));
+        assert!(!js.contains("root.getElementById("));
+        assert!(!js.contains("el.textContent"));
+    }
+}
+
+#[cfg(test)]
+mod port_selection_tests {
+    use super::*;
+
+    #[test]
+    fn a_requested_port_is_parsed_or_refused() {
+        assert_eq!(requested_driver_port(&json!({})), Ok(None));
+        assert_eq!(requested_driver_port(&json!({ "port": 0 })), Ok(None));
+        assert_eq!(
+            requested_driver_port(&json!({ "port": 9222 })),
+            Ok(Some(9222))
+        );
+        for refused in [
+            json!({ "port": 70_000 }),
+            json!({ "port": "9222" }),
+            json!({ "port": -1 }),
+        ] {
+            assert!(requested_driver_port(&refused).is_err(), "{refused}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod coded_launch_tests {
+    use super::*;
+    use crate::test_utils::EnvGuard;
+
+    const ENV: &[&str] = &[
+        "AGENT_BROWSER_ENGINE",
+        "AGENT_BROWSER_CDP",
+        "AGENT_BROWSER_AUTO_CONNECT",
+        "AGENT_BROWSER_PROVIDER",
+        "AGENT_BROWSER_EXECUTABLE_PATH",
+    ];
+
+    #[tokio::test]
+    async fn an_explicit_launch_keeps_the_engine_code() {
+        let guard = EnvGuard::new(ENV);
+        for name in ENV {
+            guard.remove(name);
+        }
+        let mut state = DaemonState::new();
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "engine": "bogus" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["code"], "unknown_engine", "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("unknown_engine: ")),
+            "{resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_implicit_open_keeps_the_engine_code() {
+        let guard = EnvGuard::new(ENV);
+        for name in ENV {
+            guard.remove(name);
+        }
+        let mut state = DaemonState::new();
+        state.settings.set(Key::Engine, json!("bogus"));
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "navigate", "url": "about:blank" }),
+            &mut state,
+        )
+        .await;
+
+        assert_eq!(resp["code"], "unknown_engine", "{resp}");
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("unknown_engine: Auto-launch failed: ")),
+            "{resp}"
+        );
     }
 }

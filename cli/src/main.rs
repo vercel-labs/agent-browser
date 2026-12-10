@@ -2721,20 +2721,12 @@ fn run_batch(
 
                 if flags.json {
                     let mut result = batch_result_identity(i, cmd_args, omit_command);
-                    result["success"] = json!(effective_success);
-                    result["result"] = json!(resp.data);
-                    result["error"] = json!(assert_failure.clone().or(resp.error));
-                    // Match the single-command `Response` serialization,
-                    // which only emits `code` when set (e.g. `tab_gone`).
-                    // Without this, machine-readable error codes are
-                    // silently dropped in batch mode.
-                    if let Some(ref code) = resp.code {
-                        result["code"] = json!(code);
-                    }
-                    // Mirror the single-command serialization: emit `warning`
-                    // too, not just `code`.
-                    if let Some(ref warning) = resp.warning {
-                        result["warning"] = json!(warning);
+                    attach_batch_response(&mut result, &resp);
+                    // A failed assert overrides the daemon's success and
+                    // reports the assert message as the error.
+                    if let Some(ref failure) = assert_failure {
+                        result["success"] = json!(effective_success);
+                        result["error"] = json!(failure);
                     }
                     results.push(result);
                 } else {
@@ -2913,6 +2905,20 @@ fn balanced_object_len(payload: &str) -> usize {
 }
 
 /// The diagnostic recorded for a batch item, with header payloads redacted.
+/// Copies the daemon response fields a batch result mirrors, including the
+/// machine-readable code the single-command serialization also emits.
+fn attach_batch_response(result: &mut serde_json::Value, resp: &crate::connection::Response) {
+    result["success"] = json!(resp.success);
+    result["result"] = json!(resp.data);
+    result["error"] = json!(resp.error);
+    if let Some(ref code) = resp.code {
+        result["code"] = json!(code);
+    }
+    if let Some(ref warning) = resp.warning {
+        result["warning"] = json!(warning);
+    }
+}
+
 fn batch_error_text(message: &str) -> String {
     redact_header_payloads(message)
 }
@@ -4524,6 +4530,23 @@ mod tests {
     }
 
     #[test]
+    fn observe_index_handles_wait_commands() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "wait --text Ready"]), &flags),
+            Some(1)
+        );
+        assert_eq!(
+            observe_index(&batch_argv(&["wait --text Ready", "snapshot"]), &flags),
+            None
+        );
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "wait --download"]), &flags),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn observe_index_follows_the_parsed_command() {
         let flags = parse_flags(&[]);
         for item in [
@@ -4793,5 +4816,20 @@ mod tests {
             r#"--capabilities={"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
         ]);
         assert!(!equals.join(" ").contains("secret-token"), "{equals:?}");
+    }
+    #[test]
+    fn a_batch_result_keeps_the_response_code() {
+        let resp = crate::connection::Response {
+            success: false,
+            error: Some("unknown_engine: nope".to_string()),
+            code: Some("unknown_engine".to_string()),
+            ..Default::default()
+        };
+        let mut result = json!({});
+
+        attach_batch_response(&mut result, &resp);
+
+        assert_eq!(result["code"], "unknown_engine");
+        assert_eq!(result["error"], "unknown_engine: nope");
     }
 }

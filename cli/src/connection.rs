@@ -1578,6 +1578,16 @@ fn has_os_error(error: &str, code: u32) -> bool {
     error.contains(&format!("(os error {})", code))
 }
 
+/// Covers the version probe and IPC overhead that follow a cold-starting action.
+pub(crate) const COLD_START_MARGIN: Duration = Duration::from_secs(5);
+
+/// Whether the daemon can start a browser while handling `action`. `confirm`
+/// replays a parked command, so it can launch even though its own spec cannot.
+fn cold_starts_browser(action: &str) -> bool {
+    action == "confirm"
+        || crate::native::command_spec::spec(action).is_some_and(|spec| spec.launches)
+}
+
 /// Socket read timeout for one request. Ordinary commands get a 30s floor.
 /// Commands carrying an operation timeout (the wait family, which
 /// parse_command stamps with AGENT_BROWSER_DEFAULT_TIMEOUT when no explicit
@@ -1585,25 +1595,66 @@ fn has_os_error(error: &str, code: u32) -> bool {
 /// a proper operation timeout instead of the client dying with EAGAIN at 30s
 /// and a mutating command failing with outcome_unknown while it still runs.
 ///
+/// A command that can cold-start a browser also waits out the daemon's bounded
+/// Chrome startup and its navigation budget, which run in the same request.
+///
 /// The env var is deliberately NOT consulted here. Reading it would apply a
 /// long wait budget to every command, so a genuinely hung daemon on a simple
 /// `url`/`title`/`snapshot` call would take the full budget to surface
 /// instead of 30s. Only commands that actually carry a `timeout` field get
 /// the extended budget, and that field is set client-side per invocation,
 /// avoiding the daemon's spawn-time env snapshot drifting from the client.
-pub(crate) fn read_timeout_for(cmd: &Value) -> Duration {
+pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
+    let action = cmd
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let mut op_ms = cmd.get("timeout").and_then(|v| v.as_u64()).unwrap_or(0);
-    if cmd.get("action").and_then(Value::as_str) == Some("mousemove") {
+    if action == "mousemove" {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
-    let budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    if cold_starts_browser(action) {
+        budget = budget.max(cold_start_budget(cmd, session, op_ms));
+    }
     if cmd.get("observe").and_then(Value::as_bool) == Some(true) {
         // The observation takes its own bounded snapshot after the action, so
         // the client waits for it and receives the daemon's structured
         // `data.observation.error` instead of dying on this read deadline.
-        return budget + crate::native::observe::OBSERVE_TIMEOUT + Duration::from_secs(1);
+        // The settle step waits for the requests the action started before the
+        // snapshot runs, so both budgets ride on top of the command's own.
+        return budget
+            + crate::native::observe::OBSERVE_TIMEOUT
+            + crate::native::observe::NETWORK_SETTLE_CAP
+            + Duration::from_secs(1);
     }
     budget
+}
+
+/// Client budget for a command that can cold-start a browser: the daemon's
+/// bounded launch plus the command's own timeout or navigation budgets.
+fn cold_start_budget(cmd: &Value, session: &str, op_ms: u64) -> Duration {
+    let load_wait_ms = wire_default_timeout(cmd)
+        .or_else(|| running_daemon_default_timeout(session))
+        .unwrap_or(crate::session_settings::DEFAULT_TIMEOUT_MS);
+    let navigations = if cmd.get("action").and_then(Value::as_str) == Some("diff_url") {
+        2
+    } else {
+        1
+    };
+    let work_ms = op_ms.max(load_wait_ms.saturating_mul(navigations));
+    crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+        + Duration::from_millis(work_ms)
+        + COLD_START_MARGIN
+}
+
+/// The load wait this invocation set, so the first command for a session waits
+/// as long as the daemon it is about to start will.
+fn wire_default_timeout(cmd: &Value) -> Option<u64> {
+    let key = crate::session_settings::spec(crate::session_settings::Key::DefaultTimeout).name;
+    cmd.get("settings")
+        .and_then(|settings| settings.get(key))
+        .and_then(Value::as_u64)
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
@@ -1612,7 +1663,9 @@ fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> 
 
     let stream = connect(session).map_err(SendError::NotSent)?;
 
-    stream.set_read_timeout(Some(read_timeout_for(cmd))).ok();
+    stream
+        .set_read_timeout(Some(read_timeout_for(cmd, session)))
+        .ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
     exchange(stream, json_str.as_bytes())
@@ -1864,39 +1917,190 @@ mod tests {
     #[test]
     fn long_mouse_movement_gets_its_requested_time_budget() {
         assert_eq!(
-            read_timeout_for(&json!({"action":"mousemove", "duration": 35_000})),
-            Duration::from_secs(45)
+            read_timeout_for(
+                &json!({"action":"mousemove", "duration": 70_000}),
+                "timeout-budget"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+        );
+        assert_eq!(
+            read_timeout_for(
+                &json!({"action":"wait", "selector": "#ready", "timeout": 70_000}),
+                "timeout-budget"
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
         );
     }
 
+    /// An observation adds its own budget, and a cold-starting command with an
+    /// explicit timeout stacks that timeout on top of the startup budget.
     #[test]
     fn observation_commands_wait_for_the_snapshot_budget() {
-        let plain = read_timeout_for(&json!({ "action": "click", "selector": "#go" }));
-        let observed =
-            read_timeout_for(&json!({ "action": "click", "selector": "#go", "observe": true }));
-        assert_eq!(plain, Duration::from_secs(30));
+        let plain = read_timeout_for(
+            &json!({ "action": "click", "selector": "#go" }),
+            "timeout-budget",
+        );
+        let observed = read_timeout_for(
+            &json!({ "action": "click", "selector": "#go", "observe": true }),
+            "timeout-budget",
+        );
         assert_eq!(
             observed,
-            plain + crate::native::observe::OBSERVE_TIMEOUT + Duration::from_secs(1)
+            plain
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
         );
-        assert_eq!(observed, Duration::from_secs(36));
+        let waited = read_timeout_for(
+            &json!({
+                "action": "click",
+                "selector": "#go",
+                "timeout": 70_000,
+                "observe": true
+            }),
+            "timeout-budget",
+        );
+        assert_eq!(
+            waited,
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(70_000)
+                + COLD_START_MARGIN
+                + crate::native::observe::OBSERVE_TIMEOUT
+                + crate::native::observe::NETWORK_SETTLE_CAP
+                + Duration::from_secs(1)
+        );
 
-        // The 30s floor still applies, and an operation timeout above it keeps
-        // its own margin plus the observation budget.
-        let floored = read_timeout_for(&json!({
-            "action": "click",
-            "selector": "#go",
-            "timeout": 5_000,
-            "observe": true
-        }));
-        assert_eq!(floored, Duration::from_secs(36));
-        let waited = read_timeout_for(&json!({
-            "action": "click",
-            "selector": "#go",
-            "timeout": 40_000,
-            "observe": true
-        }));
-        assert_eq!(waited, Duration::from_secs(56));
+        let floored = read_timeout_for(
+            &json!({ "action": "auth_list", "observe": true }),
+            "timeout-budget",
+        );
+        assert_eq!(floored, Duration::from_millis(37_500));
+    }
+
+    /// A reply that arrives after the daemon has done real work is still read,
+    /// and the deadline the client applies outlasts the daemon's own bounds.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_cold_start_reply_reaches_the_client() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let session = "cold-start-reply";
+        let socket_path = get_socket_path(session);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let daemon = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            stream
+                .write_all(b"{\"success\":true,\"data\":{\"url\":\"https://example.com/\"}}\n")
+                .unwrap();
+        });
+
+        let cmd = json!({ "action": "navigate", "url": "https://example.com" });
+        let started = Instant::now();
+        let response = send_command(cmd.clone(), session).expect("a late reply is still read");
+        let elapsed = started.elapsed();
+        daemon.join().unwrap();
+
+        assert!(response.success);
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "the client must wait for the reply, took {elapsed:?}"
+        );
+        assert!(
+            read_timeout_for(&cmd, session)
+                >= crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                    + Duration::from_millis(crate::session_settings::DEFAULT_TIMEOUT_MS),
+            "the deadline must cover the daemon's bounded launch and navigation"
+        );
+    }
+
+    /// The session's configured load wait decides the budget, and the wait a
+    /// command sets itself wins over a stored one on its first invocation.
+    #[test]
+    fn cold_start_budget_follows_the_session_load_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        _guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
+        _guard.remove("XDG_RUNTIME_DIR");
+        _guard.remove("AGENT_BROWSER_NAMESPACE");
+
+        let session = "cold-start-configured";
+        let mut started = test_daemon_options(None, false, None);
+        started.default_timeout = Some(90_000);
+        write_daemon_config(session, &started);
+
+        assert_eq!(
+            read_timeout_for(
+                &json!({ "action": "navigate", "url": "https://example.com" }),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(90_000)
+                + COLD_START_MARGIN
+        );
+
+        assert_eq!(
+            read_timeout_for(
+                &json!({
+                    "action": "navigate",
+                    "url": "https://example.com",
+                    "settings": { "default-timeout": 60_000 }
+                }),
+                session
+            ),
+            crate::native::cdp::chrome::CHROME_STARTUP_BUDGET
+                + Duration::from_millis(60_000)
+                + COLD_START_MARGIN
+        );
+    }
+
+    /// Every action the daemon can start a browser for gets the cold-start
+    /// budget, and one that cannot keeps the ordinary floor.
+    #[test]
+    fn only_browser_starting_actions_get_the_cold_start_budget() {
+        for action in [
+            "launch",
+            "navigate",
+            "snapshot",
+            "reload",
+            "back",
+            "forward",
+            "auth_login",
+            "confirm",
+        ] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
+                Duration::from_secs(60),
+                "{action} can start a browser"
+            );
+        }
+        for action in ["close", "deny", "auth_list", "unknown_future_action"] {
+            assert_eq!(
+                read_timeout_for(&json!({ "action": action }), "cold-start-budget"),
+                Duration::from_secs(30),
+                "{action} never starts a browser"
+            );
+        }
     }
 
     #[test]

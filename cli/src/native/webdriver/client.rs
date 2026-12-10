@@ -54,6 +54,7 @@ pub struct ProtocolError {
     status: Option<u16>,
     message: String,
     rejects_bidi: bool,
+    remote_automation_disabled: bool,
 }
 
 impl ProtocolError {
@@ -63,6 +64,7 @@ impl ProtocolError {
             status: None,
             message: message.into(),
             rejects_bidi: false,
+            remote_automation_disabled: false,
         }
     }
 
@@ -86,6 +88,7 @@ impl ProtocolError {
         };
         Self {
             rejects_bidi: path == "/session" && classify_capability_rejection(&error, message),
+            remote_automation_disabled: classify_remote_automation(&error, message),
             message: if suppresses_driver_message(path) {
                 String::new()
             } else {
@@ -109,6 +112,11 @@ impl ProtocolError {
     /// without it can succeed. Computed from the raw driver text at construction.
     pub(crate) fn rejects_bidi_capability(&self) -> bool {
         self.rejects_bidi
+    }
+
+    /// Whether Safari refused the session because Allow Remote Automation is off.
+    pub(crate) fn is_remote_automation_disabled(&self) -> bool {
+        self.remote_automation_disabled
     }
 }
 
@@ -641,6 +649,15 @@ fn classify_capability_rejection(code: &str, message: &str) -> bool {
     }
 }
 
+/// Whether Safari refused session creation over its Allow Remote Automation
+/// setting, the only refusal no retry or capability change can fix.
+fn classify_remote_automation(code: &str, message: &str) -> bool {
+    code == SESSION_NOT_CREATED
+        && message
+            .to_ascii_lowercase()
+            .contains("allow remote automation")
+}
+
 /// Session creation and status report text that can echo the request payload, so
 /// their failures show only the error code.
 fn suppresses_driver_message(path: &str) -> bool {
@@ -805,6 +822,26 @@ mod tests {
             TrustOptions::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_safari_automation_refusal_is_recognized() {
+        assert!(classify_remote_automation(
+            "session not created",
+            "You must enable the 'Allow Remote Automation' option in Safari's Develop menu"
+        ));
+    }
+
+    #[test]
+    fn other_session_failures_are_not_automation_refusals() {
+        assert!(!classify_remote_automation(
+            "invalid argument",
+            "You must enable the 'Allow Remote Automation' option"
+        ));
+        assert!(!classify_remote_automation(
+            "session not created",
+            "no such element"
+        ));
     }
 
     #[test]
