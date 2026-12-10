@@ -4328,6 +4328,23 @@ mod tests {
     }
 
     #[test]
+    fn observe_index_handles_wait_commands() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "wait --text Ready"]), &flags),
+            Some(1)
+        );
+        assert_eq!(
+            observe_index(&batch_argv(&["wait --text Ready", "snapshot"]), &flags),
+            None
+        );
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "wait --download"]), &flags),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn observe_index_follows_the_parsed_command() {
         let flags = parse_flags(&[]);
         for item in [
