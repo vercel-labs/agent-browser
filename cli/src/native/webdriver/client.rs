@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::native::connect::{
-    body_limit_error, format_transport_error, is_loopback_url, read_bounded_body, Endpoint,
+    body_limit_error, format_transport_error, read_bounded_body, Endpoint,
 };
 use crate::tls::{apply_to_reqwest, TrustOptions};
 
@@ -54,6 +54,7 @@ pub struct ProtocolError {
     status: Option<u16>,
     message: String,
     rejects_bidi: bool,
+    remote_automation_disabled: bool,
 }
 
 impl ProtocolError {
@@ -63,6 +64,7 @@ impl ProtocolError {
             status: None,
             message: message.into(),
             rejects_bidi: false,
+            remote_automation_disabled: false,
         }
     }
 
@@ -86,6 +88,7 @@ impl ProtocolError {
         };
         Self {
             rejects_bidi: path == "/session" && classify_capability_rejection(&error, message),
+            remote_automation_disabled: classify_remote_automation(&error, message),
             message: if suppresses_driver_message(path) {
                 String::new()
             } else {
@@ -109,6 +112,11 @@ impl ProtocolError {
     /// without it can succeed. Computed from the raw driver text at construction.
     pub(crate) fn rejects_bidi_capability(&self) -> bool {
         self.rejects_bidi
+    }
+
+    /// Whether Safari refused the session because Allow Remote Automation is off.
+    pub(crate) fn is_remote_automation_disabled(&self) -> bool {
+        self.remote_automation_disabled
     }
 }
 
@@ -641,6 +649,15 @@ fn classify_capability_rejection(code: &str, message: &str) -> bool {
     }
 }
 
+/// Whether Safari refused session creation over its Allow Remote Automation
+/// setting, the only refusal no retry or capability change can fix.
+fn classify_remote_automation(code: &str, message: &str) -> bool {
+    code == SESSION_NOT_CREATED
+        && message
+            .to_ascii_lowercase()
+            .contains("allow remote automation")
+}
+
 /// Session creation and status report text that can echo the request payload, so
 /// their failures show only the error code.
 fn suppresses_driver_message(path: &str) -> bool {
@@ -661,15 +678,20 @@ fn http_client(
         default_headers.insert(name, value);
     }
 
-    let mut builder = apply_to_reqwest(reqwest::Client::builder(), trust)
+    let builder = apply_to_reqwest(reqwest::Client::builder(), trust)
         .map_err(|error| ProtocolError::new(format!("Endpoint TLS error: {}", error)))?
         .default_headers(default_headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_max_idle_per_host(0)
         .redirect(redirect_policy());
-    if is_loopback_url(base_url) {
-        builder = builder.no_proxy();
-    }
+    // Route session requests through the same proxy decision as the CDP attach,
+    // so a driver request never leaves the proxy the environment selects.
+    let builder = crate::native::cdp::proxy::route_through_proxy(
+        builder,
+        base_url,
+        &crate::native::cdp::proxy::ProcessEnv,
+    )
+    .map_err(ProtocolError::new)?;
     builder.build().map_err(|error| {
         ProtocolError::new(format!(
             "Failed to build HTTP client: {}",
@@ -800,6 +822,26 @@ mod tests {
             TrustOptions::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_safari_automation_refusal_is_recognized() {
+        assert!(classify_remote_automation(
+            "session not created",
+            "You must enable the 'Allow Remote Automation' option in Safari's Develop menu"
+        ));
+    }
+
+    #[test]
+    fn other_session_failures_are_not_automation_refusals() {
+        assert!(!classify_remote_automation(
+            "invalid argument",
+            "You must enable the 'Allow Remote Automation' option"
+        ));
+        assert!(!classify_remote_automation(
+            "session not created",
+            "no such element"
+        ));
     }
 
     #[test]
@@ -1499,5 +1541,51 @@ mod tests {
             0,
             "loopback WebDriver traffic must never reach the ambient proxy"
         );
+    }
+
+    const PROXY_VARS: [&str; 8] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+
+    #[tokio::test]
+    async fn session_requests_route_through_the_environment_proxy() {
+        let proxy = spawn_http(|request| {
+            if request.path.ends_with("/session") {
+                HttpReply::json(r#"{"value":{"sessionId":"s-proxy","capabilities":{}}}"#)
+            } else {
+                HttpReply::status("404 Not Found", "")
+            }
+        })
+        .await;
+        let guard = crate::test_utils::EnvGuard::new(&PROXY_VARS);
+        for name in PROXY_VARS {
+            guard.remove(name);
+        }
+        // An empty uppercase variable falls through to the lowercase one.
+        guard.set("HTTP_PROXY", "");
+        guard.set("http_proxy", &format!("http://127.0.0.1:{}", proxy.port));
+
+        let endpoint = Endpoint::parse(
+            "http://wd.proxy.test:4444/wd/hub",
+            Vec::new(),
+            TrustOptions::default(),
+        )
+        .expect("a remote endpoint parses");
+        let client = WebDriverClient::new_session(&endpoint, json!({}))
+            .await
+            .expect("POST /session must succeed through the proxy");
+        assert_eq!(client.session_id_pub(), Some("s-proxy"));
+
+        let requests = proxy.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "http://wd.proxy.test:4444/wd/hub/session");
     }
 }

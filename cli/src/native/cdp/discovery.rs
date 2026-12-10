@@ -1,12 +1,12 @@
-use std::time::Duration;
+use std::process::Child;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::types::BrowserVersionInfo;
-use crate::native::connect::{
-    format_transport_error, is_loopback_url, is_tls_failure, read_bounded_body,
-};
+use crate::native::browser_process::{self, ChildOutput, LaunchFailure};
+use crate::native::connect::{format_transport_error, is_tls_failure, read_bounded_body};
 
 /// Default timeout for CDP discovery HTTP requests.
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -376,26 +376,30 @@ async fn discover_cdp_ws(
     };
 
     tokio::time::timeout(timeout, async {
-        let (mut ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
+        let mut ws_stream = super::proxy::connect(
             request,
             Some(crate::native::connect::websocket_config()),
-            false,
             connector,
         )
         .await
-        .map_err(|e| match &e {
-            tokio_tungstenite::tungstenite::Error::Http(response)
-                if matches!(response.status().as_u16(), 401 | 403) =>
-            {
-                format!(
-                    "CDP authentication failed (HTTP {})",
-                    response.status().as_u16()
-                )
+        .map_err(|error| match error {
+            super::proxy::ConnectError::Routing(message) => {
+                format!("WebSocket connect failed at {}: {}", ws_url, message)
             }
-            tokio_tungstenite::tungstenite::Error::Tls(_) => {
-                format!("CDP TLS error: {e}")
-            }
-            _ => format!("WebSocket connect failed at {}: {}", ws_url, e),
+            super::proxy::ConnectError::Handshake(error) => match &*error {
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if matches!(response.status().as_u16(), 401 | 403) =>
+                {
+                    format!(
+                        "CDP authentication failed (HTTP {})",
+                        response.status().as_u16()
+                    )
+                }
+                tokio_tungstenite::tungstenite::Error::Tls(_) => {
+                    format!("CDP TLS error: {error}")
+                }
+                _ => format!("WebSocket connect failed at {}: {}", ws_url, error),
+            },
         })?;
 
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
@@ -436,7 +440,9 @@ async fn discover_cdp_ws(
 }
 
 fn is_terminal_error(error: &str) -> bool {
-    error.starts_with("CDP authentication failed (") || is_tls_failure(error)
+    error.starts_with("CDP authentication failed (")
+        || is_tls_failure(error)
+        || super::proxy::is_routing_error(error)
 }
 
 async fn reqwest_get_string(
@@ -444,11 +450,22 @@ async fn reqwest_get_string(
     headers: &[(String, String)],
     trust: &crate::tls::TrustOptions,
 ) -> Result<String, String> {
-    let mut builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?
+    reqwest_get_string_with_env(url, headers, trust, &super::proxy::ProcessEnv).await
+}
+
+/// `reqwest_get_string`, reading the proxy variables from `env`. Discovery must
+/// route exactly as the WebSocket attach does, so the client reads no proxy
+/// variable itself and instead uses the one proxy decision `cdp::proxy` makes.
+async fn reqwest_get_string_with_env(
+    url: &str,
+    headers: &[(String, String)],
+    trust: &crate::tls::TrustOptions,
+    env: &(impl super::proxy::ProxyEnv + ?Sized),
+) -> Result<String, String> {
+    let builder = crate::tls::apply_to_reqwest(reqwest::Client::builder(), trust)?
         .redirect(reqwest::redirect::Policy::custom(discovery_redirect));
-    if url::Url::parse(url).is_ok_and(|parsed| is_loopback_url(&parsed)) {
-        builder = builder.no_proxy();
-    }
+    let parsed = url::Url::parse(url).map_err(|e| format!("Invalid CDP URL {url}: {e}"))?;
+    let builder = super::proxy::route_through_proxy(builder, &parsed, env)?;
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(url);
     for (key, value) in headers {
@@ -493,6 +510,98 @@ fn redirects_to_origin(previous: &[url::Url], next: &url::Url) -> bool {
             .is_some_and(|origin| origin.origin() == next.origin())
 }
 
+/// Waits for a spawned browser to advertise its CDP endpoint, refusing an
+/// answer that does not come from this launch's own process.
+pub(crate) async fn wait_for_cdp(
+    label: &str,
+    child: &mut Child,
+    port: u16,
+    output: &ChildOutput,
+    startup_timeout: Duration,
+    poll_interval: Duration,
+    discovery_timeout: Duration,
+) -> Result<String, LaunchFailure> {
+    let deadline = Instant::now() + startup_timeout;
+    let mut last_probe = None;
+    let mut competing_listener = false;
+
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(exited(label, Some(status), last_probe.as_deref(), child, output).await);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(
+            remaining,
+            discover_cdp_url_with_timeout("127.0.0.1", port, None, discovery_timeout),
+        )
+        .await
+        {
+            Ok(Ok(url)) => match child.try_wait() {
+                Ok(None) => {
+                    match browser_process::listening_port_ownership(child.id(), port).await {
+                        browser_process::PortOwnership::Owned
+                        | browser_process::PortOwnership::Unknown => return Ok(url),
+                        browser_process::PortOwnership::OtherProcess => {
+                            competing_listener = true;
+                            last_probe =
+                                Some(format!("Port {port} is already in use by another process"));
+                        }
+                    }
+                }
+                _ => return Err(exited(label, None, last_probe.as_deref(), child, output).await),
+            },
+            Ok(Err(error)) => last_probe = Some(error),
+            Err(_) => last_probe = Some("CDP discovery exceeded the startup deadline".to_string()),
+        }
+
+        if Instant::now() >= deadline {
+            let message = format!(
+                "driver_failed_to_start: Timed out after {}ms waiting for {label} CDP endpoint on port {port}{}{}",
+                startup_timeout.as_millis(),
+                probe_detail(last_probe.as_deref()),
+                output.detail()
+            );
+            return Err(if competing_listener {
+                LaunchFailure::conflict(message)
+            } else {
+                LaunchFailure::fatal(message)
+            });
+        }
+
+        tokio::time::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())))
+            .await;
+    }
+}
+
+async fn exited(
+    label: &str,
+    status: Option<std::process::ExitStatus>,
+    last_probe: Option<&str>,
+    child: &mut Child,
+    output: &ChildOutput,
+) -> LaunchFailure {
+    let status = status
+        .map(|status| format!(" (status: {status})"))
+        .unwrap_or_default();
+    browser_process::exited(
+        format!(
+            "driver_failed_to_start: {label} exited before CDP became ready{status}{}",
+            probe_detail(last_probe)
+        ),
+        child,
+        output,
+    )
+    .await
+}
+
+fn probe_detail(last_probe: Option<&str>) -> String {
+    match last_probe {
+        Some(error) => format!("\nLast probe error: {error}"),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,7 +609,7 @@ mod tests {
         spawn_http, spawn_http_ws, spawn_scripted_http, HttpReply, WsHandler, WsReply,
     };
     use serde_json::{json, Value};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     fn version_info() -> HttpReply {
@@ -563,6 +672,31 @@ mod tests {
         assert!(
             other.requests().is_empty(),
             "discovery followed a cross-origin redirect with CDP headers"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_a_redirect_that_would_bypass_the_proxy_policy() {
+        // A loopback discovery endpoint is exempt from the proxy, and its
+        // redirect names a host whose routing was never decided. Following it
+        // would dial that host directly instead of through the proxy the
+        // environment selects, so the redirect must be refused.
+        let server = spawn_http(|_| HttpReply::redirect("http://198.51.100.1/json/version")).await;
+        let env =
+            |name: &str| (name == "HTTP_PROXY").then(|| "http://proxy.corp.test:3128".to_string());
+        let url = format!("http://127.0.0.1:{}/json/version", server.port);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            reqwest_get_string_with_env(&url, &[], &crate::tls::TrustOptions::default(), &env),
+        )
+        .await
+        .expect("the redirect target must never be dialled")
+        .unwrap_err();
+        assert!(error.contains("CDP discovery redirect refused"), "{error}");
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "the redirect target was dialled"
         );
     }
 
@@ -873,5 +1007,94 @@ mod tests {
         .await
         .expect("loopback discovery must bypass the ambient HTTP proxy");
         assert_eq!(body, "{\"ok\":true}");
+    }
+
+    fn http_200(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// A forward proxy that answers any request itself, recording what it saw.
+    async fn forward_proxy(
+        response: String,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&chunk[..read]);
+                    }
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&head).into_owned());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn cdp_discovery_uses_the_proxy_the_attach_would_use() {
+        let (addr, seen) = forward_proxy(http_200(r#"{"Browser":"Chrome/"}"#)).await;
+        let env = move |name: &str| (name == "HTTP_PROXY").then(|| format!("http://{addr}"));
+        // The host does not resolve, so reaching it proves the proxy carried it.
+        let body = reqwest_get_string_with_env(
+            "http://cdp.proxy.test:9222/json/version",
+            &[],
+            &crate::tls::TrustOptions::default(),
+            &env,
+        )
+        .await
+        .unwrap();
+        assert!(body.contains("Browser"), "{body}");
+
+        let seen = seen.lock().unwrap();
+        let head = seen.first().expect("the proxy should see the request");
+        assert!(
+            head.starts_with("GET http://cdp.proxy.test:9222/json/version HTTP/1.1\r\n"),
+            "{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_discovery_never_sends_a_request_around_an_unsupported_proxy() {
+        let env = |name: &str| {
+            (name == "HTTP_PROXY").then(|| "socks5://proxyuser:s3cret@proxy.corp:1080".to_string())
+        };
+        let error = reqwest_get_string_with_env(
+            "http://cdp.proxy.test:9222/json/version",
+            &[],
+            &crate::tls::TrustOptions::default(),
+            &env,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("SOCKS proxy"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
     }
 }

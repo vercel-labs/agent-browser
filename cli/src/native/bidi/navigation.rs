@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::client::{remote_to_json, Events, SANDBOX};
 use super::daemon;
-use super::session::BidiSession;
+use super::session::{BidiSession, EventGroup};
 use crate::native::actions::DaemonState;
 use crate::native::browser::{load_state_timeout_error, WaitUntil};
 
@@ -127,6 +127,12 @@ pub async fn load(state: &mut DaemonState, load: Load<'_>) -> Result<Landing, St
         ),
         Load::Reload | Load::History { .. } => ("", WaitUntil::Load, None),
     };
+    if idle_timeout.is_some() {
+        daemon::session(state)?.require_event_group(
+            EventGroup::NetworkIdle,
+            "networkidle waits cannot observe requests",
+        )?;
+    }
     let budget = Duration::from_millis(state.default_timeout_ms);
     daemon::reset_page(state);
     let ff = daemon::session(state)?;

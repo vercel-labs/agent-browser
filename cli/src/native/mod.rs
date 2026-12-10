@@ -8,6 +8,8 @@ pub mod auth;
 #[allow(dead_code)]
 pub mod browser;
 #[allow(dead_code)]
+pub(crate) mod browser_process;
+#[allow(dead_code)]
 pub mod cdp;
 #[allow(dead_code)]
 pub mod click_point;
@@ -25,6 +27,7 @@ pub mod dom_walk;
 pub mod downloads;
 #[allow(dead_code)]
 pub mod element;
+pub(crate) mod error_code;
 
 pub mod bidi;
 #[allow(dead_code)]
@@ -36,6 +39,7 @@ pub mod inspect_server;
 pub mod interaction;
 #[allow(dead_code)]
 pub mod network;
+pub(crate) mod observe;
 pub(crate) mod page;
 pub(crate) mod page_commands;
 #[allow(dead_code)]

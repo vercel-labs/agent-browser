@@ -326,6 +326,24 @@ For headers on all domains:
 agent-browser set headers '{"X-Custom-Header": "value"}'
 ```
 
+## Limiting concurrent sessions
+
+A run can accumulate live session daemons and browsers with no ceiling. Set `--max-sessions <n>`, `AGENT_BROWSER_MAX_SESSIONS=<n>`, or `"maxSessions": <n>` in a trusted config file to refuse a new daemon once `n` sessions are running in the socket directory. The cap is opt-in: unset or `0` means unlimited, and a flag overrides the environment, which overrides the config.
+
+```bash
+# At most two live sessions in this socket directory
+agent-browser --max-sessions 2 --session a open site-a.com
+agent-browser --max-sessions 2 --session b open site-b.com
+agent-browser --max-sessions 2 --session c open site-c.com
+# Session limit reached: 2 of 2 sessions are running (max sessions: 2).
+```
+
+A new session is refused, never evicted, so a running session is never killed to make room. Only a cold daemon start is checked, so a running session keeps answering commands at the cap. `close` is exempt, including `close --all`, because refusing it would block the cleanup that frees a slot. A daemon that a `close` started records the exemption while it runs, so the next command for that session is refused at the cap rather than reusing an uncapped daemon. A session that crashes leaves nothing counted: the next start ignores a dead pid, reclaims its files, and frees the slot. A pid record names a running session only while it is a live `agent-browser` process or, on Unix, for the few seconds a starting daemon needs to publish its socket, so a pid the system reused never holds a slot. The same session restarted for an upgrade or a changed daemon option is slot neutral, and a restart that would exceed the cap is refused before the running daemon is stopped.
+
+The cap applies per socket directory, so each namespace is capped separately, and every starting daemon uses the value its own command resolved. Callers that share a socket directory should use the same value, and a caller with no cap is not limited. MCP tool calls are CLI subprocesses, so the MCP server passes the cap it resolved from its own flags, environment, or config to every call it starts; `extraArgs` cannot set `--max-sessions`, and a server that enforces a cap refuses a tool's `namespace` argument, because a namespace keeps its own sessions.
+
+In `--json` mode the refusal is `{"success": false, "error": "Session limit reached…", "type": "session_limit"}`. Close a session you no longer need with `agent-browser --session <name> close`, or raise the cap, and retry.
+
 ## Environment variables
 
 <table>

@@ -1,3 +1,4 @@
+mod admission;
 mod browser_security;
 mod ca_bundle;
 mod chat;
@@ -73,6 +74,29 @@ fn print_json_error_with_type(message: impl AsRef<str>, error_type: &str) {
         "error": message.as_ref(),
         "type": error_type,
     }));
+}
+
+/// Prints a daemon start failure. Admission refusals keep a machine-readable
+/// type in JSON mode so an agent can react without parsing prose.
+fn print_daemon_start_error(flags: &Flags, message: &str) {
+    if flags.json {
+        if admission::is_session_limit(message) {
+            print_json_error_with_type(message, "session_limit");
+        } else if admission::is_admission_timeout(message) {
+            print_json_error_with_type(message, "session_admission_timeout");
+        } else {
+            print_json_error(message);
+        }
+    } else {
+        eprintln!("{} {}", color::error_indicator(), message);
+    }
+}
+
+/// Whether a `close` that started its own daemon should stop it again: the
+/// close did not complete, and it is not parked waiting for a later `confirm`,
+/// which only that daemon can answer.
+fn close_daemon_should_stop(started: bool, resp: &Response) -> bool {
+    started && !close_completed(resp) && confirmation_prompt_from_response(resp).is_none()
 }
 
 fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
@@ -224,12 +248,9 @@ fn command_settings(flags: &Flags, cmd: &serde_json::Value) -> session_settings:
     patch
 }
 
-/// Whether a `close` needs a daemon to answer it: an action policy or
-/// confirmation rules are configured for the command, and only the daemon
-/// evaluates them. A close answered without a daemon would clear the saved
-/// attach and pin state with none of those rules having run.
-fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
-    let patch = command_settings(flags, cmd);
+/// Whether a settings patch sets an action policy or a confirmation rule.
+/// Only the daemon evaluates those.
+fn patch_has_policy_or_confirm(patch: &session_settings::Patch) -> bool {
     [
         session_settings::Key::ActionPolicy,
         session_settings::Key::ConfirmActions,
@@ -241,6 +262,83 @@ fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
             .and_then(serde_json::Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     })
+}
+
+/// Whether a `close` needs a daemon to answer it: an action policy or
+/// confirmation rules are configured for the command, and only the daemon
+/// evaluates them. A close answered without a daemon would clear the saved
+/// attach and pin state with none of those rules having run.
+fn close_needs_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    patch_has_policy_or_confirm(&command_settings(flags, cmd))
+}
+
+/// Whether `session` keeps an action policy or confirmation rule from an
+/// earlier command. A later command that repeats neither still has to reach
+/// the daemon, the only place those rules run.
+fn session_has_stored_policy_or_confirm(session: &str) -> bool {
+    let store = session_settings::FsStore::new(&get_socket_dir(), session);
+    match session_settings::Store::load(&store) {
+        Ok(Some(view)) => {
+            view.action_policy_path
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                || view
+                    .confirm_actions
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        }
+        // A stored file that cannot be read refuses a daemon start; send the
+        // command to the daemon so it reports why instead of bypassing it.
+        Err(_) => true,
+        Ok(None) => false,
+    }
+}
+
+/// Whether a state-file command has to be answered by the daemon: this
+/// invocation configures a policy or confirmation rule, the session keeps one,
+/// or a daemon is already up. The CLI otherwise runs these file operations
+/// itself, which would skip the gates.
+fn state_commands_need_daemon(flags: &Flags, cmd: &serde_json::Value) -> bool {
+    patch_has_policy_or_confirm(&command_settings(flags, cmd))
+        || session_has_stored_policy_or_confirm(&flags.session)
+        || connection::daemon_ready(&flags.session)
+}
+
+/// State-file commands whose `path`-like arguments name files the caller can
+/// see. The daemon works from its own directory, so a relative path is
+/// resolved here, against the caller's directory, before the command is sent.
+fn absolutize_state_paths(cmd: &mut serde_json::Value) {
+    let Some(action) = cmd.get("action").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if !matches!(
+        action,
+        "state_show" | "state_save" | "state_load" | "state_clear" | "state_rename"
+    ) {
+        return;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    for key in ["path", "oldPath", "newPath"] {
+        let Some(value) = cmd.get(key).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let path = std::path::Path::new(value);
+        if path.is_relative() {
+            cmd[key] = json!(joined_state_path(&cwd, path));
+        }
+    }
+}
+
+/// Names a caller's relative path from the daemon's side by joining it to the
+/// caller's directory. `..` components stay in the result: the kernel resolves
+/// them together with the symlinks the path crosses, so `link/../file.json`
+/// reaches the file the caller named even when `link` points at another
+/// directory. Popping `..` here would resolve it lexically and name a
+/// different file.
+fn joined_state_path(cwd: &std::path::Path, path: &std::path::Path) -> String {
+    cwd.join(path).to_string_lossy().into_owned()
 }
 
 /// The settings for one command of a batch. `--relaunch` asks for one relaunch
@@ -1920,6 +2018,9 @@ fn main() {
         return;
     }
     attach_input_mode(&mut cmd, &flags);
+    if flags.observe && native::observe::is_observable_command(&cmd) {
+        cmd["observe"] = json!(true);
+    }
     if cmd.get("action").and_then(|v| v.as_str()) == Some("poppy_join") {
         cmd["cwd"] = json!(std::env::current_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
@@ -1986,33 +2087,49 @@ fn main() {
 
     // Handle state management commands locally — these are pure file operations
     // that don't need a daemon, avoiding an unnecessary daemon startup that
-    // would lack runtime config like session_name.
-    if let Some(result) = native::state::dispatch_state_command(&cmd) {
-        let action = cmd.get("action").and_then(|v| v.as_str());
-        let resp = match result {
-            Ok(data) => connection::Response {
-                success: true,
-                data: Some(data),
-                error: None,
-                code: None,
-                warning: None,
-                recorded: None,
-            },
-            Err(e) => connection::Response {
-                success: false,
-                data: None,
-                error: Some(e),
-                code: None,
-                warning: None,
-                recorded: None,
-            },
-        };
-        let output_opts = OutputOptions::from_flags(&flags);
-        output::print_response_with_opts(&resp, action, &output_opts);
-        if !resp.success {
-            exit(1);
+    // would lack runtime config like session_name. With an action policy or a
+    // confirmation gate configured here or kept by the session, or with a
+    // daemon already running, they go to the daemon instead so the gate covers
+    // their file access as it covers every other command. A relative path the
+    // caller named is resolved here first: the daemon never runs in the
+    // caller's directory.
+    let state_needs_daemon = state_commands_need_daemon(&flags, &cmd);
+    let state_runs_on_daemon = state_needs_daemon
+        || matches!(
+            cmd.get("action").and_then(serde_json::Value::as_str),
+            Some("state_save" | "state_load")
+        );
+    if state_runs_on_daemon {
+        absolutize_state_paths(&mut cmd);
+    }
+    if !state_needs_daemon {
+        if let Some(result) = native::state::dispatch_state_command(&cmd) {
+            let action = cmd.get("action").and_then(|v| v.as_str());
+            let resp = match result {
+                Ok(data) => connection::Response {
+                    success: true,
+                    data: Some(data),
+                    error: None,
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                },
+                Err(e) => connection::Response {
+                    success: false,
+                    data: None,
+                    error: Some(e),
+                    code: None,
+                    warning: None,
+                    recorded: None,
+                },
+            };
+            let output_opts = OutputOptions::from_flags(&flags);
+            output::print_response_with_opts(&resp, action, &output_opts);
+            if !resp.success {
+                exit(1);
+            }
+            return;
         }
-        return;
     }
 
     let launch_mode_error = if command_is_browserless(&cmd) {
@@ -2053,6 +2170,19 @@ fn main() {
 
     let plugin_registry_json =
         serde_json::to_string(&flags.plugins).unwrap_or_else(|_| "[]".to_string());
+    let command_action = cmd.get("action").and_then(|v| v.as_str());
+    let is_close = command_action == Some("close");
+    // `confirm` and `deny` answer a close that parked for a confirmation, and
+    // the exempt daemon that parked it is the only one that can finish it. A
+    // full cap must not refuse that daemon, or the cleanup the close started
+    // could never complete, so these start exempt like the `close` itself while
+    // the session is exempt. Any other command for the session is still
+    // admitted like any other.
+    let answers_parked_close = matches!(command_action, Some("confirm" | "deny"))
+        && session_files::SessionFile::Exempt
+            .path_in(&get_socket_dir(), &flags.session)
+            .exists();
+    let starts_exempt = is_close || answers_parked_close;
     let daemon_opts = DaemonOptions {
         headed: flags.headed,
         debug: flags.debug,
@@ -2092,9 +2222,21 @@ fn main() {
         default_timeout: flags.default_timeout,
         no_auto_dialog: flags.no_auto_dialog,
         plugins: Some(plugin_registry_json.as_str()),
+        // A close must always reach its daemon: refusing it at the ceiling
+        // would block the cleanup that frees a slot. A parked close's
+        // confirmation is the same cleanup one step later, so it starts the
+        // same way. `close --all` already starts daemons with
+        // `DaemonOptions::bare()`.
+        max_sessions: if starts_exempt {
+            None
+        } else {
+            flags.max_sessions
+        },
+        // The daemon records the exemption it started with, so a later
+        // command cannot keep using an uncapped daemon for this session.
+        close_exempt: starts_exempt,
     };
 
-    let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
     // A `close` with no daemon to answer it and no stored settings to enforce
     // is a no-op: answer it here instead of starting a daemon only to shut it
     // down again (issue #2709). An action policy or confirmation rule
@@ -2136,11 +2278,7 @@ fn main() {
     let daemon_result = match ensure_daemon_for(&flags.session, &daemon_opts, is_close) {
         Ok(result) => result,
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
-            }
+            print_daemon_start_error(&flags, &e);
             exit(1);
         }
     };
@@ -2192,6 +2330,11 @@ fn main() {
     }
 
     let output_opts = OutputOptions::from_flags(&flags);
+    // The daemon this close started exists only to answer it. When the close
+    // does not complete, stop it, so the exemption does not leave a daemon and
+    // a browser running. A close parked for a later `confirm` is the
+    // exception: only that daemon can answer the confirmation.
+    let close_started_daemon = is_close && !daemon_result.already_running;
 
     match send_command_with_respawn(cmd.clone(), &flags.session, &daemon_opts) {
         Ok(mut resp) => {
@@ -2204,7 +2347,13 @@ fn main() {
                     mark_restarted_background(&mut resp);
                 }
                 if !resp.success {
+                    if close_daemon_should_stop(close_started_daemon, &resp) {
+                        connection::stop_daemon(&flags.session);
+                    }
                     exit(1);
+                }
+                if close_daemon_should_stop(close_started_daemon, &resp) {
+                    connection::stop_daemon(&flags.session);
                 }
                 return;
             }
@@ -2214,17 +2363,19 @@ fn main() {
             if action == Some("close") && close_completed(&resp) {
                 clear_closed_session(&flags.session);
             }
+            if close_daemon_should_stop(close_started_daemon, &resp) {
+                connection::stop_daemon(&flags.session);
+            }
             print_response_with_opts(&resp, action, &output_opts);
             if !success {
                 exit(1);
             }
         }
         Err(e) => {
-            if flags.json {
-                print_json_error(e);
-            } else {
-                eprintln!("{} {}", color::error_indicator(), e);
+            if close_started_daemon {
+                connection::stop_daemon(&flags.session);
             }
+            print_daemon_start_error(&flags, &e);
             exit(1);
         }
     }
@@ -2243,6 +2394,11 @@ fn send_command_with_respawn(
     match first_attempt {
         Err(ref e) if daemon_unreachable(e) => match ensure_daemon(session, daemon_opts) {
             Ok(_) => send_command(cmd, session),
+            // The replacement was refused by admission. That refusal is the
+            // useful error, not the socket that just went away.
+            Err(e) if admission::is_session_limit(&e) || admission::is_admission_timeout(&e) => {
+                Err(e)
+            }
             Err(_) => first_attempt,
         },
         other => other,
@@ -2283,6 +2439,32 @@ fn read_batch_stdin(flags: &Flags) -> Vec<Vec<String>> {
     }
 }
 
+/// Index of the batch item whose reply carries the observation: the last item
+/// that parses to a page-changing command, unless a later `snapshot` shows the
+/// change itself. Items are parsed without reading stdin or import files and
+/// without printing notices, so planning cannot block on input or report on a
+/// command the run has not reached. An item that fails to parse fills neither
+/// role: the run reports its error and the observation stays where it was.
+fn observe_index(commands: &[Vec<String>], flags: &Flags) -> Option<usize> {
+    let parsed: Vec<Option<Result<serde_json::Value, ParseError>>> = commands::dry_parse(|| {
+        commands
+            .iter()
+            .map(|item| (!item.is_empty()).then(|| commands::parse_batch_command(item, flags)))
+            .collect()
+    });
+    let last = parsed.iter().rposition(
+        |item| matches!(item, Some(Ok(cmd)) if native::observe::is_observable_command(cmd)),
+    )?;
+    let later_snapshot = parsed[last + 1..].iter().any(|item| {
+        matches!(
+            item,
+            Some(Ok(cmd))
+                if cmd.get("action").and_then(serde_json::Value::as_str) == Some("snapshot")
+        )
+    });
+    (!later_snapshot).then_some(last)
+}
+
 /// Runs a batch, optionally omitting command arrays without redacting errors or response data.
 fn run_batch(
     flags: &Flags,
@@ -2301,6 +2483,11 @@ fn run_batch(
     }
 
     let output_opts = OutputOptions::from_flags(flags);
+
+    let observe_at = flags
+        .observe
+        .then(|| observe_index(&commands, flags))
+        .flatten();
 
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut had_error = false;
@@ -2359,6 +2546,9 @@ fn run_batch(
         if let Some(wire) = settings.to_wire() {
             parsed["settings"] = wire;
         }
+        if Some(i) == observe_at {
+            parsed["observe"] = json!(true);
+        }
 
         match send_command_with_respawn(parsed, &flags.session, daemon_opts) {
             Ok(resp) => {
@@ -2368,21 +2558,7 @@ fn run_batch(
                 relaunch_applied |= response_applied_relaunch(&resp);
                 if flags.json {
                     let mut result = batch_result_identity(i, cmd_args, omit_command);
-                    result["success"] = json!(resp.success);
-                    result["result"] = json!(resp.data);
-                    result["error"] = json!(resp.error);
-                    // Match the single-command `Response` serialization,
-                    // which only emits `code` when set (e.g. `tab_gone`).
-                    // Without this, machine-readable error codes are
-                    // silently dropped in batch mode.
-                    if let Some(ref code) = resp.code {
-                        result["code"] = json!(code);
-                    }
-                    // Mirror the single-command serialization: emit `warning`
-                    // too, not just `code`.
-                    if let Some(ref warning) = resp.warning {
-                        result["warning"] = json!(warning);
-                    }
+                    attach_batch_response(&mut result, &resp);
                     results.push(result);
                 } else {
                     if i > 0 {
@@ -2556,6 +2732,20 @@ fn balanced_object_len(payload: &str) -> usize {
 }
 
 /// The diagnostic recorded for a batch item, with header payloads redacted.
+/// Copies the daemon response fields a batch result mirrors, including the
+/// machine-readable code the single-command serialization also emits.
+fn attach_batch_response(result: &mut serde_json::Value, resp: &crate::connection::Response) {
+    result["success"] = json!(resp.success);
+    result["result"] = json!(resp.data);
+    result["error"] = json!(resp.error);
+    if let Some(ref code) = resp.code {
+        result["code"] = json!(code);
+    }
+    if let Some(ref warning) = resp.warning {
+        result["warning"] = json!(warning);
+    }
+}
+
 fn batch_error_text(message: &str) -> String {
     redact_header_payloads(message)
 }
@@ -2575,6 +2765,22 @@ fn batch_parse_error_result(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn relative_state_paths_keep_parent_components() {
+        let cwd = std::path::Path::new("/tmp/caller");
+        // `..` stays in the path the daemon receives: the kernel resolves it
+        // after following `link`, so dropping it here would name another file.
+        assert_eq!(
+            super::joined_state_path(cwd, std::path::Path::new("link/../target.json")),
+            "/tmp/caller/link/../target.json"
+        );
+        assert_eq!(
+            super::joined_state_path(cwd, std::path::Path::new("state.json")),
+            "/tmp/caller/state.json"
+        );
+    }
+
     #[test]
     fn test_validate_allowed_domains_flag_absent_or_real_is_ok() {
         let mut flags = parse_flags(&[]);
@@ -4053,6 +4259,255 @@ mod tests {
         assert_eq!(prompt.confirmation_id, "original-command");
     }
 
+    fn batch_argv(items: &[&str]) -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                if item.is_empty() {
+                    return Vec::new();
+                }
+                commands::shell_words_split(item)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn observe_index_picks_the_last_page_changing_command() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(
+                &batch_argv(&["open about:blank", "click @e1", "get text @e2"]),
+                &flags
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_defers_to_a_later_snapshot() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "snapshot"]), &flags),
+            None
+        );
+        assert_eq!(
+            observe_index(
+                &batch_argv(&["click @e1", "hover @e1", "snapshot -i"]),
+                &flags
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn observe_index_ignores_a_snapshot_before_the_change() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["snapshot", "click @e1"]), &flags),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn observe_index_reads_the_item_after_a_snapshot() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "snapshot", "click @e1"]), &flags),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn observe_index_skips_empty_items_and_read_only_commands() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["", "snapshot", "get text @e1"]), &flags),
+            None
+        );
+        assert_eq!(observe_index(&[], &flags), None);
+    }
+
+    #[test]
+    fn observe_index_handles_wait_commands() {
+        let flags = parse_flags(&[]);
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "wait --text Ready"]), &flags),
+            Some(1)
+        );
+        assert_eq!(
+            observe_index(&batch_argv(&["wait --text Ready", "snapshot"]), &flags),
+            None
+        );
+        assert_eq!(
+            observe_index(&batch_argv(&["click @e1", "wait --download"]), &flags),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn observe_index_follows_the_parsed_command() {
+        let flags = parse_flags(&[]);
+        for item in [
+            "open about:blank",
+            "goto about:blank",
+            "navigate about:blank",
+            "back",
+            "forward",
+            "reload",
+            "click @e1",
+            "dblclick @e1",
+            "fill #a hello",
+            "type #a hello",
+            "hover #a",
+            "check #a",
+            "uncheck #a",
+            "select #a value",
+            "drag #a #b",
+            "upload #a /tmp/probe.txt",
+            "press Enter",
+            "key Enter",
+            "keyboard type hello",
+            "scroll down 100",
+            "scrollintoview #a",
+            "scrollinto #a",
+            "tap @e1",
+            "swipe down 200",
+            "find role button",
+            "find role button click",
+            "find text \"Save changes\" click",
+            "find nth 0 #a fill",
+            "mouse wheel 0 100",
+        ] {
+            assert_eq!(
+                observe_index(&batch_argv(&["click @e1", item]), &flags),
+                Some(1),
+                "{item}"
+            );
+        }
+
+        for item in [
+            // Bare `open` launches the browser, so it changes no page.
+            "open",
+            "get text @e1",
+            "eval 1+1",
+            "keydown Shift",
+            "mouse move 10 10",
+            "find role button text",
+            "find nth 0 #a count",
+            "close",
+        ] {
+            assert_eq!(
+                observe_index(&batch_argv(&["click @e1", item]), &flags),
+                Some(0),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn observe_index_does_not_let_an_invalid_item_take_the_observation() {
+        let flags = parse_flags(&[]);
+        for item in ["click", "snapshot --depth nope"] {
+            let argv = batch_argv(&["click @e1", item]);
+            assert!(
+                commands::parse_batch_command(&argv[1], &flags).is_err(),
+                "{item}"
+            );
+            // A bare `click` reports its own error instead of claiming the slot,
+            // and an invalid `snapshot` does not suppress the observation.
+            assert_eq!(observe_index(&argv, &flags), Some(0), "{item}");
+        }
+    }
+
+    #[test]
+    fn observe_index_plans_without_reading_input() {
+        let flags = parse_flags(&[]);
+        let argv = batch_argv(&["click @e1", "cookies set --curl /nonexistent/cookies.txt"]);
+
+        // Planning parses without the import file, which the live parse needs.
+        assert_eq!(observe_index(&argv, &flags), Some(0));
+        assert!(commands::parse_batch_command(&argv[1], &flags).is_err());
+
+        // The same holds for an item that reads stdin.
+        let argv = batch_argv(&["click @e1", "eval --stdin"]);
+        assert_eq!(observe_index(&argv, &flags), Some(0));
+    }
+
+    #[test]
+    fn dry_parse_skips_input_but_still_validates_arguments() {
+        let flags = parse_flags(&[]);
+        for item in [
+            "cookies set --curl /nonexistent/cookies.txt",
+            "webmcp invoke search --params @/nonexistent/params.json",
+        ] {
+            let argv = batch_argv(&[item]);
+            assert!(
+                commands::dry_parse(|| commands::parse_batch_command(&argv[0], &flags)).is_ok(),
+                "{item}"
+            );
+            assert!(
+                commands::parse_batch_command(&argv[0], &flags).is_err(),
+                "{item}"
+            );
+        }
+        for item in ["click", "snapshot --depth nope"] {
+            let argv = batch_argv(&[item]);
+            assert!(
+                commands::dry_parse(|| commands::parse_batch_command(&argv[0], &flags)).is_err(),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_items_reject_the_global_observe_flag() {
+        let flags = parse_flags(&["click".to_string(), "@e1".to_string()]);
+        for item in [
+            ["click", "@e1", "--observe"],
+            ["click", "@e1", "--observe=false"],
+        ] {
+            let command: Vec<String> = item.iter().map(|value| value.to_string()).collect();
+            let error = commands::parse_batch_command(&command, &flags)
+                .unwrap_err()
+                .format();
+            assert!(
+                error.contains("outer batch invocation"),
+                "{item:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_close_daemon_should_stop_only_for_a_finished_close() {
+        let response = |success: bool, data: serde_json::Value, error: Option<&str>| Response {
+            success,
+            data: Some(data),
+            error: error.map(str::to_string),
+            code: None,
+            warning: None,
+            recorded: None,
+        };
+        let parked = response(
+            true,
+            json!({"confirmation_required": true, "confirmation_id": "c1", "action": "close"}),
+            None,
+        );
+        let denied = response(
+            false,
+            json!({"closed": false}),
+            Some("Action 'close' denied by policy"),
+        );
+        let closed = response(true, json!({"closed": true}), None);
+
+        assert!(
+            !close_daemon_should_stop(true, &parked),
+            "a parked close needs its daemon to answer `confirm`"
+        );
+        assert!(close_daemon_should_stop(true, &denied));
+        assert!(!close_daemon_should_stop(true, &closed));
+        assert!(!close_daemon_should_stop(false, &denied));
+    }
+
     #[test]
     fn attach_capabilities_skips_connect_launch_and_overridden_destinations() {
         let mut flags = flags::parse_flags(&[]);
@@ -4159,5 +4614,20 @@ mod tests {
             r#"--capabilities={"vendor:options":{"accessKey":"secret-token"}}"#.to_string(),
         ]);
         assert!(!equals.join(" ").contains("secret-token"), "{equals:?}");
+    }
+    #[test]
+    fn a_batch_result_keeps_the_response_code() {
+        let resp = crate::connection::Response {
+            success: false,
+            error: Some("unknown_engine: nope".to_string()),
+            code: Some("unknown_engine".to_string()),
+            ..Default::default()
+        };
+        let mut result = json!({});
+
+        attach_batch_response(&mut result, &resp);
+
+        assert_eq!(result["code"], "unknown_engine");
+        assert_eq!(result["error"], "unknown_engine: nope");
     }
 }

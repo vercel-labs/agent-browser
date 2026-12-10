@@ -625,3 +625,129 @@ fn server_session_accepts_the_scoped_name_it_reports() {
     assert_mcp_session(&calls[1]["result"], "s6_server_shop");
     assert_mcp_session(&calls[2]["result"], "s6_server_s6_server_shop");
 }
+
+/// The cap is one policy for both surfaces: MCP tool calls are CLI
+/// subprocesses, so they inherit the server's ceiling, and `extraArgs` cannot
+/// raise it.
+#[test]
+fn session_cap_is_shared_by_cli_and_mcp() {
+    let home = tempfile::tempdir().unwrap();
+
+    let out = run(
+        command(&home).env("AGENT_BROWSER_MAX_SESSIONS", "1").args([
+            "--session",
+            "cli",
+            "stream",
+            "status",
+        ]),
+        "",
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let out = run(
+        command(&home).env("AGENT_BROWSER_MAX_SESSIONS", "1").args([
+            "mcp",
+            "call",
+            "agent_browser_stream_status",
+            "-",
+        ]),
+        r#"{"session":"mcp"}"#,
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["response"]["type"], "session_limit",
+        "{result}"
+    );
+
+    let out = run(
+        command(&home).env("AGENT_BROWSER_MAX_SESSIONS", "1").args([
+            "mcp",
+            "call",
+            "agent_browser_open",
+            "-",
+        ]),
+        r#"{"url":"http://127.0.0.1:1/","extraArgs":["--max-sessions","9"]}"#,
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["error"]["code"], -32602, "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("may not set --max-sessions"),
+        "{result}"
+    );
+
+    let _ = run(command(&home).args(["--session", "cli", "close"]), "");
+}
+
+/// An explicit `--max-sessions 0` is the unlimited override for the tool
+/// subprocesses too: a positive cap in the server's environment (or config)
+/// must not come back in the child and refuse a second session.
+#[test]
+fn explicit_unlimited_max_sessions_reaches_tool_subprocesses() {
+    let home = tempfile::tempdir().unwrap();
+
+    for session in ["one", "two"] {
+        let out = run(
+            command(&home).env("AGENT_BROWSER_MAX_SESSIONS", "1").args([
+                "--max-sessions",
+                "0",
+                "mcp",
+                "call",
+                "agent_browser_stream_status",
+                "-",
+            ]),
+            &format!(r#"{{"session":"{session}"}}"#),
+        );
+        let result: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert_eq!(result["isError"], false, "{result}");
+    }
+
+    for session in ["one", "two"] {
+        let _ = run(command(&home).args(["--session", session, "close"]), "");
+    }
+}
+
+/// `--max-sessions` on the MCP command line is the server's cap, so the CLI
+/// subprocesses it starts enforce it too instead of accepting and ignoring it.
+#[test]
+fn mcp_call_cli_enforces_max_sessions_flag() {
+    let home = tempfile::tempdir().unwrap();
+
+    let out = run(
+        command(&home).args([
+            "--max-sessions",
+            "1",
+            "--session",
+            "cli",
+            "stream",
+            "status",
+        ]),
+        "",
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let out = run(
+        command(&home).args([
+            "--max-sessions",
+            "1",
+            "mcp",
+            "call",
+            "agent_browser_stream_status",
+            "-",
+        ]),
+        r#"{"session":"mcp"}"#,
+    );
+    let result: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(
+        result["structuredContent"]["response"]["type"], "session_limit",
+        "{result}"
+    );
+
+    let _ = run(command(&home).args(["--session", "cli", "close"]), "");
+}
