@@ -1907,6 +1907,248 @@ async fn e2e_snapshot_and_click_ref() {
     assert_success(&resp);
 }
 
+const OBSERVE_FIXTURE_PAGE: &str = "<!doctype html><title>Observe fixture</title>\
+<button id=\"post\">Post</button><button id=\"fail\">Fail</button>\
+<ul id=\"comments\"></ul>\
+<script>\
+document.getElementById('post').addEventListener('click', () => {\
+  fetch('/api/comment', { method: 'POST' }).then(() => {\
+    const item = document.createElement('li');\
+    item.textContent = 'posted';\
+    document.getElementById('comments').appendChild(item);\
+  });\
+});\
+document.getElementById('fail').addEventListener('click', () => {\
+  fetch('/api/fail').catch(() => {});\
+  throw new Error('boom from the click handler');\
+});\
+</script>";
+
+/// A page whose own load starts the slow POST and then adds an interactive
+/// control, so the very first observed command on a freshly launched browser has
+/// work to settle and a DOM change the snapshot can prove.
+const OBSERVE_COLD_PAGE: &str = "<!doctype html><title>Observe cold</title>\
+<button id=\"post\">Post</button><div id=\"comments\"></div>\
+<script>\
+window.addEventListener('load', () => {\
+  fetch('/api/comment', { method: 'POST' }).then(() => {\
+    const loaded = document.createElement('button');\
+    loaded.id = 'loaded';\
+    loaded.textContent = 'Loaded Data';\
+    document.getElementById('comments').appendChild(loaded);\
+  });\
+});\
+</script>";
+
+struct ObserveFixture {
+    base_url: String,
+    posts: Arc<AtomicUsize>,
+    /// Aborts the accept loop and its connections when the test ends.
+    _server: LazyServer,
+}
+
+/// Serves the observe fixture, a slow POST that counts itself, and a failing GET.
+async fn start_observe_fixture_server() -> ObserveFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counter = posts.clone();
+    let handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve_observe_fixture(stream, counter.clone()));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+    ObserveFixture {
+        base_url,
+        posts,
+        _server: LazyServer(handle),
+    }
+}
+
+async fn serve_observe_fixture(mut stream: tokio::net::TcpStream, posts: Arc<AtomicUsize>) {
+    let request = read_request_head(&mut stream).await;
+    let mut request_line = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let method = request_line.next().unwrap_or_default();
+    let path = request_line.next().unwrap_or("/");
+    let (status, body) = match (method, path) {
+        ("POST", "/api/comment") => {
+            posts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+            ("200 OK", "ok".to_string())
+        }
+        ("GET", "/api/fail") => ("500 Internal Server Error", "nope".to_string()),
+        ("GET", "/cold.html") => ("200 OK", OBSERVE_COLD_PAGE.to_string()),
+        ("GET", "/") => ("200 OK", OBSERVE_FIXTURE_PAGE.to_string()),
+        _ => ("404 Not Found", "not found".to_string()),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_waits_for_async_fetch_before_snapshot() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": fixture.base_url }),
+            &mut state,
+        )
+        .await,
+    );
+    // A first delta snapshot becomes the baseline the observation continues, and
+    // it keeps text-only nodes so the fetched row is part of the tree.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "snapshot", "delta": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#post", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let observation = &get_data(&resp)["observation"];
+    assert_eq!(
+        fixture.posts.load(Ordering::SeqCst),
+        1,
+        "the server must have handled the POST the click started: {resp}"
+    );
+    assert_eq!(observation["network"]["settled"], true, "{resp}");
+    assert!(
+        observation["network"]["requests"].as_u64().unwrap_or(0) >= 1,
+        "the settle step must report the request it waited on: {resp}"
+    );
+    assert!(
+        observation.to_string().contains("posted"),
+        "the delta must include the row the fetch rendered: {resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_reports_failed_fetch_and_page_error() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": fixture.base_url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "click", "selector": "#fail", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let network = &get_data(&resp)["observation"]["network"];
+    let failed = network["failed"].as_array().cloned().unwrap_or_default();
+    assert!(
+        failed.iter().any(|entry| entry["status"] == 500
+            && entry["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("/api/fail"))),
+        "{resp}"
+    );
+    let errors = network["pageErrors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.as_str().is_some_and(|text| text.contains("boom"))),
+        "{resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// A cold `open` has no browser until the command itself launches one, so its
+/// observation tap has to open after that implicit launch, before the action.
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_first_command_after_implicit_launch_settles() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert!(state.browser.is_none());
+
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "navigate",
+            "url": format!("{}cold.html", fixture.base_url),
+            "headless": true,
+            "observe": true,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        fixture.posts.load(Ordering::SeqCst),
+        1,
+        "the page must have started its own POST: {resp}"
+    );
+    let network = &get_data(&resp)["observation"]["network"];
+    assert_eq!(network["settled"], true, "{resp}");
+    assert!(
+        network["requests"].as_u64().unwrap_or(0) >= 1,
+        "an implicit launch must not lose the observation tap: {resp}"
+    );
+    assert!(
+        network["waitedMs"].as_u64().unwrap_or(0) > 0,
+        "the observation must have waited for the page's own request: {resp}"
+    );
+    // The cold command's own snapshot, not a later read, holds the fetched DOM.
+    assert!(
+        observe_data(&resp)["snapshot"]
+            .to_string()
+            .contains("Loaded Data"),
+        "the observation snapshot must include the control the fetch added: {resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_snapshot_refs_survive_dom_updates_and_never_recycle() {

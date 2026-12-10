@@ -4922,6 +4922,54 @@ pub(crate) fn observation_skip_reason(state: &DaemonState) -> Option<&'static st
     None
 }
 
+impl DaemonState {
+    /// Whether an observation may report the requests its command started. The
+    /// `network` category covers `requests`; a confirmation is honored only when
+    /// the client already approved it, and an observation never parks one.
+    pub(crate) fn observation_allows_network(&self) -> bool {
+        self.observation_allows("requests")
+    }
+
+    /// Whether an observation may report uncaught page exceptions.
+    pub(crate) fn observation_allows_errors(&self) -> bool {
+        self.observation_allows("errors")
+    }
+
+    /// The sessions an observation reports on: the active page and the
+    /// out-of-process frames in its own frame tree. A background tab's frames
+    /// are kept for a later tab switch but never reported here, so their
+    /// requests and exceptions cannot reach this reply.
+    pub(crate) fn active_observation_sessions(&self) -> HashSet<String> {
+        let mut sessions = self.active_iframe_sessions.clone();
+        if let Some(session) = self
+            .browser
+            .as_ref()
+            .and_then(|manager| manager.active_session_id().ok())
+        {
+            sessions.insert(session.to_string());
+        }
+        sessions
+    }
+
+    /// The same gate as [`observation_skip_reason`], without a reason: a denied
+    /// or unconfirmed signal is left out while the observation still runs.
+    fn observation_allows(&self, action: &str) -> bool {
+        let confirmed = self.confirmed_policy_actions.contains(action);
+        if let Some(policy) = self.policy.as_ref() {
+            match policy.check(action) {
+                PolicyResult::Allow => {}
+                PolicyResult::Deny(_) => return false,
+                PolicyResult::RequiresConfirmation if !confirmed => return false,
+                PolicyResult::RequiresConfirmation => {}
+            }
+        }
+        !self
+            .confirm_actions
+            .as_ref()
+            .is_some_and(|confirm| !confirmed && confirm.requires_confirmation(action))
+    }
+}
+
 /// Whether a lowercase provider name is driven over WebDriver instead of CDP.
 fn is_webdriver_provider(provider: &str) -> bool {
     provider == "ios" || LocalDriver::from_provider(provider).is_some()
@@ -5046,7 +5094,11 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     let outer = state.flow.enter();
     let previous_follow = state.follow_opened_tabs;
-    let mut resp = Box::pin(execute_command_inner(cmd, state)).await;
+    // Opened once, by the command itself, after any launch or relaunch has
+    // produced the final browser and before the action runs. It drops with this
+    // call, so the observation sees the requests the action itself started.
+    let mut observe_tap = None;
+    let mut resp = Box::pin(execute_command_inner(cmd, state, &mut observe_tap)).await;
     state.set_follow_opened_tabs(previous_follow);
     flush_tab_notices(state, &mut resp);
     if let Some(seq) = state.flow.exit(outer) {
@@ -5071,13 +5123,44 @@ async fn execute_command_flow(cmd: &Value, state: &mut DaemonState) -> Value {
     }
     // After the flow closes, so the observation is not recorded as a step, and
     // before version warnings, so the reply keeps its own top-level warning.
-    Box::pin(super::observe::attach(cmd, state, &mut resp)).await;
+    Box::pin(super::observe::attach(cmd, state, &mut resp, observe_tap)).await;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if !skip_launch_action(action) {
         warn_if_browser_outdated(state, &mut resp).await;
     }
     state.sync_firefox_live().await;
     resp
+}
+
+/// Replaces the observation tap with one on the browser the command will act on.
+/// Called once, after any launch or relaunch, so a replaced client is never the
+/// one the observation listens to.
+fn subscribe_observation_tap(
+    cmd: &Value,
+    state: &DaemonState,
+    slot: &mut Option<super::observe::ObserveNetworkTap>,
+) {
+    *slot = observe_network_tap(cmd, state);
+}
+
+/// A bounded CDP method tap for the requests an observed action starts, when the
+/// command asked for an observation and runs over CDP. The receiver ends with the
+/// command, so nothing outlives the reply.
+fn observe_network_tap(
+    cmd: &Value,
+    state: &DaemonState,
+) -> Option<super::observe::ObserveNetworkTap> {
+    if cmd.get("observe").and_then(Value::as_bool) != Some(true)
+        || !super::observe::is_observable_command(cmd)
+        || state.protocol() != Some(Protocol::Cdp)
+    {
+        return None;
+    }
+    let manager = state.browser.as_ref()?;
+    let (rx, dropped) = manager
+        .client
+        .subscribe_methods_bounded_with_loss(super::observe::OBSERVE_NET_METHODS, 2048);
+    Some(super::observe::ObserveNetworkTap { rx, dropped })
 }
 
 /// Adds a warning to the response when the connected browser is outdated with known CVEs. Checks each browser product once and never fails.
@@ -5115,7 +5198,11 @@ async fn warn_if_browser_outdated(state: &mut DaemonState, response: &mut Value)
     }
 }
 
-async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
+async fn execute_command_inner(
+    cmd: &Value,
+    state: &mut DaemonState,
+    observe_tap: &mut Option<super::observe::ObserveNetworkTap>,
+) -> Value {
     state.error_data = None;
     state.pending_action_warning = None;
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -5639,6 +5726,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             }
         }
     }
+
+    // The action is about to run, and any implicit launch, relaunch, or page
+    // creation has finished.
+    subscribe_observation_tap(cmd, state, observe_tap);
 
     if let Some(mgr) = state.browser.as_mut() {
         let session = &state.session_id;
@@ -22477,6 +22568,44 @@ pub(crate) mod tests {
         state.browser = Some(super::BrowserManager::for_test(client, url.clone()));
         super::warn_if_browser_outdated(&mut state, &mut response).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn the_observation_tap_rebinds_to_the_replacement_client() {
+        let (url, _calls) = version_server().await;
+        let mut state = super::DaemonState::new();
+        let cmd = json!({ "id": "1", "action": "click", "selector": "#go", "observe": true });
+
+        let mut slot = None;
+        super::subscribe_observation_tap(&cmd, &state, &mut slot);
+        assert!(slot.is_none(), "a browserless state has nothing to tap");
+
+        let first = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        state.browser = Some(super::BrowserManager::for_test(first, url.clone()));
+        super::subscribe_observation_tap(&cmd, &state, &mut slot);
+        assert!(slot.is_some(), "a live CDP client gets a tap");
+        let replaced = state.browser.as_ref().unwrap().client.clone();
+
+        // A relaunch replaces the client. The next tap must follow the new one,
+        // and the replaced client's teardown must not end it.
+        let second = crate::native::cdp::client::CdpClient::connect(&url)
+            .await
+            .unwrap();
+        state.browser = Some(super::BrowserManager::for_test(second, url.clone()));
+        super::subscribe_observation_tap(&cmd, &state, &mut slot);
+        let tap = slot
+            .as_mut()
+            .expect("the replacement client gets its own tap");
+        replaced.close().await;
+        assert!(
+            matches!(
+                tap.rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the tap must belong to the replacement client, not the closed one"
+        );
     }
 
     #[tokio::test]

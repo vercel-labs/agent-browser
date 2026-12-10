@@ -25,13 +25,13 @@ The default unnamed session is one browser shared with every other agent on the 
 ## The core loop
 
 ```bash
-agent-browser open <url>        # 1. Open a page
-agent-browser snapshot -i       # 2. See what's on it (interactive elements only)
-agent-browser click @e3         # 3. Act on refs from the snapshot
-agent-browser snapshot -i       # 4. Re-snapshot after any page change
+agent-browser open <url>            # 1. Open a page
+agent-browser snapshot -i           # 2. See what's on it (interactive elements only)
+agent-browser click @e3 --observe   # 3. Act, and on Chrome/CDP get the delta after its requests settle
+agent-browser snapshot -i           # 4. Re-snapshot when you need the whole tree again
 ```
 
-Refs stay valid for elements that survive a same-document update. A ref used after the page navigated to a new document, including a navigation caused by a click, fails with a "no longer loaded" error. Take a fresh snapshot after navigation or to observe page changes. `back` and `forward` are the exception: when Chrome restores a document you already snapshotted from its back/forward cache, the refs from that document still work. When you want the change itself rather than a fresh tree, add `--observe` to the action and its reply carries the delta snapshot.
+Refs stay valid for elements that survive a same-document update. A ref used after the page navigated to a new document, including a navigation caused by a click, fails with a "no longer loaded" error. Take a fresh snapshot after navigation or to observe page changes. `back` and `forward` are the exception: when Chrome restores a document you already snapshotted from its back/forward cache, the refs from that document still work. When you want the change itself rather than a fresh tree, add `--observe` to the action: on Chrome/CDP it waits a short, bounded time for the XHR, fetch, script, and document requests the action itself started, then returns the delta. That wait is best effort. It does not wait for deferred timers and does not guarantee the DOM has rendered yet, so a `network: still loading ...` line means a request outlived the wait. Whenever the content you expect is missing, even with no such line, wait for it (`wait --text "<text you expect>"`) before snapshotting again.
 
 Prefer snapshots. Take a screenshot only when the user asks for one, or for something the DOM cannot represent, such as a canvas. Never screenshot to check whether an element exists or the page finished loading. If the snapshot is missing an element you expect, the page is usually still loading: wait for it (`wait --text "<text you expect>"` or `wait @eN`, see [Waiting](#waiting)) and snapshot again. A snapshot is faster and uses far fewer tokens.
 
