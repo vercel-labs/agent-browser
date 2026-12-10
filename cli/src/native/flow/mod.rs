@@ -19,6 +19,8 @@ pub mod net;
 mod outcome;
 pub mod page;
 mod recorder;
+#[cfg(test)]
+pub(crate) use recorder::stable_command;
 pub mod replay;
 mod send;
 mod template;
@@ -374,9 +376,16 @@ fn start_url(commands: &[(u64, Value)]) -> Option<String> {
 
 pub fn describe_command(cmd: &Value) -> String {
     let action = cmd.get("action").and_then(|a| a.as_str()).unwrap_or("?");
-    let target = ["url", "selector", "name", "text", "value"]
-        .iter()
-        .find_map(|k| cmd.get(*k).and_then(|v| v.as_str()));
+    let target = cmd
+        .get("locator")
+        .and_then(|l| l.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ["url", "selector", "name", "text", "value"]
+                .iter()
+                .find_map(|k| cmd.get(*k).and_then(|v| v.as_str()))
+        });
     match target {
         Some(t) => format!("{} {}", action, t),
         None => action.to_string(),
@@ -2559,6 +2568,7 @@ mod tests {
             resource_type: rtype.to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: Vec::new(),
             mime_type: mime.to_string(),
@@ -4132,6 +4142,73 @@ mod tests {
             .any(|g| g["reason"].as_str().unwrap().contains("secret")));
     }
 
+    #[test]
+    fn ref_fill_secret_locator_name_redacts_numeric_json_pin() {
+        let mut refs = crate::native::element::RefMap::new();
+        refs.add("e1".to_string(), Some(7), "textbox", "PIN", None);
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/verify" }),
+            &refs,
+            None,
+            None,
+            0,
+        );
+        r.begin(
+            "fill",
+            &json!({ "action": "fill", "selector": "@e1", "value": "123456" }),
+            &refs,
+            None,
+            None,
+            0,
+        );
+        assert_eq!(r.commands[1].1["locator"]["name"], "PIN");
+        assert_eq!(describe_command(&r.commands[1].1), "fill PIN");
+        assert_eq!(r.commands[1].1["value"], REDACTED);
+        assert_eq!(r.commands[1].1["redacted"], true);
+        assert!(r.secrets.contains(&"123456".to_string()));
+        r.tag_now("verify");
+        r.tag_now("status");
+        let mut verify = entry(
+            "verify",
+            "https://api.example.com.ar/verify",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        verify.method = "POST".to_string();
+        verify.post_data = Some(r#"{"pin":123456}"#.to_string());
+        let status = entry(
+            "status",
+            "https://api.example.com.ar/status",
+            "Fetch",
+            "application/json",
+            r#"{"verified":true}"#,
+        );
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "verify",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[verify, status],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let text = serde_json::to_string(&flow).unwrap();
+        assert!(!text.contains("123456"), "{text}");
+        assert!(report["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["reason"].as_str().unwrap().contains("secret")));
+    }
+
     /// Whether a request carrying `body` would be kept if the recording were
     /// saved now: a request the recorder knows to carry a secret is dropped.
     fn survives_save(r: &mut FlowRecorder, body: &str) -> bool {
@@ -4512,6 +4589,9 @@ mod tests {
         async fn end_capture(&mut self) {}
         fn write_approved(&self, _: &Write) -> Result<(), String> {
             Ok(())
+        }
+        fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
+            None
         }
     }
 
@@ -5249,7 +5329,7 @@ mod tests {
             "steps": [{ "command": { "action": "wait", "function": "fetch('/x')" } }],
         }));
         let cmds = replay_commands(&script, &[]).unwrap();
-        assert!(check_replay_commands(&script, &cmds).is_err());
+        assert!(check_replay_commands(&script, &cmds, None).is_err());
 
         let mut r = FlowRecorder::default();
         r.begin_capture(None);
@@ -5261,6 +5341,31 @@ mod tests {
     }
 
     #[test]
+    fn replay_commands_are_checked_against_the_active_protocol() {
+        use crate::native::command_spec::Protocol;
+
+        let flow = flow_of(json!({}));
+        let semantic = json!({ "action": "getbyrole", "role": "button", "subaction": "click" });
+        let error = check_replay_commands(
+            &flow,
+            std::slice::from_ref(&semantic),
+            Some(Protocol::WebDriver),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("not supported on the WebDriver backend"),
+            "{error}"
+        );
+        assert!(check_replay_commands(&flow, &[semantic], Some(Protocol::Cdp)).is_ok());
+        assert!(check_replay_commands(
+            &flow,
+            &[json!({ "action": "click", "selector": "#buy" })],
+            Some(Protocol::WebDriver)
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn replay_runs_only_plain_interactions_on_the_flows_site() {
         let flow =
             flow_of(json!({ "startUrl": "https://example.com/", "allowedHosts": ["example.com"] }));
@@ -5269,7 +5374,7 @@ mod tests {
             json!({ "action": "click", "selector": "a[href='https://other.test']" }),
             json!({ "action": "tab_new", "url": "https://www.example.com/" }),
         ];
-        assert!(check_replay_commands(&flow, &ok).is_ok());
+        assert!(check_replay_commands(&flow, &ok, None).is_ok());
         for bad in [
             json!({ "action": "evaluate", "script": "fetch('https://evil.test')" }),
             json!({ "action": "tab_new", "url": "https://evil.test/" }),
@@ -5279,7 +5384,7 @@ mod tests {
             json!({ "action": "click", "script": "fetch('/x')" }),
         ] {
             assert!(
-                check_replay_commands(&flow, std::slice::from_ref(&bad)).is_err(),
+                check_replay_commands(&flow, std::slice::from_ref(&bad), None).is_err(),
                 "{bad}"
             );
         }
@@ -5464,17 +5569,23 @@ mod tests {
             "java\tscript:alert(1)",
         ] {
             let cmd = json!({ "action": "tab_new", "url": bad });
-            assert!(check_replay_commands(&flow, &[cmd]).is_err(), "{bad:?}");
+            assert!(
+                check_replay_commands(&flow, &[cmd], None).is_err(),
+                "{bad:?}"
+            );
             let nested = json!({ "action": "click", "selector": "x", "arg": bad });
-            assert!(check_replay_commands(&flow, &[nested]).is_err(), "{bad:?}");
+            assert!(
+                check_replay_commands(&flow, &[nested], None).is_err(),
+                "{bad:?}"
+            );
         }
         // A URL key is checked even when the value is not an http URL.
         let odd = json!({ "action": "tab_new", "url": "chrome://settings" });
-        assert!(check_replay_commands(&flow, &[odd]).is_err());
+        assert!(check_replay_commands(&flow, &[odd], None).is_err());
         let fine = json!({ "action": "tab_new", "url": "/relative/path" });
-        assert!(check_replay_commands(&flow, &[fine]).is_ok());
+        assert!(check_replay_commands(&flow, &[fine], None).is_ok());
         let blank = json!({ "action": "navigate", "url": "about:blank" });
-        assert!(check_replay_commands(&flow, &[blank]).is_ok());
+        assert!(check_replay_commands(&flow, &[blank], None).is_ok());
     }
 
     #[test]
@@ -8318,6 +8429,9 @@ mod tests {
         fn write_approved(&self, _: &Write) -> Result<(), String> {
             Ok(())
         }
+        fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
+            None
+        }
     }
 
     fn far() -> Instant {
@@ -8519,7 +8633,7 @@ mod tests {
                     json!({ "action": "wait", "extra": { "url": bad } }),
                 ] {
                     assert!(
-                        check_replay_commands(&flow, std::slice::from_ref(&cmd)).is_err(),
+                        check_replay_commands(&flow, std::slice::from_ref(&cmd), None).is_err(),
                         "{cmd}"
                     );
                 }
@@ -8535,13 +8649,13 @@ mod tests {
             ] {
                 let cmd = json!({ "action": "navigate", "url": ok });
                 assert!(
-                    check_replay_commands(&flow, &[cmd]).is_ok(),
+                    check_replay_commands(&flow, &[cmd], None).is_ok(),
                     "{ok:?} is on the site"
                 );
             }
             // A value that is not a URL at all fails closed.
             let broken = json!({ "action": "navigate", "url": "http://[::1" });
-            assert!(check_replay_commands(&flow, &[broken]).is_err());
+            assert!(check_replay_commands(&flow, &[broken], None).is_err());
         }
 
         #[test]
@@ -8835,6 +8949,9 @@ mod tests {
             fn write_approved(&self, _: &Write) -> Result<(), String> {
                 Ok(())
             }
+            fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
+                None
+            }
         }
 
         fn two_clicks() -> Flow {
@@ -8908,7 +9025,7 @@ mod tests {
                 json!({ "startUrl": "https://example.com/app", "allowedHosts": ["example.com"] }),
             );
             let check = |url: &str| {
-                check_replay_commands(&flow, &[json!({ "action": "wait", "url": url })])
+                check_replay_commands(&flow, &[json!({ "action": "wait", "url": url })], None)
             };
             for ok in [
                 "https://example.com:*/x",

@@ -45,6 +45,36 @@ pub async fn set_offline(
     Ok(())
 }
 
+/// Whether a paused `Fetch.requestPaused` is a browser-initiated download.
+///
+/// Clicking `<a download>`, or any other request Chrome turns into a download,
+/// leaves the page network stack: the browser process loads the body itself.
+/// `Network.emulateNetworkConditions(offline: true)` only covers that page
+/// stack, so such a request is paused as an HTTP(S) `Document` with no
+/// `networkId` and would otherwise still be sent, saving the file while
+/// offline mode is on (#2882). Navigations and `fetch`/XHR carry a
+/// `networkId` and stay on the emulated path, so they must be continued.
+/// The fetch handler only acts on this once routes and the `poppy join` guard
+/// have had their say, so a mocked route still answers the download.
+pub(crate) fn offline_download_pause(
+    resource_type: &str,
+    network_id: Option<&str>,
+    url: &str,
+) -> bool {
+    resource_type.eq_ignore_ascii_case("Document")
+        && network_id.is_none_or(str::is_empty)
+        && is_http_url(url)
+}
+
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| url.strip_prefix("HTTP://"))
+        .or_else(|| url.strip_prefix("HTTPS://"));
+    rest.is_some_and(|rest| !rest.is_empty())
+}
+
 pub async fn set_content(client: &CdpClient, session_id: &str, html: &str) -> Result<(), String> {
     // Get current frame ID
     let tree_result = client
@@ -242,6 +272,10 @@ async fn install_domain_filter_runtime_script(
         return Ok(());
     }
     let script = domain_filter_script(allowed_domains);
+    // Fail closed: a document context that cannot take the patch is an error,
+    // not an allowlist hole. Chrome defers the patch for a target it attaches
+    // before its first document, which is what keeps a MIME handler guest such
+    // as the PDF viewer from ever reaching this evaluation (#2715).
     let evaluation = client
         .send_command(
             "Runtime.evaluate",
@@ -306,6 +340,11 @@ fn domain_filter_script(allowed_domains: &[String]) -> String {
                 if (u.protocol === 'http:') u.protocol = 'ws:';
                 if (u.protocol === 'https:') u.protocol = 'wss:';
                 if (['ws:', 'wss:'].includes(u.protocol) && !_isDomainAllowed(u.hostname)) {{
+                    if (typeof _global.__agentBrowserPoppyNet === 'function') {{
+                        try {{
+                            _global.__agentBrowserPoppyNet(JSON.stringify({{ api: apiName, url: u.href }}));
+                        }} catch (_) {{}}
+                    }}
                     throw _securityError(apiName + ' blocked: ' + u.hostname);
                 }}
                 return u.href;
@@ -872,6 +911,8 @@ pub struct TrackedRequest {
     /// Monotonic start timestamp (seconds) from `requestWillBeSent`.
     #[serde(skip)]
     pub mono_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn header_value_bytes(value: &Value) -> usize {
@@ -897,6 +938,7 @@ fn tracked_request_weight(entry: &TrackedRequest) -> usize {
         + entry.request_id.len()
         + entry.post_data.as_ref().map_or(0, String::len)
         + entry.mime_type.as_ref().map_or(0, String::len)
+        + entry.error.as_ref().map_or(0, String::len)
         + header_value_bytes(&entry.headers)
         + entry
             .response_headers
@@ -910,6 +952,7 @@ fn tracked_request_weight(entry: &TrackedRequest) -> usize {
 pub struct RequestTracker {
     entries: Vec<TrackedRequest>,
     weights: Vec<usize>,
+    finished: Vec<bool>,
     total: usize,
 }
 
@@ -924,6 +967,7 @@ impl RequestTracker {
         Self {
             entries: Vec::new(),
             weights: Vec::new(),
+            finished: Vec::new(),
             total: 0,
         }
     }
@@ -952,6 +996,7 @@ impl RequestTracker {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.weights.clear();
+        self.finished.clear();
         self.total = 0;
     }
 
@@ -967,13 +1012,17 @@ impl RequestTracker {
         resource_type: &str,
         post_data: Option<&str>,
     ) {
+        let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
+        if let Some(prev) = self.entries.iter().rposition(|e| e.request_id == id) {
+            self.finished[prev] = true;
+        }
         let entry = TrackedRequest {
             url: clip(url, MAX_REQUEST_URL_BYTES),
             method: clip_raw(method, MAX_REQUEST_LABEL_BYTES),
             headers: clip_cdp_header_object(Some(&headers)),
             timestamp,
             resource_type: clip_raw(resource_type, MAX_REQUEST_LABEL_BYTES),
-            request_id: clip_raw(request_id, MAX_REQUEST_LABEL_BYTES),
+            request_id: id,
             post_data: post_data
                 .filter(|body| !body.is_empty())
                 .map(|body| clip(body, MAX_REQUEST_BODY_BYTES)),
@@ -983,12 +1032,22 @@ impl RequestTracker {
             encoded_data_length: None,
             duration_ms: None,
             mono_start: None,
+            error: None,
         };
         let weight = tracked_request_weight(&entry);
         self.entries.push(entry);
         self.weights.push(weight);
+        self.finished.push(false);
         self.total += weight;
         self.evict(Some(self.entries.len() - 1));
+    }
+
+    /// Marks the latest entry for `request_id` finished so later failures cannot mutate it.
+    pub fn mark_finished(&mut self, request_id: &str) {
+        let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
+        if let Some(idx) = self.entries.iter().rposition(|e| e.request_id == id) {
+            self.finished[idx] = true;
+        }
     }
 
     /// Attaches response metadata and bounded response headers to the latest entry for `request_id`.
@@ -1030,6 +1089,7 @@ impl RequestTracker {
     /// Marks the latest entry for `request_id` finished: stores the final transfer size and the
     /// duration from its start timestamp to `end` (monotonic seconds).
     pub fn finish_request(&mut self, request_id: &str, end: Option<f64>, len: Option<i64>) {
+        self.mark_finished(request_id);
         if let Some(len) = len {
             self.set_encoded_data_length(request_id, len);
         }
@@ -1047,6 +1107,22 @@ impl RequestTracker {
     fn latest_mut(&mut self, request_id: &str) -> Option<&mut TrackedRequest> {
         let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
         self.entries.iter_mut().rev().find(|e| e.request_id == id)
+    }
+
+    /// Attaches a bounded failure message to the latest unfinished entry for `request_id`.
+    pub fn attach_failure(&mut self, request_id: &str, error: &str) {
+        let id = clip_raw(request_id, MAX_REQUEST_LABEL_BYTES);
+        let Some(idx) = self
+            .entries
+            .iter()
+            .enumerate()
+            .rposition(|(idx, e)| e.request_id == id && !self.finished[idx])
+        else {
+            return;
+        };
+        self.entries[idx].error = Some(clip_raw(error, MAX_REQUEST_LABEL_BYTES));
+        self.finished[idx] = true;
+        self.reweigh(idx);
     }
 
     /// Returns whether the latest entry for `request_id` still has no recorded request body.
@@ -1088,6 +1164,7 @@ impl RequestTracker {
                 break;
             }
             self.entries.remove(0);
+            self.finished.remove(0);
             self.total = self.total.saturating_sub(self.weights.remove(0));
             keep_idx = keep_idx.map(|i| i.saturating_sub(1));
         }
@@ -1271,6 +1348,46 @@ impl EventTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_fails_downloads_the_page_network_stack_never_sees() {
+        // `<a download>` pauses as an HTTP Document with no networkId.
+        assert!(offline_download_pause(
+            "Document",
+            None,
+            "http://127.0.0.1/file.txt"
+        ));
+        assert!(offline_download_pause(
+            "document",
+            Some(""),
+            "https://example.test/pic.png"
+        ));
+        // Navigations and fetches carry a networkId and emulation fails them.
+        assert!(!offline_download_pause(
+            "Document",
+            Some("151789.10"),
+            "http://127.0.0.1/other.html"
+        ));
+        assert!(!offline_download_pause(
+            "XHR",
+            None,
+            "http://127.0.0.1/ping"
+        ));
+        // A local download needs no network, so offline mode must not stop it.
+        assert!(!offline_download_pause(
+            "Document",
+            None,
+            "data:text/plain,hello"
+        ));
+        assert!(!offline_download_pause(
+            "Document",
+            None,
+            "blob:https://example.test/8f3c"
+        ));
+        assert!(!offline_download_pause("Document", None, "about:blank"));
+        // A pause with no URL is not a request this rule can judge.
+        assert!(!offline_download_pause("Document", None, ""));
+    }
 
     async fn install_script_with_runtime_error(
         message: &'static str,
@@ -1607,6 +1724,53 @@ mod tests {
         let entry = &tracker.entries()[0];
         assert_eq!(entry.encoded_data_length, Some(2048));
         assert_eq!(entry.duration_ms, Some(250.0));
+    }
+
+    #[test]
+    fn a_failed_request_records_a_bounded_error_without_a_status() {
+        let mut tracker = RequestTracker::new();
+        tracker.record_request(
+            "r1",
+            "https://example.test/api",
+            "GET",
+            json!({}),
+            1,
+            "Fetch",
+            None,
+        );
+        let before = tracker.retained_bytes();
+        tracker.attach_failure("r1", "net::ERR_BLOCKED_BY_CLIENT");
+        let with_error = tracker.retained_bytes();
+        assert!(with_error > before);
+
+        let entry = &tracker.entries()[0];
+        assert_eq!(entry.error.as_deref(), Some("net::ERR_BLOCKED_BY_CLIENT"));
+        assert_eq!(entry.status, None);
+        let serialized = serde_json::to_value(entry).unwrap();
+        assert_eq!(serialized["error"], "net::ERR_BLOCKED_BY_CLIENT");
+
+        tracker.attach_failure("r1", "late duplicate failure");
+        assert_eq!(
+            tracker.entries()[0].error.as_deref(),
+            Some("net::ERR_BLOCKED_BY_CLIENT")
+        );
+
+        tracker.record_request(
+            "r2",
+            "https://example.test/long-error",
+            "GET",
+            json!({}),
+            2,
+            "Fetch",
+            None,
+        );
+        let before_r2 = tracker.retained_bytes();
+        tracker.attach_failure("r2", &"e".repeat(MAX_REQUEST_LABEL_BYTES * 2));
+        assert_eq!(
+            tracker.entries()[1].error.as_ref().unwrap().len(),
+            MAX_REQUEST_LABEL_BYTES
+        );
+        assert!(tracker.retained_bytes() > before_r2);
     }
 
     #[test]

@@ -78,7 +78,7 @@ agent-browser click "a[href='/login']"
 agent-browser auth login work --no-navigate
 ```
 
-No-navigation mode requires an existing active top-level HTTP(S) page. It compares the page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and rechecks before each credential-bearing fill. Paths, queries, and fragments may differ. The flag suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.
+`auth login` checks the origin in both modes. Default navigation compares the loaded page origin with the effective credential URL by scheme, host, and effective port before either credential is filled, and `--no-navigate` applies the same check to the existing active top-level HTTP(S) page. Both recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. `--no-navigate` suppresses only the initial navigation; selector waits, fills, the submit click, and submit-triggered navigation remain enabled. A command-level `--url` takes precedence over profile or provider URL metadata and becomes the origin constraint.
 
 Custom selectors can be specified if auto-detection fails:
 
@@ -266,7 +266,9 @@ Example policy (restrictive):
 
 A missing or invalid policy file blocks every command until it is fixed (`close --all` can still shut the daemon down); an empty `allow` list falls back to `default`.
 
-A `find` command is checked as two actions: its locator (`getbyrole`, `getbytext`, `getbylabel`, `getbyplaceholder`, `getbyalttext`, `getbytitle`, `getbytestid`, or `nth`) and the action it runs on the match (`click`, `fill`, `check`, `hover`, or `gettext` for `text`). A policy that denies `click` therefore also denies `find role button click`. A command that loads a URL before it reads the page is checked as `navigate` too: `a11y <url>`, `vitals <url>`, and `diff url`. `--confirm-actions` applies the same rules.
+A `find` command is checked as two actions: its locator (`getbyrole`, `getbytext`, `getbylabel`, `getbyplaceholder`, `getbyalttext`, `getbytitle`, `getbytestid`, or `nth`) and the action it runs on the match (`click`, `fill`, `check`, `hover`, or `gettext` for `text`). A policy that denies `click` therefore also denies `find role button click`. A command that loads a page before it reads it is checked as `navigate` too: `a11y <url>`, `vitals` (which loads its URL, or reloads the current page when it has none), and `diff url`. `--confirm-actions` applies the same rules.
+
+A `wait` that runs page script is checked as `eval` as well as `wait`, so `wait --fn` stays denied, or asking for confirmation, whenever `eval` is. A `keyboard` command is checked as `fill` when it types text and as `interact` when it dispatches a key event, and a `keyboard` entry covers both. A `record start` or `record restart` that takes a URL is checked as `navigate` too, because it loads that URL first, and so is an `auth login` that loads a sign-in page. The state file commands (`state list`, `state show`, `state clear`, `state clean`, `state rename`) run through the daemon whenever a policy or confirmation gate is configured, so they answer to the `state` category like the rest.
 
 <table>
   <thead>
