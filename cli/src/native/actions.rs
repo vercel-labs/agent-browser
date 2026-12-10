@@ -37350,7 +37350,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             target_type: "page".to_string(),
         });
         let mut state = DaemonState::new();
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         state.engine = "lightpanda".to_string();
         state.active_frame_id = Some("frame-1".to_string());
@@ -41521,18 +41521,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let mut state = DaemonState::new();
         state.browser = Some(mgr);
         state.request_tracking = true;
-        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
-        state.event_rx = Some(rx);
-
-        let send = |method: &str, params: Value| {
-            let _ = tx.send(crate::native::cdp::types::CdpEvent {
-                method: method.to_string(),
-                params,
-                session_id: Some("s1".to_string()),
-            });
-        };
+        let (mut send, events) = BrowserEvents::test_publisher();
+        state.event_rx = Some(events);
 
         send(
+            Some("s1"),
             "Network.requestWillBeSent",
             json!({
                 "requestId": "r1",
@@ -41541,6 +41534,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         );
         let _ = state.drain_cdp_events();
         send(
+            Some("s1"),
             "Network.loadingFailed",
             json!({
                 "requestId": "r1",

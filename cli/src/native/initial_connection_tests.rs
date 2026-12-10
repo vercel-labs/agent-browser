@@ -513,19 +513,22 @@ async fn frame_fixture() -> (String, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 #[ignore = "requires Chrome"]
 async fn e2e_initial_connection_reads_and_clicks_preloaded_iframes() {
-    use super::super::cdp::chrome::{launch_chrome, LaunchOptions};
+    use super::super::cdp::chrome::{launch_chrome, LaunchOptions, CHROME_STARTUP_BUDGET};
     let dir = tempfile::tempdir().unwrap();
     let _guard = isolated_env(dir.path());
     let (url, server) = frame_fixture().await;
     let chrome = tokio::task::spawn_blocking(|| {
-        launch_chrome(&LaunchOptions {
-            headless: true,
-            args: vec![
-                "--site-per-process".to_string(),
-                "--no-proxy-server".to_string(),
-            ],
-            ..Default::default()
-        })
+        launch_chrome(
+            &LaunchOptions {
+                headless: true,
+                args: vec![
+                    "--site-per-process".to_string(),
+                    "--no-proxy-server".to_string(),
+                ],
+                ..Default::default()
+            },
+            std::time::Instant::now() + CHROME_STARTUP_BUDGET,
+        )
     })
     .await
     .unwrap()
