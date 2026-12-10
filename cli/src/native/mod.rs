@@ -8,6 +8,8 @@ pub mod auth;
 #[allow(dead_code)]
 pub mod browser;
 #[allow(dead_code)]
+pub(crate) mod browser_process;
+#[allow(dead_code)]
 pub mod cdp;
 #[allow(dead_code)]
 pub mod click_point;
