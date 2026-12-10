@@ -255,8 +255,12 @@ fn minimal_command(action: &str, id: &str) -> Value {
     let obj = cmd.as_object_mut().unwrap();
 
     match action {
-        "navigate" | "diff_url" => {
+        "navigate" => {
             obj.insert("url".to_string(), json!("https://example.com"));
+        }
+        "diff_url" => {
+            obj.insert("url1".to_string(), json!("https://example.com"));
+            obj.insert("url2".to_string(), json!("https://example.org"));
         }
         "waitforurl" => {
             obj.insert("url".to_string(), json!("*"));
@@ -378,7 +382,11 @@ fn minimal_command(action: &str, id: &str) -> Value {
             obj.insert("url".to_string(), json!("*"));
             obj.insert("handler".to_string(), json!("continue"));
         }
-        "diff_snapshot" | "diff_screenshot" => {
+        "diff_snapshot" => {
+            obj.insert("selector".to_string(), json!("body"));
+        }
+        "diff_screenshot" => {
+            obj.insert("baseline".to_string(), json!("/tmp/parity-baseline.png"));
             obj.insert("selector".to_string(), json!("body"));
         }
         "recording_start" | "recording_restart" => {

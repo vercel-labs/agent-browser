@@ -5074,7 +5074,7 @@ Screenshot Diff:
     -o, --output <file>      Path for the diff image (default: temp dir)
     -t, --threshold <0-1>    Color distance threshold (default: 0.1)
     -s, --selector <sel>     Scope screenshot to element
-        --full               Full page screenshot
+        --full               Full page screenshot (not supported over WebDriver Classic)
 
 URL Diff:
 
@@ -5082,7 +5082,7 @@ URL Diff:
 
   Options:
     --screenshot             Also compare screenshots (default: snapshot only)
-    --full                   Full page screenshots (requires --screenshot)
+    --full                   Full page screenshots (requires --screenshot; not supported over WebDriver Classic)
     --wait-until <strategy>  Navigation wait strategy: load, domcontentloaded, networkidle (default: load)
     -s, --selector <sel>     Scope snapshots to a CSS selector or @ref
     -c, --compact            Use compact snapshot format

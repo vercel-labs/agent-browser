@@ -2,7 +2,8 @@ use serde_json::Value;
 
 use super::session::dialog_blocks_tab;
 use super::{
-    capture, emulation, forms, interact, network, page, permissions, query, snapshot, storage, tabs,
+    capture, diff, emulation, forms, interact, network, page, permissions, query, snapshot,
+    storage, tabs,
 };
 use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::command_spec;
@@ -106,6 +107,8 @@ firefox_actions! { action, cmd, state;
     "pdf" => capture::pdf(cmd, state).await,
     "snapshot" => Box::pin(snapshot::snapshot(cmd, state)).await,
     "diff_snapshot" => Box::pin(snapshot::diff_snapshot(cmd, state)).await,
+    "diff_url" => Box::pin(diff::diff_url(cmd, state)).await,
+    "diff_screenshot" => diff::diff_screenshot(cmd, state).await,
     "click" => interact::click(cmd, state).await,
     "dblclick" => interact::dblclick(cmd, state).await,
     "hover" => interact::hover(cmd, state).await,

@@ -13426,31 +13426,8 @@ async fn handle_diff_url(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         (snap2, shot2, snap2_ref_map)
     };
 
-    let before = diff::snapshot_comparison_text(&snap1.tree);
-    let after = diff::snapshot_comparison_text(&snap2.tree);
-    let result = diff::diff_text(&before, &after);
-    let snapshot_diff = diff::diff_snapshots(&before, &after);
     state.ref_map.commit_snapshot(snap2_ref_map, &session_id);
-    let mut data = json!({
-        "diff": result,
-        "snapshot": {
-            "diff": snapshot_diff.diff,
-            "additions": snapshot_diff.additions,
-            "removals": snapshot_diff.removals,
-            "unchanged": snapshot_diff.unchanged,
-            "changed": snapshot_diff.changed,
-        },
-        "url1": url1,
-        "url2": url2,
-        "snapshot1": snap1.tree,
-        "snapshot2": snap2.tree,
-    });
-    if let (Some(a), Some(b)) = (shot1, shot2) {
-        // Same default tolerance as `diff screenshot`.
-        let shot_diff = diff::diff_screenshot(&a, &b, 0.1)?;
-        data["screenshot"] = screenshot_diff_json(&shot_diff, None);
-    }
-    Ok(data)
+    diff_url_response(url1, url2, &snap1.tree, &snap2.tree, shot1, shot2)
 }
 
 /// PNG bytes of the current page for `diff url --screenshot`, or `None` when
@@ -13473,7 +13450,44 @@ async fn capture_diff_url_screenshot(
         .map_err(|e| format!("Failed to decode screenshot: {}", e))
 }
 
-fn screenshot_diff_json(d: &diff::ScreenshotDiffResult, diff_path: Option<&str>) -> Value {
+/// Builds the `diff url` response from two snapshots and optional screenshots.
+pub(crate) fn diff_url_response(
+    url1: &str,
+    url2: &str,
+    snapshot1: &str,
+    snapshot2: &str,
+    shot1: Option<Vec<u8>>,
+    shot2: Option<Vec<u8>>,
+) -> Result<Value, String> {
+    let before = diff::snapshot_comparison_text(snapshot1);
+    let after = diff::snapshot_comparison_text(snapshot2);
+    let result = diff::diff_text(&before, &after);
+    let snapshot_diff = diff::diff_snapshots(&before, &after);
+    let mut data = json!({
+        "diff": result,
+        "snapshot": {
+            "diff": snapshot_diff.diff,
+            "additions": snapshot_diff.additions,
+            "removals": snapshot_diff.removals,
+            "unchanged": snapshot_diff.unchanged,
+            "changed": snapshot_diff.changed,
+        },
+        "url1": url1,
+        "url2": url2,
+        "snapshot1": snapshot1,
+        "snapshot2": snapshot2,
+    });
+    if let (Some(a), Some(b)) = (shot1, shot2) {
+        let shot_diff = diff::diff_screenshot(&a, &b, 0.1)?;
+        data["screenshot"] = screenshot_diff_json(&shot_diff, None);
+    }
+    Ok(data)
+}
+
+pub(crate) fn screenshot_diff_json(
+    d: &diff::ScreenshotDiffResult,
+    diff_path: Option<&str>,
+) -> Value {
     json!({
         "match": d.matched,
         "mismatchPercentage": d.mismatch_percentage,
