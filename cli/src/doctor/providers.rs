@@ -1,7 +1,7 @@
 //! Check remote browser providers: API key presence for Browserless,
-//! Browserbase, Browser Use, Kernel, AgentCore (AWS), Appium for iOS, and
-//! the AI Gateway chat key. Info-level unless the provider is selected
-//! via `AGENT_BROWSER_PROVIDER`.
+//! Browserbase, Browser Use, Kernel, AgentCore (AWS), Appium for iOS, Safari
+//! on macOS, and the AI Gateway chat key. Info-level unless the provider is
+//! selected via `AGENT_BROWSER_PROVIDER`.
 
 use std::env;
 
@@ -95,6 +95,42 @@ pub(super) fn check(checks: &mut Vec<Check>) {
                 .with_fix("npm install -g appium && appium driver install xcuitest"),
             );
         }
+    }
+
+    if cfg!(target_os = "macos") {
+        let safari = normalized == "safari";
+        let status = |installed: bool| {
+            if safari && !installed {
+                Status::Fail
+            } else if safari {
+                Status::Pass
+            } else {
+                Status::Info
+            }
+        };
+        let mut check = match crate::native::webdriver::driver::LocalDriver::Safari.find() {
+            Some(path) => Check::new(
+                "providers.safari",
+                category,
+                status(true),
+                format!(
+                    "Safari: safaridriver at {}; Allow Remote Automation is checked at launch",
+                    path.display()
+                ),
+            ),
+            None => Check::new(
+                "providers.safari",
+                category,
+                status(false),
+                "Safari: safaridriver not found",
+            ),
+        };
+        if safari && check.status == Status::Fail {
+            check = check.with_fix(
+                "safaridriver ships with macOS; run 'safaridriver --enable' to allow automation",
+            );
+        }
+        checks.push(check);
     }
 
     let chat_key_present = env::var("AI_GATEWAY_API_KEY").is_ok();
