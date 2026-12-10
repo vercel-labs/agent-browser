@@ -748,10 +748,9 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             .map(|m| {
                 m.iter()
                     .map(|(k, v)| {
-                        format!(
-                            "--param {}",
-                            shell_quote(&format!("{}={}", k, v.as_str().unwrap_or("")))
-                        )
+                        let value = crate::native::flow::hint_example(k, v.as_str())
+                            .unwrap_or_else(|| "<value>".to_string());
+                        format!("--param {}", shell_quote(&format!("{}={}", k, value)))
                     })
                     .collect()
             })
@@ -767,7 +766,10 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             }
         ));
         if let Some(page) = f["recordedOn"].as_str() {
-            lines.push(format!("    recorded on {}", page));
+            lines.push(format!(
+                "    recorded on {}",
+                crate::native::flow::mask_pii_query_in_url(page)
+            ));
         }
         if let Some(sources) = f["paramSources"].as_object() {
             for (name, source) in sources {
@@ -786,7 +788,7 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             lines.push(format!("    item fields: {}", names.join(", ")));
         }
     }
-    lines.push("Param values above are the recorded ones; keep or replace them with values of the same kind. Add --where field=value, --fields a,b and --limit n to return only what the task needs.".to_string());
+    lines.push("Param values above are the recorded ones (<value> hides a typed or personal value). Keep or replace them with values of the same kind. Add --where field=value, --fields a,b and --limit n to return only what the task needs.".to_string());
     Some(lines.join("\n"))
 }
 
@@ -8502,6 +8504,26 @@ hydration: -  phases: 0  hydratedComponents: 0"
         assert!(hint.contains("--param 'q=kettle; rm -rf ~'"));
         assert!(hint.contains("--param id=401"));
         assert_eq!(super::shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn test_flow_hint_hides_pii_param_values() {
+        let data = json!({ "flows": [{
+            "name": "signup",
+            "examples": { "email": "alice@example.com", "phone": "555-0100", "q": "kettle" },
+            "recordedOn": "https://site.test/signup?email=alice@example.com&q=tea",
+            "verifiedAt": "now",
+        }] });
+        let hint = super::format_flow_hint(&data).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(!hint.contains("555-0100"), "{hint}");
+        assert!(hint.contains("--param 'email=<value>'"), "{hint}");
+        assert!(hint.contains("--param 'phone=<value>'"), "{hint}");
+        assert!(hint.contains("--param q=kettle"), "{hint}");
+        assert!(
+            hint.contains("recorded on https://site.test/signup?email=<value>&q=tea"),
+            "{hint}"
+        );
     }
 
     #[test]

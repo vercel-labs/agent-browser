@@ -853,7 +853,13 @@ impl RunOutcome {
         let examples = flow
             .params
             .iter()
-            .map(|p| format!("{}={}", p.name, p.example.as_deref().unwrap_or("")))
+            .map(|p| {
+                format!(
+                    "{}={}",
+                    p.name,
+                    hint_example(&p.name, p.example.as_deref()).unwrap_or_default()
+                )
+            })
             .collect::<Vec<_>>()
             .join(" ");
         RunOutcome::Failed {
