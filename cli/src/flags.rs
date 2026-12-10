@@ -1191,14 +1191,21 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
     let mut i = 0;
     let mut seen_command = false;
     let mut wait_command_seen = false;
+    let mut plugin_command_seen = false;
+    let mut plugin_subcommand_seen = false;
+    let mut plugin_owns_capabilities = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--" {
             break;
         }
-        if !arg.starts_with('-') && looks_like_command(arg) {
+        if plugin_command_seen && !plugin_subcommand_seen && !arg.starts_with('-') {
+            plugin_subcommand_seen = true;
+            plugin_owns_capabilities = owns_plugin_capabilities(arg);
+        } else if !arg.starts_with('-') && looks_like_command(arg) {
             if !seen_command {
                 wait_command_seen = arg == "wait";
+                plugin_command_seen = is_plugin_command(arg);
             }
             seen_command = true;
         }
@@ -1386,14 +1393,17 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
                     flags.cli_cdp_headers = true;
                 }
             }
-            "--capabilities" => {
+            // `plugin add --capabilities` names the capabilities of the plugin
+            // being added, so that subcommand keeps it rather than the global
+            // launch flag that parses it here.
+            "--capabilities" if !plugin_owns_capabilities => {
                 if let Some(c) = args.get(i + 1) {
                     flags.capabilities = Some(c.clone());
                     flags.cli_capabilities = true;
                     i += 1;
                 }
             }
-            s if s.starts_with("--capabilities=") => {
+            s if !plugin_owns_capabilities && s.starts_with("--capabilities=") => {
                 if let Some(c) = s.strip_prefix("--capabilities=") {
                     flags.capabilities = Some(c.to_string());
                     flags.cli_capabilities = true;
@@ -1762,6 +1772,16 @@ fn looks_like_command(value: &str) -> bool {
     crate::commands::is_top_level_command(value)
 }
 
+/// Top-level commands that dispatch to the plugin subcommands.
+fn is_plugin_command(value: &str) -> bool {
+    matches!(value, "plugin" | "plugins")
+}
+
+/// Plugin subcommands that parse their own `--capabilities`.
+fn owns_plugin_capabilities(value: &str) -> bool {
+    matches!(value, "add" | "install")
+}
+
 /// Return arguments before the end-of-options marker.
 pub fn before_end_of_options(args: &[String]) -> &[String] {
     &args[..args
@@ -1855,6 +1875,9 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
     let mut i = 0;
     let mut seen_command = false;
     let mut wait_command_seen = false;
+    let mut plugin_command_seen = false;
+    let mut plugin_subcommand_seen = false;
+    let mut plugin_owns_capabilities = false;
     while i < args.len() {
         let arg = &args[i];
         if skip_next {
@@ -1866,10 +1889,12 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             result.extend_from_slice(&args[i..]);
             break;
         }
-        if arg.starts_with("--restore=")
-            || arg.starts_with("--capabilities=")
-            || arg.starts_with("--cdp-headers=")
-        {
+        if arg.starts_with("--restore=") || arg.starts_with("--cdp-headers=") {
+            i += 1;
+            continue;
+        }
+        // `plugin add --capabilities` consumes the flag itself.
+        if arg.starts_with("--capabilities=") && !plugin_owns_capabilities {
             i += 1;
             continue;
         }
@@ -1883,7 +1908,9 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if GLOBAL_FLAGS_WITH_VALUE.contains(&arg.as_str()) {
+        if GLOBAL_FLAGS_WITH_VALUE.contains(&arg.as_str())
+            && !(arg == "--capabilities" && plugin_owns_capabilities)
+        {
             skip_next = true;
             i += 1;
             continue;
@@ -1908,9 +1935,13 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if !arg.starts_with('-') && looks_like_command(arg) {
+        if plugin_command_seen && !plugin_subcommand_seen && !arg.starts_with('-') {
+            plugin_subcommand_seen = true;
+            plugin_owns_capabilities = owns_plugin_capabilities(arg);
+        } else if !arg.starts_with('-') && looks_like_command(arg) {
             if !seen_command {
                 wait_command_seen = arg == "wait";
+                plugin_command_seen = is_plugin_command(arg);
             }
             seen_command = true;
         }
@@ -2095,6 +2126,110 @@ mod tests {
             clean_args(&args("open example.com --state /tmp/auth.json")),
             args("open example.com")
         );
+    }
+
+    #[test]
+    fn test_plugin_add_capabilities_is_not_parsed_as_global_capabilities() {
+        for command in ["plugin", "plugins"] {
+            for input in [
+                format!("{command} add my-pkg --capabilities credential.read"),
+                format!("{command} add my-pkg --capabilities=credential.read"),
+            ] {
+                let flags = parse_flags(&args(&input));
+                assert_eq!(flags.capabilities, None, "{input}");
+                assert!(!flags.cli_capabilities, "{input}");
+                assert_eq!(clean_args(&args(&input)), args(&input), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_global_capabilities_before_plugin_command_is_preserved() {
+        let flags = parse_flags(&args(
+            r#"--capabilities {"browserName":"firefox"} plugins add my-pkg"#,
+        ));
+        assert_eq!(
+            flags.capabilities.as_deref(),
+            Some(r#"{"browserName":"firefox"}"#)
+        );
+        assert!(flags.cli_capabilities);
+        assert_eq!(
+            clean_args(&args(
+                r#"--capabilities {"browserName":"firefox"} plugins add my-pkg"#
+            )),
+            args("plugins add my-pkg")
+        );
+    }
+
+    #[test]
+    fn test_plugin_run_capabilities_is_parsed_as_global_capabilities() {
+        for command in ["plugin", "plugins"] {
+            for input in [
+                format!(
+                    r#"{command} run example example.request --capabilities {{"browserName":"firefox"}}"#
+                ),
+                format!(
+                    r#"{command} run example example.request --capabilities={{"browserName":"firefox"}}"#
+                ),
+            ] {
+                let flags = parse_flags(&args(&input));
+                assert_eq!(
+                    flags.capabilities.as_deref(),
+                    Some(r#"{"browserName":"firefox"}"#),
+                    "{input}"
+                );
+                assert!(flags.cli_capabilities, "{input}");
+                assert_eq!(
+                    clean_args(&args(&input)),
+                    args(&format!("{command} run example example.request")),
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_plugin_capabilities_ownership_needs_the_add_or_install_subcommand() {
+        for input in [
+            "plugin --session demo add my-pkg --capabilities credential.read",
+            "plugin add my-pkg --session demo --capabilities credential.read",
+            "plugin install my-pkg --capabilities credential.read",
+            "plugins install my-pkg --capabilities=credential.read",
+        ] {
+            let flags = parse_flags(&args(input));
+            assert_eq!(flags.capabilities, None, "{input}");
+            assert!(!flags.cli_capabilities, "{input}");
+            let clean = clean_args(&args(input));
+            assert!(
+                clean.iter().any(|arg| arg.starts_with("--capabilities")),
+                "{input}: {clean:?}"
+            );
+            assert!(
+                clean.iter().any(|arg| arg.contains("credential.read")),
+                "{input}: {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plugin_subcommands_without_capabilities_keep_the_global_flag() {
+        for input in [
+            "plugin show add my-pkg --capabilities credential.read",
+            "plugin list --capabilities credential.read",
+        ] {
+            let flags = parse_flags(&args(input));
+            assert_eq!(
+                flags.capabilities.as_deref(),
+                Some("credential.read"),
+                "{input}"
+            );
+            assert!(flags.cli_capabilities, "{input}");
+            assert_eq!(
+                clean_args(&args(input)),
+                args(&input.replace(" --capabilities credential.read", "")),
+                "{input}"
+            );
+        }
     }
 
     #[test]
