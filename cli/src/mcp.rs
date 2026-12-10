@@ -5702,10 +5702,8 @@ fn response_text(value: &Value) -> Option<String> {
                 Some(Value::String(status)) => allowed.contains(&status.as_str()),
                 Some(_) => false,
             };
-            routine(
-                "restoreStatus",
-                &["not_configured", "not_attempted", "restored"],
-            ) && routine("saveStatus", &["not_attempted", "saved", "not_configured"])
+            routine("restoreStatus", &["not_configured", "pending", "loaded"])
+                && routine("saveStatus", &["not_attempted", "saved", "not_configured"])
         }
 
         /// Single-line rendering for an agent-supplied selector or value.
@@ -7922,6 +7920,24 @@ mod tests {
             assert!(!text.starts_with("Clicked"), "{text}");
             assert!(text.contains(detail), "{text}");
             assert!(text.contains("\"clicked\""), "{text}");
+        }
+    }
+
+    #[test]
+    fn action_text_accepts_loaded_and_pending_restore_statuses() {
+        for restore_status in ["not_configured", "pending", "loaded"] {
+            let mut lifecycle = lifecycle_blob();
+            lifecycle["restoreStatus"] = json!(restore_status);
+            let data = json!({ "clicked": "@e27", "lifecycle": lifecycle });
+            let result = tool_result_from_run(CliRun {
+                exit_code: Some(0),
+                stdout: json!({ "success": true, "data": data }).to_string(),
+                stderr: String::new(),
+            });
+            assert_eq!(
+                result["content"][0]["text"], "Clicked @e27",
+                "restoreStatus={restore_status} should stay concise"
+            );
         }
     }
 
