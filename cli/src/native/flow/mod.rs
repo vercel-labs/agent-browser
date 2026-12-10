@@ -1656,7 +1656,13 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
         .create(dir)?;
     for d in [dir, flows_dir().as_path()] {
         if d.starts_with(flows_dir()) && d.exists() {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            // Strip group/other permissions without adding write bits back to
+            // a directory the owner explicitly made read-only (e.g. 0o500).
+            let current = std::fs::metadata(d)?.permissions().mode() & 0o777;
+            let narrowed = current & 0o700;
+            if narrowed != current {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(narrowed))?;
+            }
         }
     }
     Ok(())
@@ -1674,6 +1680,14 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
 /// ignore.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", path.display()),
+            ));
+        }
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
