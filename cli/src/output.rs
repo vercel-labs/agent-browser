@@ -456,6 +456,9 @@ pub(crate) fn format_request_detail_text(data: &serde_json::Value) -> Option<Str
     if let Some(status) = data.get("status").and_then(|v| v.as_i64()) {
         lines.push(format!("  status: {}", status));
     }
+    if let Some(error) = data.get("error").and_then(|v| v.as_str()) {
+        lines.push(format!("  error: {}", escape_inline(error)));
+    }
     if let Some(mime_type) = data.get("mimeType").and_then(|v| v.as_str()) {
         lines.push(format!("  mime type: {}", escape_inline(mime_type)));
     }
@@ -467,6 +470,36 @@ pub(crate) fn format_request_detail_text(data: &serde_json::Value) -> Option<Str
         data.get("responseBody"),
     ));
     Some(lines.join("\n"))
+}
+
+/// One line of `network requests` text for a tracked request.
+fn format_network_request_line(req: &serde_json::Value) -> String {
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+    let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let resource_type = req
+        .get("resourceType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let request_id = req.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+    let status = req.get("status").and_then(|v| v.as_i64());
+    match (status, req.get("error").and_then(|v| v.as_str())) {
+        (Some(status), Some(error)) => {
+            format!(
+                "[{request_id}] {method} {url} ({resource_type}) {status} FAILED {}",
+                escape_inline(error)
+            )
+        }
+        (None, Some(error)) => {
+            format!(
+                "[{request_id}] {method} {url} ({resource_type}) FAILED {}",
+                escape_inline(error)
+            )
+        }
+        (Some(status), None) => {
+            format!("[{request_id}] {method} {url} ({resource_type}) {status}")
+        }
+        (None, None) => format!("[{request_id}] {method} {url} ({resource_type})"),
+    }
 }
 
 /// Formats the daemon's preformatted React tree, including an empty-tree hint.
@@ -2206,21 +2239,7 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                 println!("No requests captured");
             } else {
                 for req in requests {
-                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
-                    let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let resource_type = req
-                        .get("resourceType")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let request_id = req.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-                    let status = req.get("status").and_then(|v| v.as_i64());
-                    match status {
-                        Some(s) => println!(
-                            "[{}] {} {} ({}) {}",
-                            request_id, method, url, resource_type, s
-                        ),
-                        None => println!("[{}] {} {} ({})", request_id, method, url, resource_type),
-                    }
+                    println!("{}", format_network_request_line(req));
                 }
             }
             return;
@@ -6182,11 +6201,11 @@ mod tests {
 
     use super::{
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
-        format_diagnostic, format_get_attribute_text, format_observation,
-        format_observation_with_nonce, format_react_tree_text, format_request_detail_text,
-        format_snapshot_delta, format_storage_text, format_vitals_text, format_webmcp_context,
-        format_webmcp_text, format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff,
-        OutputOptions,
+        format_diagnostic, format_get_attribute_text, format_network_request_line,
+        format_observation, format_observation_with_nonce, format_react_tree_text,
+        format_request_detail_text, format_snapshot_delta, format_storage_text, format_vitals_text,
+        format_webmcp_context, format_webmcp_text, format_webmcp_tool_text, format_with_boundaries,
+        render_snapshot_diff, OutputOptions,
     };
     use serde_json::json;
 
@@ -6257,6 +6276,12 @@ mod tests {
             .unwrap()
             .contains("[base64, 128 chars]"));
 
+        let mut failed = data.clone();
+        failed["status"] = json!(null);
+        failed["error"] = json!("net::ERR_BLOCKED_BY_CLIENT");
+        let text = format_request_detail_text(&failed).unwrap();
+        assert!(text.contains("error: net::ERR_BLOCKED_BY_CLIENT"), "{text}");
+
         let mut controlled = data;
         controlled["headers"]["Accept"] = json!("text/html\u{1b}[2J");
         let text = format_request_detail_text(&controlled).unwrap();
@@ -6305,6 +6330,26 @@ mod tests {
         assert!(
             text.contains("response body:\nbody\\u{000d}\nline"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn network_request_lines_escape_a_failure_reason() {
+        let failed = json!({
+            "requestId": "43", "method": "GET", "url": "https://example.com/dead",
+            "resourceType": "Fetch", "error": "net::ERR_FAILED\r\nforged line"
+        });
+        assert_eq!(
+            format_network_request_line(&failed),
+            "[43] GET https://example.com/dead (Fetch) FAILED net::ERR_FAILED\\u{000d}\\u{000a}forged line"
+        );
+        let aborted_stream = json!({
+            "requestId": "44", "method": "GET", "url": "https://example.com/stream",
+            "resourceType": "Fetch", "status": 200, "error": "net::ERR_INCOMPLETE_CHUNKED_ENCODING"
+        });
+        assert_eq!(
+            format_network_request_line(&aborted_stream),
+            "[44] GET https://example.com/stream (Fetch) 200 FAILED net::ERR_INCOMPLETE_CHUNKED_ENCODING"
         );
     }
 

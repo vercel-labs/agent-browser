@@ -139,6 +139,8 @@ pub struct HarEntry {
     // Response fields — populated by `Network.responseReceived`
     pub status: Option<i64>,
     pub status_text: String,
+    /// Failure text when the request ended without a response.
+    pub error: Option<String>,
     /// Normalised from CDP `response.protocol` (e.g. `"h2"` → `"HTTP/2.0"`).
     pub http_version: String,
     pub response_headers: Vec<(String, String)>,
@@ -3576,6 +3578,7 @@ impl DaemonState {
                                             resource_type,
                                             status: None,
                                             status_text: String::new(),
+                                            error: None,
                                             http_version: "HTTP/1.1".to_string(),
                                             response_headers: Vec::new(),
                                             mime_type: String::new(),
@@ -3600,6 +3603,7 @@ impl DaemonState {
                                             &request_id,
                                             redirect,
                                         );
+                                        self.tracked_requests.mark_finished(&request_id);
                                     }
                                     let headers =
                                         network::clip_cdp_header_object(request.get("headers"));
@@ -3665,61 +3669,67 @@ impl DaemonState {
                                 }
                             }
                         }
-                        "Network.loadingFinished" if self.har_recording => {
+                        "Network.loadingFinished"
+                            if self.har_recording || self.request_tracking =>
+                        {
                             let request_id = event
                                 .params
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
-                            let encoded_data_length = event
-                                .params
-                                .get("encodedDataLength")
-                                .and_then(|v| v.as_i64());
-                            if let Some(entry) = self
-                                .har_entries
-                                .iter_mut()
-                                .rev()
-                                .find(|e| e.request_id == request_id)
-                            {
-                                if let Some(ts) = timestamp {
-                                    entry.loading_finished_timestamp = Some(ts);
+                            if self.har_recording {
+                                let timestamp =
+                                    event.params.get("timestamp").and_then(|v| v.as_f64());
+                                let encoded_data_length = event
+                                    .params
+                                    .get("encodedDataLength")
+                                    .and_then(|v| v.as_i64());
+                                if let Some(entry) = self
+                                    .har_entries
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|e| e.request_id == request_id)
+                                {
+                                    if let Some(ts) = timestamp {
+                                        entry.loading_finished_timestamp = Some(ts);
+                                    }
+                                    if let Some(len) = encoded_data_length {
+                                        entry.response_body_size = len;
+                                    }
+                                    if self.har_content_mode != HarContentMode::None {
+                                        har_finished_requests.push((
+                                            request_id.to_string(),
+                                            event.session_id.clone(),
+                                        ));
+                                    }
                                 }
-                                if let Some(len) = encoded_data_length {
-                                    entry.response_body_size = len;
-                                }
-                                if self.har_content_mode != HarContentMode::None {
-                                    har_finished_requests
-                                        .push((request_id.to_string(), event.session_id.clone()));
-                                }
+                            }
+                            if self.request_tracking {
+                                self.tracked_requests.mark_finished(request_id);
                             }
                         }
-                        "Network.loadingFailed" if self.har_recording => {
+                        "Network.loadingFailed" if self.har_recording || self.request_tracking => {
                             let request_id = event
                                 .params
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
-                            let error_text = event
-                                .params
-                                .get("errorText")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Failed");
-                            if let Some(entry) = self
-                                .har_entries
-                                .iter_mut()
-                                .rev()
-                                .find(|e| e.request_id == request_id)
-                            {
-                                if entry.status.is_none() {
-                                    entry.status = Some(0);
-                                    entry.status_text = error_text.to_string();
-                                }
-                                if let Some(ts) = timestamp {
-                                    entry.loading_finished_timestamp = Some(ts);
-                                }
-                            }
+                            let error = loading_failure(&event.params);
+                            let entry = if self.har_recording {
+                                self.har_entries
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|e| e.request_id == request_id)
+                            } else {
+                                None
+                            };
+                            let tracked = if self.request_tracking {
+                                Some(&mut self.tracked_requests)
+                            } else {
+                                None
+                            };
+                            note_request_failure(entry, tracked, request_id, &error, timestamp);
                         }
                         // Frame broadcasting and acks are handled in real-time by the
                         // stream server's background CDP event loop. Here we just
@@ -18490,7 +18500,7 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
         }
     }
 
-    json!({
+    let mut entry = json!({
         "startedDateTime": started_date_time,
         "time": total_time,
         "request": request,
@@ -18508,7 +18518,11 @@ fn har_entry_to_json(e: &HarEntry) -> Value {
         "cache": {},
         "timings": timings,
         "_resourceType": e.resource_type,
-    })
+    });
+    if let Some(error) = &e.error {
+        entry["_error"] = json!(error);
+    }
+    entry
 }
 
 /// Convert a CDP headers object (`{ "Name": "value", ... }`) into a bounded flat
@@ -18640,6 +18654,61 @@ fn har_fill_response(entry: &mut HarEntry, response: &Value) {
                 .and_then(|p| u16::try_from(p).ok()),
         )
         .map(|(ip, port)| std::net::SocketAddr::new(ip, port));
+}
+
+/// The failure text a `Network.loadingFailed` event reports, from its error, block reason, CORS
+/// status, and cancellation.
+fn loading_failure(params: &Value) -> String {
+    let field = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let error = field("errorText");
+    let mut failure = error.unwrap_or("Failed").to_string();
+    if let Some(reason) = field("blockedReason") {
+        failure.push_str(&format!(" (blocked: {reason})"));
+    }
+    if let Some(cors) = params
+        .get("corsErrorStatus")
+        .and_then(|status| status.get("corsError"))
+        .and_then(Value::as_str)
+        .filter(|cors| !cors.is_empty())
+    {
+        failure.push_str(&format!(" ({cors})"));
+    }
+    if params
+        .get("canceled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && matches!(error, None | Some("net::ERR_ABORTED"))
+    {
+        failure.push_str(" (canceled)");
+    }
+    failure
+}
+
+/// Records a failed request on the HAR entry and tracked request that hold it.
+pub(crate) fn note_request_failure(
+    entry: Option<&mut HarEntry>,
+    tracked: Option<&mut RequestTracker>,
+    request_id: &str,
+    error: &str,
+    finished: Option<f64>,
+) {
+    if let Some(entry) = entry.filter(|entry| entry.loading_finished_timestamp.is_none()) {
+        let clipped = network::clip(error, network::MAX_REQUEST_LABEL_BYTES);
+        if entry.status.is_none() {
+            entry.status = Some(0);
+            entry.status_text = clipped.clone();
+        }
+        entry.error = Some(clipped);
+        entry.loading_finished_timestamp = finished.or(Some(0.0));
+    }
+    if let Some(tracked) = tracked {
+        tracked.attach_failure(request_id, error);
+    }
 }
 
 /// Compute HAR `timings` and total `time` (ms) from a CDP `ResourceTiming`
@@ -22604,6 +22673,7 @@ pub(crate) mod tests {
             resource_type: "Fetch".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: Vec::new(),
             mime_type: "application/json".to_string(),
@@ -35417,6 +35487,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "XHR".to_string(),
             status: Some(201),
             status_text: "Created".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: vec![
                 ("content-type".to_string(), "application/json".to_string()),
@@ -35484,6 +35555,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "XHR".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: vec![],
             mime_type: "application/json".to_string(),
@@ -35584,6 +35656,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "Document".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/1.1".to_string(),
             response_headers: vec![(
                 "set-cookie".to_string(),
@@ -35786,6 +35859,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "Document".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: vec![("content-type".to_string(), "text/html".to_string())],
             mime_type: "text/html".to_string(),
@@ -36781,6 +36855,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "XHR".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/1.1".to_string(),
             response_headers: vec![],
             mime_type: "application/json".to_string(),
@@ -36856,6 +36931,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             resource_type: "Document".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/1.1".to_string(),
             response_headers: vec![],
             mime_type: "text/html".to_string(),
@@ -40779,6 +40855,184 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "Runtime.consoleAPICalled"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn loading_failure_text_covers_blocks_cors_and_cancellation() {
+        assert_eq!(
+            loading_failure(&json!({
+                "errorText": "net::ERR_BLOCKED_BY_CLIENT",
+                "blockedReason": "inspector"
+            })),
+            "net::ERR_BLOCKED_BY_CLIENT (blocked: inspector)"
+        );
+        assert_eq!(
+            loading_failure(&json!({
+                "errorText": "",
+                "corsErrorStatus": { "corsError": "MissingAllowOriginHeader" }
+            })),
+            "Failed (MissingAllowOriginHeader)"
+        );
+        assert_eq!(
+            loading_failure(&json!({ "errorText": "", "canceled": true })),
+            "Failed (canceled)"
+        );
+        assert_eq!(
+            loading_failure(&json!({ "errorText": "net::ERR_ABORTED", "canceled": true })),
+            "net::ERR_ABORTED (canceled)"
+        );
+    }
+
+    #[test]
+    fn har_entries_serialize_a_failure_as_error() {
+        let entry = HarEntry {
+            request_id: "r1".to_string(),
+            status: Some(0),
+            status_text: "net::ERR_FAILED".to_string(),
+            error: Some("net::ERR_FAILED".to_string()),
+            ..HarEntry::default()
+        };
+        assert_eq!(har_entry_to_json(&entry)["_error"], "net::ERR_FAILED");
+    }
+
+    #[tokio::test]
+    async fn test_loading_failed_marks_tracked_requests_without_har_recording() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/browser/test");
+        let client = crate::native::cdp::client::CdpClient::connect(&ws_url)
+            .await
+            .unwrap();
+        let mut mgr = crate::native::browser::BrowserManager::for_test(client, ws_url);
+        mgr.add_page(crate::native::browser::PageInfo {
+            tab_id: 1,
+            label: None,
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            url: "https://example.com/".to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(mgr);
+        state.request_tracking = true;
+        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
+        state.event_rx = Some(rx);
+
+        let send = |method: &str, params: Value| {
+            let _ = tx.send(crate::native::cdp::types::CdpEvent {
+                method: method.to_string(),
+                params,
+                session_id: Some("s1".to_string()),
+            });
+        };
+
+        send(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "r1",
+                "request": { "method": "GET", "url": "https://example.test/dead" },
+            }),
+        );
+        let _ = state.drain_cdp_events();
+        send(
+            "Network.loadingFailed",
+            json!({
+                "requestId": "r1",
+                "timestamp": 12.5,
+                "errorText": "net::ERR_CONNECTION_REFUSED",
+                "blockedReason": "inspector",
+            }),
+        );
+        let _ = state.drain_cdp_events();
+
+        let expected = "net::ERR_CONNECTION_REFUSED (blocked: inspector)";
+        let tracked = &state.tracked_requests.entries()[0];
+        assert_eq!(tracked.error.as_deref(), Some(expected));
+        assert_eq!(tracked.status, None);
+        assert!(state.har_entries.is_empty());
+
+        srv.abort();
+    }
+
+    #[test]
+    fn a_failure_does_not_overwrite_a_finished_redirect_hop() {
+        let mut tracked = RequestTracker::new();
+        tracked.record_request(
+            "r1",
+            "https://example.test/old",
+            "GET",
+            json!({}),
+            1,
+            "Fetch",
+            None,
+        );
+        tracked.attach_response("r1", Some(302), Some("text/html"), None);
+        tracked.mark_finished("r1");
+        tracked.attach_failure("r1", "net::ERR_CONNECTION_REFUSED");
+        assert!(tracked.entries()[0].error.is_none());
+
+        tracked.record_request(
+            "r2",
+            "https://example.test/stream",
+            "GET",
+            json!({}),
+            2,
+            "Fetch",
+            None,
+        );
+        tracked.attach_response("r2", Some(200), Some("text/plain"), None);
+
+        let mut entry = HarEntry {
+            request_id: "r1".to_string(),
+            status: Some(302),
+            status_text: "Found".to_string(),
+            loading_finished_timestamp: Some(2.0),
+            ..HarEntry::default()
+        };
+        note_request_failure(
+            Some(&mut entry),
+            None,
+            "r1",
+            "net::ERR_CONNECTION_REFUSED",
+            Some(5.0),
+        );
+        assert_eq!(entry.status, Some(302));
+        assert_eq!(entry.status_text, "Found");
+        assert!(entry.error.is_none());
+        assert_eq!(entry.loading_finished_timestamp, Some(2.0));
+
+        let mut mid_body = HarEntry {
+            request_id: "r2".to_string(),
+            status: Some(200),
+            status_text: "OK".to_string(),
+            ..HarEntry::default()
+        };
+        note_request_failure(
+            Some(&mut mid_body),
+            Some(&mut tracked),
+            "r2",
+            "net::ERR_INCOMPLETE_CHUNKED_ENCODING",
+            Some(5.0),
+        );
+        assert_eq!(mid_body.status, Some(200));
+        assert_eq!(mid_body.status_text, "OK");
+        assert_eq!(
+            mid_body.error.as_deref(),
+            Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING")
+        );
+        assert_eq!(mid_body.loading_finished_timestamp, Some(5.0));
+        assert_eq!(tracked.entries()[1].status, Some(200));
+        assert_eq!(
+            tracked.entries()[1].error.as_deref(),
+            Some("net::ERR_INCOMPLETE_CHUNKED_ENCODING")
+        );
     }
 
     #[tokio::test]
