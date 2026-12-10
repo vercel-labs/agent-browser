@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::backend::{ElementHandle, WebDriverSession, MAX_RETAINED_ELEMENTS};
 use super::client::ELEMENT_KEY;
-use crate::native::dom_walk::{self, WalkedNode};
+use crate::native::dom_walk::{self, WalkedNode, DOM_ACCESS_JS};
 use crate::native::element::RefMap;
 use crate::native::snapshot::{
     snapshot_from_ax_nodes_scoped, SnapshotOptions, SnapshotOutput, SnapshotRefContext,
@@ -127,7 +127,9 @@ impl WebDriverSession {
         let root = self
             .client
             .execute_script(
-                "return { doc: document.documentElement, url: location.href };",
+                &format!(
+                    "{DOM_ACCESS_JS}return {{ doc: get(document, 'documentElement'), url: location.href }};"
+                ),
                 vec![],
             )
             .await?;

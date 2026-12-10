@@ -12,7 +12,7 @@ use crate::native::actions::{self as chrome, DaemonState};
 use crate::native::cdp::types::AXNode;
 use crate::native::dom_walk::{
     bidi_function, build_ax_nodes, decode_walked_frame, validate_walked_graph, WalkedFrame,
-    WalkedNode, MAX_WALKED_NODES,
+    WalkedNode, DOM_ACCESS_JS, MAX_WALKED_NODES,
 };
 use crate::native::element::{
     build_find_element_js, split_text_selector, text_matcher_js, text_selector_needle, RefMap,
@@ -164,7 +164,7 @@ fn walker_args(
 /// element locators instead.
 async fn selector_is_css(ff: &BidiSession, context: &str, selector: &str) -> Result<bool, String> {
     let js = format!(
-        "() => {{ try {{ document.querySelectorAll({selector}); return true; }} catch (error) {{ return false; }} }}",
+        "() => {{\n{DOM_ACCESS_JS}\ntry {{ call(document, 'querySelectorAll', {selector}); return true; }} catch (error) {{ return false; }} }}",
         selector = serde_json::to_string(selector).unwrap_or_default()
     );
     let parsed = ff
@@ -188,7 +188,7 @@ async fn resolve_scope_nodes(
         },
         None => match selector.strip_prefix("xpath=") {
             Some(xpath) => format!(
-                "() => {{ const result = document.evaluate({xpath}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const nodes = []; for (let i = 0; i < result.snapshotLength; i++) nodes.push(result.snapshotItem(i)); return nodes; }}",
+                "() => {{\n{DOM_ACCESS_JS}\nconst result = call(document, 'evaluate', {xpath}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const nodes = []; for (let i = 0; i < result.snapshotLength; i++) nodes.push(result.snapshotItem(i)); return nodes; }}",
                 xpath = serde_json::to_string(xpath).unwrap_or_default()
             ),
             None => format!(

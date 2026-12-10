@@ -14574,7 +14574,104 @@ async fn e2e_snapshot_selector_keeps_an_iframe_whole_under_an_open_modal_dialog(
     assert_success(&resp);
 }
 
-/// `snapshot -s` scopes to every element the selector matches.
+/// Runs the shared walker in the page realm and returns `role|name|properties|value` per node.
+async fn walked_lines(state: &mut DaemonState, id: &str) -> String {
+    let script = format!(
+        r#"(() => {{
+            const out = (function() {{{}}}).call(null, null, false, [], [], null, false, null, false);
+            return out.nodes.map((n) => n[1] + '|' + n[2] + '|' + (n[4] ? JSON.stringify(n[4]) : '') + '|' + (n[5] || '')).join('\n');
+        }})()"#,
+        super::dom_walk::classic_script()
+    );
+    let resp = execute_command(
+        &json!({ "id": id, "action": "evaluate", "script": script }),
+        state,
+    )
+    .await;
+    assert_success(&resp);
+    get_data(&resp)["result"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Controls named after DOM properties must not break the walker, and a custom element's own
+/// `value` and `checked` stay readable.
+#[tokio::test]
+#[ignore]
+async fn e2e_dom_walk_reads_controls_named_after_dom_properties() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let html = r#"<!doctype html><title>Page</title>
+        <form id="f"><input name="title" value="t"><input name="hidden" value="h"><input name="getAttribute" value="g"><input name="parentElement" value="p"><input name="disabled" value="d"><button>Send</button></form>
+        <x-field role="textbox" aria-label="Custom field"></x-field>
+        <x-check role="checkbox" aria-label="Custom check"></x-check>
+        <script>
+          customElements.define('x-field', class extends HTMLElement { constructor() { super(); this.value = 'own-value'; } });
+          customElements.define('x-check', class extends HTMLElement { constructor() { super(); this.checked = true; } });
+        </script>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let lines = walked_lines(&mut state, "3").await;
+    for expected in [
+        "form|||",
+        "textbox|||t",
+        "textbox|||h",
+        "textbox|||g",
+        "textbox|||p",
+        "textbox|||d",
+        "button|Send||",
+        "textbox|Custom field||own-value",
+        "checkbox|Custom check|{\"checked\":\"true\"}|",
+    ] {
+        assert!(lines.contains(expected), "missing {expected}: {lines}");
+    }
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+/// Named elements on the document must not hide the page from the walker.
+#[tokio::test]
+#[ignore]
+async fn e2e_dom_walk_survives_named_document_elements() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let html = r#"<!doctype html><title>Page</title>
+        <form name="title"></form><form name="body"></form>
+        <img name="documentElement" alt="logo" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">
+        <button>Outside</button>"#;
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let lines = walked_lines(&mut state, "3").await;
+    assert!(lines.contains("RootWebArea|Page||"), "{lines}");
+    assert!(lines.contains("button|Outside||"), "{lines}");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
 #[tokio::test]
 #[ignore]
 async fn e2e_snapshot_selector_scopes_to_all_matches() {

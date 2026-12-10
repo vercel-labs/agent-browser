@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::{AXNode, AXProperty, AXValue, GetFullAXTreeResult};
+use super::dom_walk::DOM_ACCESS_JS;
 use super::element::{normalize_ax_role, resolve_ax_session, RefMap};
 
 #[cfg(test)]
@@ -1794,10 +1795,10 @@ pub(crate) const CURSOR_DETECTION_JS: &str = r#"
 /// JS array of the elements matching `selector`, without matches nested in an earlier match.
 pub(super) fn outermost_matches_expression(selector: &str) -> String {
     format!(
-        "(function(){{ var last = null; \
-         return Array.from(document.querySelectorAll({})).filter(function(el){{ \
-         if (last && last.contains(el)) return false; last = el; return true; }}); }})()",
-        serde_json::to_string(selector).unwrap_or_default()
+        "(function(){{ {DOM_ACCESS_JS} var last = null; \
+         return Array.from(call(document, 'querySelectorAll', {selector})).filter(function(el){{ \
+         if (last && call(last, 'contains', el)) return false; last = el; return true; }}); }})()",
+        selector = serde_json::to_string(selector).unwrap_or_default()
     )
 }
 
@@ -2008,12 +2009,14 @@ async fn scan_cursor_interactive_elements(
     // explicit interactive role. Native controls whose implicit role is always
     // interactive are skipped here; the remaining native candidates are flagged
     // so the caller can drop the ones the AX pass already covers.
-    let js = r#"
-(function() {
+    let js = format!(
+        "(function() {{\n{access}{body}}})()",
+        access = DOM_ACCESS_JS,
+        body = r#"
     var infos = [];
     var els = [];
     var result = { infos: infos, els: els };
-    if (!document.body) return result;
+    if (!get(document, 'body')) return result;
 
     var interactiveRoles = {
         'button':1, 'link':1, 'textbox':1, 'checkbox':1, 'radio':1, 'combobox':1, 'listbox':1,
@@ -2025,8 +2028,8 @@ async fn scan_cursor_interactive_elements(
     };
 
     function hasInteractiveImplicitRole(el, tagName) {
-        if (tagName === 'a') return el.hasAttribute('href');
-        if (tagName === 'input') return el.type !== 'hidden';
+        if (tagName === 'a') return call(el, 'hasAttribute', 'href');
+        if (tagName === 'input') return get(el, 'type') !== 'hidden';
         return tagName === 'button' || tagName === 'select' || tagName === 'textarea';
     }
 
@@ -2036,23 +2039,23 @@ async fn scan_cursor_interactive_elements(
         '[role="menuitem"], [role="switch"], [role="textbox"], [role="combobox"]';
 
     function isVisible(el) {
-        if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+        if (call(el, 'closest', '[hidden], [aria-hidden="true"]')) return false;
         var style = getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden') return false;
         var rect;
         if (style.display === 'contents') {
             // Generates no box of its own; its rendered children decide.
-            var range = document.createRange();
+            var range = call(document, 'createRange');
             range.selectNodeContents(el);
             rect = range.getBoundingClientRect();
         } else {
-            rect = el.getBoundingClientRect();
+            rect = call(el, 'getBoundingClientRect');
         }
         return rect.width > 0 && rect.height > 0;
     }
 
     function hasVisibleControl(el) {
-        var found = el.querySelectorAll(interactiveDescendant);
+        var found = call(el, 'querySelectorAll', interactiveDescendant);
         for (var i = 0; i < found.length; i++) {
             if (isVisible(found[i])) return true;
         }
@@ -2060,15 +2063,15 @@ async fn scan_cursor_interactive_elements(
     }
 
     function scan(root) {
-        var all = root.querySelectorAll('*');
+        var all = call(root, 'querySelectorAll', '*');
         for (var i = 0; i < all.length; i++) {
             var el = all[i];
-            if (el.shadowRoot) scan(el.shadowRoot);
+            if (get(el, 'shadowRoot')) scan(get(el, 'shadowRoot'));
 
-            if (el.closest && el.closest('[hidden], [aria-hidden="true"]')) continue;
+            if (call(el, 'closest', '[hidden], [aria-hidden="true"]')) continue;
 
-            var tagName = el.tagName.toLowerCase();
-            var role = el.getAttribute('role');
+            var tagName = get(el, 'tagName').toLowerCase();
+            var role = call(el, 'getAttribute', 'role');
             var explicitRole = role ? role.trim().toLowerCase() : '';
             if (explicitRole && interactiveRoles[explicitRole]) continue;
 
@@ -2083,24 +2086,24 @@ async fn scan_cursor_interactive_elements(
 
             var computedStyle = getComputedStyle(el);
             var hasCursorPointer = computedStyle.cursor === 'pointer';
-            var hasOnClick = el.hasAttribute('onclick') || el.onclick !== null;
-            var tabIndex = el.getAttribute('tabindex');
+            var hasOnClick = call(el, 'hasAttribute', 'onclick') || get(el, 'onclick') !== null;
+            var tabIndex = call(el, 'getAttribute', 'tabindex');
             var hasTabIndex = tabIndex !== null && tabIndex !== '-1';
-            var ce = el.getAttribute('contenteditable');
+            var ce = call(el, 'getAttribute', 'contenteditable');
             var isEditable = ce === '' || ce === 'true';
 
             if (!hasCursorPointer && !hasOnClick && !hasTabIndex && !isEditable) continue;
 
             // Skip elements that only inherit cursor:pointer from an ancestor
             if (hasCursorPointer && !hasOnClick && !hasTabIndex && !isEditable) {
-                var parent = el.assignedSlot || el.parentElement ||
-                    (el.parentNode && el.parentNode.host);
+                var parent = get(el, 'assignedSlot') || get(el, 'parentElement') ||
+                    get(get(el, 'parentNode'), 'host');
                 if (parent && getComputedStyle(parent).cursor === 'pointer') continue;
             }
 
-            var text = (el.textContent || '').trim().slice(0, 100);
+            var text = (get(el, 'textContent') || '').trim().slice(0, 100);
 
-            var rect = el.getBoundingClientRect();
+            var rect = call(el, 'getBoundingClientRect');
             if (rect.width === 0 || rect.height === 0) continue;
 
             // Detect hidden radio/checkbox inputs inside this element (common pattern:
@@ -2110,13 +2113,13 @@ async fn scan_cursor_interactive_elements(
             // role="radio" without promotion.
             var hiddenInputType = null;
             var hiddenInputChecked = null;
-            var hiddenInput = el.querySelector('input[type="radio"], input[type="checkbox"]');
+            var hiddenInput = call(el, 'querySelector', 'input[type="radio"], input[type="checkbox"]');
             if (hiddenInput) {
                 var hiddenInputStyle = getComputedStyle(hiddenInput);
-                var isInputHidden = hiddenInputStyle.display === 'none' || hiddenInputStyle.visibility === 'hidden' || hiddenInput.hidden;
+                var isInputHidden = hiddenInputStyle.display === 'none' || hiddenInputStyle.visibility === 'hidden' || get(hiddenInput, 'hidden');
                 if (isInputHidden) {
-                    hiddenInputType = hiddenInput.type;
-                    hiddenInputChecked = hiddenInput.indeterminate ? 'mixed' : String(hiddenInput.checked);
+                    hiddenInputType = get(hiddenInput, 'type');
+                    hiddenInputChecked = get(hiddenInput, 'indeterminate') ? 'mixed' : String(get(hiddenInput, 'checked'));
                 }
             }
 
@@ -2135,10 +2138,10 @@ async fn scan_cursor_interactive_elements(
         }
     }
 
-    scan(document.body);
+    scan(get(document, 'body'));
     return result;
-})()
-"#;
+"#,
+    );
 
     // Matched elements stay in the page as a JS array. Their backendNodeIds are
     // resolved from remote object ids, so the DOM is left untouched.
