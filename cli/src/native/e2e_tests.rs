@@ -40333,6 +40333,111 @@ async fn e2e_observe_failed_click_has_no_observation() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_observe_wait_text_returns_delta() {
+    // Enough fixed rows that the late result still yields a delta, not a full fallback.
+    let items: String = (1..=30)
+        .map(|i| format!("<li><button>Item {i}</button></li>"))
+        .collect();
+    let html = format!(
+        "<!doctype html><title>wait</title><ul>{items}</ul><input id='q'><script>\
+         document.getElementById('q').addEventListener('input', () => {{\
+           setTimeout(() => {{\
+             const results = document.createElement('div');\
+             results.id = 'results';\
+             results.innerHTML = '<button id=\"item\">Result Alpha</button>';\
+             document.body.appendChild(results);\
+           }}, 300);\
+         }});\
+         </script>"
+    );
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let baseline = execute_command(
+        &json!({ "id": "3", "action": "snapshot", "delta": true, "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&baseline);
+    assert_eq!(get_data(&baseline)["snapshot"]["revision"], 1, "{baseline}");
+    assert!(
+        !get_data(&baseline)["snapshot"]["tree"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Result Alpha"),
+        "the baseline must be recorded before the result appears: {baseline}"
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "id": "4", "action": "fill", "selector": "#q", "value": "alpha" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let waited = execute_command(
+        &json!({ "id": "5", "action": "wait", "text": "Result Alpha", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&waited);
+    let snapshot = &observe_data(&waited)["snapshot"];
+    assert_eq!(snapshot["kind"], "delta", "{waited}");
+    assert_eq!(snapshot["baseRevision"], 1, "{waited}");
+    assert!(
+        snapshot.to_string().contains("Result Alpha"),
+        "the delta must carry the element the wait observed: {waited}"
+    );
+
+    let missing = execute_command(
+        &json!({
+            "id": "6",
+            "action": "wait",
+            "text": "NeverAppears",
+            "timeout": 200,
+            "observe": true
+        }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(missing["success"], false, "{missing}");
+    let error = missing
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        error.contains("timeout") || error.contains("timed out"),
+        "the failed wait must report its timeout: {missing}"
+    );
+    assert!(
+        missing
+            .get("data")
+            .and_then(|data| data.get("observation"))
+            .is_none(),
+        "a failed wait must not carry an observation: {missing}"
+    );
+
+    assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_observe_flow_does_not_record_observation() {
     let html =
         "<!doctype html><button id='next' onclick=\"this.textContent='Done'\">Click</button>";

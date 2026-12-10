@@ -50,6 +50,10 @@ pub(crate) const OBSERVED_ACTIONS: &[&str] = &[
     "back",
     "forward",
     "reload",
+    "wait",
+    "waitforfunction",
+    "waitforurl",
+    "waitforloadstate",
 ];
 
 /// Commands that dispatch a `find` subaction on their match.
@@ -1152,7 +1156,6 @@ mod tests {
             "snapshot",
             "gettext",
             "evaluate",
-            "wait",
             "screenshot",
             "tab_new",
             "tab_switch",
@@ -1170,6 +1173,19 @@ mod tests {
         }
         assert!(!is_observable_command(&json!({})));
         assert!(!is_observable_command(&json!({ "action": 7 })));
+        assert!(!is_observable_command(
+            &json!({ "action": "waitfordownload" })
+        ));
+    }
+
+    #[test]
+    fn wait_commands_are_observable() {
+        for action in ["wait", "waitforfunction", "waitforurl", "waitforloadstate"] {
+            assert!(
+                is_observable_command(&json!({ "action": action })),
+                "{action}"
+            );
+        }
     }
 
     #[tokio::test]
