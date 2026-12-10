@@ -486,7 +486,26 @@ fn ambiguous_target(cmd: &Value) -> Option<String> {
         .filter(|v| !v.is_null())
         .or_else(|| cmd.get("index"))
         .filter(|v| !v.is_null());
-    index.map(|index| format!("it picks a match by index ({index})"))
+    if let Some(index) = index {
+        return Some(format!("it picks a match by index ({index})"));
+    }
+    // A locator that names no control cannot tell one match from another: a
+    // blank name matches every unnamed control of the role, and element
+    // resolution then acts on the first of them. The recorder keeps the empty
+    // name of an unnamed control, so a replayed write could land on another one.
+    let getbyrole = cmd.get("action").and_then(Value::as_str) == Some("getbyrole");
+    let top_level_name = if getbyrole { cmd.get("name") } else { None };
+    let names_nothing = locator
+        .and_then(|l| l.get("name"))
+        .or(top_level_name)
+        .and_then(Value::as_str)
+        .is_none_or(|name| name.trim().is_empty());
+    if (locator.is_some() || getbyrole) && names_nothing {
+        return Some(
+            "its locator has an empty name, which matches every unnamed control".to_string(),
+        );
+    }
+    None
 }
 
 /// Refuse a replay whose commands cannot tell which control they act on, when
@@ -1094,6 +1113,57 @@ mod tests {
         assert!(check(&two_step(delete_write(2), ordinal))
             .unwrap_err()
             .contains("it picks a match by index (1)"));
+    }
+
+    #[test]
+    fn a_write_step_with_a_blank_name_locator_is_refused() {
+        // An empty name matches every unnamed control of the role, so element
+        // resolution clicks the first and a write can land on another control.
+        let blank = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "name": "", "exact": true },
+        });
+        assert_eq!(
+            check(&two_step(delete_write(2), blank)).unwrap_err(),
+            "ambiguous element on step 2, on a flow that sends writes: its locator has an empty name, which matches every unnamed control; re-record with a uniquely named control or CSS id/testid"
+        );
+        // Whitespace-only and missing names match unnamed controls just the same.
+        let whitespace = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "name": "   ", "exact": true },
+        });
+        assert!(check(&two_step(delete_write(2), whitespace))
+            .unwrap_err()
+            .contains("its locator has an empty name"));
+        let no_name = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "exact": true },
+        });
+        assert!(check(&two_step(delete_write(2), no_name))
+            .unwrap_err()
+            .contains("its locator has an empty name"));
+        // The top-level role query resolves through the same path.
+        let role_only = json!({
+            "action": "getbyrole",
+            "role": "button",
+            "subaction": "click",
+        });
+        assert!(check(&two_step(delete_write(2), role_only))
+            .unwrap_err()
+            .contains("its locator has an empty name"));
+        // A read-only flow keeps it, as before.
+        let read = json!({
+            "seq": 2,
+            "command": {
+                "action": "gettext",
+                "selector": "@e6",
+                "locator": { "role": "button", "name": "", "exact": true },
+            },
+        });
+        check(&flow(json!([]), json!([open(), read]))).expect("a read replays as before");
     }
 
     #[test]
