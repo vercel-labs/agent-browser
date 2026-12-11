@@ -479,7 +479,7 @@ fn is_line_separator(ch: char) -> bool {
 
 /// Escapes everything that can move the cursor or reorder text on a single
 /// line: tabs, CR/LF, ANSI controls, line separators, and Unicode bidi controls.
-fn escape_inline(value: &str) -> String {
+pub(crate) fn escape_inline(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch.is_control() || is_bidi_control(ch) || is_line_separator(ch) {
