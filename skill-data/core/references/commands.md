@@ -704,6 +704,8 @@ agent-browser vitals [url] [--json]                 # LCP/CLS/TTFB/FCP/INP + hyd
 agent-browser pushstate <url>                       # SPA client-side nav (auto-detects Next router)
 ```
 
+`react suspense` prints a summary, then a `Boundaries` section with one entry per boundary in tree order (root shell included; only dynamic holes with `--only-dynamic`): parent, state, environments, key, fallback, rects, creation stack, owners, and each suspender in order of completion with status, start and end time in ms, size, awaited value, the stacks where the I/O was started and awaited, and the owning components. Frames are as React reports them; Server Component frames are `about://React/<Env>/<file>` URLs with server bundle positions, not source positions.
+
 `react tree` prints the component tree when one is available. If the response contains only a header, no tree was collected. Confirm the page uses React and that a React root has mounted.
 
 `vitals` prints a summary by default and uses the same fields as the structured `--json` response.
