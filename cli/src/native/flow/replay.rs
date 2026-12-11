@@ -64,9 +64,10 @@ pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<V
         (changed && !swap_in_commands(flow, &swaps, &p.name))
             .then(|| (p.name.clone(), example.to_string()))
     }) {
+        let shown = hint_example(name, Some(example)).unwrap_or_default();
         return Err(format!(
             "param '{}' is not in the recorded commands, so a replay would return the recorded value {}",
-            name, example
+            name, shown
         ));
     }
     if flow.steps.iter().any(|s| s.command["redacted"] == true) {
