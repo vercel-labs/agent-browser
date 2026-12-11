@@ -3648,6 +3648,12 @@ impl DaemonState {
                                         resource_type,
                                         request.get("postData").and_then(|v| v.as_str()),
                                     );
+                                    if let Some(mono_start) =
+                                        event.params.get("timestamp").and_then(|v| v.as_f64())
+                                    {
+                                        self.tracked_requests
+                                            .set_start_time(&request_id, mono_start);
+                                    }
                                 }
                             }
                         }
@@ -3700,13 +3706,12 @@ impl DaemonState {
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+                            let timestamp = event.params.get("timestamp").and_then(|v| v.as_f64());
+                            let encoded_data_length = event
+                                .params
+                                .get("encodedDataLength")
+                                .and_then(|v| v.as_i64());
                             if self.har_recording {
-                                let timestamp =
-                                    event.params.get("timestamp").and_then(|v| v.as_f64());
-                                let encoded_data_length = event
-                                    .params
-                                    .get("encodedDataLength")
-                                    .and_then(|v| v.as_i64());
                                 if let Some(entry) = self
                                     .har_entries
                                     .iter_mut()
@@ -3728,7 +3733,11 @@ impl DaemonState {
                                 }
                             }
                             if self.request_tracking {
-                                self.tracked_requests.mark_finished(request_id);
+                                self.tracked_requests.finish_request(
+                                    request_id,
+                                    timestamp,
+                                    encoded_data_length,
+                                );
                             }
                         }
                         "Network.loadingFailed" if self.har_recording || self.request_tracking => {
@@ -9779,7 +9788,6 @@ fn launch_envelope_patch(cmd: &Value, engine: Option<&str>) -> Result<Patch, Str
             }
         }
     }
-    drop(set);
     // Obscura takes its proxy bypass from every launch, so an explicit null
     // clears it.
     if engine == Some("obscura") {
@@ -19083,6 +19091,9 @@ fn tracked_fill_response(tracker: &mut RequestTracker, request_id: &str, respons
         .get("headers")
         .map(|h| network::clip_cdp_header_object(Some(h)));
     tracker.attach_response(request_id, status, mime_type, headers);
+    if let Some(len) = response.get("encodedDataLength").and_then(|v| v.as_i64()) {
+        tracker.set_encoded_data_length(request_id, len);
+    }
 }
 
 /// Copies a CDP `Response` (from `responseReceived` or a `redirectResponse`)
