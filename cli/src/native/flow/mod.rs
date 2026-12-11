@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use super::actions::HarEntry;
+use slots::Field;
 
 mod hint;
 mod hosts;
@@ -23,6 +24,7 @@ mod recorder;
 pub(crate) use recorder::stable_command;
 pub mod replay;
 mod send;
+mod slots;
 mod template;
 
 pub use hint::*;
@@ -681,70 +683,51 @@ fn with_page_query_params(
 /// carries data count: its URL, its body, and a header that is not the
 /// browser's `Referer` or `Origin`, which repeat a page rather than send a
 /// field. A placeholder in a recorded command is no use either, since the
-/// requests a run sends are what the param has to reach.
-fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    haystack.match_indices(needle).any(|(at, _)| {
-        let before = haystack[..at].chars().next_back();
-        let after = haystack[at + needle.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
-}
-
+/// requests a run sends are what the param has to reach. What a value would
+/// fill is read through `Field`, so a host, a field name, a placeholder and a
+/// header the client formats hold no data and cannot count as a literal copy.
 fn unreached_param(
     flow: &Flow,
     explicit: &[(String, String)],
     typed: &[(String, String)],
 ) -> Option<String> {
-    let mut sent: Vec<String> = Vec::new();
-    let mut persisted: Vec<String> = Vec::new();
+    let mut sent: Vec<Field> = Vec::new();
+    let mut persisted: Vec<Field> = Vec::new();
     for request in flow.requests() {
-        sent.push(request.url.clone());
-        persisted.push(request.url.clone());
+        sent.push(Field::Url(request.url.clone()));
+        persisted.push(Field::Url(request.url.clone()));
         for (k, v) in &request.headers {
-            persisted.push(v.clone());
-            if !matches!(k.to_ascii_lowercase().as_str(), "referer" | "origin") {
-                sent.push(v.clone());
+            let page = matches!(k.to_ascii_lowercase().as_str(), "referer" | "origin");
+            let field = if page {
+                Field::Page(v.clone())
+            } else {
+                Field::Header {
+                    name: k.to_ascii_lowercase(),
+                    value: v.clone(),
+                }
+            };
+            persisted.push(field);
+            if !page {
+                sent.push(Field::Header {
+                    name: k.to_ascii_lowercase(),
+                    value: v.clone(),
+                });
             }
         }
         if let Some(body) = &request.body {
-            sent.push(body.clone());
-            persisted.push(body.clone());
+            sent.push(Field::Text(body.clone()));
+            persisted.push(Field::Text(body.clone()));
         }
     }
     for write in &flow.writes {
-        persisted.push(write.url.clone());
+        persisted.push(Field::Url(write.url.clone()));
     }
-    let contains_literal = |pool: &[String], value: &str, bounded: bool| {
-        if value.is_empty() {
-            return false;
-        }
-        if !bounded {
-            let needle = [value.to_string()];
-            return pool.iter().any(|text| holds_secret(text, &needle));
-        }
-        let encoded = urlencoding::encode(value).into_owned();
-        let plus = encoded.replace("%20", "+");
-        let escaped = serde_json::to_string(value).unwrap_or_default();
-        let escaped = escaped.trim_matches('"');
-        let needles = [value, encoded.as_str(), plus.as_str(), escaped];
-        pool.iter().any(|text| {
-            needles
-                .iter()
-                .any(|needle| contains_at_boundary(text, needle))
-                || decoded_forms(text)
-                    .iter()
-                    .any(|decoded| contains_at_boundary(decoded, value))
-        })
-    };
     for (name, value) in explicit {
         let placeholder = format!("{{{{{}}}}}", name);
-        if sent.iter().any(|text| text.contains(&placeholder)) {
+        if sent.iter().any(|field| field.raw().contains(&placeholder)) {
             continue;
         }
-        return Some(if contains_literal(&sent, value, false) {
+        return Some(if sent.iter().any(|field| field.holds_loose(value)) {
             format!(
                 "--param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would fill nothing; nothing was saved",
                 name
@@ -761,7 +744,7 @@ fn unreached_param(
             continue;
         }
         let placeholder = format!("{{{{{}}}}}", name);
-        let reached = sent.iter().any(|text| text.contains(&placeholder));
+        let reached = sent.iter().any(|field| field.raw().contains(&placeholder));
         let personal = is_pii_param_name(name) || looks_like_email(value);
         // A typed value that still sits literally inside any saved request URL,
         // header, body, or write URL would be persisted and sent verbatim even
@@ -769,11 +752,12 @@ fn unreached_param(
         // literal match; ordinary values require a token boundary once reached
         // so unrelated words such as `/api/team` do not collide with `tea`.
         let leaked = if personal {
-            contains_literal(&persisted, value, false)
+            persisted.iter().any(|field| field.holds_anywhere(value))
         } else if reached {
-            contains_literal(&persisted, value, true)
+            persisted.iter().any(|field| field.holds_bounded(value))
         } else {
-            contains_literal(&sent, value, false) || contains_literal(&persisted, value, true)
+            sent.iter().any(|field| field.holds_loose(value))
+                || persisted.iter().any(|field| field.holds_bounded(value))
         };
         if leaked {
             return Some(format!(
@@ -956,9 +940,16 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
                         v.clone(),
                     ));
                 }
+                // A header that repeats a page binds placeholders inside its
+                // URL; any other header carries a param only as its whole
+                // value, so a typed word that reads as a token inside a media
+                // type or a list is left as recorded.
                 headers.insert(
                     k.clone(),
-                    template::templatize(v, &given, header_slot(&lower)),
+                    match header_slot(&lower) {
+                        Slot::Url => template::templatize(v, &given, Slot::Url),
+                        _ => slots::templatize_header(&lower, v, &given),
+                    },
                 );
             }
             let item_fields = item_fields(&parsed);
@@ -2871,11 +2862,11 @@ mod tests {
         );
     }
 
-    fn build_flow_value(input: SaveInput<'_>) -> Result<(Value, Value), String> {
+    pub(super) fn build_flow_value(input: SaveInput<'_>) -> Result<(Value, Value), String> {
         build_flow(input).map(|(f, r)| (serde_json::to_value(&f).unwrap(), r))
     }
 
-    fn entry(id: &str, url: &str, rtype: &str, mime: &str, body: &str) -> HarEntry {
+    pub(super) fn entry(id: &str, url: &str, rtype: &str, mime: &str, body: &str) -> HarEntry {
         HarEntry {
             request_id: id.to_string(),
             wall_time: 0.0,
@@ -5544,7 +5535,7 @@ mod tests {
         assert!(some.check(&flow).unwrap_err().contains("s3w1"));
     }
 
-    fn traits(input_type: &str, autocomplete: &str, hint: &str) -> FieldTraits {
+    pub(super) fn traits(input_type: &str, autocomplete: &str, hint: &str) -> FieldTraits {
         FieldTraits {
             input_type: input_type.to_string(),
             autocomplete: autocomplete.to_string(),
