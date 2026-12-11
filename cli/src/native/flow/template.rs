@@ -417,9 +417,27 @@ fn stands_alone(text: &str, at: usize, len: usize, short: bool) -> bool {
     fits(text[..at].chars().next_back()) && fits(text[at + len..].chars().next())
 }
 
+/// Length in bytes of an existing `{{...}}` placeholder starting at `rest`,
+/// when `rest` opens a valid placeholder token (`{{name}}` or `{{@id.path}}`).
+fn existing_placeholder_len(rest: &str) -> Option<usize> {
+    let inner_start = rest.strip_prefix("{{")?;
+    let end = inner_start.find("}}")?;
+    let inner = &inner_start[..end];
+    if inner.is_empty()
+        || inner
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '{' | '}'))
+    {
+        return None;
+    }
+    Some(end + 4)
+}
+
 /// Plain text: a header value, a locator, a command field or a raw body. The
 /// slot binds the value as it stands, so the recorded value itself is the
-/// only thing searched for, never a URL-encoded form of it.
+/// only thing searched for, never a URL-encoded form of it. Existing
+/// `{{...}}` placeholders are copied verbatim so an example whose text equals
+/// a placeholder name (such as `q=q` against `{{q}}`) never rewrites them.
 pub fn templatize_raw(text: &str, params: &[(String, String)]) -> String {
     let mut candidates: Vec<(&str, &str)> = params
         .iter()
@@ -431,6 +449,11 @@ pub fn templatize_raw(text: &str, params: &[(String, String)]) -> String {
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
+        if let Some(len) = existing_placeholder_len(rest) {
+            out.push_str(&rest[..len]);
+            at += len;
+            continue;
+        }
         let hit = candidates.iter().find(|(n, _)| {
             rest.starts_with(*n) && stands_alone(text, at, n.len(), n.chars().count() < 3)
         });
@@ -896,5 +919,19 @@ mod tests {
             templatize_url("https://a.test/s/hello%20world", &spaced),
             "https://a.test/s/{{q}}"
         );
+    }
+
+    #[test]
+    fn existing_placeholders_are_not_rewritten_by_matching_param_examples() {
+        let same = params(&[("q", "q")]);
+        assert_eq!(templatize("{{q}}", &same, Slot::Raw), "{{q}}");
+        assert_eq!(
+            templatize("search {{q}} and q", &same, Slot::Raw),
+            "search {{q}} and {{q}}"
+        );
+        let mut values = HashMap::new();
+        values.insert("q".to_string(), "coffee".to_string());
+        let templated = templatize("{{q}}", &same, Slot::Raw);
+        assert_eq!(bind(&templated, &values, Slot::Raw).unwrap(), "coffee");
     }
 }
