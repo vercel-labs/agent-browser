@@ -1447,10 +1447,15 @@ pub fn dependencies(flow: &Flow, id: &str) -> Vec<String> {
     let mut needed = vec![id.to_string()];
     // A site keeps what a write changed in its session, not only in a value a
     // later request reads back, so every kept write before the output request
-    // is a prerequisite the run sends first.
+    // is a prerequisite the run sends first. When the output itself already
+    // starts at replay, the replay repeats every recorded step on its own, so
+    // an unpinned earlier kept write must not be sent over HTTP first.
+    let output_replays = send::starts_at_replay(flow, id);
     if let Some(at) = flow.requests().position(|r| r.id == id) {
         for req in flow.requests().take(at) {
-            if flow.write(&req.id).is_some() {
+            if flow.write(&req.id).is_some()
+                && (!output_replays || send::starts_at_replay(flow, &req.id))
+            {
                 needed.push(req.id.clone());
             }
         }
@@ -5627,6 +5632,30 @@ mod tests {
                 (Tier::Http, "s2r1".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn an_unpinned_earlier_write_is_not_sent_over_http_before_a_replay_pinned_output() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "output": "s2r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [
+                { "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart", "expect": ok_expect() }] },
+                { "command": {}, "requests": [{ "id": "s2r1", "method": "GET", "url": "https://a.test/api/order", "tier": "replay", "expect": ok_expect() }] }
+            ]
+        }));
+        assert_eq!(
+            requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s2r1"],
+            "replay already repeats step 1, so unpinned s1r1 must not be queued for HTTP first"
+        );
+        let mut senders =
+            MemorySenders::default().answer(Tier::Replay, "s2r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        assert!(results.iter().all(|r| r.ok));
+        assert_eq!(senders.sent, vec![(Tier::Replay, "s2r1".to_string())]);
+        assert_eq!(senders.times("s1r1"), 0);
     }
 
     #[test]
