@@ -2786,14 +2786,7 @@ impl DaemonState {
                         )
                         .await?;
                     }
-                    let _ = mgr
-                        .client
-                        .send_command_no_wait(
-                            "Runtime.runIfWaitingForDebugger",
-                            None,
-                            Some(worker_sid),
-                        )
-                        .await;
+                    let _ = mgr.client.resume_if_waiting(worker_sid).await;
                     Ok(())
                 })
                 .await
@@ -6595,9 +6588,7 @@ pub(super) async fn setup_auto_attached_session_with_offline(
         // session that observed the attach, and it is still `about:blank`, so it
         // cannot request anything before the join navigates it under the guard.
         if waiting_for_debugger {
-            let _ = client
-                .send_command_no_params("Runtime.runIfWaitingForDebugger", Some(sid))
-                .await;
+            let _ = client.resume_if_waiting(sid).await;
         }
         return AutoAttachedSetup::Skipped;
     }
@@ -6761,9 +6752,7 @@ pub(super) async fn setup_auto_attached_session_with_offline(
 
     let outcome = match controls_result {
         Ok(()) => {
-            let _ = client
-                .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(sid))
-                .await;
+            let _ = client.resume_if_waiting(sid).await;
             AutoAttachedSetup::Resumed
         }
         Err(error) if is_session_detached_error(&error) => {
