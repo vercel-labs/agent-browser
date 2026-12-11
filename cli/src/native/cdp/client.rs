@@ -169,6 +169,10 @@ impl SessionParents {
 
 type CrashedSessionSet = Arc<std::sync::Mutex<HashSet<Option<String>>>>;
 
+/// Attached sessions, each mapped to whether this client already sent it
+/// `Runtime.runIfWaitingForDebugger`.
+type ResumedSessions = Arc<std::sync::Mutex<HashMap<String, bool>>>;
+
 const TARGET_CRASHED_MESSAGE: &str = "Target crashed: reload the page or navigate to bring it back";
 
 pub fn is_target_crashed_error(error: &str) -> bool {
@@ -499,6 +503,7 @@ async fn release_detached_sessions(
     raw_pending: &RawPendingMap,
     detached: &DetachedSessionSet,
     crashed: &CrashedSessionSet,
+    resumed: &ResumedSessions,
     sessions: &[String],
 ) {
     let mut pending = pending.lock().await;
@@ -508,6 +513,10 @@ async fn release_detached_sessions(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session_id);
+        resumed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         crashed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -562,6 +571,7 @@ pub struct CdpClient {
     method_taps: MethodTaps,
     detached_sessions: DetachedSessionSet,
     crashed_sessions: CrashedSessionSet,
+    resumed_sessions: ResumedSessions,
     /// Gate serializing `Page.captureScreenshot` against other screenshots,
     /// input dispatch, and device-metrics updates while screenshot-mode
     /// recording is active. `None` when no screenshot-mode recording is running.
@@ -792,6 +802,7 @@ impl CdpClient {
         let method_taps: MethodTaps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let detached_sessions: DetachedSessionSet = Arc::default();
         let crashed_sessions: CrashedSessionSet = Arc::default();
+        let resumed_sessions: ResumedSessions = Arc::default();
         let screenshot_gate: ScreenshotGateSlot =
             Arc::new(std::sync::Mutex::new(ScreenshotGateState {
                 gate: None,
@@ -808,6 +819,7 @@ impl CdpClient {
         let taps_clone = method_taps.clone();
         let detached_clone = detached_sessions.clone();
         let crashed_clone = crashed_sessions.clone();
+        let resumed_clone = resumed_sessions.clone();
 
         // Notify used to stop the keepalive task when the reader loop exits.
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -944,11 +956,17 @@ impl CdpClient {
                                 &raw_pending_clone,
                                 &detached_clone,
                                 &crashed_clone,
+                                &resumed_clone,
                                 &gone,
                             )
                             .await;
                         }
                         ("Target.attachedToTarget", Some(sid)) => {
+                            // A session id attached again starts out paused again.
+                            resumed_clone
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(sid.to_string(), false);
                             if let Some(parent) = &event.session_id {
                                 let target_id = event
                                     .params
@@ -976,6 +994,7 @@ impl CdpClient {
                                         &raw_pending_clone,
                                         &detached_clone,
                                         &crashed_clone,
+                                        &resumed_clone,
                                         &gone,
                                     )
                                     .await;
@@ -1101,6 +1120,7 @@ impl CdpClient {
             method_taps,
             detached_sessions,
             crashed_sessions,
+            resumed_sessions,
             screenshot_gate,
         })
     }
@@ -1649,6 +1669,29 @@ impl CdpClient {
             .send(Message::Text(json))
             .await
             .map_err(|e| format!("Failed to send CDP command: {}", e))
+    }
+
+    /// Resume a session paused by `waitForDebuggerOnStart`, at most once.
+    ///
+    /// V8 releases a session's share of the start-up pause on its first
+    /// `Runtime.runIfWaitingForDebugger`, but a later call from that session
+    /// ends the pause outright, before any other CDP client that is still
+    /// setting the target up has resumed it (#2950). Callers that race to
+    /// resume the same attached session therefore send a single command
+    /// between them. A session whose attach this client never saw is resumed
+    /// on every call, as before.
+    pub async fn resume_if_waiting(&self, session_id: &str) -> Result<(), String> {
+        let already_resumed = self
+            .resumed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(session_id)
+            .is_some_and(|resumed| std::mem::replace(resumed, true));
+        if already_resumed {
+            return Ok(());
+        }
+        self.send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(session_id))
+            .await
     }
 
     /// Send raw JSON through the WebSocket without tracking a response.
@@ -2212,6 +2255,91 @@ mod tests {
 
         client.close().await;
         server.await.unwrap();
+    }
+
+    /// A second `Runtime.runIfWaitingForDebugger` on a session ends the
+    /// target's start-up pause for every other CDP client (#2950), so each
+    /// attached session is resumed once, even when two callers race. A
+    /// session that reported `waitingForDebugger: false` still gets its one
+    /// resume: a real browser session can pause an explicitly attached page
+    /// (#1130). A session whose attach was never seen is resumed as before.
+    #[tokio::test]
+    async fn resume_if_waiting_resumes_each_session_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for (sid, waiting) in [("S-WAIT", true), ("S-RUNNING", false)] {
+                ws.send(Message::Text(
+                    json!({
+                        "method": "Target.attachedToTarget",
+                        "params": {
+                            "sessionId": sid,
+                            "targetInfo": { "targetId": sid, "type": "worker" },
+                            "waitingForDebugger": waiting
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+            // Record resumes until the sentinel command proves every earlier
+            // command reached the socket.
+            let mut resumed = Vec::new();
+            while let Some(Ok(message)) = ws.next().await {
+                let command: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+                match command["method"].as_str().unwrap() {
+                    "Runtime.runIfWaitingForDebugger" => {
+                        resumed.push(command["sessionId"].as_str().unwrap().to_string());
+                    }
+                    "Browser.getVersion" => {
+                        ws.send(Message::Text(
+                            json!({"id": command["id"], "result": {}}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected command {other}"),
+                }
+            }
+            while ws.next().await.is_some() {}
+            resumed
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut events = client.subscribe();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.method, "Target.attachedToTarget");
+        }
+
+        // The background handler and the command drain both resume a session.
+        let (first, second) = tokio::join!(
+            client.resume_if_waiting("S-WAIT"),
+            client.resume_if_waiting("S-WAIT"),
+        );
+        first.unwrap();
+        second.unwrap();
+        for sid in ["S-WAIT", "S-RUNNING", "S-RUNNING", "S-UNKNOWN", "S-UNKNOWN"] {
+            client.resume_if_waiting(sid).await.unwrap();
+        }
+        client
+            .send_command_no_params("Browser.getVersion", None)
+            .await
+            .unwrap();
+
+        client.close().await;
+        assert_eq!(
+            server.await.unwrap(),
+            vec!["S-WAIT", "S-RUNNING", "S-UNKNOWN", "S-UNKNOWN"]
+        );
     }
 
     fn attached_event(session_id: &str, parent: &str, target_id: &str) -> Message {

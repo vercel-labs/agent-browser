@@ -1994,10 +1994,7 @@ impl BrowserManager {
     async fn resume_if_waiting(&self, session_id: &str) -> Result<(), String> {
         // Needed for real browser sessions (Chrome 144+) where targets are
         // paused after attach until explicitly resumed. No-op otherwise.
-        let _ = self
-            .client
-            .send_command_no_wait("Runtime.runIfWaitingForDebugger", None, Some(session_id))
-            .await;
+        let _ = self.client.resume_if_waiting(session_id).await;
         Ok(())
     }
 
