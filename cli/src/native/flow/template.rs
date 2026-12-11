@@ -932,6 +932,6 @@ mod tests {
         let mut values = HashMap::new();
         values.insert("q".to_string(), "coffee".to_string());
         let templated = templatize("{{q}}", &same, Slot::Raw);
-        assert_eq!(bind(&templated, &values, Slot::Raw).unwrap(), "coffee");
+        assert_eq!(bind_known(&parse(&templated), Slot::Raw, &values), "coffee");
     }
 }
