@@ -5396,11 +5396,16 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         target_protocol,
     );
     // Enabling flow capture starts a HAR recording, so the network policy and
-    // confirmation gates cover it before any settings or the command run.
+    // confirmation gates cover it before any settings or the command run —
+    // including when a launch inherits capture staged by an earlier
+    // browserless command under a now-stricter policy.
+    let will_start_staged_capture = (action == "launch" || (!skip_launch && needs_launch))
+        && effective_settings.captures_flow();
     let enabling_capture = !state.flow.active()
-        && settings_patch
+        && (settings_patch
             .as_ref()
-            .is_some_and(patch_enables_flow_capture);
+            .is_some_and(patch_enables_flow_capture)
+            || will_start_staged_capture);
     if enabling_capture && !policy_actions.iter().any(|action| action == "har_start") {
         policy_actions.push("har_start".to_string());
     }
@@ -37571,6 +37576,33 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(
             !state.flow.active(),
             "no browser is open yet, so capture waits for launch"
+        );
+        // A later launch inheriting that staged capture must still check the
+        // current network policy before starting HAR.
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("deny-network.json");
+        fs::write(&policy, r#"{"deny":["network"]}"#).unwrap();
+        let denied = execute_command(
+            &json!({
+                "id": "open",
+                "action": "navigate",
+                "url": "https://example.com",
+                "settings": { "action-policy": policy.to_str().unwrap() },
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(denied["success"], false, "{denied}");
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("har_start"),
+            "staged capture launch must check har_start policy: {denied}"
+        );
+        assert!(
+            state.browser.is_none(),
+            "denied launch must not start Chrome"
         );
     }
 
