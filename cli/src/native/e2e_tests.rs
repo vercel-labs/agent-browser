@@ -22778,48 +22778,64 @@ fn react_fixture_url() -> String {
     )
 }
 
-/// A React development build with two named Suspense boundaries: one that
+/// The components of the Suspense fixture: two named boundaries, one that
 /// resolves after 100 ms and one that stays suspended.
-const REACT_SUSPENSE_FIXTURE_HTML: &str = r#"<!doctype html>
+const REACT_SUSPENSE_FIXTURE_APP: &str = r#"const { h, Suspense, use, createRoot } = window.fixtureDeps;
+function delay(ms, value) {
+  return new Promise((resolve) => setTimeout(() => resolve(value), ms));
+}
+const quick = delay(100, "quick done");
+const never = new Promise(() => {});
+function Quick() {
+  return h("p", { id: "quick" }, use(quick));
+}
+function Never() {
+  return h("p", { id: "never" }, use(never));
+}
+function App() {
+  return h("main", null,
+    h("h1", null, "Suspense fixture"),
+    h(Suspense, { name: "quick-panel", fallback: h("p", { id: "quick-fallback" }, "Loading quick") }, h(Quick)),
+    h(Suspense, { name: "never-panel", fallback: h("p", { id: "never-fallback" }, "Loading never") }, h(Never)),
+  );
+}
+createRoot(document.getElementById("root")).render(h(App));
+"#;
+
+/// A page that runs `REACT_SUSPENSE_FIXTURE_APP` against a React development
+/// build. The app is evaluated as the script `fixture-app.js` with an inline
+/// source map that maps the start of every line to the same line of
+/// `src/fixture-app.tsx`, shifted down by 100 lines.
+fn react_suspense_fixture_url() -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let lines = REACT_SUSPENSE_FIXTURE_APP.lines().count();
+    // `AAoGA` maps column 0 to line 100, column 0 of source 0. `AACA` moves
+    // one line down in both files.
+    let mappings = format!("AAoGA{}", ";AACA".repeat(lines - 1));
+    let map = json!({ "version": 3, "sources": ["src/fixture-app.tsx"], "mappings": mappings });
+    let script = format!(
+        "{}//# sourceURL=fixture-app.js\n//# sourceMappingURL=data:application/json;base64,{}",
+        REACT_SUSPENSE_FIXTURE_APP,
+        STANDARD.encode(map.to_string())
+    );
+    let html = format!(
+        r#"<!doctype html>
 <html>
   <head><title>React Suspense fixture</title></head>
   <body>
     <div id="root"></div>
     <script type="module">
-      import { createElement as h, Suspense, use } from "https://esm.sh/react@19.2.0?dev";
-      import { createRoot } from "https://esm.sh/react-dom@19.2.0/client?dev";
-
-      function delay(ms, value) {
-        return new Promise((resolve) => setTimeout(() => resolve(value), ms));
-      }
-      const quick = delay(100, "quick done");
-      const never = new Promise(() => {});
-
-      function Quick() {
-        return h("p", { id: "quick" }, use(quick));
-      }
-      function Never() {
-        return h("p", { id: "never" }, use(never));
-      }
-      function App() {
-        return h("main", null,
-          h("h1", null, "Suspense fixture"),
-          h(Suspense, { name: "quick-panel", fallback: h("p", { id: "quick-fallback" }, "Loading quick") }, h(Quick)),
-          h(Suspense, { name: "never-panel", fallback: h("p", { id: "never-fallback" }, "Loading never") }, h(Never)),
-        );
-      }
-      createRoot(document.getElementById("root")).render(h(App));
+      import {{ createElement as h, Suspense, use }} from "https://esm.sh/react@19.2.0?dev";
+      import {{ createRoot }} from "https://esm.sh/react-dom@19.2.0/client?dev";
+      window.fixtureDeps = {{ h, Suspense, use, createRoot }};
+      (0, eval)({});
     </script>
   </body>
 </html>
-"#;
-
-fn react_suspense_fixture_url() -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    format!(
-        "data:text/html;base64,{}",
-        STANDARD.encode(REACT_SUSPENSE_FIXTURE_HTML)
-    )
+"#,
+        serde_json::to_string(&script).unwrap()
+    );
+    format!("data:text/html;base64,{}", STANDARD.encode(html))
 }
 
 async fn react_suspense_boundaries(state: &mut DaemonState, cmd: Value) -> Vec<Value> {
@@ -22882,7 +22898,17 @@ async fn e2e_react_suspense_collects_devtools_data() {
     assert_eq!(quick["fallback"], "<p />");
     assert_eq!(quick["owners"][0]["name"], "App");
     assert_eq!(quick["stack"][0]["function"], "App");
-    assert!(quick["stack"][0]["line"].as_i64().unwrap() > 0);
+    // The frame keeps its position in the script and gains the position the
+    // script's inline source map gives for it.
+    let created = &quick["stack"][0];
+    let line = created["line"].as_i64().unwrap();
+    assert_eq!(created["file"], "fixture-app.js");
+    assert_eq!(
+        created["source"],
+        json!({ "file": "src/fixture-app.tsx", "line": line + 100, "column": 1 }),
+        "{:?}",
+        created
+    );
     let rect = &quick["rects"][0];
     assert!(
         rect["width"].as_f64().unwrap() > 0.0 && rect["height"].as_f64().unwrap() > 0.0,
@@ -22933,6 +22959,21 @@ async fn e2e_react_suspense_collects_devtools_data() {
         "Expected both boundaries in the report: {}",
         report
     );
+    assert!(
+        report.contains(&format!("`App (src/fixture-app.tsx:{}:1)`", line + 100)),
+        "Expected the mapped position in the report: {}",
+        report
+    );
+
+    // Mapping the frames must not leave the debugger enabled, or a `debugger`
+    // statement would pause the page.
+    let resp = execute_command(
+        &json!({ "id": "6", "action": "evaluate", "script": "(() => { debugger; return 7; })()" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], 7);
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
 }

@@ -46,7 +46,9 @@ agent-browser react suspense --only-dynamic
 
 The `react suspense` report ends with a `Boundaries` section that lists every boundary in tree order, including the root boundary that stands for the shell. Each entry shows the parent, whether the boundary is suspended, its environments, key, fallback, rects, the stack where it was created, and its owners. Under it, each suspender appears in order of completion with its status, start and end time, size, awaited value, the stacks where the I/O was started and awaited, and the components that started and awaited it. With `--only-dynamic`, the section lists only the dynamic holes.
 
-Stack frames are printed as React reports them. For Server Components, a frame is an `about://React/<Env>/<file>` URL with a position in the server bundle, not in your source file.
+Stack frames show the position in your source file when the script has a source map, such as `app/streaming/page.tsx:42:13`. agent-browser reads each script's `sourceMappingURL` from the browser and loads the map through the browser, so the request uses the page's cookies and network route. Inline `data:` maps are decoded without a request. With `--json`, a mapped frame keeps the `file`, `line`, and `column` that React reports and adds a `source` object with the original `file`, `line`, and `column`. A frame from a source on the map's ignore list, which marks framework and library code, has `ignored: true` and is labeled `(ignore-listed)` in the report.
+
+A frame without a usable source map keeps its position in the script that ran. For Server Components that is a position in the server bundle. When `--allowed-domains` is set, a source map on a domain outside the list is not requested.
 
 ## Web Vitals
 
