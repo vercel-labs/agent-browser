@@ -22,7 +22,9 @@ use super::attach_record;
 use super::auth;
 use super::bidi;
 use super::bidi::session::{BidiLink, BidiSession, OpenFallbackError};
-use super::browser::{should_track_target, BrowserManager, TabKeep, WaitUntil, WedgeReport};
+use super::browser::{
+    should_track_target, BrowserEvents, BrowserManager, TabKeep, WaitUntil, WedgeReport,
+};
 use super::browser_process;
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions};
 use super::cdp::client::{is_session_detached_error, is_target_crashed_error, CdpClient};
@@ -813,7 +815,7 @@ pub struct DaemonState {
     store: Arc<dyn Store>,
     pub tracing_state: TracingState,
     pub recording_state: RecordingState,
-    event_rx: Option<broadcast::Receiver<CdpEvent>>,
+    event_rx: Option<BrowserEvents>,
     /// Downloads seen on the attached browser, for `wait --download`.
     downloads: DownloadLedger,
     pub webmcp: webmcp::RuntimeState,
@@ -1624,8 +1626,12 @@ impl DaemonState {
 
     fn subscribe_to_browser_events(&mut self) {
         self.downloads.clear();
-        if let Some(ref browser) = self.browser {
-            self.event_rx = Some(browser.client.subscribe());
+        if let Some(ref mut browser) = self.browser {
+            self.event_rx = Some(
+                browser
+                    .take_initial_events()
+                    .unwrap_or_else(|| BrowserEvents::subscribe(&browser.client)),
+            );
         }
     }
 
@@ -2545,6 +2551,9 @@ impl DaemonState {
         // Remove destroyed targets
         let mut removed_tracked_page = false;
         for target_id in &drained.destroyed_targets {
+            if let Some(sid) = self.iframe_sessions.remove(target_id) {
+                self.active_iframe_sessions.remove(&sid);
+            }
             if let Some(ref mut mgr) = self.browser {
                 removed_tracked_page |= mgr.remove_page_by_target_id(target_id);
             }
@@ -3111,8 +3120,10 @@ impl DaemonState {
         let mut early_iframe_console_events: Vec<(String, String, Value)> = Vec::new();
         let mut closed_dialog_sessions: Vec<Option<String>> = Vec::new();
 
-        loop {
-            match rx.try_recv() {
+        // Limit each batch to the events already queued. A busy page must not
+        // keep this synchronous drain running indefinitely.
+        for event in rx.drain() {
+            match event {
                 Ok(event) => {
                     if self.downloads.observe(&event.method, &event.params) {
                         continue;
@@ -3248,6 +3259,16 @@ impl DaemonState {
                                             .push((target_info.target_id, sid.to_string()));
                                     }
                                     Ok(target_info) if should_track_target(&target_info) => {
+                                        // Explicit attachments were already initialized by
+                                        // BrowserManager. Replaying them can select the
+                                        // wrong tab and re-enable auto-attach unnecessarily.
+                                        if self
+                                            .browser
+                                            .as_ref()
+                                            .is_some_and(|b| b.has_page_session(sid))
+                                        {
+                                            continue;
+                                        }
                                         attached_page_sessions.push((target_info, sid.to_string()));
                                     }
                                     Ok(target_info) if target_is_worker_like(&target_info) => {
@@ -4225,6 +4246,12 @@ pub(super) async fn reset_browser_scoped_state(state: &mut DaemonState) {
     }
     state.set_follow_opened_tabs(false);
     state.tab_notices.clear();
+    // Receivers and handlers belong to this connection, including when
+    // initialization fails before the first command can use it.
+    state.event_rx = None;
+    if let Some(task) = state.fetch_handler_task.take() {
+        task.abort();
+    }
     state.launch_identity = None;
     state.webmcp_enabled = false;
     state.network_auto_attach_installed = false;
@@ -7144,6 +7171,37 @@ async fn install_network_controls_or_close(
     Ok(())
 }
 
+/// Finish the connection before the first action (or startup script) can use
+/// it. Preparing a child can synchronously attach more children, so process
+/// those follow-up events as well. Fetch handlers and network controls must
+/// already be installed before any paused target is resumed.
+async fn finish_browser_initialization(state: &mut DaemonState) -> Result<(), String> {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(state.default_timeout_ms),
+        async {
+            loop {
+                let drained = state.drain_cdp_events();
+                let may_attach_children = !drained.new_targets.is_empty()
+                    || !drained.attached_page_sessions.is_empty()
+                    || !drained.attached_iframe_sessions.is_empty()
+                    || !drained.attached_worker_sessions.is_empty()
+                    || !drained.attached_other_sessions.is_empty();
+                state.apply_drained_events(drained).await?;
+                if !may_attach_children {
+                    return Ok(());
+                }
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| Err("Timed out initializing attached browser targets".to_string()));
+    if let Err(error) = result {
+        let cleanup_error = rollback_failed_launch(state).await.err();
+        return Err(combine_provider_failure(error, cleanup_error));
+    }
+    Ok(())
+}
+
 async fn install_network_controls_or_resume_prepared_session(
     state: &mut DaemonState,
     handle_auth_requests: bool,
@@ -7505,6 +7563,8 @@ async fn auto_launch_with_settings(
     if matches!(connection, Connection::Cdp(_) | Connection::AutoConnect)
         || !matches!(&connection, Connection::Provider(provider) if provider_is_browser_use(provider))
     {
+        // Connection and target initialization have large futures. Keep them off
+        // the command stack, including when running unoptimized builds.
         return Box::pin(auto_launch_inner(
             state,
             plugins,
@@ -7820,6 +7880,7 @@ async fn launch_browser_from_settings(
         apply_tab_binding_on_attach_or_rollback(state).await?;
         state.update_stream_client().await;
         install_network_controls_or_close(state, has_proxy_auth).await?;
+        finish_browser_initialization(state).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
         load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
@@ -7852,6 +7913,7 @@ async fn launch_browser_from_settings(
         state.start_dialog_handler();
         state.update_stream_client().await;
         install_network_controls_or_close(state, has_proxy_auth).await?;
+        finish_browser_initialization(state).await?;
         apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
         try_auto_restore_state(state).await;
         load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
@@ -7940,6 +8002,7 @@ async fn launch_browser_from_settings(
                     state.update_stream_client().await;
                     write_provider_file(&state.session_id, &p);
                     install_network_controls_or_close(state, has_proxy_auth).await?;
+                    finish_browser_initialization(state).await?;
                     apply_launch_init_scripts(state, &enable_features, &init_script_paths).await;
                     try_auto_restore_state(state).await;
                     load_storage_state_for_launch(state, &storage_state_path, strict_state).await?;
@@ -8032,6 +8095,7 @@ async fn launch_browser_from_settings(
     // succeeds, like the launch settings.
     let result = async {
         install_network_controls_or_close(state, has_proxy_auth).await?;
+        finish_browser_initialization(state).await?;
 
         let replay_warning = replay_session_setup_after_launch(state).await;
 
@@ -8842,6 +8906,7 @@ async fn handle_launch_for_target(
     deadline: std::time::Duration,
     request: LaunchRequest,
 ) -> Result<Value, String> {
+    // Match auto-launch: the full connection setup belongs on the heap.
     if cmd.get("cdpUrl").and_then(Value::as_str).is_some()
         || cmd.get("cdpPort").and_then(Value::as_u64).is_some()
         || cmd.get("autoConnect").and_then(Value::as_bool) == Some(true)
@@ -11195,10 +11260,6 @@ async fn close_session(state: &mut DaemonState, forget_settings: bool) -> Result
     state.attached_target = None;
     state.active_capabilities = None;
 
-    // Stop background Fetch handler
-    if let Some(task) = state.fetch_handler_task.take() {
-        task.abort();
-    }
     {
         let mut map = state.origin_headers.write().await;
         map.clear();
@@ -22184,6 +22245,10 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 }
 
 #[cfg(test)]
+#[path = "initial_connection_tests.rs"]
+mod initial_connection_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     #[tokio::test]
     async fn campaign_scoped_snapshot_preserves_ref_lifetime() {
@@ -22587,7 +22652,7 @@ pub(crate) mod tests {
             target_type: "page".to_string(),
         });
         let mut state = DaemonState::new();
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         state
             .ref_map
@@ -22756,7 +22821,7 @@ pub(crate) mod tests {
                 target_type: "page".to_string(),
             });
             let mut state = DaemonState::new();
-            state.event_rx = Some(browser.client.subscribe());
+            state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
             state.browser = Some(browser);
 
             let result = tokio::time::timeout(
@@ -22875,7 +22940,7 @@ pub(crate) mod tests {
             target_type: "page".to_string(),
         });
         let mut state = DaemonState::new();
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
 
         let err = handle_diff_url(
@@ -24352,7 +24417,7 @@ pub(crate) mod tests {
         state.engine = "chrome".into();
         state.policy = None;
         state.confirm_actions = None;
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         (isolated, state, recorded)
     }
@@ -26965,23 +27030,13 @@ pub(crate) mod tests {
     #[test]
     fn drain_drops_targets_destroyed_in_the_same_batch() {
         let mut state = DaemonState::new();
-        let (events, receiver) = broadcast::channel(16);
-        state.event_rx = Some(receiver);
-
-        events
-            .send(CdpEvent {
-                method: "Target.targetInfoChanged".to_string(),
-                params: json!({"targetInfo":{"targetId":"closed","type":"page","title":"","url":"https://example.com/","attached":false}}),
-                session_id: None,
-            })
-            .unwrap();
-        events
-            .send(CdpEvent {
-                method: "Target.targetDestroyed".to_string(),
-                params: json!({"targetId":"closed"}),
-                session_id: None,
-            })
-            .unwrap();
+        state.event_rx = Some(BrowserEvents::from_test_events([
+            (
+                "Target.targetInfoChanged",
+                json!({"targetInfo":{"targetId":"closed","type":"page","title":"","url":"https://example.com/","attached":false}}),
+            ),
+            ("Target.targetDestroyed", json!({"targetId":"closed"})),
+        ]));
 
         let drained = state.drain_cdp_events();
         assert!(drained.new_targets.is_empty());
@@ -27458,7 +27513,7 @@ pub(crate) mod tests {
             title: String::new(),
             target_type: "page".to_string(),
         });
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         state.pending_dialog = Some(PendingDialog {
             dialog_type: "confirm".to_string(),
@@ -27861,30 +27916,20 @@ pub(crate) mod tests {
     #[test]
     fn drain_drops_sessions_detached_in_the_same_batch() {
         let mut state = DaemonState::new();
-        let (events, receiver) = broadcast::channel(16);
-        state.event_rx = Some(receiver);
-
-        events
-            .send(CdpEvent {
-                method: "Target.attachedToTarget".to_string(),
-                params: json!({"sessionId":"old","targetInfo":{"targetId":"w","type":"service_worker","title":"","url":"https://example.com/sw.js","attached":true},"waitingForDebugger":true}),
-                session_id: None,
-            })
-            .unwrap();
-        events
-            .send(CdpEvent {
-                method: "Target.detachedFromTarget".to_string(),
-                params: json!({"sessionId":"old","targetId":"w"}),
-                session_id: None,
-            })
-            .unwrap();
-        events
-            .send(CdpEvent {
-                method: "Target.attachedToTarget".to_string(),
-                params: json!({"sessionId":"new","targetInfo":{"targetId":"w","type":"service_worker","title":"","url":"https://example.com/sw.js","attached":true},"waitingForDebugger":true}),
-                session_id: None,
-            })
-            .unwrap();
+        state.event_rx = Some(BrowserEvents::from_test_events([
+            (
+                "Target.attachedToTarget",
+                json!({"sessionId":"old","targetInfo":{"targetId":"w","type":"service_worker","title":"","url":"https://example.com/sw.js","attached":true},"waitingForDebugger":true}),
+            ),
+            (
+                "Target.detachedFromTarget",
+                json!({"sessionId":"old","targetId":"w"}),
+            ),
+            (
+                "Target.attachedToTarget",
+                json!({"sessionId":"new","targetInfo":{"targetId":"w","type":"service_worker","title":"","url":"https://example.com/sw.js","attached":true},"waitingForDebugger":true}),
+            ),
+        ]));
 
         let drained = state.drain_cdp_events();
         assert_eq!(drained.attached_worker_sessions.len(), 1);
@@ -27898,30 +27943,20 @@ pub(crate) mod tests {
     #[test]
     fn drain_keeps_discovered_page_when_its_session_detaches() {
         let mut state = DaemonState::new();
-        let (events, receiver) = broadcast::channel(16);
-        state.event_rx = Some(receiver);
-
-        events
-            .send(CdpEvent {
-                method: "Target.targetInfoChanged".to_string(),
-                params: json!({"targetInfo":{"targetId":"p","type":"page","title":"","url":"https://example.com/","attached":false}}),
-                session_id: None,
-            })
-            .unwrap();
-        events
-            .send(CdpEvent {
-                method: "Target.attachedToTarget".to_string(),
-                params: json!({"sessionId":"old","targetInfo":{"targetId":"p","type":"page","title":"","url":"https://example.com/","attached":true},"waitingForDebugger":true}),
-                session_id: None,
-            })
-            .unwrap();
-        events
-            .send(CdpEvent {
-                method: "Target.detachedFromTarget".to_string(),
-                params: json!({"sessionId":"old","targetId":"p"}),
-                session_id: None,
-            })
-            .unwrap();
+        state.event_rx = Some(BrowserEvents::from_test_events([
+            (
+                "Target.targetInfoChanged",
+                json!({"targetInfo":{"targetId":"p","type":"page","title":"","url":"https://example.com/","attached":false}}),
+            ),
+            (
+                "Target.attachedToTarget",
+                json!({"sessionId":"old","targetInfo":{"targetId":"p","type":"page","title":"","url":"https://example.com/","attached":true},"waitingForDebugger":true}),
+            ),
+            (
+                "Target.detachedFromTarget",
+                json!({"sessionId":"old","targetId":"p"}),
+            ),
+        ]));
 
         let drained = state.drain_cdp_events();
         assert!(drained.attached_page_sessions.is_empty());
@@ -34577,7 +34612,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         state.engine = "chrome".into();
         state.policy = None;
         state.confirm_actions = None;
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         (
             isolated,
@@ -38143,7 +38178,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             target_type: "page".to_string(),
         });
         let mut state = DaemonState::new();
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         state.engine = "lightpanda".to_string();
         state.active_frame_id = Some("frame-1".to_string());
@@ -42162,17 +42197,9 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         });
         let mut state = DaemonState::new();
         state.browser = Some(mgr);
-        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
-        state.event_rx = Some(rx);
+        let (mut send, events) = BrowserEvents::test_publisher();
+        state.event_rx = Some(events);
         state.active_frame_id = Some("child-1".to_string());
-
-        let send = |session_id: Option<&str>, method: &str, params: Value| {
-            let _ = tx.send(crate::native::cdp::types::CdpEvent {
-                method: method.to_string(),
-                params,
-                session_id: session_id.map(ToString::to_string),
-            });
-        };
 
         // Context created -> tracked, then executionContextDestroyed prunes it.
         send(
@@ -42322,18 +42349,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let mut state = DaemonState::new();
         state.browser = Some(mgr);
         state.request_tracking = true;
-        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
-        state.event_rx = Some(rx);
-
-        let send = |method: &str, params: Value| {
-            let _ = tx.send(crate::native::cdp::types::CdpEvent {
-                method: method.to_string(),
-                params,
-                session_id: Some("s1".to_string()),
-            });
-        };
+        let (mut send, events) = BrowserEvents::test_publisher();
+        state.event_rx = Some(events);
 
         send(
+            Some("s1"),
             "Network.requestWillBeSent",
             json!({
                 "requestId": "r1",
@@ -42342,6 +42362,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         );
         let _ = state.drain_cdp_events();
         send(
+            Some("s1"),
             "Network.loadingFailed",
             json!({
                 "requestId": "r1",
@@ -42463,16 +42484,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.browser = Some(mgr);
         state.request_tracking = true;
         state.active_iframe_sessions.insert("oopif-s1".to_string());
-        let (tx, rx) = broadcast::channel::<crate::native::cdp::types::CdpEvent>(64);
-        state.event_rx = Some(rx);
-
-        let send = |session_id: Option<&str>, method: &str, params: Value| {
-            let _ = tx.send(crate::native::cdp::types::CdpEvent {
-                method: method.to_string(),
-                params,
-                session_id: session_id.map(ToString::to_string),
-            });
-        };
+        let (mut send, events) = BrowserEvents::test_publisher();
+        state.event_rx = Some(events);
 
         // Interleave replayed console/exception events for `s1` with unrelated events:
         // Target.attachedToTarget, Network.requestWillBeSent, Runtime.executionContextCreated,
@@ -43024,7 +43037,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         state.engine = "chrome".into();
         state.policy = None;
         state.confirm_actions = None;
-        state.event_rx = Some(browser.client.subscribe());
+        state.event_rx = Some(BrowserEvents::subscribe(&browser.client));
         state.browser = Some(browser);
         (isolated, state, recorded)
     }
