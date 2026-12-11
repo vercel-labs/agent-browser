@@ -5214,6 +5214,15 @@ available localhost port automatically and reports it back.
 Notes:
   - 'stream enable' creates the WebSocket server.
   - WebSocket clients trigger frame streaming automatically.
+  - On Chrome, any connected viewer requests focus emulation on the active
+    CDP session before screencasting. It persists across viewport restarts
+    and viewer changes on the same page. The last-viewer disconnect,
+    retargeting to another page, or shutdown attempts cleanup on the exact
+    old binding, and a tab whose own `tab keep live` holds focus is left
+    alone. Unsupported methods do not stop streaming; visibility is not
+    guaranteed. Page focus/visibility handlers and background work may run.
+    Other engines are unchanged. CLI/MCP sessions and dashboard viewers share
+    this behavior without a new flag, protocol message, or MCP tool.
   - On Chrome, URL messages follow full-document, History API, and fragment
     navigation in the active tab's main frame. Child-frame and background-tab
     navigation does not emit URL messages.
