@@ -186,6 +186,7 @@ pub const SPECS: &[CommandSpec] = &[
     command!("mouseup", true, Protocols::ALL),
     command!("multiselect", true, Protocols::CDP_WEBDRIVER),
     command!("navigate", true, Protocols::ALL),
+    command!("network_wait", true, Protocols::CDP),
     command!("nth", true, Protocols::CDP_BIDI),
     command!("offline", true, Protocols::CDP_BIDI),
     command!("pause", true, Protocols::CDP),

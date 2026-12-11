@@ -4661,6 +4661,7 @@ fn dispatch_cdp_action<'a>(
             "unroute" => handle_unroute(cmd, state).await,
             "requests" => handle_requests(cmd, state).await,
             "request_detail" => handle_request_detail(cmd, state).await,
+            "network_wait" => handle_network_wait(cmd, state).await,
             "credentials" => handle_http_credentials(cmd, state).await,
             "emulatemedia" => handle_set_media(cmd, state).await,
             "auth_save" => handle_auth_save(cmd).await,
@@ -20036,6 +20037,127 @@ pub(crate) async fn handle_request_detail(
     Ok(result)
 }
 
+async fn handle_network_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let timeout_ms = state.timeout_ms(cmd);
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
+    let url_pattern = cmd
+        .get("urlPattern")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'urlPattern' parameter")?;
+    let status_filter = cmd.get("status").and_then(|v| v.as_u64()).map(|v| v as i64);
+    let method_filter = cmd.get("method").and_then(|v| v.as_str());
+
+    // Enable network tracking if not already active
+    if !state.request_tracking {
+        state.request_tracking = true;
+        let _ = mgr
+            .client
+            .send_command_no_params("Network.enable", Some(&session_id))
+            .await;
+    }
+
+    let mut rx = mgr.client.subscribe();
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+
+    // Track request methods from requestWillBeSent events so we have a
+    // reliable method for both HTTP/1.1 and HTTP/2 (the `:method`
+    // pseudo-header in response.requestHeaders only exists for HTTP/2).
+    let mut request_methods: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Timeout waiting for network response matching '{}'",
+                url_pattern
+            ));
+        }
+
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(event)) => {
+                if event.method == "Network.requestWillBeSent"
+                    && session_matches(Some(&session_id), event.session_id.as_deref())
+                {
+                    if let (Some(request_id), Some(request)) = (
+                        event.params.get("requestId").and_then(|v| v.as_str()),
+                        event.params.get("request"),
+                    ) {
+                        let method = request
+                            .get("method")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("GET")
+                            .to_string();
+                        request_methods.insert(request_id.to_string(), method);
+                    }
+                }
+
+                if event.method == "Network.responseReceived"
+                    && session_matches(Some(&session_id), event.session_id.as_deref())
+                {
+                    let response = match event.params.get("response") {
+                        Some(r) => r,
+                        None => continue,
+                    };
+                    let resp_url = match response.get("url").and_then(|u| u.as_str()) {
+                        Some(u) => u,
+                        None => continue,
+                    };
+
+                    if !resp_url.contains(url_pattern) {
+                        continue;
+                    }
+
+                    let status = response.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if let Some(expected) = status_filter {
+                        if status != expected {
+                            continue;
+                        }
+                    }
+
+                    let request_id = event
+                        .params
+                        .get("requestId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let resp_method = request_methods
+                        .get(request_id)
+                        .map(|s| s.as_str())
+                        .unwrap_or("GET");
+                    if let Some(expected_method) = method_filter {
+                        if !resp_method.eq_ignore_ascii_case(expected_method) {
+                            continue;
+                        }
+                    }
+
+                    let resource_type = event
+                        .params
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Other");
+
+                    return Ok(json!({
+                        "url": resp_url,
+                        "method": resp_method,
+                        "status": status,
+                        "resourceType": resource_type,
+                    }));
+                }
+            }
+            Ok(Err(_)) => {
+                return Err("Event channel closed".to_string());
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Timeout waiting for network response matching '{}'",
+                    url_pattern
+                ));
+            }
+        }
+    }
+}
+
 async fn handle_http_credentials(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -26876,6 +26998,82 @@ pub(crate) mod tests {
                 .unwrap(),
             json!({"hasDialog":false})
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn network_wait_matches_direct_page_events() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let events = if cmd["method"] == "Runtime.evaluate" {
+                    vec![
+                        json!({"sessionId":"other", "method":"Network.responseReceived", "params":{"requestId":"r0", "type":"Fetch", "response":{"url":"https://page.test/api/items", "status":500}}}),
+                        json!({"method":"Network.requestWillBeSent", "params":{"requestId":"r1", "request":{"url":"https://page.test/api/items", "method":"POST"}}}),
+                        json!({"method":"Network.responseReceived", "params":{"requestId":"r1", "type":"Fetch", "response":{"url":"https://page.test/api/items", "status":201}}}),
+                    ]
+                } else {
+                    vec![]
+                };
+                let response = json!({"id":cmd["id"], "result":{}});
+                for event in [response].into_iter().chain(events) {
+                    ws.send(event.to_string().into()).await.unwrap();
+                }
+            }
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::connect_cdp_direct(&url).await.unwrap());
+        state.request_tracking = true;
+        let client = state.browser.as_ref().unwrap().client.clone();
+        let cmd = json!({"urlPattern":"/api/items", "method":"POST", "timeout":3000});
+        let (result, _) = tokio::join!(handle_network_wait(&cmd, &mut state), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            client
+                .send_command_no_params("Runtime.evaluate", None)
+                .await
+        });
+        assert_eq!(
+            result.unwrap(),
+            json!({"url":"https://page.test/api/items", "method":"POST", "status":201, "resourceType":"Fetch"})
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn network_wait_without_timeout_uses_session_default() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let cmd: Value = serde_json::from_str(&text).unwrap();
+                let response = json!({"id":cmd["id"], "result":{}});
+                ws.send(response.to_string().into()).await.unwrap();
+            }
+        });
+        let mut state = DaemonState::new();
+        state.browser = Some(BrowserManager::connect_cdp_direct(&url).await.unwrap());
+        state.request_tracking = true;
+        state.default_timeout_ms = 200;
+        let cmd = json!({"urlPattern":"/never"});
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_network_wait(&cmd, &mut state),
+        )
+        .await
+        .expect("network wait should stop at the session default timeout");
+        assert!(result.unwrap_err().starts_with("Timeout waiting"));
         server.abort();
     }
 
