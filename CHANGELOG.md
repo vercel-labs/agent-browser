@@ -1,8 +1,84 @@
 # agent-browser
 
-## 0.45.0
+## 0.45.1
 
 <!-- release:start -->
+
+### New Features
+
+- Added **post-action delta observations (`--observe`)**: opt in via `--observe`, `AGENT_BROWSER_OBSERVE`, `observe` in config, or the typed `observe` argument on 30 page-changing MCP tools and `batch` to return bounded multi-hunk snapshot deltas after actions and `wait` commands, settle triggered CDP requests while surfacing failed HTTP responses and uncaught page errors, and render compact `treeChange`-only deltas as readable diffs (#2881, #2886, #2927, #2928, #2929, #2934)
+- Added **experimental `poppy join`**: connect a launched Chrome session to a site's Personal Agent Protocol Session via `/.well-known/poppy.json` inside an isolated browser context pinned to validated addresses through a local egress proxy with WebRTC transport confinement and fail-closed cleanup (#2650, #2855)
+- Added **snapshot refs on WebDriver backends**: `snapshot`, `snapshot -i`, `click`, `hover`, and `fill` now support `@eN` refs across open shadow roots and iframes on Ladybird, Safari, and iOS, alongside broader WebDriver Classic parity for forms, input, tabs, owned pin-tab state, frame resync, and `state_load` (#2754, #2876)
+- Added **BFCache snapshot ref preservation**: `back` and `forward` now use event-driven CDP history navigation and preserve cached snapshot refs across Back/Forward Cache restores, reporting `refsValid` in JSON and `(refs valid)` in CLI output (#2772)
+- Added **protocol-agnostic provider plugins and `--capabilities`**: pass W3C or vendor capabilities with `--capabilities` or `AGENT_BROWSER_CAPABILITIES`, return `endpoint`, `headers`, and `capabilities` from `browser.provider` plugins (keeping `cdpUrl` aliases), pass `headers` and `capabilities` to MCP `agent_browser_connect`, and support wire-probing `connect` and automatic Classic-to-BiDi `WebDriverClient` upgrades (#2874, #2875, #2877)
+- Added **concurrent session limits (`--max-sessions`)**: cap active concurrent sessions via `--max-sessions`, `AGENT_BROWSER_MAX_SESSIONS`, or `maxSessions` in config, with admission checks, restart reservation, close exemptions, and MCP propagation (#2898)
+- Added **in-place `--capture flow` activation**: enable flow capture on running local Chrome and attached `--cdp` sessions without relaunching the browser, recording the enabling command as step 1 while preserving active user HAR recordings (#2945)
+- Added **smooth scrolling controls and scroll settling**: disabled smooth scrolling by default on Chrome and Firefox launches with `--smooth-scrolling` (`AGENT_BROWSER_SMOOTH_SCROLLING`, `smoothScrolling`, and MCP `open`) to opt back in, made programmatic and internal scrolls instant and frame-aware, and waited for scrolling to settle after input commands on Chrome and Firefox (#2830, #2831, #2832, #2833)
+- Added **concise MCP confirmations**: routine MCP action tools now return short one-line text confirmations in `content[0].text` while keeping `structuredContent.response` intact and falling back to full JSON when lifecycle diagnostics or extra fields are present (#2930)
+
+### Security
+
+- **Action policy enforcement**: mapped every dispatched protocol action to its documented policy category across `ActionPolicy`, the daemon, and `--confirm-actions`, gating `wait --fn`/`waitforfunction` as `evaluate`, `record`/`auth` URLs as `navigate`, splitting keyboard typing (`fill`) from raw key events (`interact`), and routing policy-gated state commands through the daemon (#2896)
+- **Credential origin guard**: enforced the credential origin guard when `auth login` runs its default login navigation (#2835)
+- **Firefox owned-launch lockdown**: re-enabled DevTools prompts and locked down remote debugging after owned Firefox launches verify their nonce, and rejected insecure owned Firefox launches on Windows (#2751, #2829)
+
+### Bug Fixes
+
+- Fixed **flow verification and replay safety**: detected HTTP 200 soft errors during `flow run` verification (#2938), refused ambiguous targets (`@eN` refs, ordinal locators, positional CSS, XPath) before launching Chrome on write-flow replays (#2937), wrote flow files atomically with `0600` permissions while masking personal parameter examples in hints and errors (#2944), recorded element locators with duplicate ordinals, and gated flow capture and replay against the resolved protocol (#2917, #2919)
+- Fixed **cold Chrome startup, local port races, and inspect attach**: drained Chrome stderr from launch, bounded launch and connection setup under a single 30s deadline, tied navigation waits to their loader ID, cached CVE checks in the background (#2911), retried local WebDriver, Lightpanda, and Obscura launches when their chosen port was taken (#2916), and kept `agent-browser inspect` waiting for `Target.attachToTarget` when the raw CDP channel lagged (#2951)
+- Fixed **proxy routing, CA trust, and platform launches**: tunneled remote CDP HTTP discovery and WebSocket connections through `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (#2895), propagated `--use-system-ca`, `--ca-cert`, and `SSL_CERT_FILE` to provider API calls and CDP connections (#2774), added `linux-arm64` support and an AppArmor user-namespace hint to Chrome installation and launch (#2773), seeded `Local State` on Windows to skip blank-password logon probes (#2776), and reported `relaunchedBrowser: true` when a pre-launch settings change closed the browser (#2759)
+- Fixed **machine-readable engine and driver error codes**: attached stable codes (`engine_not_installed`, `engine_unsupported_version`, `driver_not_installed`, `driver_failed_to_start`, `remote_automation_disabled`, `unknown_engine`, `unknown_provider`, `action_unsupported`) across CLI, batch, and MCP (#2921)
+- Fixed **attach socket handling, daemon restarts, and crashed targets**: reused attach sockets, probed discarded tabs concurrently, bounded WebMCP probes, preserved slow external sockets, added Zen browser support (#2840), kept attach intent across daemon restarts, answered idle `close` without starting a daemon, applied `--pin-tab` on launched browsers, slimmed profile copies (#2857), and failed commands immediately when a page crashes or its target detaches (#2775)
+- Fixed **tabs, frames, and state isolation**: followed new tabs only during activating commands (#2603), kept peer-pinned tabs visible in `tab list` without attaching, activating, or closing them (#2815), sent `Target.closeTarget` before mutating tab state (#2816), honored selected frames across process swaps in `wait` (#2864), fell back to top-level frame selectors when switching sibling iframes (#2758), gated frame and screencast capabilities by protocol (#2918), and matched `state clear` and `--restore` to exact session names (#2177)
+- Fixed **snapshots, diffing, elements, and input**: scoped CDP, BiDi, and WebDriver snapshots to the topmost open modal dialog and stopped printing `null` for missing `get attr` text values (#2894, #2910), read shadowed DOM properties through their prototypes (#2909), disambiguated long-prefix hints and filtered scoped snapshot refs without dropping `RefMap` entries (#2837), supported `diff url` and `diff screenshot` over BiDi (#2920), fixed pseudo-element clicks, hidden checkbox labels, `aria-disabled`, `text=` selectors, shadow DOM semantic locators (#2836), macOS `Meta+a` select-all, dialog-safe `press` recovery (#2838), and `find` flags placed before the action (#2933)
+- Fixed **network, downloads, console, recording, and BiDi**: recorded failed requests in `requests`, HAR, and BiDi flows (#2914), blocked anchor downloads while offline and covered PDFs with `--allowed-domains` (#2897), preserved download `context` and `suggestedFilename` across repeated `willBegin` events (#2952), kept source URLs on CDP page exceptions (#2913), demoted Gecko diagnostics out of page `errors` (#2912), refused BiDi commands whose required event groups were rejected (#2915), isolated paste in Firefox's BiDi sandbox (#2751), held the latest video frame across encoder stalls with `ffmpeg < 5.1` fallback (#2762), kept recording clicks on target at emulated DPR (#2761), and scoped `trace stop` and `profiler stop` to the recorder that started the session (#2763)
+- Fixed **CLI, MCP, and `doctor` diagnostics**: added JS dialog tools to the core MCP profile, scoped MCP sessions unambiguously, extended `maxOutput` and content boundaries to batch items and diagnostic text (#2858), fixed `get attr`/`request_detail` output, `screenshot` format/viewport, `read` charset decoding, header validation, and `edge://` URLs (#2839), read the full piped stdin prompt in `chat` (#2949), printed dedicated `auth` and `trace start` success messages (#2943), printed the binary name once in usage errors (#2955), kept `--capabilities` for `plugin add` (#2932), surfaced credential `userMessage`, made stream enable idempotent, fixed `react renders` bailouts (#2841), and checked socket directory writability with effective process credentials in `doctor` (#2942)
+
+### Contributors
+
+- @7487
+- @Afloat16
+- @Apurvsheldiya25
+- @Bella-rab
+- @J-H99
+- @JohnnyDangerously
+- @MaxWang007
+- @Oscar-Williams
+- @Railly
+- @Sidreyas
+- @ULLAS187
+- @Yi-111-a
+- @ZhYGuoL
+- @alexeypolitov
+- @brandon-julio-t
+- @cavalcanticampos
+- @coldsmirk
+- @dwin-gharibi
+- @flipcyde101
+- @hoangtuan2k5
+- @holny
+- @jadenfix
+- @jaramosperez
+- @kanishksingh01
+- @kassens
+- @lahfir
+- @las7
+- @lisa0314
+- @pei711
+- @pqminh27
+- @sanjaibalajee
+- @shtefcs
+- @sx4im
+- @tiennm99
+- @umer-2k1
+- @wasabihu
+- @yunhao-tech
+- @zhangkom
+- @zichen0116
+
+<!-- release:end -->
+
+## 0.45.0
 
 ### New Features
 
@@ -54,8 +130,6 @@
 - @sx4im
 - @thecodeartificerX
 - @yusufgngor
-
-<!-- release:end -->
 
 ## 0.44.0
 
