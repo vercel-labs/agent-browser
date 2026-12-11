@@ -721,17 +721,22 @@ fn unreached_param(
         if value.is_empty() {
             return false;
         }
+        if !bounded {
+            let needle = [value.to_string()];
+            return pool.iter().any(|text| holds_secret(text, &needle));
+        }
         let encoded = urlencoding::encode(value).into_owned();
         let plus = encoded.replace("%20", "+");
-        let needles = [value, encoded.as_str(), plus.as_str()];
+        let escaped = serde_json::to_string(value).unwrap_or_default();
+        let escaped = escaped.trim_matches('"');
+        let needles = [value, encoded.as_str(), plus.as_str(), escaped];
         pool.iter().any(|text| {
-            needles.iter().any(|needle| {
-                if bounded {
-                    contains_at_boundary(text, needle)
-                } else {
-                    text.contains(needle)
-                }
-            })
+            needles
+                .iter()
+                .any(|needle| contains_at_boundary(text, needle))
+                || decoded_forms(text)
+                    .iter()
+                    .any(|decoded| contains_at_boundary(decoded, value))
         })
     };
     for (name, value) in explicit {
@@ -817,8 +822,11 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     let base = base_domain(&host);
     let policy = HostPolicy::from_start(&start);
     // Values typed into ordinary fields are params: the step keeps a
-    // placeholder, and a `--param` with the same value names it.
+    // placeholder, and a `--param` with the same value names it. `all_typed`
+    // keeps every typed value in the saved range (even when `--param` also
+    // names it) so residual-literal checks cover every typed input.
     let mut typed: Vec<(String, String)> = Vec::new();
+    let mut all_typed: Vec<(String, String)> = Vec::new();
     let mut renames: Vec<(String, String)> = Vec::new();
     for (name, value, seq) in &input.recorder.typed {
         if !input.commands.iter().any(|(s, _)| s == seq) {
@@ -829,6 +837,9 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             if *explicit != name && !renames.iter().any(|(from, _)| *from == name) {
                 renames.push((name, explicit.clone()));
             }
+            if !all_typed.iter().any(|(n, v)| n == explicit && v == value) {
+                all_typed.push((explicit.clone(), value.clone()));
+            }
             continue;
         }
         if input.params.iter().any(|(n, _)| *n == name) {
@@ -837,7 +848,10 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
             name = renamed;
         }
         if !typed.iter().any(|(n, _)| *n == name) {
-            typed.push((name, value.clone()));
+            typed.push((name.clone(), value.clone()));
+        }
+        if !all_typed.iter().any(|(n, v)| *n == name && v == value) {
+            all_typed.push((name, value.clone()));
         }
     }
     let commands: Vec<(u64, Value)> = input
@@ -1201,7 +1215,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     // A `--param` that no saved request or replayed command can carry would be
     // dropped from the run, so the save refuses instead of writing a flow that
     // quietly sends the recorded value.
-    if let Some(message) = unreached_param(&flow, input.params, &typed) {
+    if let Some(message) = unreached_param(&flow, input.params, &all_typed) {
         return Err(message);
     }
 
@@ -8579,6 +8593,58 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("typed param email"), "{err}");
         assert!(!err.contains("alice@example.com"), "{err}");
+
+        // Even when an explicit `--param` also names the typed email and one
+        // request parameterizes it, a composite query/form occurrence still
+        // refuses to save (including lowercase percent-encoding).
+        let mut r2 = FlowRecorder::default();
+        r2.begin_capture(None);
+        r2.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r2.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#email", "value": "alice@example.com" }),
+            None,
+            Some(&traits("email", "", "email")),
+        );
+        r2.tag_now("q1");
+        let q1 = entry(
+            "q1",
+            "https://app.test/api/check?contact=alice%40example.com",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        r2.tag_now("q2");
+        let mut q2 = entry(
+            "q2",
+            "https://app.test/api/search?filter=email%3aalice%40example.com",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        q2.method = "POST".to_string();
+        q2.post_data = Some("filter=user%3aalice%40example.com".to_string());
+        let explicit = vec![("contact".to_string(), "alice@example.com".to_string())];
+        let err2 = build_flow_value(SaveInput {
+            name: "audit",
+            recorder: &r2,
+            commands: &r2.commands,
+            description: None,
+            entries: &[q1, q2],
+            params: &explicit,
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err2.contains("typed param contact"), "{err2}");
+        assert!(!err2.contains("alice@example.com"), "{err2}");
     }
 
     #[test]
