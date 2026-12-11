@@ -1918,6 +1918,248 @@ async fn e2e_snapshot_and_click_ref() {
     assert_success(&resp);
 }
 
+const OBSERVE_FIXTURE_PAGE: &str = "<!doctype html><title>Observe fixture</title>\
+<button id=\"post\">Post</button><button id=\"fail\">Fail</button>\
+<ul id=\"comments\"></ul>\
+<script>\
+document.getElementById('post').addEventListener('click', () => {\
+  fetch('/api/comment', { method: 'POST' }).then(() => {\
+    const item = document.createElement('li');\
+    item.textContent = 'posted';\
+    document.getElementById('comments').appendChild(item);\
+  });\
+});\
+document.getElementById('fail').addEventListener('click', () => {\
+  fetch('/api/fail').catch(() => {});\
+  throw new Error('boom from the click handler');\
+});\
+</script>";
+
+/// A page whose own load starts the slow POST and then adds an interactive
+/// control, so the very first observed command on a freshly launched browser has
+/// work to settle and a DOM change the snapshot can prove.
+const OBSERVE_COLD_PAGE: &str = "<!doctype html><title>Observe cold</title>\
+<button id=\"post\">Post</button><div id=\"comments\"></div>\
+<script>\
+window.addEventListener('load', () => {\
+  fetch('/api/comment', { method: 'POST' }).then(() => {\
+    const loaded = document.createElement('button');\
+    loaded.id = 'loaded';\
+    loaded.textContent = 'Loaded Data';\
+    document.getElementById('comments').appendChild(loaded);\
+  });\
+});\
+</script>";
+
+struct ObserveFixture {
+    base_url: String,
+    posts: Arc<AtomicUsize>,
+    /// Aborts the accept loop and its connections when the test ends.
+    _server: LazyServer,
+}
+
+/// Serves the observe fixture, a slow POST that counts itself, and a failing GET.
+async fn start_observe_fixture_server() -> ObserveFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counter = posts.clone();
+    let handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve_observe_fixture(stream, counter.clone()));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+    ObserveFixture {
+        base_url,
+        posts,
+        _server: LazyServer(handle),
+    }
+}
+
+async fn serve_observe_fixture(mut stream: tokio::net::TcpStream, posts: Arc<AtomicUsize>) {
+    let request = read_request_head(&mut stream).await;
+    let mut request_line = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let method = request_line.next().unwrap_or_default();
+    let path = request_line.next().unwrap_or("/");
+    let (status, body) = match (method, path) {
+        ("POST", "/api/comment") => {
+            posts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+            ("200 OK", "ok".to_string())
+        }
+        ("GET", "/api/fail") => ("500 Internal Server Error", "nope".to_string()),
+        ("GET", "/cold.html") => ("200 OK", OBSERVE_COLD_PAGE.to_string()),
+        ("GET", "/") => ("200 OK", OBSERVE_FIXTURE_PAGE.to_string()),
+        _ => ("404 Not Found", "not found".to_string()),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_waits_for_async_fetch_before_snapshot() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": fixture.base_url }),
+            &mut state,
+        )
+        .await,
+    );
+    // A first delta snapshot becomes the baseline the observation continues, and
+    // it keeps text-only nodes so the fetched row is part of the tree.
+    assert_success(
+        &execute_command(
+            &json!({ "id": "3", "action": "snapshot", "delta": true }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#post", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let observation = &get_data(&resp)["observation"];
+    assert_eq!(
+        fixture.posts.load(Ordering::SeqCst),
+        1,
+        "the server must have handled the POST the click started: {resp}"
+    );
+    assert_eq!(observation["network"]["settled"], true, "{resp}");
+    assert!(
+        observation["network"]["requests"].as_u64().unwrap_or(0) >= 1,
+        "the settle step must report the request it waited on: {resp}"
+    );
+    assert!(
+        observation.to_string().contains("posted"),
+        "the delta must include the row the fetch rendered: {resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_reports_failed_fetch_and_page_error() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": fixture.base_url }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "click", "selector": "#fail", "observe": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let network = &get_data(&resp)["observation"]["network"];
+    let failed = network["failed"].as_array().cloned().unwrap_or_default();
+    assert!(
+        failed.iter().any(|entry| entry["status"] == 500
+            && entry["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("/api/fail"))),
+        "{resp}"
+    );
+    let errors = network["pageErrors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.as_str().is_some_and(|text| text.contains("boom"))),
+        "{resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
+/// A cold `open` has no browser until the command itself launches one, so its
+/// observation tap has to open after that implicit launch, before the action.
+#[tokio::test]
+#[ignore]
+async fn e2e_observe_first_command_after_implicit_launch_settles() {
+    let fixture = start_observe_fixture_server().await;
+    let mut state = DaemonState::new();
+    assert!(state.browser.is_none());
+
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "navigate",
+            "url": format!("{}cold.html", fixture.base_url),
+            "headless": true,
+            "observe": true,
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(
+        fixture.posts.load(Ordering::SeqCst),
+        1,
+        "the page must have started its own POST: {resp}"
+    );
+    let network = &get_data(&resp)["observation"]["network"];
+    assert_eq!(network["settled"], true, "{resp}");
+    assert!(
+        network["requests"].as_u64().unwrap_or(0) >= 1,
+        "an implicit launch must not lose the observation tap: {resp}"
+    );
+    assert!(
+        network["waitedMs"].as_u64().unwrap_or(0) > 0,
+        "the observation must have waited for the page's own request: {resp}"
+    );
+    // The cold command's own snapshot, not a later read, holds the fetched DOM.
+    assert!(
+        observe_data(&resp)["snapshot"]
+            .to_string()
+            .contains("Loaded Data"),
+        "the observation snapshot must include the control the fetch added: {resp}"
+    );
+    assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_snapshot_refs_survive_dom_updates_and_never_recycle() {
@@ -34088,6 +34330,291 @@ async fn e2e_flow_replay_runs_once_per_run() {
         "an items request went out without the session value: {items:#?}"
     );
     let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+}
+
+/// A write recorded from one of two identically named controls cannot be
+/// replayed: the replay refuses before it launches a browser or starts a
+/// capture, so the site never sees the request. A uniquely named control
+/// replays and sends the one request it recorded.
+#[tokio::test]
+#[ignore]
+async fn e2e_flow_refuses_ambiguous_write_replay() {
+    const PAGE: &str = r#"<!doctype html><html><body>
+<button class="del" data-row="1">Delete</button>
+<button class="del" data-row="2">Delete</button>
+<button id="row2" data-row="2">Delete Row 2</button>
+<script>
+for (const button of document.querySelectorAll("button")) {
+  button.addEventListener("click", () => {
+    fetch("/api/delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ row: button.dataset.row }),
+    });
+  });
+}
+</script>
+</body></html>"#;
+
+    /// Reads one request, head and body, so a POST payload can be asserted.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        const MAX: usize = 32 * 1024;
+        const STALL: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            if data.len() >= MAX {
+                break;
+            }
+            match tokio::time::timeout(STALL, stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => data.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    async fn serve(
+        mut stream: tokio::net::TcpStream,
+        posts: Arc<Mutex<Vec<String>>>,
+        page: &'static str,
+    ) {
+        let request = read_request(&mut stream).await;
+        let split = request.find("\r\n\r\n").map(|at| at + 4).unwrap_or(0);
+        let head = &request[..split];
+        let body = request[split..].to_string();
+        let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let route = path.split('?').next().unwrap_or("");
+        let (status, ctype, reply) = match (method.as_str(), route) {
+            ("GET", "/") => ("200 OK", "text/html", page),
+            ("POST", "/api/delete") => {
+                posts.lock().unwrap().push(body);
+                ("200 OK", "application/json", r#"{"deleted":true}"#)
+            }
+            _ => ("404 Not Found", "application/json", "{}"),
+        };
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            status,
+            ctype,
+            reply.len(),
+            reply
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_posts = posts.clone();
+    let server = LazyServer(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    connections.spawn(serve(stream, server_posts.clone(), PAGE));
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard = EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+    guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+    let mut state = DaemonState::new();
+    state.policy = None;
+    state.confirm_actions = None;
+    let mut n = 0;
+    fn run(n: &mut u32, mut cmd: Value) -> Value {
+        *n += 1;
+        cmd["id"] = json!(format!("a{}", n));
+        cmd
+    }
+    /// Waits for the clicks to be answered, so each step is saved with its write.
+    async fn answers(state: &mut DaemonState, posts: &Mutex<Vec<String>>, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while posts.lock().unwrap().len() < want && std::time::Instant::now() < deadline {
+            let _ = state.drain_cdp_events_background().await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        settle_responses(state).await;
+    }
+
+    for cmd in [
+        json!({ "action": "launch", "headless": true, "capture": ["flow"] }),
+        json!({ "action": "navigate", "url": format!("{site}/") }),
+    ] {
+        assert_success(&exec(&run(&mut n, cmd), &mut state).await);
+    }
+    let snapshot = exec(&run(&mut n, json!({ "action": "snapshot" })), &mut state).await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"].as_object().unwrap().clone();
+    let mut named: Vec<(usize, String, String)> = refs
+        .iter()
+        .map(|(reference, meta)| {
+            (
+                reference
+                    .trim_start_matches('e')
+                    .parse::<usize>()
+                    .unwrap_or(0),
+                meta["name"].as_str().unwrap_or_default().to_string(),
+                reference.clone(),
+            )
+        })
+        .filter(|(_, name, _)| name == "Delete" || name == "Delete Row 2")
+        .collect();
+    named.sort();
+    let deletes_named: Vec<&(usize, String, String)> = named
+        .iter()
+        .filter(|(_, name, _)| name == "Delete")
+        .collect();
+    assert_eq!(deletes_named.len(), 2, "two Delete buttons: {named:?}");
+    let ambiguous = format!("@{}", deletes_named[1].2);
+    let unique = named
+        .iter()
+        .find(|(_, name, _)| name == "Delete Row 2")
+        .map(|(_, _, reference)| format!("@{reference}"))
+        .expect("the uniquely named button");
+
+    let click = exec(
+        &run(&mut n, json!({ "action": "click", "selector": ambiguous })),
+        &mut state,
+    )
+    .await;
+    assert_success(&click);
+    answers(&mut state, &posts, 1).await;
+    let seq = click["recorded"]["seq"].as_u64().expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "del", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let path = dir.path().join("127.0.0.1").join("del.json");
+    let mut flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        flow["steps"][0]["command"]["locator"],
+        json!({ "role": "button", "name": "Delete", "exact": true, "index": 1 }),
+        "the recording keeps the ordinal: {flow}"
+    );
+    assert!(
+        flow["steps"][0]["command"]["selector"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('@')),
+        "the recorded selector stays beside the locator: {flow}"
+    );
+    let writes = flow["writes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(writes.len(), 1, "the click sends one write: {flow}");
+    assert_eq!(writes[0]["step"], 1, "the write names its step: {flow}");
+    flow["output"] = writes[0]["id"].clone();
+    flow["steps"][0]["requests"][0]["tier"] = json!("replay");
+    std::fs::write(&path, serde_json::to_string(&flow).unwrap()).unwrap();
+
+    let click = exec(
+        &run(&mut n, json!({ "action": "click", "selector": unique })),
+        &mut state,
+    )
+    .await;
+    assert_success(&click);
+    answers(&mut state, &posts, 2).await;
+    let seq = click["recorded"]["seq"].as_u64().expect("a recorded click");
+    let saved = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_save", "name": "row2", "from": seq, "to": seq }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&saved);
+    let path = dir.path().join("127.0.0.1").join("row2.json");
+    let mut flow: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        flow["steps"][0]["command"]["locator"],
+        json!({ "role": "button", "name": "Delete Row 2", "exact": true }),
+        "a unique name records no ordinal: {flow}"
+    );
+    let writes = flow["writes"].as_array().cloned().unwrap_or_default();
+    assert_eq!(writes.len(), 1, "the click sends one write: {flow}");
+    flow["output"] = writes[0]["id"].clone();
+    flow["steps"][0]["requests"][0]["tier"] = json!("replay");
+    std::fs::write(&path, serde_json::to_string(&flow).unwrap()).unwrap();
+
+    // The session is cold for the refused run: no browser is left to launch
+    // one, and a refused replay must leave it that way.
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    assert!(state.browser.is_none(), "the session closed its browser");
+
+    let refused = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "del", "params": {}, "allowWrite": "all" }),
+        ),
+        &mut state,
+    )
+    .await;
+    let text = refused.to_string();
+    assert_eq!(refused["success"], json!(false), "{refused}");
+    assert!(
+        text.contains("ambiguous element on step 1, on a flow that sends writes")
+            && text.contains("re-record with a uniquely named control or CSS id/testid"),
+        "{refused}"
+    );
+    assert_eq!(
+        posts.lock().unwrap().len(),
+        2,
+        "the refused replay sends nothing: {text}"
+    );
+    assert!(
+        state.browser.is_none(),
+        "a refused replay never launches a browser: {text}"
+    );
+
+    let sent = exec(
+        &run(
+            &mut n,
+            json!({ "action": "flow_run", "name": "row2", "params": {}, "allowWrite": "all" }),
+        ),
+        &mut state,
+    )
+    .await;
+    assert_eq!(sent["data"]["ok"], json!(true), "{sent}");
+    assert!(state.browser.is_some(), "the replay launched a browser");
+    let recorded = posts.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3, "the replayed write is sent once: {sent}");
+    assert_eq!(
+        recorded[2], r#"{"row":"2"}"#,
+        "the replay hits the row 2 control, not row 1: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().all(|b| b.contains(r#""row":"2""#)),
+        "no click ever hit row 1: {recorded:?}"
+    );
+    let _ = exec(&run(&mut n, json!({ "action": "close" })), &mut state).await;
+    drop(server);
 }
 
 #[tokio::test]
