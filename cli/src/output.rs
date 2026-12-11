@@ -3964,6 +3964,7 @@ Usage: agent-browser snapshot [options]
 
 Returns an accessibility tree representation of the page with element
 references (like @e1, @e2) that can be used in subsequent commands.
+WebDriver Classic and BiDi snapshots omit text hidden by CSS, including transparent text and text clipped to a single pixel. Controls below the fold remain reachable.
 Refs can be reused across snapshots. When Chrome restores a document from
 BFCache or navigates within the same document, its previous refs remain valid
 and are validated lazily on use. History commands report refsValid: true when
