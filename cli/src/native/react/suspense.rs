@@ -9,7 +9,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One stack frame as the DevTools backend reports it. For Server Components
 /// `file` is an `about://React/<Env>/<file>?<n>` URL and the position refers
@@ -85,7 +85,7 @@ impl Boundary {
 }
 
 /// A component in an owner chain.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Owner {
     pub name: String,
     pub env: Option<String>,
@@ -329,7 +329,14 @@ pub struct StaticBoundarySummary {
 
 pub fn format_suspense_report(boundaries: &[Boundary], only_dynamic: bool) -> String {
     let report = analyze_boundaries(boundaries);
-    format_report(&report, only_dynamic)
+    let mut out = format_report(&report, only_dynamic);
+    let details = format_boundary_details(boundaries, only_dynamic);
+    if !details.is_empty() {
+        out.truncate(out.trim_end().len());
+        out.push_str("\n\n");
+        out.push_str(&details.join("\n"));
+    }
+    out
 }
 
 fn analyze_boundaries(boundaries: &[Boundary]) -> AnalysisReport {
@@ -777,6 +784,282 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
     lines.join("\n")
 }
 
+/// The `## Boundaries` section: one block per boundary with everything the
+/// collector reports for it. With `only_dynamic` it lists the dynamic holes;
+/// otherwise every boundary, the root included.
+fn format_boundary_details(boundaries: &[Boundary], only_dynamic: bool) -> Vec<String> {
+    let shown: Vec<&Boundary> = tree_order(boundaries)
+        .into_iter()
+        .filter(|b| !only_dynamic || b.is_dynamic_hole())
+        .collect();
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let labels: HashMap<i64, String> = boundaries
+        .iter()
+        .map(|b| (b.id, boundary_label(b)))
+        .collect();
+
+    let mut lines = vec![
+        "## Boundaries".to_string(),
+        format!(
+            "{} in tree order. Times are milliseconds since the page started loading. Stack frames are innermost first.",
+            if only_dynamic {
+                "Dynamic holes"
+            } else {
+                "Every boundary"
+            }
+        ),
+    ];
+    for b in shown {
+        lines.push(String::new());
+        push_boundary_block(&mut lines, b, &labels);
+    }
+    lines
+}
+
+/// Boundaries with each parent before its children and siblings in collector
+/// order. A boundary whose parent was not collected starts its own tree.
+fn tree_order(boundaries: &[Boundary]) -> Vec<&Boundary> {
+    let ids: HashSet<i64> = boundaries.iter().map(|b| b.id).collect();
+    let mut children: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, b) in boundaries.iter().enumerate() {
+        if b.parent_id != b.id && ids.contains(&b.parent_id) {
+            children.entry(b.parent_id).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+
+    let mut visited = vec![false; boundaries.len()];
+    let mut out: Vec<&Boundary> = Vec::with_capacity(boundaries.len());
+    let mut pending: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(i) = pending.pop() {
+        if std::mem::replace(&mut visited[i], true) {
+            continue;
+        }
+        out.push(&boundaries[i]);
+        if let Some(kids) = children.get(&boundaries[i].id) {
+            pending.extend(kids.iter().rev());
+        }
+    }
+    // Boundaries only reachable through a parent cycle still get printed.
+    for (i, b) in boundaries.iter().enumerate() {
+        if !visited[i] {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn boundary_label(b: &Boundary) -> String {
+    format!("{} (id {})", b.name.as_deref().unwrap_or("(unnamed)"), b.id)
+}
+
+fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i64, String>) {
+    lines.push(format!("### {}", boundary_label(b)));
+    if b.parent_id == 0 {
+        lines.push("- Parent: none, this is the root boundary (the shell)".to_string());
+    } else {
+        let parent = labels
+            .get(&b.parent_id)
+            .cloned()
+            .unwrap_or_else(|| format!("id {}", b.parent_id));
+        lines.push(format!("- Parent: {}", parent));
+    }
+    lines.push(format!(
+        "- State: {}",
+        if b.is_suspended {
+            "suspended, showing its fallback"
+        } else {
+            "resolved"
+        }
+    ));
+    if !b.environments.is_empty() {
+        lines.push(format!("- Environments: {}", b.environments.join(", ")));
+    }
+    if let Some(key) = &b.key {
+        lines.push(format!("- Key: {}", code(key)));
+    }
+    if let Some(fallback) = &b.fallback {
+        lines.push(format!("- Fallback: {}", code(fallback)));
+    }
+    if let Some(end) = b.end_time {
+        lines.push(format!("- Last suspender finished: {} ms", number(end)));
+    }
+    lines.push(format!(
+        "- Suspenders not shared with an ancestor: {}",
+        if b.has_unique_suspenders { "yes" } else { "no" }
+    ));
+    lines.push(format!(
+        "- Rects: {}",
+        match b.rects.as_deref() {
+            None => "not measured".to_string(),
+            Some([]) => "none".to_string(),
+            Some(rects) => rects
+                .iter()
+                .map(|r| format!(
+                    "x={} y={} width={} height={}",
+                    number(r.x),
+                    number(r.y),
+                    number(r.width),
+                    number(r.height)
+                ))
+                .collect::<Vec<_>>()
+                .join("; "),
+        }
+    ));
+    push_stack(lines, "", "Created at", b.stack.as_deref());
+    if !b.owners.is_empty() {
+        lines.push("- Owners, nearest first:".to_string());
+        for owner in &b.owners {
+            lines.push(format!("  - {}", owner_label(owner)));
+            for frame in owner.stack.iter().flatten() {
+                lines.push(format!("    - {}", frame_text(frame)));
+            }
+        }
+    }
+    if let Some(reason) = &b.unknown_suspenders {
+        lines.push(format!("- Unknown suspenders: {}", reason));
+    }
+
+    if b.suspended_by.is_empty() {
+        lines.push("- Suspended by: nothing recorded".to_string());
+        return;
+    }
+    // Stable sort: suspenders without an end time keep their place at the end.
+    let mut suspenders: Vec<&Suspender> = b.suspended_by.iter().collect();
+    suspenders.sort_by(|a, b| match (a.end, b.end) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    lines.push(String::new());
+    lines.push(format!(
+        "Suspended by {}, in order of completion:",
+        suspenders.len()
+    ));
+    lines.push(String::new());
+    for (i, s) in suspenders.iter().enumerate() {
+        push_suspender(lines, i + 1, s);
+    }
+}
+
+fn push_suspender(lines: &mut Vec<String>, index: usize, s: &Suspender) {
+    const INDENT: &str = "   ";
+    lines.push(format!("{}. {}", index, s.name));
+    if let Some(status) = &s.status {
+        lines.push(format!("{}- Status: {}", INDENT, status));
+    }
+    let time = match (s.start, s.end) {
+        (Some(start), Some(end)) => Some(format!(
+            "{} ms to {} ms ({} ms)",
+            number(start),
+            number(end),
+            number(end - start)
+        )),
+        (Some(start), None) => Some(format!("started at {} ms, not finished", number(start))),
+        (None, Some(end)) => Some(format!("finished at {} ms", number(end))),
+        (None, None) if s.duration > 0 => Some(format!("took {} ms", s.duration)),
+        (None, None) => None,
+    };
+    if let Some(time) = time {
+        lines.push(format!("{}- Time: {}", INDENT, time));
+    }
+    if let Some(bytes) = s.byte_size {
+        lines.push(format!("{}- Size: {} bytes", INDENT, bytes));
+    }
+    if let Some(env) = &s.env {
+        lines.push(format!("{}- Environment: {}", INDENT, env));
+    }
+    if !s.description.is_empty() {
+        lines.push(format!("{}- Description: {}", INDENT, code(&s.description)));
+    }
+    if !s.value.is_empty() {
+        lines.push(format!("{}- Value: {}", INDENT, code(&s.value)));
+    }
+
+    push_stack(lines, INDENT, "Started at", s.stack.as_deref());
+    let await_label = match &s.await_env {
+        Some(env) => format!("Awaited in {} at", env),
+        None => "Awaited at".to_string(),
+    };
+    push_stack(lines, INDENT, &await_label, s.await_stack.as_deref());
+
+    let same_owner = s.owner.is_some() && s.owner == s.await_owner;
+    if same_owner {
+        push_owner(lines, INDENT, "Started and awaited by", s.owner.as_ref());
+    } else {
+        push_owner(lines, INDENT, "Started by", s.owner.as_ref());
+        push_owner(lines, INDENT, "Awaited by", s.await_owner.as_ref());
+    }
+}
+
+/// A labeled list of frames. Prints nothing for a missing or empty stack.
+fn push_stack(lines: &mut Vec<String>, indent: &str, label: &str, stack: Option<&[StackFrame]>) {
+    let Some(frames) = stack.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    lines.push(format!("{}- {}:", indent, label));
+    for frame in frames {
+        lines.push(format!("{}  - {}", indent, frame_text(frame)));
+    }
+}
+
+/// A component and where its JSX was created.
+fn push_owner(lines: &mut Vec<String>, indent: &str, label: &str, owner: Option<&Owner>) {
+    let Some(owner) = owner else {
+        return;
+    };
+    let text = format!("{} {}", label, owner_label(owner));
+    match owner.stack.as_deref().filter(|s| !s.is_empty()) {
+        Some(frames) => push_stack(
+            lines,
+            indent,
+            &format!("{}, rendered at", text),
+            Some(frames),
+        ),
+        None => lines.push(format!("{}- {}", indent, text)),
+    }
+}
+
+fn owner_label(owner: &Owner) -> String {
+    match &owner.env {
+        Some(env) => format!("{} ({})", owner.name, env),
+        None => owner.name.clone(),
+    }
+}
+
+fn frame_text(frame: &StackFrame) -> String {
+    let function = if frame.function.is_empty() {
+        "(anonymous)"
+    } else {
+        &frame.function
+    };
+    code(&format!(
+        "{} ({}:{}:{})",
+        function, frame.file, frame.line, frame.column
+    ))
+}
+
+/// Wraps page-provided text in a Markdown code span on one line.
+fn code(text: &str) -> String {
+    let text = text.replace(['\n', '\r'], " ");
+    if text.contains('`') {
+        format!("`` {} ``", text)
+    } else {
+        format!("`{}`", text)
+    }
+}
+
+/// A number with at most three decimals and no trailing zeros.
+fn number(value: f64) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    format!("{}", rounded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,6 +1464,79 @@ mod tests {
         assert_matches_golden(
             "react_suspense_streaming.only_dynamic.report.md",
             &format_suspense_report(&boundaries, true),
+        );
+    }
+
+    #[test]
+    fn details_list_parents_before_children() {
+        let boundaries = [
+            boundary(1, 0, "Root"),
+            boundary(2, 1, "First"),
+            boundary(3, 1, "Second"),
+            boundary(4, 2, "Nested"),
+            boundary(5, 9, "Orphan"),
+        ];
+        let names: Vec<&str> = tree_order(&boundaries)
+            .iter()
+            .map(|b| b.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names, ["Root", "First", "Nested", "Second", "Orphan"]);
+
+        // A parent cycle must neither hang nor drop a boundary.
+        let cycle = [boundary(1, 2, "A"), boundary(2, 1, "B")];
+        assert_eq!(tree_order(&cycle).len(), 2);
+    }
+
+    #[test]
+    fn details_print_what_was_collected_for_a_suspender() {
+        let mut slow = suspender("fetch");
+        slow.description = "https://example.com/api".to_string();
+        slow.value = "pending `Promise`\n{}".to_string();
+        slow.status = Some("pending".to_string());
+        slow.start = Some(120.0);
+        slow.env = Some("Server".to_string());
+        slow.stack = Some(vec![frame("", "/app/data.ts", 12, 3)]);
+        slow.owner = Some(owner(
+            "Feed",
+            Some(vec![frame("Page", "/app/page.tsx", 7, 5)]),
+        ));
+        slow.await_owner = slow.owner.clone();
+        let mut fast = suspender("cookies");
+        fast.start = Some(10.0);
+        fast.end = Some(12.5);
+        fast.byte_size = Some(64);
+
+        let mut panel = boundary(2, 1, "Panel");
+        panel.is_suspended = true;
+        panel.suspended_by = vec![slow, fast];
+        let report = format_suspense_report(&[boundary(1, 0, "Root"), panel], true);
+        let details = report.split("## Boundaries\n").nth(1).unwrap();
+
+        assert_eq!(
+            details,
+            "Dynamic holes in tree order. Times are milliseconds since the page started loading. Stack frames are innermost first.
+
+### Panel (id 2)
+- Parent: Root (id 1)
+- State: suspended, showing its fallback
+- Suspenders not shared with an ancestor: no
+- Rects: not measured
+
+Suspended by 2, in order of completion:
+
+1. cookies
+   - Time: 10 ms to 12.5 ms (2.5 ms)
+   - Size: 64 bytes
+2. fetch
+   - Status: pending
+   - Time: started at 120 ms, not finished
+   - Environment: Server
+   - Description: `https://example.com/api`
+   - Value: `` pending `Promise` {} ``
+   - Started at:
+     - `(anonymous) (/app/data.ts:12:3)`
+   - Started and awaited by Feed, rendered at:
+     - `Page (/app/page.tsx:7:5)`"
         );
     }
 
