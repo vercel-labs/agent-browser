@@ -159,7 +159,7 @@ agent-browser click "a[href='/login']"
 agent-browser auth login my-app --no-navigate
 ```
 
-`--no-navigate` suppresses only the initial navigation that `auth login` normally performs. An existing active top-level HTTP(S) page is required. Before either credential is filled, agent-browser compares the page origin with the effective credential URL using scheme, host, and effective port. Paths, queries, and fragments may differ. Selector waits, credential filling, submit clicking, and submit-triggered navigation remain unchanged.
+`auth login` normally navigates to the effective credential URL and checks that the loaded page origin matches it. `--no-navigate` suppresses only that initial navigation. An existing active top-level HTTP(S) page is required, and its origin must match the effective credential URL using scheme, host, and effective port. Both modes recheck the origin before each credential-bearing fill. Paths, queries, and fragments may differ. Selector waits, credential filling, submit clicking, and submit-triggered navigation remain unchanged.
 
 The command-level `--url` override takes precedence over stored profile or credential-provider URL metadata. In no-navigation mode it is an expected-origin constraint, not a navigation destination. This supports hosted identity-provider flows:
 
@@ -234,7 +234,7 @@ agent-browser plugin run captcha captcha.solve --payload '{"siteKey":"...","url"
 
 `plugin run` is for `command.run` and custom capabilities. Core capabilities and protocol request types use their dedicated command paths.
 
-Credential resolution, browser launch and cleanup, and launch mutation errors omit plugin response error text and unsupported protocol values from diagnostics. Manifest discovery and `plugin run` retain detailed errors. Plugins remain trusted local executables; this redaction does not sandbox them.
+Credential resolution, browser launch and cleanup, and launch mutation errors omit plugin response error text and unsupported protocol values from diagnostics. A credential plugin that answers `success: false` may opt in to one public message with `userMessage`: a trimmed, non-empty string of at most 240 characters with no control, bidi, or line-separator characters. Raw `error` text and plugin stderr stay redacted. Manifest discovery and `plugin run` retain detailed errors. Plugins remain trusted local executables; this redaction does not sandbox them.
 
 Use `--url`, `--username-selector`, `--password-selector`, and `--submit-selector` on `auth login` to override plugin-provided metadata for the current login only.
 

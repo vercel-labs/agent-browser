@@ -1,16 +1,18 @@
 #[cfg(windows)]
 use super::windows_process::Child;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
+use crate::native::error_code;
 
 pub struct ChromeProcess {
     child: Child,
@@ -20,6 +22,9 @@ pub struct ChromeProcess {
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
     pgid: Option<i32>,
+    /// Final argv passed to Chrome (including launch mutators), checked by
+    /// `poppy join` so raw TLS/proxy switches cannot bypass its refusals.
+    launch_args: Vec<String>,
     /// Private Xvfb server auto-started for headed mode on displayless Linux
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
@@ -60,7 +65,144 @@ impl PreparedNssHome {
     }
 }
 
+/// How long the browser's process group has to empty after SIGKILL, and how
+/// often it is checked while it does.
+#[cfg(unix)]
+const GROUP_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
+const GROUP_EXIT_POLL: Duration = Duration::from_millis(25);
+
+/// Turns a signal result for the browser's process group into an error, ignoring
+/// only a group that is already gone.
+#[cfg(unix)]
+fn group_signal_error(rc: i32) -> Option<String> {
+    if rc == 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    (error.raw_os_error() != Some(libc::ESRCH))
+        .then(|| format!("could not signal the browser process group: {error}"))
+}
+
+/// Waits for every member of the browser's process group to disappear. Only
+/// `ESRCH` confirms the group is empty; any other result, including the `EPERM`
+/// macOS reports while it reaps the killed members, is retried until the bound.
+/// A group that never empties is a kill that cannot be confirmed.
+#[cfg(unix)]
+fn wait_for_process_group_exit(pgid: i32) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + GROUP_EXIT_TIMEOUT;
+    loop {
+        // SAFETY: signal 0 only checks for the group.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        let last_error = (rc != 0).then(std::io::Error::last_os_error);
+        match last_error {
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "the browser process group {pgid} still has live members after {GROUP_EXIT_TIMEOUT:?}"
+                    ));
+                }
+            }
+            Some(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+            Some(error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "could not confirm the browser process group {pgid} exited: {error}"
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(GROUP_EXIT_POLL);
+    }
+}
+
 impl ChromeProcess {
+    /// Builds a handle around a child the test started itself, so tests can check
+    /// that a failed join kills and reaps a real process.
+    #[cfg(all(test, unix))]
+    pub fn for_test(child: Child) -> Self {
+        Self::for_test_in_group(child, None)
+    }
+
+    pub fn launch_args(&self) -> &[String] {
+        &self.launch_args
+    }
+
+    #[cfg(all(test, not(unix)))]
+    pub fn for_test(child: Child) -> Self {
+        Self {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            launch_args: Vec::new(),
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        }
+    }
+
+    /// Test handle that also owns a process group, so a test can check the whole
+    /// tree dies.
+    #[cfg(all(test, unix))]
+    pub fn for_test_in_group(child: Child, pgid: Option<i32>) -> Self {
+        Self {
+            child,
+            ws_url: String::new(),
+            temp_user_data_dir: None,
+            temp_nss_home: None,
+            pgid,
+            launch_args: Vec::new(),
+            #[cfg(target_os = "linux")]
+            xvfb: None,
+        }
+    }
+
+    /// Kills the Chrome process tree and waits for it to exit, so it is reaped
+    /// before this returns. Returns an error when any part of the tree cannot be
+    /// confirmed gone, and leaves `self` usable so the caller can keep the handle
+    /// and try again.
+    pub fn kill_and_wait(&mut self) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+
+        // A child that already exited is reaped below. Its process group can
+        // still hold helper processes, so the group checks run either way.
+        // `try_wait` errors are not read as "exited".
+        match self.child.try_wait() {
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => errors.push(format!("could not check the browser process: {error}")),
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: the group id comes from our own spawned child.
+            let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            errors.extend(group_signal_error(rc));
+        }
+
+        // Killing an already-exited child reports InvalidInput; that is not a
+        // failure to terminate the tree.
+        if let Err(error) = self.child.kill() {
+            if error.kind() != std::io::ErrorKind::InvalidInput {
+                errors.push(format!("could not kill the browser process: {error}"));
+            }
+        }
+
+        if let Err(error) = self.child.wait() {
+            errors.push(format!("could not reap the browser process: {error}"));
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            errors.extend(wait_for_process_group_exit(pgid).err());
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         // On Unix, kill the entire process group to ensure Chrome helper
@@ -352,6 +494,9 @@ pub struct LaunchOptions {
     /// Hide native scrollbars in headless Chromium screenshots by launching
     /// Chrome with `--hide-scrollbars`.
     pub hide_scrollbars: bool,
+    /// Keep native smooth scrolling enabled instead of launching with
+    /// `--disable-smooth-scrolling` (or `general.smoothScroll = false` on Firefox).
+    pub smooth_scrolling: bool,
     /// Initial viewport dimensions used for `--window-size` so the content
     /// area matches the desired viewport from the start.
     pub viewport_size: Option<(u32, u32)>,
@@ -414,6 +559,7 @@ impl Default for LaunchOptions {
             color_scheme: None,
             download_path: None,
             hide_scrollbars: true,
+            smooth_scrolling: false,
             viewport_size: None,
             use_real_keychain: false,
             webgpu: false,
@@ -438,6 +584,7 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         "NetworkServiceInProcess".to_string(),
     ];
     if options.webmcp {
+        enable_features.push("WebMCP".to_string());
         enable_features.push("WebMCPTesting".to_string());
         enable_features.push("DevToolsWebMCPSupport".to_string());
     }
@@ -480,6 +627,10 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         format!("--enable-features={}", enable_features.join(",")),
         "--metrics-recording-only".to_string(),
     ];
+
+    if !options.smooth_scrolling {
+        args.push("--disable-smooth-scrolling".to_string());
+    }
 
     if options.webgpu {
         // WebGPU is not exposed in headless or GPU-blocklisted environments
@@ -581,12 +732,18 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
     args.extend(user_args);
 
     if options.restrict_webrtc {
-        // Append this after user and plugin arguments so an unsafe custom
-        // policy cannot override the containment setting. JavaScript-level
-        // RTCPeerConnection blocking is the primary control; this prevents
-        // direct UDP traffic if page code obtains a native constructor.
-        args.retain(|arg| !arg.starts_with("--force-webrtc-ip-handling-policy="));
-        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+        // Domain-restricted sessions must not leak through native WebRTC.
+        // Ordinary sessions retain their policy choice; Poppy admission checks
+        // for an explicit safe launch policy before allowing a join.
+        args.retain(|arg| webrtc_policy_value(arg).is_none());
+        let policy_index = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.insert(
+            policy_index,
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        );
     }
 
     if should_disable_sandbox(&args) {
@@ -602,6 +759,29 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
         user_data_dir,
         temp_user_data_dir,
     })
+}
+
+/// Chromium accepts both single- and double-dash switches. A bare policy
+/// switch has an empty value and must not count as confinement.
+fn webrtc_policy_value(arg: &str) -> Option<&str> {
+    let switch = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+    #[cfg(windows)]
+    let switch = switch.or_else(|| arg.strip_prefix('/'));
+    let switch = switch?;
+    let (name, value) = switch.split_once('=').unwrap_or((switch, ""));
+    (name == "webrtc-ip-handling-policy").then_some(value)
+}
+
+/// Confirms confinement from the final argv of an owned Chrome, not from
+/// mutable session settings or profile preferences. Conflicting policies fail
+/// closed. Switches after the end-of-options marker cannot establish safety.
+pub(crate) fn has_confined_webrtc(args: &[String]) -> bool {
+    let mut policies = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .filter_map(|arg| webrtc_policy_value(arg));
+    policies.next() == Some("disable_non_proxied_udp")
+        && policies.all(|value| value == "disable_non_proxied_udp")
 }
 
 #[cfg(target_os = "linux")]
@@ -819,13 +999,43 @@ fn local_hostname() -> Option<String> {
     Some(name.to_string_lossy().into_owned())
 }
 
-pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+/// Time each launch attempt may wait for Chrome to publish a DevTools endpoint,
+/// in order: a slow cold start still succeeds, and a start that never answers is
+/// killed and retried with more time.
+const CHROME_STARTUP_ATTEMPTS: [Duration; 2] = [Duration::from_secs(12), Duration::from_secs(18)];
+
+/// Total time a cold start may spend: profile preparation, the launch attempts,
+/// then the CDP dial and target setup that follow. The client sizes its read
+/// timeout from this, so a wedged start still answers in time.
+pub(crate) const CHROME_STARTUP_BUDGET: Duration = Duration::from_secs(30);
+
+/// Pause between launch attempts.
+const CHROME_STARTUP_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// How often the readiness wait checks the endpoint file and the process.
+const CHROME_READINESS_POLL: Duration = Duration::from_millis(50);
+
+/// Prefix Chrome writes to stderr once the DevTools endpoint is listening.
+const DEVTOOLS_LISTENING_PREFIX: &str = "DevTools listening on ";
+
+/// Chrome stderr lines kept for launch diagnostics.
+const STDERR_TAIL_LINES: usize = 64;
+
+/// Time the failure path waits for the stderr reader to flush before reporting.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Launches Chrome and waits for its DevTools endpoint until `deadline`, which
+/// also covers the profile copy this launch needs first.
+pub fn launch_chrome(
+    options: &LaunchOptions,
+    deadline: std::time::Instant,
+) -> Result<ChromeProcess, String> {
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
             let cache_dir = crate::install::get_browsers_dir();
             format!(
-                "Chrome not found. Checked:\n  \
+                "engine_not_installed: Chrome not found. Checked:\n  \
                  - agent-browser cache: {}\n  \
                  - System Chrome installations\n  \
                  - Puppeteer browser cache\n  \
@@ -853,12 +1063,16 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
                     .to_string()
             })?;
             let resolved = resolve_chrome_profile(&user_data_dir, profile)?;
-            let temp_path = copy_chrome_profile(&user_data_dir, &resolved)?;
+            let temp_path = copy_chrome_profile(&user_data_dir, &resolved, deadline)?;
+            // `temp_path` is a launcher-owned copy, so seeding its copied
+            // Preferences never touches the user's real Chrome profile.
+            let profile_arg = format!("--profile-directory={}", resolved);
+            prepare_profile_preferences(&temp_path, std::slice::from_ref(&profile_arg));
 
             let mut opts = options.clone();
             opts.profile = Some(temp_path.display().to_string());
             opts.use_real_keychain = true;
-            opts.args.push(format!("--profile-directory={}", resolved));
+            opts.args.push(profile_arg);
             profile_temp_dir = Some(temp_path);
             resolved_options = Some(opts);
         }
@@ -866,11 +1080,16 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
 
     let effective_options = resolved_options.as_ref().unwrap_or(options);
 
-    let max_attempts = 3;
+    let max_attempts = CHROME_STARTUP_ATTEMPTS.len();
     let mut last_err = String::new();
 
-    for attempt in 1..=max_attempts {
-        match try_launch_chrome(&chrome_path, effective_options) {
+    for (attempt, attempt_budget) in CHROME_STARTUP_ATTEMPTS.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let budget = attempt_budget.min(remaining);
+        if budget.is_zero() {
+            break;
+        }
+        match try_launch_chrome(&chrome_path, effective_options, budget) {
             Ok(mut process) => {
                 // Transfer profile temp dir ownership to ChromeProcess for cleanup on Drop.
                 // The try_launch_chrome temp_user_data_dir is None here because we set profile
@@ -881,17 +1100,22 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
                 return Ok(process);
             }
             Err(e) => {
+                let missing = error_code::declared_code(&e) == Some("engine_not_installed");
                 last_err = e;
-                if attempt < max_attempts {
+                if missing {
+                    break;
+                }
+                if attempt + 1 < max_attempts {
                     // Use write! instead of eprintln! to avoid panicking
                     // if the daemon's stderr pipe is broken (parent dropped it).
                     let _ = writeln!(
                         std::io::stderr(),
-                        "[chrome] Launch attempt {}/{} failed, retrying in 500ms...",
-                        attempt,
-                        max_attempts
+                        "[chrome] Launch attempt {}/{} failed, retrying in {:?}...",
+                        attempt + 1,
+                        max_attempts,
+                        CHROME_STARTUP_RETRY_DELAY
                     );
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(CHROME_STARTUP_RETRY_DELAY);
                 }
             }
         }
@@ -902,25 +1126,57 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    Err(last_err)
+    if last_err.is_empty() {
+        last_err = "Chrome launch timed out before starting".to_string();
+    }
+    Err(error_code::ensure_code(last_err, "driver_failed_to_start"))
 }
 
-fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<ChromeProcess, String> {
+fn try_launch_chrome(
+    chrome_path: &Path,
+    options: &LaunchOptions,
+    startup_budget: Duration,
+) -> Result<ChromeProcess, String> {
+    try_launch_chrome_with_seed(chrome_path, options, cfg!(windows), startup_budget)
+}
+
+fn try_launch_chrome_with_seed(
+    chrome_path: &Path,
+    options: &LaunchOptions,
+    seed_local_state: bool,
+    startup_budget: Duration,
+) -> Result<ChromeProcess, String> {
     let ChromeArgs {
         args,
         user_data_dir,
         temp_user_data_dir,
     } = build_chrome_args(options)?;
 
-    // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
-    // Puppeteer does similar cleanup before spawning.
-    let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
-
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
             let _ = std::fs::remove_dir_all(d);
         }
     };
+
+    if seed_local_state {
+        if let Err(error) = prepare_profile_local_state(&user_data_dir) {
+            cleanup_temp_dir(&temp_user_data_dir);
+            return Err(error);
+        }
+    }
+
+    // Disable Chrome's speculative preloading (`NETWORK_PREDICTION_NEVER`) on
+    // launcher-owned temporary profiles so speculation-rules prefetch/prerender
+    // cannot bypass `Fetch.enable` network guards during Poppy joins. Named
+    // Chrome profiles copied to a temp dir are seeded when copied; persistent
+    // user `--profile` directories are never mutated.
+    if temp_user_data_dir.is_some() && !args_override_user_data_dir(&options.args) {
+        prepare_profile_preferences(&user_data_dir, &args);
+    }
+
+    // Mitigate stale DevToolsActivePort risk (e.g., previous crash left it behind).
+    // Puppeteer does similar cleanup before spawning.
+    let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
 
     #[cfg(target_os = "linux")]
     let temp_nss_home = match resolve_prepared_nss_home(options) {
@@ -972,7 +1228,9 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         // setpgid is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -984,49 +1242,35 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     let spawned = Child::spawn(chrome_path, &args, options.effectively_headless());
     let mut child = spawned.map_err(|e| {
         cleanup_temp_dir(&temp_user_data_dir);
-        format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "engine_not_installed: Chrome not found at {:?}: {}",
+                chrome_path, e
+            )
+        } else {
+            format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
+        }
     })?;
 
-    // Shared overall deadline so we don't double-wait (poll + stderr fallback).
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+    let (ws_tx, ws_rx) = mpsc::channel();
+    let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
+    spawn_chrome_stderr_reader(stderr, ws_tx, stderr_tail.clone());
 
-    // Primary path: use DevToolsActivePort written into user-data-dir.
-    // This is more reliable on Windows than scraping stderr for "DevTools listening on ...",
-    // which can be missing/empty depending on how Chrome is launched.
-    let ws_url = match wait_for_devtools_active_port(&mut child, &user_data_dir, deadline) {
+    let deadline = std::time::Instant::now() + startup_budget;
+    let ws_url = match wait_for_devtools_endpoint(&mut child, &user_data_dir, &ws_rx, deadline) {
         Ok(url) => url,
-        Err(primary_err) => {
-            // Fallback: scrape stderr (legacy behavior) for better diagnostics.
-            let stderr = child.stderr.take().ok_or_else(|| {
-                terminate_launched_chrome(&mut child);
-                cleanup_temp_dir(&temp_user_data_dir);
-                "Failed to capture Chrome stderr".to_string()
-            })?;
-            let reader = BufReader::new(stderr);
-            match wait_for_ws_url_until(reader, deadline) {
-                Ok(url) => url,
-                Err(fallback_err) => {
-                    terminate_launched_chrome(&mut child);
-                    cleanup_temp_dir(&temp_user_data_dir);
-                    return Err(format!(
-                        "{}\n(also tried parsing stderr) {}",
-                        primary_err, fallback_err
-                    ));
-                }
-            }
+        Err(error) => {
+            terminate_launched_chrome(&mut child);
+            let tail = collect_stderr_tail(&ws_rx, &stderr_tail, STDERR_DRAIN_GRACE);
+            cleanup_temp_dir(&temp_user_data_dir);
+            return Err(chrome_launch_error(
+                &error,
+                &tail,
+                sandboxed_chrome(chrome_path, &args),
+            ));
         }
     };
-
-    // Chrome blocks on stderr writes once the pipe buffer fills, so keep draining it
-    // after readiness. The fallback path has already taken stderr.
-    if let Some(stderr) = child.stderr.take() {
-        let _ = std::thread::Builder::new()
-            .name("chrome-stderr-drain".into())
-            .spawn(move || {
-                let mut stderr = stderr;
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            });
-    }
 
     #[cfg(unix)]
     let pgid = {
@@ -1043,71 +1287,135 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         temp_nss_home,
         #[cfg(unix)]
         pgid,
+        launch_args: args,
         #[cfg(target_os = "linux")]
         xvfb,
     })
 }
 
-fn wait_for_devtools_active_port(
+/// Reads Chrome stderr for the life of the process, so a full pipe can never
+/// block Chrome. The DevTools URL goes to `ws_tx` and the last lines stay in
+/// `tail` for launch diagnostics.
+fn spawn_chrome_stderr_reader(
+    stderr: Option<Box<dyn Read + Send>>,
+    ws_tx: mpsc::Sender<String>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    let Some(stderr) = stderr else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("chrome-stderr-drain".into())
+        .spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                if let Some(url) = line.strip_prefix(DEVTOOLS_LISTENING_PREFIX) {
+                    let _ = ws_tx.send(url.trim().to_string());
+                }
+                let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+                if tail.len() == STDERR_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line.trim_end_matches('\r').to_string());
+            }
+        });
+}
+
+/// Waits briefly for the stderr reader to finish, then snapshots its tail.
+///
+/// The reader is never joined outright: a killed tree can leave a helper
+/// holding the pipe, and a diagnostic wait must not become the hang itself.
+fn collect_stderr_tail(
+    ws_rx: &mpsc::Receiver<String>,
+    tail: &Arc<Mutex<VecDeque<String>>>,
+    grace: Duration,
+) -> Vec<String> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match ws_rx.recv_timeout(remaining.min(CHROME_READINESS_POLL)) {
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    tail.lock()
+        .map(|tail| tail.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Waits for Chrome to publish its DevTools endpoint, bounded by `deadline`.
+///
+/// The endpoint comes from DevToolsActivePort or from the stderr line the
+/// reader forwards. A silent launch is reported at the deadline instead of
+/// blocking on a pipe, so a wedged Chrome cannot outlast the caller.
+fn wait_for_devtools_endpoint(
     child: &mut Child,
     user_data_dir: &Path,
+    ws_rx: &mpsc::Receiver<String>,
     deadline: std::time::Instant,
 ) -> Result<String, String> {
-    let poll_interval = Duration::from_millis(50);
+    let mut stderr_closed = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Timeout waiting for the Chrome DevTools endpoint".to_string());
+        }
 
-    while std::time::Instant::now() <= deadline {
+        match ws_rx.recv_timeout(remaining.min(CHROME_READINESS_POLL)) {
+            Ok(url) => return Ok(url),
+            Err(mpsc::RecvTimeoutError::Disconnected) => stderr_closed = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
+            return Ok(format!("ws://127.0.0.1:{}{}", port, ws_path));
+        }
+
         if let Ok(Some(status)) = child.try_wait() {
-            // Chrome exited before writing DevToolsActivePort -- report the
-            // exit code so the caller can surface it alongside stderr output.
             let code = status
                 .code()
                 .map(|c| format!("{}", c))
                 .unwrap_or_else(|| "unknown".to_string());
             return Err(format!(
-                "Chrome exited early (exit code: {}) without writing DevToolsActivePort",
+                "Chrome exited early (exit code: {}) without a DevTools endpoint",
                 code
             ));
         }
 
-        if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
-            let ws_url = format!("ws://127.0.0.1:{}{}", port, ws_path);
-            return Ok(ws_url);
+        if stderr_closed {
+            std::thread::sleep(remaining.min(CHROME_READINESS_POLL));
         }
-
-        std::thread::sleep(poll_interval);
     }
-
-    Err("Timeout waiting for DevToolsActivePort".to_string())
 }
 
-fn wait_for_ws_url_until(
-    reader: impl BufRead,
-    deadline: std::time::Instant,
-) -> Result<String, String> {
-    let prefix = "DevTools listening on ";
-    let mut stderr_lines: Vec<String> = Vec::new();
-
-    for line in reader.lines() {
-        if std::time::Instant::now() > deadline {
-            return Err(chrome_launch_error(
-                "Timeout waiting for Chrome DevTools URL",
-                &stderr_lines,
-            ));
-        }
-        let line = line.map_err(|e| format!("Failed to read Chrome stderr: {}", e))?;
-        if let Some(url) = line.strip_prefix(prefix) {
-            return Ok(url.trim().to_string());
-        }
-        stderr_lines.push(line);
-    }
-
-    Err(chrome_launch_error(
-        "Chrome exited before providing DevTools URL",
-        &stderr_lines,
-    ))
+/// Returns the Chrome binary when it was launched with its sandbox enabled,
+/// so sandbox-specific hints only apply when the sandbox could have failed.
+fn sandboxed_chrome<'a>(chrome_path: &'a Path, args: &[String]) -> Option<&'a Path> {
+    (!args.iter().any(|a| a == "--no-sandbox")).then_some(chrome_path)
 }
 
-fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
+fn chrome_launch_error(
+    message: &str,
+    stderr_lines: &[String],
+    sandboxed_chrome: Option<&Path>,
+) -> String {
+    format_chrome_launch_error(message, stderr_lines, || {
+        sandboxed_chrome.and_then(apparmor_sandbox_hint)
+    })
+}
+
+/// Builds the launch error. `sandbox_hint` is only called when the failure
+/// looks sandbox-related (no stderr at all, or stderr mentioning the sandbox
+/// or namespaces); its hint is placed before the generic `--no-sandbox` hint.
+fn format_chrome_launch_error(
+    message: &str,
+    stderr_lines: &[String],
+    sandbox_hint: impl FnOnce() -> Option<String>,
+) -> String {
     let relevant: Vec<&String> = stderr_lines
         .iter()
         .filter(|l| {
@@ -1126,8 +1434,9 @@ fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
     if relevant.is_empty() {
         if stderr_lines.is_empty() {
             return format!(
-                "{} (no stderr output from Chrome)\nHint: try passing --args \"--no-sandbox\" if Chrome crashes silently in your environment",
-                message
+                "{} (no stderr output from Chrome){}\nHint: try passing --args \"--no-sandbox\" if Chrome crashes silently in your environment",
+                message,
+                prefixed_hint(sandbox_hint())
             );
         }
         let last_lines: Vec<&String> = stderr_lines.iter().rev().take(5).collect();
@@ -1148,9 +1457,12 @@ fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
         let lower = l.to_lowercase();
         lower.contains("sandbox") || lower.contains("namespace")
     }) {
-        "\nHint: try --args \"--no-sandbox\" (required in containers, VMs, and some Linux setups)"
+        format!(
+            "{}\nHint: try --args \"--no-sandbox\" (required in containers, VMs, and some Linux setups)",
+            prefixed_hint(sandbox_hint())
+        )
     } else {
-        ""
+        String::new()
     };
 
     format!(
@@ -1163,6 +1475,97 @@ fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
             .join("\n  "),
         hint
     )
+}
+
+fn prefixed_hint(hint: Option<String>) -> String {
+    hint.map(|h| format!("\nHint: {}", h)).unwrap_or_default()
+}
+
+/// When this sysctl reads 1, AppArmor only lets binaries covered by an AppArmor
+/// profile create unprivileged user namespaces (Ubuntu 23.10+, per Chromium's
+/// apparmor-userns-restrictions notes).
+#[cfg(target_os = "linux")]
+const APPARMOR_USERNS_SYSCTL: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
+/// Returns a hint when the AppArmor user namespace restriction is the likely
+/// reason the Chrome sandbox failed to start. Only the Chrome downloaded by
+/// `agent-browser install` is flagged: no AppArmor profile covers it, while a
+/// system-wide Google Chrome install usually is covered.
+#[cfg(target_os = "linux")]
+fn apparmor_sandbox_hint(chrome_path: &Path) -> Option<String> {
+    let restricted = std::fs::read_to_string(APPARMOR_USERNS_SYSCTL)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    let downloaded = chrome_path.starts_with(crate::install::get_browsers_dir());
+    apparmor_sandbox_hint_for(restricted, downloaded, || {
+        // Snap Chromium is left out on purpose: it has its own launch issues.
+        find_linux_browser(
+            LINUX_BROWSER_CANDIDATES
+                .into_iter()
+                .filter(|name| name.starts_with("google-chrome")),
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apparmor_sandbox_hint(_chrome_path: &Path) -> Option<String> {
+    None
+}
+
+/// Decides the AppArmor hint from its inputs. `find_system_chrome` is only
+/// called when the hint applies.
+#[cfg(any(target_os = "linux", test))]
+fn apparmor_sandbox_hint_for(
+    restricted: bool,
+    downloaded: bool,
+    find_system_chrome: impl FnOnce() -> Option<PathBuf>,
+) -> Option<String> {
+    if !restricted || !downloaded {
+        return None;
+    }
+    let cause = "AppArmor restricts unprivileged user namespaces on this system \
+         (kernel.apparmor_restrict_unprivileged_userns=1), which likely blocks the sandbox \
+         of the Chrome downloaded by `agent-browser install`.";
+    Some(match find_system_chrome() {
+        Some(path) => format!(
+            "{} Use the system Chrome instead: --executable-path {} \
+             (or set AGENT_BROWSER_EXECUTABLE_PATH)",
+            cause,
+            path.display()
+        ),
+        None => format!(
+            "{} Install Google Chrome system-wide and pass it with --executable-path \
+             (or set AGENT_BROWSER_EXECUTABLE_PATH)",
+            cause
+        ),
+    })
+}
+
+/// Browser binaries looked up on PATH on Linux, in order of preference.
+#[cfg(target_os = "linux")]
+const LINUX_BROWSER_CANDIDATES: [&str; 6] = [
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium-browser",
+    "chromium",
+    "brave-browser",
+    "brave-browser-stable",
+];
+
+/// Returns the first of `names` found on PATH.
+#[cfg(target_os = "linux")]
+fn find_linux_browser<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<PathBuf> {
+    for name in names {
+        if let Ok(output) = Command::new("which").arg(name).output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Some(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Finds Chrome from the install cache, macOS Applications directories, or system paths.
@@ -1197,23 +1600,8 @@ pub fn find_chrome() -> Option<PathBuf> {
 
     #[cfg(target_os = "linux")]
     {
-        let candidates = [
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium-browser",
-            "chromium",
-            "brave-browser",
-            "brave-browser-stable",
-        ];
-        for name in &candidates {
-            if let Ok(output) = Command::new("which").arg(name).output() {
-                if output.status.success() {
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !path.is_empty() {
-                        return Some(PathBuf::from(path));
-                    }
-                }
-            }
+        if let Some(path) = find_linux_browser(LINUX_BROWSER_CANDIDATES) {
+            return Some(path);
         }
     }
 
@@ -1584,8 +1972,152 @@ fn format_profile_list(profiles: &[&ChromeProfile]) -> String {
         .join("\n")
 }
 
+/// Seeds `Local State` so Chrome on Windows skips its blank-password `LogonUser` probe (event 4625 per fresh profile).
+/// `os_password_last_changed` is an int64 pref, stored as a JSON string.
+fn seed_blank_password_probe_cache(user_data_dir: &Path) -> std::io::Result<()> {
+    let local_state = serde_json::json!({
+        "password_manager": {
+            "os_password_blank": false,
+            "os_password_last_changed": i64::MAX.to_string(),
+        }
+    });
+    let path = user_data_dir.join("Local State");
+    let mut file = std::fs::File::create_new(&path)?;
+    let result = file.write_all(local_state.to_string().as_bytes());
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    result
+}
+
+/// Ensures `Local State` exists in the profile directory without overwriting an existing file.
+fn prepare_profile_local_state(user_data_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(user_data_dir)
+        .map_err(|e| format!("Failed to initialize Windows Chrome profile: {e}"))?;
+    match seed_blank_password_probe_cache(user_data_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("Failed to initialize Windows Chrome profile: {e}")),
+    }
+}
+
+/// Extracts the active profile subdirectory from `--profile-directory=...` as a
+/// single normalized path component (no trailing slashes or traversal);
+/// defaults to `"Default"`.
+fn profile_directory_name(args: &[String]) -> &std::ffi::OsStr {
+    let mut selected: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--profile-directory=") {
+            selected = Some(val);
+        } else if arg == "--profile-directory" {
+            if let Some(val) = iter.next() {
+                selected = Some(val.as_str());
+            }
+        }
+    }
+    selected
+        .and_then(|name| {
+            let mut comps = Path::new(name).components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(segment)), None) => Some(segment),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| std::ffi::OsStr::new("Default"))
+}
+
+fn args_override_user_data_dir(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--user-data-dir" || arg.starts_with("--user-data-dir="))
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Seeds `net.network_prediction_options = 2` (`NETWORK_PREDICTION_NEVER`) in
+/// a launcher-owned temporary Chrome profile's `Preferences` file while
+/// preserving any existing keys. Refuses to follow symlinks on the root,
+/// profile directory, or `Preferences` file. Poppy joins independently verify
+/// `disabledByPreference: true` via CDP `Preload.enable` before navigating.
+fn prepare_profile_preferences(user_data_dir: &Path, args: &[String]) {
+    if path_is_symlink(user_data_dir) {
+        return;
+    }
+    let profile_dir = user_data_dir.join(profile_directory_name(args));
+    if path_is_symlink(&profile_dir) {
+        return;
+    }
+    if std::fs::create_dir_all(&profile_dir).is_err() {
+        return;
+    }
+    if path_is_symlink(&profile_dir) {
+        return;
+    }
+    let preferences_path = profile_dir.join("Preferences");
+    if path_is_symlink(&preferences_path) {
+        return;
+    }
+    let mut preferences = match std::fs::read(&preferences_path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+            _ => return,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return,
+    };
+    let Some(root) = preferences.as_object_mut() else {
+        return;
+    };
+    let net = root
+        .entry("net".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !net.is_object() {
+        *net = serde_json::json!({});
+    }
+    if let Some(net_map) = net.as_object_mut() {
+        net_map.insert(
+            "network_prediction_options".to_string(),
+            serde_json::json!(2),
+        );
+    }
+    // Disable non-proxied WebRTC UDP at the profile level so pages running in a
+    // pinned proxy context cannot leak direct UDP traffic even after a join
+    // restores `RTCPeerConnection`.
+    let webrtc = root
+        .entry("webrtc".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !webrtc.is_object() {
+        *webrtc = serde_json::json!({});
+    }
+    if let Some(webrtc_map) = webrtc.as_object_mut() {
+        webrtc_map.insert(
+            "ip_handling_policy".to_string(),
+            serde_json::json!("disable_non_proxied_udp"),
+        );
+    }
+    let Ok(bytes) = serde_json::to_vec(&preferences) else {
+        return;
+    };
+    let candidate = profile_dir.join(format!(".Preferences-{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&candidate, bytes).is_ok() {
+        let _ = std::fs::rename(&candidate, &preferences_path);
+    }
+    let _ = std::fs::remove_file(&candidate);
+}
+
 /// Directories to exclude when copying a Chrome profile. These are large
-/// non-auth directories that are not needed for reusing login state.
+/// non-auth directories that are not needed for reusing login state, plus the
+/// extension and session directories that would otherwise restore unrelated
+/// tabs and background workers and make the copy exceed the CLI timeout
+/// (#2637). Sign-in state lives in files (`Cookies`, `Login Data`, `Web Data`)
+/// and in the `Local Storage`, `Session Storage` and `IndexedDB` directories,
+/// which stay: sites that keep their session token in IndexedDB (Firebase Auth,
+/// several SPAs) drop out of the profile otherwise.
 const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -1596,7 +2128,50 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
     "GCM Store",
     "optimization_guide",
     "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
     "component_crx_cache",
+    "Extensions",
+    "Extension State",
+    "Extension Rules",
+    "Extension Scripts",
+    "Local Extension Settings",
+    "Sync Extension Settings",
+    "Managed Extension Settings",
+    "Sessions",
+    "shared_proto_db",
+    "Site Characteristics Database",
+    "Segmentation Platform",
+    "Sync Data",
+    "Media Cache",
+    "Application Cache",
+    "Platform Notifications",
+];
+
+/// Files to exclude when copying a Chrome profile: browsing history and the
+/// session files that make Chrome restore every tab the human had open
+/// (#2637). Files that hold sign-in state (`Cookies`, `Network/Cookies`,
+/// `Login Data`, `Web Data`, `Local State`, `Preferences`) are always copied.
+const PROFILE_COPY_EXCLUDE_FILES: &[&str] = &[
+    "History",
+    "History-journal",
+    "History Provider Cache",
+    "Favicons",
+    "Favicons-journal",
+    "Top Sites",
+    "Top Sites-journal",
+    "Visited Links",
+    "Shortcuts",
+    "Shortcuts-journal",
+    "Media History",
+    "Media History-journal",
+    "Network Action Predictor",
+    "Current Session",
+    "Current Tabs",
+    "Last Session",
+    "Last Tabs",
 ];
 
 /// Copies a Chrome profile subdirectory and `Local State` to a temp directory
@@ -1610,6 +2185,7 @@ const PROFILE_COPY_EXCLUDE_DIRS: &[&str] = &[
 pub fn copy_chrome_profile(
     user_data_dir: &Path,
     profile_directory: &str,
+    deadline: std::time::Instant,
 ) -> Result<PathBuf, String> {
     let temp_dir =
         std::env::temp_dir().join(format!("agent-browser-profile-{}", uuid::Uuid::new_v4()));
@@ -1637,7 +2213,7 @@ pub fn copy_chrome_profile(
         ));
     }
     let dst_profile = temp_dir.join(profile_directory);
-    if let Err(e) = copy_dir_recursive(&src_profile, &dst_profile) {
+    if let Err(e) = copy_dir_recursive(&src_profile, &dst_profile, deadline) {
         let _ = std::fs::remove_dir_all(&temp_dir);
         return Err(format!("Failed to copy profile: {}", e));
     }
@@ -1664,9 +2240,11 @@ pub fn copy_chrome_profile(
     Ok(temp_dir)
 }
 
-/// Recursively copies a directory, skipping entries in [`PROFILE_COPY_EXCLUDE_DIRS`].
-/// Individual file copy failures are logged to stderr but do not fail the operation.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+/// Recursively copies a directory, skipping entries in
+/// [`PROFILE_COPY_EXCLUDE_DIRS`] and [`PROFILE_COPY_EXCLUDE_FILES`] and any
+/// symlink. Individual file copy failures are logged to stderr but do not fail
+/// the operation.
+fn copy_dir_recursive(src: &Path, dst: &Path, deadline: std::time::Instant) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
 
@@ -1674,6 +2252,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to read directory {}: {}", src.display(), e))?;
 
     for entry in entries {
+        if std::time::Instant::now() >= deadline {
+            return Err("Profile copy timed out".to_string());
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -1705,11 +2286,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             }
         };
 
+        // A profile directory is user-writable, so a link inside it can point
+        // anywhere: `fs::copy` would follow it and pull the target's contents
+        // into the copy, and a link loop would recurse forever. Skip links.
+        if file_type.is_symlink() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Warning: skipping symlink {} in the profile copy",
+                src_path.display()
+            );
+            continue;
+        }
+
         if file_type.is_dir() {
             if PROFILE_COPY_EXCLUDE_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path, deadline)?;
+        } else if PROFILE_COPY_EXCLUDE_FILES.contains(&name_str.as_ref()) {
+            continue;
         } else if let Err(e) = std::fs::copy(&src_path, &dst_path) {
             let _ = writeln!(
                 std::io::stderr(),
@@ -1941,15 +2536,22 @@ fn find_playwright_chromium() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn build_playwright_binary_path(chromium_dir: &Path) -> PathBuf {
-    // Playwright's Linux layout is chrome-linux/chrome; chrome-linux64 is
-    // the Chrome-for-Testing naming kept as a fallback.
-    let standard = chromium_dir.join("chrome-linux/chrome");
-    if standard.exists() {
-        return standard;
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_playwright_binary_path(chromium_dir: &Path) -> PathBuf {
+    // Playwright's Linux layout is chrome-linux/chrome; chrome-linux64 and
+    // chrome-linux-arm64 are Chrome-for-Testing layouts kept as fallbacks.
+    for rel in ["chrome-linux/chrome", "chrome-linux-arm64/chrome"] {
+        let candidate = chromium_dir.join(rel);
+        if candidate.exists() {
+            return candidate;
+        }
     }
     chromium_dir.join("chrome-linux64/chrome")
+}
+
+#[cfg(target_os = "linux")]
+fn build_playwright_binary_path(chromium_dir: &Path) -> PathBuf {
+    build_linux_playwright_binary_path(chromium_dir)
 }
 
 #[cfg(target_os = "macos")]
@@ -1978,6 +2580,66 @@ fn expand_tilde(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    fn test_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_kills_the_whole_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & sleep 60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut process = ChromeProcess::for_test_in_group(child, Some(pid));
+
+        process.kill_and_wait().expect("the process tree must die");
+
+        // Signal 0 fails with ESRCH once no member of the group is left.
+        let rc = unsafe { libc::kill(-pid, 0) };
+        assert_eq!(rc, -1, "the process group is still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_reports_a_process_group_that_never_empties() {
+        use std::os::unix::process::CommandExt;
+
+        // The leader exits but is never reaped, so it stays in the group as a
+        // zombie and the group can never be confirmed empty.
+        let leader = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = leader.id() as i32;
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60")
+            .spawn()
+            .unwrap();
+        let mut process = ChromeProcess::for_test_in_group(child, Some(group));
+
+        let error = process
+            .kill_and_wait()
+            .expect_err("a group with a live member is not dead");
+        // The message differs by platform: macOS cannot read the zombie group and
+        // Linux sees it as still alive. Both are a failed confirmation.
+        assert!(error.contains("browser process group"), "{error}");
+        process.kill();
+        drop(leader);
+    }
 
     #[test]
     fn test_dev_shm_capacity_threshold() {
@@ -2024,7 +2686,8 @@ exec sleep 60
             headless: true,
             ..Default::default()
         };
-        let mut chrome = try_launch_chrome(&executable, &options).unwrap();
+        let mut chrome =
+            try_launch_chrome(&executable, &options, CHROME_STARTUP_ATTEMPTS[0]).unwrap();
         let profile = chrome.temp_user_data_dir.clone().unwrap();
         assert_eq!(
             chrome.ws_url,
@@ -2049,6 +2712,118 @@ exec sleep 60
         }
         drop(chrome);
         assert!(!profile.exists());
+    }
+
+    /// A Chrome that never publishes an endpoint must be reported at the
+    /// deadline and killed, instead of blocking forever on a silent pipe.
+    #[cfg(unix)]
+    #[test]
+    fn test_silent_chrome_start_stops_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        let pid_file = fixture.path().join("pid");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in --test-pid-file=*) pid_file="${arg#*=}" ;; esac
+done
+echo $$ > "$pid_file"
+exec sleep 60
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            args: vec![format!("--test-pid-file={}", pid_file.display())],
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let error = try_launch_chrome(&executable, &options, Duration::from_millis(600))
+            .err()
+            .expect("a silent Chrome is not ready");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "launch should stop at its deadline, took {elapsed:?}"
+        );
+        assert!(
+            error.contains("Timeout waiting for the Chrome DevTools endpoint"),
+            "unexpected error: {error}"
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("silent Chrome records its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "a launch that timed out left Chrome {pid} running");
+    }
+
+    /// Reporting a failed launch must not wait on a reader that never finishes.
+    #[test]
+    fn stderr_tail_collection_is_bounded_without_a_reader() {
+        let tail = Arc::new(Mutex::new(VecDeque::from(["first".to_string()])));
+        let (tx, rx) = mpsc::channel::<String>();
+
+        let start = std::time::Instant::now();
+        let lines = collect_stderr_tail(&rx, &tail, Duration::from_millis(100));
+
+        assert_eq!(lines, vec!["first".to_string()]);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the diagnostic wait must not block, took {:?}",
+            start.elapsed()
+        );
+        drop(tx);
+    }
+
+    /// Chrome that floods stderr before announcing its endpoint must still be
+    /// read: the pipe is drained from the moment the process starts.
+    #[cfg(unix)]
+    #[test]
+    fn test_stderr_flood_before_readiness_does_not_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = fixture.path().join("chrome");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+round=0
+while [ "$round" -lt 4 ]; do
+    head -c 32768 /dev/zero | tr '\0' 'x' >&2
+    printf '\n' >&2
+    round=$((round + 1))
+done
+printf 'DevTools listening on ws://127.0.0.1:9222/devtools/browser/flood\n' >&2
+exec sleep 60
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = LaunchOptions {
+            headless: true,
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let chrome = try_launch_chrome(&executable, &options, Duration::from_secs(8)).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(chrome.ws_url, "ws://127.0.0.1:9222/devtools/browser/flood");
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "stderr flood blocked the launch, took {elapsed:?}"
+        );
+        drop(chrome);
     }
 
     fn prepared_nss_home() -> PreparedNssHome {
@@ -2183,7 +2958,7 @@ exec sleep 60
 
     #[test]
     fn test_chrome_launch_error_no_stderr() {
-        let msg = chrome_launch_error("Chrome exited", &[]);
+        let msg = chrome_launch_error("Chrome exited", &[], Some(Path::new("/nonexistent/chrome")));
         assert!(msg.contains("no stderr output"));
         assert!(msg.contains("Hint:"));
         assert!(msg.contains("--no-sandbox"));
@@ -2195,7 +2970,11 @@ exec sleep 60
             "some log line".to_string(),
             "Failed to move to new namespace: sandbox error".to_string(),
         ];
-        let msg = chrome_launch_error("Chrome exited", &lines);
+        let msg = chrome_launch_error(
+            "Chrome exited",
+            &lines,
+            Some(Path::new("/nonexistent/chrome")),
+        );
         assert!(msg.contains("sandbox error"));
         assert!(msg.contains("Hint:"));
         assert!(msg.contains("--no-sandbox"));
@@ -2204,8 +2983,118 @@ exec sleep 60
     #[test]
     fn test_chrome_launch_error_generic() {
         let lines = vec!["info line".to_string(), "another info line".to_string()];
-        let msg = chrome_launch_error("Chrome exited", &lines);
+        let msg = chrome_launch_error(
+            "Chrome exited",
+            &lines,
+            Some(Path::new("/nonexistent/chrome")),
+        );
         assert!(msg.contains("last 2 lines"));
+    }
+
+    #[test]
+    fn test_build_linux_playwright_binary_path_finds_arm64() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        let arm64 = base.join("chromium-1234");
+        let arm64_bin = arm64.join("chrome-linux-arm64/chrome");
+        std::fs::create_dir_all(arm64_bin.parent().unwrap()).unwrap();
+        std::fs::write(&arm64_bin, b"").unwrap();
+        assert_eq!(build_linux_playwright_binary_path(&arm64), arm64_bin);
+
+        let standard = base.join("chromium-1235");
+        let standard_bin = standard.join("chrome-linux/chrome");
+        std::fs::create_dir_all(standard_bin.parent().unwrap()).unwrap();
+        std::fs::write(&standard_bin, b"").unwrap();
+        assert_eq!(build_linux_playwright_binary_path(&standard), standard_bin);
+
+        let fallback = base.join("chromium-1236");
+        std::fs::create_dir_all(&fallback).unwrap();
+        assert_eq!(
+            build_linux_playwright_binary_path(&fallback),
+            fallback.join("chrome-linux64/chrome")
+        );
+    }
+
+    #[test]
+    fn test_sandboxed_chrome_skips_no_sandbox_launches() {
+        let chrome = Path::new("/opt/chrome/chrome");
+        let sandboxed = vec!["--headless=new".to_string()];
+        assert_eq!(sandboxed_chrome(chrome, &sandboxed), Some(chrome));
+        let unsandboxed = vec!["--headless=new".to_string(), "--no-sandbox".to_string()];
+        assert_eq!(sandboxed_chrome(chrome, &unsandboxed), None);
+    }
+
+    fn extra_hint() -> Option<String> {
+        Some("EXTRA".to_string())
+    }
+
+    #[test]
+    fn test_launch_error_sandbox_hint_before_no_sandbox_on_sandbox_stderr() {
+        let lines = vec!["FATAL: No usable sandbox!".to_string()];
+        let msg = format_chrome_launch_error("Chrome exited", &lines, extra_hint);
+        let extra = msg.find("Hint: EXTRA").expect("extra hint should be shown");
+        let fallback = msg
+            .find("--no-sandbox")
+            .expect("fallback hint should be shown");
+        assert!(extra < fallback);
+    }
+
+    #[test]
+    fn test_launch_error_sandbox_hint_before_no_sandbox_without_stderr() {
+        let msg = format_chrome_launch_error("Chrome exited", &[], extra_hint);
+        let extra = msg.find("Hint: EXTRA").expect("extra hint should be shown");
+        let fallback = msg
+            .find("--no-sandbox")
+            .expect("fallback hint should be shown");
+        assert!(extra < fallback);
+    }
+
+    #[test]
+    fn test_launch_error_sandbox_hint_skipped_for_unrelated_errors() {
+        let not_called = || -> Option<String> { panic!("hint should not be computed") };
+        let generic = vec!["info line".to_string()];
+        let msg = format_chrome_launch_error("Chrome exited", &generic, not_called);
+        assert!(!msg.contains("Hint:"));
+
+        let other_error = vec!["ERROR: permission denied opening file".to_string()];
+        let msg = format_chrome_launch_error("Chrome exited", &other_error, not_called);
+        assert!(!msg.contains("Hint:"));
+    }
+
+    #[test]
+    fn test_launch_error_without_sandbox_hint_keeps_fallback() {
+        let lines = vec!["sandbox error".to_string()];
+        let msg = format_chrome_launch_error("Chrome exited", &lines, || None);
+        assert_eq!(msg.matches("Hint:").count(), 1);
+        assert!(msg.contains("--no-sandbox"));
+    }
+
+    #[test]
+    fn test_apparmor_hint_names_system_chrome() {
+        let hint =
+            apparmor_sandbox_hint_for(true, true, || Some(PathBuf::from("/usr/bin/google-chrome")))
+                .expect("hint should apply");
+        assert!(hint.contains("apparmor_restrict_unprivileged_userns"));
+        assert!(hint.contains("likely"));
+        assert!(hint.contains("--executable-path /usr/bin/google-chrome"));
+        assert!(hint.contains("AGENT_BROWSER_EXECUTABLE_PATH"));
+    }
+
+    #[test]
+    fn test_apparmor_hint_generic_without_system_chrome() {
+        let hint = apparmor_sandbox_hint_for(true, true, || None).expect("hint should apply");
+        assert!(hint.contains("Install Google Chrome"));
+        assert!(hint.contains("--executable-path"));
+        assert!(hint.contains("AGENT_BROWSER_EXECUTABLE_PATH"));
+    }
+
+    #[test]
+    fn test_apparmor_hint_needs_restriction_and_downloaded_chrome() {
+        let not_called = || -> Option<PathBuf> { panic!("lookup should not run") };
+        assert!(apparmor_sandbox_hint_for(false, true, not_called).is_none());
+        assert!(apparmor_sandbox_hint_for(true, false, not_called).is_none());
+        assert!(apparmor_sandbox_hint_for(false, false, not_called).is_none());
     }
 
     #[test]
@@ -2321,6 +3210,129 @@ exec sleep 60
     }
 
     #[test]
+    fn test_seed_blank_password_probe_cache_writes_string_typed_prefs() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_blank_password_probe_cache(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("Local State")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let pm = &json["password_manager"];
+        assert_eq!(pm["os_password_blank"], serde_json::Value::Bool(false));
+        assert_eq!(
+            pm["os_password_last_changed"],
+            serde_json::Value::String(i64::MAX.to_string())
+        );
+    }
+
+    #[test]
+    fn test_seed_blank_password_probe_cache_preserves_existing_local_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_state = dir.path().join("Local State");
+        let original = br#"{"browser":{"existing":true}}"#;
+        std::fs::write(&local_state, original).unwrap();
+
+        let error = seed_blank_password_probe_cache(dir.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        prepare_profile_local_state(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&local_state).unwrap(), original);
+    }
+
+    #[test]
+    fn test_prepare_profile_local_state_seeds_when_local_state_missing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let new_profile = dir.path().join("new-profile");
+        prepare_profile_local_state(&new_profile).unwrap();
+        assert!(new_profile.join("Local State").is_file());
+
+        let empty_profile = dir.path().join("empty-profile");
+        std::fs::create_dir_all(&empty_profile).unwrap();
+        prepare_profile_local_state(&empty_profile).unwrap();
+        assert!(empty_profile.join("Local State").is_file());
+
+        let non_empty_profile = dir.path().join("non-empty-profile");
+        std::fs::create_dir_all(&non_empty_profile).unwrap();
+        std::fs::write(non_empty_profile.join("Preferences"), "{}").unwrap();
+        prepare_profile_local_state(&non_empty_profile).unwrap();
+        let text = std::fs::read_to_string(non_empty_profile.join("Local State")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["password_manager"]["os_password_blank"], false);
+        assert_eq!(
+            std::fs::read_to_string(non_empty_profile.join("Preferences")).unwrap(),
+            "{}"
+        );
+
+        // Calling again hits AlreadyExists from create_new and succeeds without overwriting.
+        let original = br#"{"browser":{"existing":true}}"#;
+        std::fs::write(non_empty_profile.join("Local State"), original).unwrap();
+        prepare_profile_local_state(&non_empty_profile).unwrap();
+        assert_eq!(
+            std::fs::read(non_empty_profile.join("Local State")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn test_launch_with_seed_prepares_empty_explicit_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("new-profile");
+        let options = LaunchOptions {
+            profile: Some(profile.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let result = try_launch_chrome_with_seed(
+            &dir.path().join("unavailable-browser"),
+            &options,
+            true,
+            CHROME_STARTUP_ATTEMPTS[0],
+        );
+        assert!(result.is_err());
+        let state = std::fs::read_to_string(profile.join("Local State")).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(state["password_manager"]["os_password_blank"], false);
+    }
+
+    #[test]
+    fn test_launch_with_seed_fails_before_spawn_when_seeding_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"file where a directory must be created").unwrap();
+        let options = LaunchOptions {
+            profile: Some(blocked.join("profile").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let error = try_launch_chrome_with_seed(
+            &dir.path().join("unavailable-browser"),
+            &options,
+            true,
+            CHROME_STARTUP_ATTEMPTS[0],
+        )
+        .err()
+        .expect("profile initialization should fail before spawning");
+        assert!(
+            error.contains("Failed to initialize Windows Chrome profile"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_launch_without_seed_does_not_create_local_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("new-profile");
+        let options = LaunchOptions {
+            profile: Some(profile.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let result = try_launch_chrome_with_seed(
+            &dir.path().join("unavailable-browser"),
+            &options,
+            false,
+            CHROME_STARTUP_ATTEMPTS[0],
+        );
+        assert!(result.is_err());
+        assert!(!profile.join("Local State").exists());
+    }
+
+    #[test]
     fn test_build_args_profile_no_temp_dir() {
         let opts = LaunchOptions {
             profile: Some("/tmp/my-profile".to_string()),
@@ -2410,25 +3422,106 @@ exec sleep 60
     }
 
     #[test]
-    fn test_build_args_restrict_webrtc_enforces_safe_policy() {
+    fn test_build_args_confines_only_restricted_sessions_including_persistent_profiles() {
+        for persistent in [false, true] {
+            for restrict_webrtc in [false, true] {
+                let profile = tempfile::tempdir().unwrap();
+                let opts = LaunchOptions {
+                    restrict_webrtc,
+                    profile: persistent.then(|| profile.path().to_string_lossy().into_owned()),
+                    args: vec![
+                        "--webrtc-ip-handling-policy=default".to_string(),
+                        "-webrtc-ip-handling-policy=default".to_string(),
+                        "--webrtc-ip-handling-policy".to_string(),
+                    ],
+                    ..Default::default()
+                };
+                let result = build_chrome_args(&opts).unwrap();
+                let policies: Vec<_> = result
+                    .args
+                    .iter()
+                    .filter_map(|arg| webrtc_policy_value(arg))
+                    .collect();
+                if restrict_webrtc {
+                    assert_eq!(policies, vec!["disable_non_proxied_udp"]);
+                    assert!(has_confined_webrtc(&result.args));
+                } else {
+                    assert_eq!(policies, vec!["default", "default", ""]);
+                    assert!(!has_confined_webrtc(&result.args));
+                }
+                if let Some(ref dir) = result.temp_user_data_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_args_confines_webrtc_before_end_of_options() {
         let opts = LaunchOptions {
             restrict_webrtc: true,
-            args: vec!["--force-webrtc-ip-handling-policy=default".to_string()],
+            args: vec!["--".to_string(), "about:blank".to_string()],
             ..Default::default()
         };
         let result = build_chrome_args(&opts).unwrap();
-        let policies: Vec<&String> = result
-            .args
-            .iter()
-            .filter(|arg| arg.starts_with("--force-webrtc-ip-handling-policy="))
-            .collect();
-        assert_eq!(
-            policies,
-            vec![&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()]
-        );
+        assert!(has_confined_webrtc(&result.args));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn test_ordinary_chrome_preserves_explicit_webrtc_opt_in() {
+        for args in [
+            vec![],
+            vec!["--webrtc-ip-handling-policy=default".to_string()],
+            vec!["--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()],
+        ] {
+            let opts = LaunchOptions {
+                args: args.clone(),
+                ..Default::default()
+            };
+            let result = build_chrome_args(&opts).unwrap();
+            let policies: Vec<_> = result
+                .args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            let expected: Vec<_> = args
+                .iter()
+                .filter_map(|arg| webrtc_policy_value(arg))
+                .collect();
+            assert_eq!(policies, expected);
+            assert_eq!(
+                has_confined_webrtc(&result.args),
+                has_confined_webrtc(&args)
+            );
+            if let Some(ref dir) = result.temp_user_data_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn test_webrtc_confinement_requires_unambiguous_launch_evidence() {
+        let safe = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
+        for args in [
+            vec![],
+            vec!["--disable-background-networking"],
+            vec!["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            vec!["--webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy"],
+            vec![safe, "-webrtc-ip-handling-policy=default"],
+            vec!["-webrtc-ip-handling-policy=default", safe],
+            vec!["--", safe],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(!has_confined_webrtc(&args), "{args:?}");
+        }
+        assert!(has_confined_webrtc(&[safe.to_string()]));
+        assert!(has_confined_webrtc(&[
+            "-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()
+        ]));
     }
 
     #[test]
@@ -2586,8 +3679,10 @@ exec sleep 60
             .iter()
             .find(|arg| arg.starts_with("--enable-features="))
             .unwrap();
-        assert!(features.contains("WebMCPTesting"));
-        assert!(features.contains("DevToolsWebMCPSupport"));
+        let features: Vec<&str> = features["--enable-features=".len()..].split(',').collect();
+        for feature in ["WebMCP", "WebMCPTesting", "DevToolsWebMCPSupport"] {
+            assert!(features.contains(&feature), "{features:?}");
+        }
     }
 
     #[test]
@@ -2602,8 +3697,7 @@ exec sleep 60
             .iter()
             .find(|arg| arg.starts_with("--enable-features="))
             .unwrap();
-        assert!(!features.contains("WebMCPTesting"));
-        assert!(!features.contains("DevToolsWebMCPSupport"));
+        assert!(!features.contains("WebMCP"), "{features}");
     }
 
     #[test]
@@ -2686,6 +3780,56 @@ exec sleep 60
     }
 
     #[test]
+    fn test_build_args_smooth_scrolling_opt_in_omits_flag() {
+        let opts = LaunchOptions {
+            smooth_scrolling: true,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_smooth_scrolling_headless_by_default() {
+        let opts = LaunchOptions {
+            headless: true,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(result.args.iter().any(|a| a == "--headless=new"));
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_build_args_disables_smooth_scrolling_headed_by_default() {
+        let opts = LaunchOptions {
+            headless: false,
+            ..Default::default()
+        };
+        let result = build_chrome_args(&opts).unwrap();
+        assert!(!result.args.iter().any(|a| a.contains("--headless")));
+        assert!(result
+            .args
+            .iter()
+            .any(|a| a == "--disable-smooth-scrolling"));
+        if let Some(ref dir) = result.temp_user_data_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn test_chrome_process_drop_cleans_temp_dir() {
         let dir = std::env::temp_dir().join(format!(
             "agent-browser-chrome-drop-test-{}",
@@ -2706,6 +3850,7 @@ exec sleep 60
                 temp_nss_home: None,
                 #[cfg(unix)]
                 pgid: None,
+                launch_args: Vec::new(),
                 #[cfg(target_os = "linux")]
                 xvfb: None,
             };
@@ -2929,7 +4074,7 @@ exec sleep 60
         create_fake_local_state(&src, &[("Default", "Person 1")]);
         create_fake_profile(&src, "Default");
 
-        let temp_path = copy_chrome_profile(&src, "Default").unwrap();
+        let temp_path = copy_chrome_profile(&src, "Default", test_deadline()).unwrap();
         let temp = TempDir(temp_path);
 
         assert!(temp.join("Local State").is_file());
@@ -2972,7 +4117,7 @@ exec sleep 60
             if let Some(p) = prefs {
                 std::fs::write(src.join("Default/Preferences"), p).unwrap();
             }
-            let temp = TempDir(copy_chrome_profile(&src, "Default").unwrap());
+            let temp = TempDir(copy_chrome_profile(&src, "Default", test_deadline()).unwrap());
             let copied = std::fs::read(temp.join("Default/Preferences")).ok();
             match prefs {
                 None => assert!(copied.is_none(), "{name}"),
@@ -2996,7 +4141,7 @@ exec sleep 60
         let src = TempDir::new("copy-missing-src");
         std::fs::create_dir_all(&*src).unwrap();
 
-        let result = copy_chrome_profile(&src, "Nonexistent");
+        let result = copy_chrome_profile(&src, "Nonexistent", test_deadline());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Profile directory not found"));
     }
@@ -3008,11 +4153,103 @@ exec sleep 60
         std::fs::create_dir_all(&profile_path).unwrap();
         std::fs::write(profile_path.join("Cookies"), "data").unwrap();
 
-        let temp_path = copy_chrome_profile(&src, "Default").unwrap();
+        let temp_path = copy_chrome_profile(&src, "Default", test_deadline()).unwrap();
         let temp = TempDir(temp_path);
 
         assert!(!temp.join("Local State").exists());
         assert!(temp.join("Default/Cookies").is_file());
+    }
+
+    /// A profile copy keeps what reusing a login needs and leaves the heavy,
+    /// non-auth directories and the session files behind (#2637).
+    ///
+    /// Sign-in state is not only in `Cookies`: sites that keep their session in
+    /// `Local Storage` or `IndexedDB` (Firebase Auth and several SPAs) stay
+    /// signed in only if those directories come along.
+    #[test]
+    fn test_copy_chrome_profile_keeps_auth_and_skips_heavy_entries() {
+        let src = TempDir::new("copy-auth-only");
+        create_fake_local_state(&src, &[("Default", "Person 1")]);
+        let profile = src.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        for file in ["Cookies", "Preferences", "Login Data", "Web Data"] {
+            std::fs::write(profile.join(file), "auth").unwrap();
+        }
+        std::fs::create_dir_all(profile.join("Network")).unwrap();
+        std::fs::write(profile.join("Network/Cookies"), "auth").unwrap();
+        std::fs::create_dir_all(profile.join("Local Storage/leveldb")).unwrap();
+        std::fs::write(profile.join("Local Storage/leveldb/000003.log"), "auth").unwrap();
+        // IndexedDB holds auth state for some sites, so it must survive.
+        std::fs::create_dir_all(profile.join("IndexedDB/https_example.com_0.indexeddb.leveldb"))
+            .unwrap();
+        std::fs::write(
+            profile.join("IndexedDB/https_example.com_0.indexeddb.leveldb/000005.ldb"),
+            "auth",
+        )
+        .unwrap();
+        let heavy_dirs = [
+            "Extensions",
+            "Extension State",
+            "Sessions",
+            "Cache",
+            "Code Cache",
+            "Service Worker",
+        ];
+        for dir in heavy_dirs {
+            std::fs::create_dir_all(profile.join(dir)).unwrap();
+            std::fs::write(profile.join(dir).join("bulk"), "heavy").unwrap();
+        }
+        for file in ["History", "Favicons", "Current Session", "Last Tabs"] {
+            std::fs::write(profile.join(file), "heavy").unwrap();
+        }
+
+        let temp = TempDir(copy_chrome_profile(&src, "Default", test_deadline()).unwrap());
+        let copied = temp.join("Default");
+
+        for file in [
+            "Cookies",
+            "Preferences",
+            "Login Data",
+            "Web Data",
+            "Network/Cookies",
+            "Local Storage/leveldb/000003.log",
+            "IndexedDB/https_example.com_0.indexeddb.leveldb/000005.ldb",
+        ] {
+            assert!(copied.join(file).is_file(), "{file} must be copied");
+        }
+        for dir in heavy_dirs {
+            assert!(!copied.join(dir).exists(), "{dir} must not be copied");
+        }
+        for file in ["History", "Favicons", "Current Session", "Last Tabs"] {
+            assert!(!copied.join(file).exists(), "{file} must not be copied");
+        }
+    }
+
+    /// A symlink inside a profile can point anywhere, so the copy skips it
+    /// instead of following it out of the profile or into a loop.
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_dir_recursive_skips_symlinks() {
+        let src = TempDir::new("copy-symlink-src");
+        let dst = TempDir::new("copy-symlink-dst");
+        let outside = TempDir::new("copy-symlink-outside");
+        std::fs::create_dir_all(&*outside).unwrap();
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+        std::fs::create_dir_all(src.join("keep")).unwrap();
+        std::fs::write(src.join("keep/data"), "keep-data").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), src.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(&*outside, src.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&*src, src.join("loop")).unwrap();
+
+        copy_dir_recursive(&src, &dst, test_deadline()).unwrap();
+
+        assert!(dst.join("keep/data").is_file());
+        for link in ["linked-file", "linked-dir", "loop"] {
+            assert!(
+                std::fs::symlink_metadata(dst.join(link)).is_err(),
+                "{link} must not be copied"
+            );
+        }
     }
 
     #[test]
@@ -3025,11 +4262,21 @@ exec sleep 60
             std::fs::create_dir_all(src.join(excluded)).unwrap();
             std::fs::write(src.join(excluded).join("file"), "excluded").unwrap();
         }
+        for excluded in PROFILE_COPY_EXCLUDE_FILES {
+            std::fs::write(src.join(excluded), "excluded").unwrap();
+        }
 
-        copy_dir_recursive(&src, &dst).unwrap();
+        copy_dir_recursive(&src, &dst, test_deadline()).unwrap();
 
         assert!(dst.join("keep/data").is_file());
         for excluded in PROFILE_COPY_EXCLUDE_DIRS {
+            assert!(
+                !dst.join(excluded).exists(),
+                "{} should be excluded",
+                excluded
+            );
+        }
+        for excluded in PROFILE_COPY_EXCLUDE_FILES {
             assert!(
                 !dst.join(excluded).exists(),
                 "{} should be excluded",
@@ -3255,7 +4502,8 @@ exec sleep 60
 
     #[test]
     fn auto_connect_wait_stays_below_client_read_timeout() {
-        let client_floor = crate::connection::read_timeout_for(&serde_json::json!({}));
+        let client_floor =
+            crate::connection::read_timeout_for(&serde_json::json!({}), "auto-connect-floor");
         assert!(AUTO_CONNECT_WS_VERIFY_TIMEOUT < client_floor);
     }
 
@@ -3353,6 +4601,61 @@ exec sleep 60
 
             assert!(!stale.exists(), "stale profile should be swept");
             assert!(live.exists(), "live profile must survive the sweep");
+        }
+
+        #[test]
+        fn prepare_profile_preferences_sets_network_prediction_never_and_preserves_keys() {
+            let root = tempfile::tempdir().unwrap();
+            prepare_profile_preferences(root.path(), &[]);
+            let fresh: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("Default/Preferences")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(fresh["net"]["network_prediction_options"], 2);
+            assert_eq!(
+                fresh["webrtc"]["ip_handling_policy"],
+                "disable_non_proxied_udp"
+            );
+
+            let custom_dir = root.path().join("Profile 1");
+            std::fs::create_dir_all(&custom_dir).unwrap();
+            std::fs::write(
+                custom_dir.join("Preferences"),
+                r#"{"browser":{"existing":true},"net":{"other":1}}"#,
+            )
+            .unwrap();
+            prepare_profile_preferences(
+                root.path(),
+                &["--profile-directory=Profile 1".to_string()],
+            );
+            let merged: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(custom_dir.join("Preferences")).unwrap())
+                    .unwrap();
+            assert_eq!(merged["browser"]["existing"], true);
+            assert_eq!(merged["net"]["other"], 1);
+            assert_eq!(merged["net"]["network_prediction_options"], 2);
+
+            // Path-traversal arguments fall back to Default instead of escaping.
+            let traversal = tempfile::tempdir().unwrap();
+            prepare_profile_preferences(
+                traversal.path(),
+                &["--profile-directory=../escape".to_string()],
+            );
+            assert!(traversal.path().join("Default/Preferences").is_file());
+
+            // Symlinked profile directories (even with a trailing slash in
+            // `--profile-directory`) are never followed.
+            #[cfg(unix)]
+            {
+                let sym_root = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                std::os::unix::fs::symlink(outside.path(), sym_root.path().join("Linked")).unwrap();
+                prepare_profile_preferences(
+                    sym_root.path(),
+                    &["--profile-directory=Linked/".to_string()],
+                );
+                assert!(!outside.path().join("Preferences").exists());
+            }
         }
     }
 }

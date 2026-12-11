@@ -14,6 +14,10 @@ export interface FrameMessage {
   };
 }
 
+export interface FrameClearMessage {
+  type: "frame_clear";
+}
+
 export interface StatusMessage {
   type: "status";
   connected: boolean;
@@ -58,6 +62,7 @@ export interface UrlMessage {
 export interface PageErrorMessage {
   type: "page_error";
   text: string;
+  url?: string;
   line: number | null;
   column: number | null;
   timestamp: number;
@@ -66,6 +71,12 @@ export interface PageErrorMessage {
 export interface ErrorMessage {
   type: "error";
   message: string;
+}
+
+export interface ClipboardMessage {
+  type: "clipboard";
+  text?: string;
+  error?: string;
 }
 
 export interface TabInfo {
@@ -87,6 +98,7 @@ export interface TabsMessage {
 
 export type StreamMessage =
   | FrameMessage
+  | FrameClearMessage
   | StatusMessage
   | CommandMessage
   | ResultMessage
@@ -94,7 +106,8 @@ export type StreamMessage =
   | PageErrorMessage
   | ErrorMessage
   | UrlMessage
-  | TabsMessage;
+  | TabsMessage
+  | ClipboardMessage;
 
 export type ActivityEvent = CommandMessage | ResultMessage | ConsoleMessage;
 export type ConsoleEntry = ConsoleMessage | PageErrorMessage;

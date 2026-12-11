@@ -19,6 +19,8 @@ pub mod net;
 mod outcome;
 pub mod page;
 mod recorder;
+#[cfg(test)]
+pub(crate) use recorder::stable_command;
 pub mod replay;
 mod send;
 mod template;
@@ -374,9 +376,16 @@ fn start_url(commands: &[(u64, Value)]) -> Option<String> {
 
 pub fn describe_command(cmd: &Value) -> String {
     let action = cmd.get("action").and_then(|a| a.as_str()).unwrap_or("?");
-    let target = ["url", "selector", "name", "text", "value"]
-        .iter()
-        .find_map(|k| cmd.get(*k).and_then(|v| v.as_str()));
+    let target = cmd
+        .get("locator")
+        .and_then(|l| l.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ["url", "selector", "name", "text", "value"]
+                .iter()
+                .find_map(|k| cmd.get(*k).and_then(|v| v.as_str()))
+        });
     match target {
         Some(t) => format!("{} {}", action, t),
         None => action.to_string(),
@@ -1553,6 +1562,9 @@ pub fn unknown_fields(body: &Value, shape: &Shape) -> Vec<String> {
     let Some((_, items)) = main_list(body) else {
         return Vec::new();
     };
+    if items.is_empty() {
+        return Vec::new();
+    }
     shape
         .filters
         .iter()
@@ -1571,31 +1583,30 @@ pub fn apply_shape(body: Value, shape: &Shape) -> Value {
         return body;
     };
     let total = items.len();
-    let mut kept: Vec<Value> = items
-        .iter()
-        .filter(|item| {
-            shape.filters.iter().all(|(path, needle)| {
-                lookup(item, path)
-                    .map(|v| as_text(v).to_lowercase().contains(needle.as_str()))
-                    .unwrap_or(false)
-            })
+    let mut matched = 0usize;
+    let mut kept = Vec::new();
+    for item in items.iter().filter(|item| {
+        shape.filters.iter().all(|(path, needle)| {
+            lookup(item, path)
+                .map(|v| as_text(v).to_lowercase().contains(needle.as_str()))
+                .unwrap_or(false)
         })
-        .map(|item| {
-            if shape.fields.is_empty() {
-                return item.clone();
-            }
+    }) {
+        matched += 1;
+        if shape.limit.is_some_and(|limit| kept.len() >= limit) {
+            continue;
+        }
+        if shape.fields.is_empty() {
+            kept.push(item.clone());
+        } else {
             let mut out = Map::new();
             for f in &shape.fields {
                 if let Some(v) = lookup(item, f) {
                     out.insert(f.clone(), v.clone());
                 }
             }
-            Value::Object(out)
-        })
-        .collect();
-    let matched = kept.len();
-    if let Some(limit) = shape.limit {
-        kept.truncate(limit);
+            kept.push(Value::Object(out));
+        }
     }
     json!({ "list": key, "total": total, "matched": matched, "items": kept })
 }
@@ -1645,7 +1656,13 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
         .create(dir)?;
     for d in [dir, flows_dir().as_path()] {
         if d.starts_with(flows_dir()) && d.exists() {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            // Strip group/other permissions without adding write bits back to
+            // a directory the owner explicitly made read-only (e.g. 0o500).
+            let current = std::fs::metadata(d)?.permissions().mode() & 0o777;
+            let narrowed = current & 0o700;
+            if narrowed != current {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(narrowed))?;
+            }
         }
     }
     Ok(())
@@ -1656,23 +1673,43 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-#[cfg(unix)]
+/// Write the flow file in one atomic step: a private temporary file in the
+/// same directory is written and synced, then renamed over `path`. A failed
+/// write removes the temp file and leaves the previous flow file intact; a
+/// crash before the rename can leave a `.flow-*.tmp` file, which loaders
+/// ignore.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", path.display()),
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".flow-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    {
+        let mut file = temp.as_file();
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    // Dropping the failed `NamedTempFile` in `PersistError` removes it.
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub fn write_flow(flow: &Flow) -> Result<PathBuf, String> {
@@ -1905,6 +1942,14 @@ impl StoredFlow {
     }
 }
 
+/// A saved flow is a visible `<name>.json` file. A temp file from a save that
+/// is still running, or one a crash left behind, is not a flow.
+fn is_flow_file(entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    !name.starts_with('.') && entry.path().extension().and_then(|e| e.to_str()) == Some("json")
+}
+
 fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     let mut out = Vec::new();
     let Ok(origins) = std::fs::read_dir(flows_dir()) else {
@@ -1922,7 +1967,7 @@ fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
         let Ok(files) = std::fs::read_dir(dir.path()) else {
             continue;
         };
-        let mut files: Vec<_> = files.flatten().collect();
+        let mut files: Vec<_> = files.flatten().filter(is_flow_file).collect();
         files.sort_by_key(|f| f.file_name());
         for f in files {
             let Ok(text) = std::fs::read_to_string(f.path()) else {
@@ -1940,35 +1985,176 @@ fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     out
 }
 
+/// Param names that hold personal data. Their recorded example stays in the
+/// flow file, but hints, errors and schemas show a placeholder instead of
+/// echoing the value into every model turn.
+pub(crate) fn is_pii_param_name(name: &str) -> bool {
+    const PII: &[&str] = &[
+        "email",
+        "e_mail",
+        "mail",
+        "phone",
+        "phonenumber",
+        "telephone",
+        "telefono",
+        "tel",
+        "mobile",
+        "name",
+        "first_name",
+        "last_name",
+        "full_name",
+        "firstname",
+        "lastname",
+        "fullname",
+        "surname",
+        "username",
+        "nombre",
+        "apellido",
+        "address",
+        "emailaddress",
+        "direccion",
+        "street",
+        "postcode",
+        "postal",
+        "postalcode",
+        "zip",
+        "zipcode",
+        "ssn",
+        "dob",
+        "birth",
+        "birthday",
+        "passport",
+        "license",
+        "correo",
+    ];
+    let tokens = param_name_tokens(name);
+    if tokens.is_empty() {
+        return false;
+    }
+    let joined = tokens.join("_");
+    let compact = tokens.join("");
+    PII.contains(&joined.as_str())
+        || PII.contains(&compact.as_str())
+        || tokens.iter().any(|t| PII.contains(&t.as_str()))
+}
+
+/// `first_name`, `firstName` and `first-name` all become `first`, `name`.
+fn param_name_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut after_lower = false;
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            after_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && after_lower {
+            tokens.push(std::mem::take(&mut current));
+        }
+        after_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// A value shaped like an email address, whatever the param is called.
+fn looks_like_email(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains(char::is_whitespace)
+        && trimmed
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+}
+
+/// Whether a recorded example must not be shown for this param.
+fn hides_example(name: &str, example: &str) -> bool {
+    is_pii_param_name(name) || looks_like_email(example)
+}
+
+/// The recorded example a hint or an error may show, if any.
+pub(crate) fn hint_example(name: &str, example: Option<&str>) -> Option<String> {
+    match example {
+        Some(value) if !hides_example(name, value) => Some(value.to_string()),
+        Some(_) => Some("<value>".to_string()),
+        None => None,
+    }
+}
+
+/// A URL as a hint may show it: a personal query value becomes `<value>`. The
+/// flow keeps the real URL, since the run sends it.
+pub(crate) fn mask_pii_query_in_url(url: &str) -> String {
+    let Some((head, rest)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let Some((key, value)) = pair.split_once('=') else {
+                return pair.to_string();
+            };
+            let decoded = |text: &str| {
+                urlencoding::decode(text)
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| text.to_string())
+            };
+            if hides_example(&decoded(key), &decoded(value)) {
+                format!("{}=<value>", key)
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    let mut out = format!("{}?{}", head, masked.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// One saved flow as the summary `flow list`, the hint and WebMCP show.
+fn flow_summary(stored: &StoredFlow) -> Value {
+    let flow = &stored.flow;
+    json!({
+        "name": flow.name,
+        "origin": stored.dir_origin,
+        "valid": stored.is_consistent(),
+        "params": flow.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        "examples": flow.params.iter()
+            .map(|p| (
+                p.name.clone(),
+                json!(hint_example(&p.name, p.example.as_deref()).unwrap_or_else(|| "<value>".to_string())),
+            ))
+            .collect::<Map<String, Value>>(),
+        "description": tool_description(flow),
+        "inputSchema": input_schema(flow),
+        "paramSources": flow.params.iter()
+            .filter_map(|p| {
+                let from = p.from.as_ref()?;
+                Some((p.name.clone(), json!(format!("{} {}", from.request.as_ref()?, from.list.as_ref()?))))
+            })
+            .collect::<Map<String, Value>>(),
+        "itemFields": flow.item_fields,
+        "recordedOn": mask_pii_query_in_url(&flow.start_url),
+        "provenance": flow.provenance,
+        "verifiedAt": flow.verified_at,
+    })
+}
+
 /// Saved flows as the summaries `flow list`, the hint and WebMCP show.
 pub fn list_flows(origin: Option<&str>) -> Vec<Value> {
-    stored_flows(origin)
-        .into_iter()
-        .map(|stored| {
-            let flow = &stored.flow;
-            json!({
-                "name": flow.name,
-                "origin": stored.dir_origin,
-                "valid": stored.is_consistent(),
-                "params": flow.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-                "examples": flow.params.iter()
-                    .map(|p| (p.name.clone(), json!(p.example.clone().unwrap_or_else(|| "<value>".to_string()))))
-                    .collect::<Map<String, Value>>(),
-                "description": tool_description(flow),
-                "inputSchema": input_schema(flow),
-                "paramSources": flow.params.iter()
-                    .filter_map(|p| {
-                        let from = p.from.as_ref()?;
-                        Some((p.name.clone(), json!(format!("{} {}", from.request.as_ref()?, from.list.as_ref()?))))
-                    })
-                    .collect::<Map<String, Value>>(),
-                "itemFields": flow.item_fields,
-                "recordedOn": flow.start_url,
-                "provenance": flow.provenance,
-                "verifiedAt": flow.verified_at,
-            })
-        })
-        .collect()
+    stored_flows(origin).iter().map(flow_summary).collect()
 }
 
 /// A one-line description in the shape of a WebMCP tool's.
@@ -1976,7 +2162,10 @@ fn tool_description(flow: &Flow) -> String {
     if let Some(text) = flow.description.as_deref().filter(|t| !t.trim().is_empty()) {
         return text.chars().take(300).collect();
     }
-    let mut out = format!("Runs the task recorded on {}", flow.start_url);
+    let mut out = format!(
+        "Runs the task recorded on {}",
+        mask_pii_query_in_url(&flow.start_url)
+    );
     if !flow.item_fields.is_empty() {
         out.push_str(&format!(
             "; returns items with {}",
@@ -1992,6 +2181,9 @@ pub fn input_schema(flow: &Flow) -> Value {
     let mut properties = Map::new();
     for p in &flow.params {
         let mut description = match p.example.as_deref() {
+            Some(example) if hides_example(&p.name, example) => {
+                "Recorded value hidden; omit to reuse it or pass your own".to_string()
+            }
             Some(example) => format!("Recorded value: {}", example),
             None => "Typed during the recording; pass a value".to_string(),
         };
@@ -2385,7 +2577,7 @@ impl AllowWrite {
 }
 
 pub fn is_write(method: &str, body: Option<&str>) -> bool {
-    !matches!(method, "GET" | "HEAD" | "OPTIONS") && !is_graphql_query(body)
+    !matches!(method, "GET" | "HEAD" | "OPTIONS") && !(method == "POST" && is_graphql_query(body))
 }
 
 /// A GraphQL POST that only runs queries reads data; mutations still count
@@ -2430,6 +2622,47 @@ pub(crate) fn flow_of(mut v: Value) -> Flow {
 mod tests {
     use super::page::*;
     use super::*;
+
+    #[test]
+    fn non_post_graphql_query_requests_remain_writes() {
+        for body in [
+            r#"{"query":"query Items { items { id } }"}"#,
+            r#"[{"query":"{ items { id } }"}]"#,
+        ] {
+            assert!(!is_write("POST", Some(body)));
+            for method in ["PUT", "PATCH", "DELETE", "CONNECT", "TRACE"] {
+                assert!(is_write(method, Some(body)), "{method} must remain a write");
+            }
+        }
+    }
+
+    #[test]
+    fn non_post_graphql_query_cannot_bypass_write_declaration() {
+        for method in ["PUT", "PATCH", "DELETE"] {
+            let mut flow = flow_of(json!({
+                "output": "s1r1",
+                "steps": [{ "requests": [{
+                    "id": "s1r1", "method": method,
+                    "url": "https://a.test/items",
+                    "body": "{\"query\":\"query Items { items { id } }\"}"
+                }] }]
+            }));
+            assert!(
+                prepare(&flow, &[]).is_err(),
+                "{method} needs a write declaration"
+            );
+            flow.writes.push(Write {
+                id: "s1r1".to_string(),
+                method: method.to_string(),
+                url: "https://a.test/items".to_string(),
+                kind: WriteKind::Explicit,
+                step: 1,
+            });
+            let requests = prepare(&flow, &[]).unwrap();
+            assert!(requests[0].write);
+            assert!(!AllowWrite::parse(None).unwrap().covers("s1r1"));
+        }
+    }
 
     #[test]
     fn the_start_host_addresses_come_from_the_saved_range_only() {
@@ -2516,6 +2749,7 @@ mod tests {
             resource_type: rtype.to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
+            error: None,
             http_version: "HTTP/2.0".to_string(),
             response_headers: Vec::new(),
             mime_type: mime.to_string(),
@@ -2523,6 +2757,8 @@ mod tests {
             response_body_size: body.len() as i64,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_started_timestamp: None,
+            response_completed_timestamp: None,
             response_body: Some(body.to_string()),
             response_body_base64: false,
             remote_addr: None,
@@ -3003,7 +3239,7 @@ mod tests {
 
     #[test]
     fn page_fetch_leaves_browser_headers_to_the_browser() {
-        let script = page_fetch_script(&prepared("s1r1"));
+        let script = page_fetch_script(&prepared("s1r1"), Duration::from_secs(20));
         assert!(script.contains("country"));
         assert!(!script.contains("User-Agent"));
         assert!(!script.contains("sec-ch-ua"));
@@ -3669,6 +3905,164 @@ mod tests {
     }
 
     #[test]
+    fn pii_param_names_match_words_and_concatenations_not_substrings() {
+        for name in [
+            "email",
+            "e_mail",
+            "E-Mail",
+            "phone",
+            "phoneNumber",
+            "tel",
+            "mobile",
+            "name",
+            "firstName",
+            "last_name",
+            "full-name",
+            "address",
+            "street",
+            "postcode",
+            "postalCode",
+            "zip",
+            "ssn",
+            "dob",
+            "date_of_birth",
+            "passport",
+            "license",
+            "firstname",
+            "lastname",
+            "fullname",
+            "surname",
+            "username",
+            "telephone",
+            "emailaddress",
+            "emailAddress",
+            "zipcode",
+            "birthday",
+            "mail",
+            "correo",
+            "telefono",
+            "nombre",
+            "direccion",
+        ] {
+            assert!(is_pii_param_name(name), "{name}");
+        }
+        for name in [
+            "q", "query", "product", "category", "city", "sort", "page", "film", "item", "theater",
+            "storeId", "op", "id",
+        ] {
+            assert!(!is_pii_param_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn pii_param_examples_are_hidden_from_hints_and_schemas() {
+        let flow = flow_of(json!({
+            "params": [
+                { "name": "email", "example": "alice@example.com" },
+                { "name": "phone", "example": "555-0100" },
+                { "name": "q", "example": "kettle" },
+                { "name": "city", "example": "Lima" },
+                // A benign name with an email-shaped value is still personal.
+                { "name": "ref", "example": "alice@example.com" },
+            ],
+        }));
+        let examples: Vec<_> = flow
+            .params
+            .iter()
+            .map(|p| hint_example(&p.name, p.example.as_deref()))
+            .collect();
+        assert_eq!(
+            examples,
+            vec![
+                Some("<value>".to_string()),
+                Some("<value>".to_string()),
+                Some("kettle".to_string()),
+                Some("Lima".to_string()),
+                Some("<value>".to_string()),
+            ],
+            "{examples:?}"
+        );
+        assert_eq!(
+            input_schema(&flow)["properties"]["email"]["description"],
+            "Recorded value hidden; omit to reuse it or pass your own"
+        );
+        assert_eq!(
+            input_schema(&flow)["properties"]["q"]["description"],
+            "Recorded value: kettle"
+        );
+    }
+
+    #[test]
+    fn a_start_url_masks_personal_query_values_in_hints() {
+        let flow = flow_of(json!({
+            "name": "search",
+            "origin": "site.test",
+            "startUrl": "https://site.test/search?email=alice@example.com&q=tea#results",
+        }));
+        let stored = StoredFlow {
+            dir_origin: "site.test".to_string(),
+            flow: flow.clone(),
+        };
+        let summary = flow_summary(&stored);
+        assert_eq!(
+            summary["recordedOn"],
+            "https://site.test/search?email=<value>&q=tea#results"
+        );
+        let description = summary["description"].as_str().unwrap();
+        assert!(description.contains("email=<value>"), "{description}");
+        assert!(!description.contains("alice@example.com"), "{description}");
+        assert!(description.contains("q=tea"), "{description}");
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(
+            hint.contains("recorded on https://site.test/search?email=<value>&q=tea#results"),
+            "{hint}"
+        );
+        // The flow keeps the recorded URL, since the run sends it.
+        assert!(flow.start_url.contains("alice@example.com"));
+    }
+
+    #[test]
+    fn a_failed_run_and_a_refused_replay_hide_pii_examples() {
+        let flow = flow_of(json!({
+            "params": [
+                { "name": "email", "example": "alice@example.com" },
+                { "name": "q", "example": "tea" },
+            ],
+            "steps": [{
+                "command": { "action": "navigate", "url": "https://site.test/search?q=tea" },
+                "requests": [],
+            }],
+        }));
+        let outcome = RunOutcome::failed(
+            &[attempt_result(
+                Tier::Http,
+                Some(400),
+                "HTTP 400",
+                false,
+                None,
+                None,
+            )],
+            &flow,
+        );
+        let message = outcome.message("f");
+        assert!(matches!(outcome, RunOutcome::Failed { .. }), "{outcome:?}");
+        assert!(!message.contains("alice@example.com"), "{message}");
+        assert!(message.contains("email=<value>"), "{message}");
+        assert!(message.contains("q=tea"), "{message}");
+
+        let refused = replay_commands(
+            &flow,
+            &[("email".to_string(), "bo@example.com".to_string())],
+        )
+        .unwrap_err();
+        assert!(!refused.contains("alice@example.com"), "{refused}");
+        assert!(!refused.contains("bo@example.com"), "{refused}");
+        assert!(refused.contains("param 'email'"), "{refused}");
+        assert!(refused.contains("recorded value <value>"), "{refused}");
+    }
+
+    #[test]
     fn replay_match_tells_graphql_operations_apart() {
         let mut a = entry(
             "a",
@@ -3741,6 +4135,57 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("{{keyword}}"));
+    }
+
+    #[test]
+    fn unknown_fields_accepts_empty_results() {
+        let shape = Shape {
+            filters: vec![("name".to_string(), "query".to_string())],
+            fields: vec!["id".to_string(), "owner.name".to_string()],
+            limit: Some(10),
+        };
+        assert!(unknown_fields(&json!([]), &shape).is_empty());
+        assert_eq!(
+            apply_shape(json!([]), &shape),
+            json!({ "list": null, "total": 0, "matched": 0, "items": [] })
+        );
+        assert_eq!(
+            unknown_fields(&json!([{ "name": "query", "id": 1 }]), &shape),
+            vec!["owner.name".to_string()]
+        );
+    }
+
+    #[test]
+    fn apply_shape_keeps_match_count_with_limit_and_projection() {
+        let body = json!([
+            { "id": 1, "owner": { "name": "first" }, "state": "ready" },
+            { "id": 2, "owner": { "name": "skip" }, "state": "pending" },
+            { "id": 3, "owner": { "name": "last" }, "state": "ready" }
+        ]);
+        for fields in [vec![], vec!["owner.name".to_string()]] {
+            for limit in [Some(0), Some(1), Some(10), None] {
+                let shape = Shape {
+                    filters: vec![("state".to_string(), "ready".to_string())],
+                    fields: fields.clone(),
+                    limit,
+                };
+                let result = apply_shape(body.clone(), &shape);
+                assert_eq!(result["total"], 3);
+                assert_eq!(result["matched"], 2);
+                let count = limit.unwrap_or(2).min(2);
+                assert_eq!(result["items"].as_array().unwrap().len(), count);
+                if count > 0 {
+                    assert_eq!(
+                        result["items"][0],
+                        if fields.is_empty() {
+                            body[0].clone()
+                        } else {
+                            json!({ "owner.name": "first" })
+                        }
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3979,6 +4424,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn flow_files_are_replaced_atomically_and_leave_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("abflow-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = dir.join("site.example");
+        create_private_dirs(&site).unwrap();
+        let path = site.join("f.json");
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        write_private(&path, "{\"old\":true}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        write_private(&path, "{\"new\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\":true}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            names(&site),
+            vec!["f.json".to_string()],
+            "a temp file leaked"
+        );
+
+        // A write that cannot replace its target fails without touching it.
+        let blocked = site.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "keep").unwrap();
+        assert!(write_private(&blocked, "nope").is_err());
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            names(&site),
+            vec!["blocked.json".to_string(), "f.json".to_string()],
+            "a temp file leaked"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_files_beside_a_flow_are_not_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("site.test");
+        std::fs::create_dir_all(&site).unwrap();
+        let flow = flow_of(json!({
+            "name": "f",
+            "origin": "site.test",
+            "startUrl": "https://site.test/",
+        }));
+        let text = serde_json::to_string_pretty(&flow).unwrap();
+        std::fs::write(site.join("f.json"), &text).unwrap();
+        // A save in flight, or a crash before its rename, leaves a temp file.
+        std::fs::write(site.join(".flow-x.tmp"), &text).unwrap();
+        std::fs::write(site.join("f.json.tmp"), &text).unwrap();
+
+        let flows = list_flows(None);
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        assert_eq!(flows[0]["name"], "f");
+        assert_eq!(load_flow("f", None).unwrap().name, "f");
+    }
+
     #[test]
     fn typed_secrets_are_redacted_and_their_requests_dropped() {
         let mut r = FlowRecorder::default();
@@ -4029,6 +4549,73 @@ mod tests {
         .unwrap();
         let text = serde_json::to_string(&flow).unwrap();
         assert!(!text.contains("hunter2"));
+        assert!(report["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["reason"].as_str().unwrap().contains("secret")));
+    }
+
+    #[test]
+    fn ref_fill_secret_locator_name_redacts_numeric_json_pin() {
+        let mut refs = crate::native::element::RefMap::new();
+        refs.add("e1".to_string(), Some(7), "textbox", "PIN", None);
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/verify" }),
+            &refs,
+            None,
+            None,
+            0,
+        );
+        r.begin(
+            "fill",
+            &json!({ "action": "fill", "selector": "@e1", "value": "123456" }),
+            &refs,
+            None,
+            None,
+            0,
+        );
+        assert_eq!(r.commands[1].1["locator"]["name"], "PIN");
+        assert_eq!(describe_command(&r.commands[1].1), "fill PIN");
+        assert_eq!(r.commands[1].1["value"], REDACTED);
+        assert_eq!(r.commands[1].1["redacted"], true);
+        assert!(r.secrets.contains(&"123456".to_string()));
+        r.tag_now("verify");
+        r.tag_now("status");
+        let mut verify = entry(
+            "verify",
+            "https://api.example.com.ar/verify",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        verify.method = "POST".to_string();
+        verify.post_data = Some(r#"{"pin":123456}"#.to_string());
+        let status = entry(
+            "status",
+            "https://api.example.com.ar/status",
+            "Fetch",
+            "application/json",
+            r#"{"verified":true}"#,
+        );
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "verify",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[verify, status],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let text = serde_json::to_string(&flow).unwrap();
+        assert!(!text.contains("123456"), "{text}");
         assert!(report["gaps"]
             .as_array()
             .unwrap()
@@ -4417,6 +5004,9 @@ mod tests {
         fn write_approved(&self, _: &Write) -> Result<(), String> {
             Ok(())
         }
+        fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
+            None
+        }
     }
 
     #[test]
@@ -4454,7 +5044,7 @@ mod tests {
         }));
         let req = prepare_all(&flow, &[]).unwrap().remove(0);
         // The browser stops at the 3xx, so no hop is sent before a check.
-        assert!(page_fetch_script(&req).contains(r#""redirect":"manual""#));
+        assert!(page_fetch_script(&req, Duration::from_secs(20)).contains(r#""redirect":"manual""#));
         let r = page::page_result(
             &HostPolicy::of(&flow),
             &req,
@@ -4468,7 +5058,9 @@ mod tests {
             method: "POST".to_string(),
             ..req
         };
-        assert!(page_fetch_script(&write).contains(r#""redirect":"manual""#));
+        assert!(
+            page_fetch_script(&write, Duration::from_secs(20)).contains(r#""redirect":"manual""#)
+        );
     }
 
     #[test]
@@ -5151,7 +5743,7 @@ mod tests {
             "steps": [{ "command": { "action": "wait", "function": "fetch('/x')" } }],
         }));
         let cmds = replay_commands(&script, &[]).unwrap();
-        assert!(check_replay_commands(&script, &cmds).is_err());
+        assert!(check_replay_commands(&script, &cmds, None).is_err());
 
         let mut r = FlowRecorder::default();
         r.begin_capture(None);
@@ -5163,6 +5755,31 @@ mod tests {
     }
 
     #[test]
+    fn replay_commands_are_checked_against_the_active_protocol() {
+        use crate::native::command_spec::Protocol;
+
+        let flow = flow_of(json!({}));
+        let semantic = json!({ "action": "getbyrole", "role": "button", "subaction": "click" });
+        let error = check_replay_commands(
+            &flow,
+            std::slice::from_ref(&semantic),
+            Some(Protocol::WebDriver),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("not supported on the WebDriver backend"),
+            "{error}"
+        );
+        assert!(check_replay_commands(&flow, &[semantic], Some(Protocol::Cdp)).is_ok());
+        assert!(check_replay_commands(
+            &flow,
+            &[json!({ "action": "click", "selector": "#buy" })],
+            Some(Protocol::WebDriver)
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn replay_runs_only_plain_interactions_on_the_flows_site() {
         let flow =
             flow_of(json!({ "startUrl": "https://example.com/", "allowedHosts": ["example.com"] }));
@@ -5171,7 +5788,7 @@ mod tests {
             json!({ "action": "click", "selector": "a[href='https://other.test']" }),
             json!({ "action": "tab_new", "url": "https://www.example.com/" }),
         ];
-        assert!(check_replay_commands(&flow, &ok).is_ok());
+        assert!(check_replay_commands(&flow, &ok, None).is_ok());
         for bad in [
             json!({ "action": "evaluate", "script": "fetch('https://evil.test')" }),
             json!({ "action": "tab_new", "url": "https://evil.test/" }),
@@ -5181,7 +5798,7 @@ mod tests {
             json!({ "action": "click", "script": "fetch('/x')" }),
         ] {
             assert!(
-                check_replay_commands(&flow, std::slice::from_ref(&bad)).is_err(),
+                check_replay_commands(&flow, std::slice::from_ref(&bad), None).is_err(),
                 "{bad}"
             );
         }
@@ -5226,6 +5843,33 @@ mod tests {
         r.mark_saved(1);
         assert_eq!(r.last_save_seq, 3);
         assert_eq!(r.unsaved_steps(), 0);
+    }
+
+    #[test]
+    fn a_secret_typed_with_shift_is_gathered_as_the_shifted_characters() {
+        let mut r = recorded(&[]);
+        let refs = crate::native::element::RefMap::new();
+        let secret = traits("password", "", "pw");
+        let step = |r: &mut FlowRecorder, action: &str, key: &str, held: i32| {
+            r.begin(
+                action,
+                &json!({ "action": action, "key": key }),
+                &refs,
+                None,
+                Some(&secret),
+                held,
+            );
+        };
+        step(&mut r, "press", "Shift+h", 0);
+        step(&mut r, "press", "Shift+1", 0);
+        step(&mut r, "keydown", "Shift", 0);
+        step(&mut r, "press", "a", 8);
+        step(&mut r, "keyup", "Shift", 8);
+        step(&mut r, "press", "b", 0);
+        assert_eq!(r.key_buffer(), "H!Ab");
+        assert_withheld(&mut r, "H!Ab");
+        step(&mut r, "press", "Alt+x", 0);
+        assert_eq!(r.key_buffer(), "");
     }
 
     #[test]
@@ -5339,17 +5983,23 @@ mod tests {
             "java\tscript:alert(1)",
         ] {
             let cmd = json!({ "action": "tab_new", "url": bad });
-            assert!(check_replay_commands(&flow, &[cmd]).is_err(), "{bad:?}");
+            assert!(
+                check_replay_commands(&flow, &[cmd], None).is_err(),
+                "{bad:?}"
+            );
             let nested = json!({ "action": "click", "selector": "x", "arg": bad });
-            assert!(check_replay_commands(&flow, &[nested]).is_err(), "{bad:?}");
+            assert!(
+                check_replay_commands(&flow, &[nested], None).is_err(),
+                "{bad:?}"
+            );
         }
         // A URL key is checked even when the value is not an http URL.
         let odd = json!({ "action": "tab_new", "url": "chrome://settings" });
-        assert!(check_replay_commands(&flow, &[odd]).is_err());
+        assert!(check_replay_commands(&flow, &[odd], None).is_err());
         let fine = json!({ "action": "tab_new", "url": "/relative/path" });
-        assert!(check_replay_commands(&flow, &[fine]).is_ok());
+        assert!(check_replay_commands(&flow, &[fine], None).is_ok());
         let blank = json!({ "action": "navigate", "url": "about:blank" });
-        assert!(check_replay_commands(&flow, &[blank]).is_ok());
+        assert!(check_replay_commands(&flow, &[blank], None).is_ok());
     }
 
     #[test]
@@ -5360,11 +6010,13 @@ mod tests {
             write: true,
             ..prepared("s1r1")
         };
-        let script = page_fetch_script(&write);
+        let script = page_fetch_script(&write, Duration::from_secs(20));
         assert!(!script.contains("catch"), "{script}");
         assert_eq!(script.matches("fetch(").count(), 1, "{script}");
-        let read = page_fetch_script(&prepared("s1r1"));
+        let read = page_fetch_script(&prepared("s1r1"), Duration::from_secs(20));
         assert!(read.contains("catch"));
+        let clamped = page_fetch_script(&prepared("s1r1"), Duration::from_secs(u64::MAX / 1000));
+        assert!(clamped.contains(&i32::MAX.to_string()), "{clamped}");
     }
 
     #[test]
@@ -5502,6 +6154,86 @@ mod tests {
             "the login request is dropped"
         );
         assert_eq!(flow["steps"][1]["command"]["key"], REDACTED);
+    }
+
+    #[test]
+    fn a_secret_typed_with_key_code_aliases_is_redacted_and_withheld() {
+        let secret = traits("password", "", "");
+        let refs = crate::native::element::RefMap::new();
+        let mut r = recorded(&[]);
+        r.begin(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/login" }),
+            &refs,
+            None,
+            None,
+            0,
+        );
+        let step = |r: &mut FlowRecorder, action: &str, key: &str, held: i32| {
+            r.begin(
+                action,
+                &json!({ "action": action, "key": key }),
+                &refs,
+                None,
+                Some(&secret),
+                held,
+            );
+        };
+        step(&mut r, "press", "KeyH", 0);
+        step(&mut r, "keydown", "Digit2", 0);
+        step(&mut r, "keyup", "Digit2", 0);
+        step(&mut r, "keydown", "ShiftRight", 0);
+        step(&mut r, "press", "KeyA", 8);
+        step(&mut r, "keyup", "ShiftRight", 8);
+        step(&mut r, "press", "ShiftLeft+Digit1", 0);
+        step(&mut r, "press", "Enter", 0);
+        step(&mut r, "press", "UnknownKey", 0);
+        r.tag_now("login");
+        r.tag_now("me");
+        let mut login = entry(
+            "login",
+            "https://api.example.com.ar/login",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        login.method = "POST".to_string();
+        login.post_data = Some(r#"{"password":"h2A!"}"#.to_string());
+        let me = entry(
+            "me",
+            "https://api.example.com.ar/me",
+            "Fetch",
+            "application/json",
+            r#"{"name":"a"}"#,
+        );
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "aliases",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[login, me],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        let text = serde_json::to_string(&flow).unwrap();
+        for forbidden in ["h2A!", "KeyH", "Digit2", "KeyA", "Digit1", "UnknownKey"] {
+            assert!(!text.contains(forbidden), "leaked {forbidden} in {text}");
+        }
+        assert!(
+            !text.contains("api.example.com.ar/login"),
+            "login request should be dropped: {text}"
+        );
+        assert_eq!(flow["steps"][1]["command"]["key"], REDACTED);
+        assert_eq!(flow["steps"][2]["command"]["key"], REDACTED);
+        assert_eq!(flow["steps"][3]["command"]["key"], REDACTED);
+        assert_eq!(flow["steps"][5]["command"]["key"], REDACTED);
+        assert_eq!(flow["steps"][7]["command"]["key"], REDACTED);
+        assert_eq!(flow["steps"][8]["command"]["key"], "Enter");
+        assert_eq!(flow["steps"][9]["command"]["key"], REDACTED);
     }
 
     fn secret_fill_recording() -> (FlowRecorder, HarEntry) {
@@ -8009,6 +8741,10 @@ mod tests {
         delay: Duration,
         /// Whether reading the tab's URL never returns in time.
         tab_hangs: bool,
+        /// Stalled HTTP preflight lookup (`"cookies"` or `"routes"`).
+        preflight_hangs: Option<&'static str>,
+        /// Last script passed to `eval`.
+        last_eval: Option<String>,
         /// Why the browser cannot start, if it cannot.
         launch_error: Option<String>,
     }
@@ -8024,6 +8760,8 @@ mod tests {
                 poll_each_run: None,
                 delay: Duration::ZERO,
                 tab_hangs: false,
+                preflight_hangs: None,
+                last_eval: None,
                 launch_error: None,
             }
         }
@@ -8057,9 +8795,15 @@ mod tests {
     #[async_trait::async_trait]
     impl Browser for ScriptBrowser {
         async fn cookie_header(&mut self, _: &str) -> Option<String> {
+            if self.preflight_hangs == Some("cookies") {
+                std::future::pending::<()>().await;
+            }
             None
         }
         async fn routed_response(&mut self, _: &str) -> Option<RoutedResponse> {
+            if self.preflight_hangs == Some("routes") {
+                std::future::pending::<()>().await;
+            }
             None
         }
         async fn tab_url(&mut self) -> Option<String> {
@@ -8068,7 +8812,8 @@ mod tests {
             }
             self.tab.clone()
         }
-        async fn eval(&mut self, _: &str) -> Result<Value, String> {
+        async fn eval(&mut self, script: &str) -> Result<Value, String> {
+            self.last_eval = Some(script.to_string());
             tokio::time::sleep(self.delay).await;
             self.page.clone()
         }
@@ -8097,6 +8842,9 @@ mod tests {
         async fn end_capture(&mut self) {}
         fn write_approved(&self, _: &Write) -> Result<(), String> {
             Ok(())
+        }
+        fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
+            None
         }
     }
 
@@ -8299,7 +9047,7 @@ mod tests {
                     json!({ "action": "wait", "extra": { "url": bad } }),
                 ] {
                     assert!(
-                        check_replay_commands(&flow, std::slice::from_ref(&cmd)).is_err(),
+                        check_replay_commands(&flow, std::slice::from_ref(&cmd), None).is_err(),
                         "{cmd}"
                     );
                 }
@@ -8315,13 +9063,13 @@ mod tests {
             ] {
                 let cmd = json!({ "action": "navigate", "url": ok });
                 assert!(
-                    check_replay_commands(&flow, &[cmd]).is_ok(),
+                    check_replay_commands(&flow, &[cmd], None).is_ok(),
                     "{ok:?} is on the site"
                 );
             }
             // A value that is not a URL at all fails closed.
             let broken = json!({ "action": "navigate", "url": "http://[::1" });
-            assert!(check_replay_commands(&flow, &[broken]).is_err());
+            assert!(check_replay_commands(&flow, &[broken], None).is_err());
         }
 
         #[test]
@@ -8553,13 +9301,145 @@ mod tests {
             );
         }
 
+        /// A browser that reports each command's request only after a couple
+        /// of polls, the way Chrome delivers it a moment after the click
+        /// returns.
+        struct LateBrowser {
+            due: Option<(HarEntry, u32)>,
+            entries: Vec<HarEntry>,
+            order: Vec<String>,
+        }
+
+        #[async_trait::async_trait]
+        impl Browser for LateBrowser {
+            async fn cookie_header(&mut self, _: &str) -> Option<String> {
+                None
+            }
+            async fn routed_response(&mut self, _: &str) -> Option<RoutedResponse> {
+                None
+            }
+            async fn tab_url(&mut self) -> Option<String> {
+                Some("https://a.test/".to_string())
+            }
+            async fn eval(&mut self, _: &str) -> Result<Value, String> {
+                Err("no page".to_string())
+            }
+            async fn ensure_browser(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn begin_capture(&mut self) -> Result<usize, String> {
+                Ok(0)
+            }
+            async fn run(&mut self, cmd: &Value) -> Value {
+                let selector = cmd["selector"].as_str().unwrap_or("").to_string();
+                self.order.push(format!("run {selector}"));
+                let url = match selector.as_str() {
+                    "#session" => Some("https://a.test/api/session"),
+                    "#items" => Some("https://a.test/api/items?u=ana"),
+                    _ => None,
+                };
+                // The request reaches the capture only after the next poll, so
+                // a caller that checks once and moves on misses it.
+                self.due = url.map(|u| {
+                    (
+                        finished(entry("p", u, "Fetch", "application/json", "{}")),
+                        2,
+                    )
+                });
+                json!({ "success": true })
+            }
+            async fn captured_since(&mut self, _: usize) -> Vec<HarEntry> {
+                if let Some((e, polls)) = self.due.take() {
+                    if polls == 0 {
+                        self.order.push(format!("saw {}", e.url));
+                        self.entries.push(e);
+                    } else {
+                        self.due = Some((e, polls - 1));
+                    }
+                }
+                self.entries.clone()
+            }
+            async fn end_capture(&mut self) {}
+            fn write_approved(&self, _: &Write) -> Result<(), String> {
+                Ok(())
+            }
+            fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
+                None
+            }
+        }
+
+        fn two_clicks() -> Flow {
+            flow_of(json!({ "steps": [
+                { "command": { "action": "navigate", "url": "https://a.test/" } },
+                { "command": { "action": "click", "selector": "#session" }, "requests": [
+                    { "id": "s1r1", "method": "GET", "url": "https://a.test/api/session" }] },
+                { "command": { "action": "click", "selector": "#items" }, "requests": [
+                    { "id": "s2r1", "method": "GET", "url": "https://a.test/api/items?u=ana" }] }
+            ]}))
+        }
+
+        #[test]
+        fn the_next_command_waits_for_the_requests_the_last_one_sent() {
+            let flow = two_clicks();
+            let mut browser = LateBrowser {
+                due: None,
+                entries: Vec::new(),
+                order: Vec::new(),
+            };
+            let run = block_on(replay::capture(
+                &flow,
+                &[],
+                &mut browser,
+                &[],
+                Duration::from_secs(5),
+                far(),
+            ))
+            .ok()
+            .unwrap();
+            assert!(run.failure.is_none(), "{:?}", run.failure);
+            let order = browser.order;
+            let session_seen = order
+                .iter()
+                .position(|e| e == "saw https://a.test/api/session");
+            let items_run = order.iter().position(|e| e == "run #items");
+            assert!(
+                matches!((session_seen, items_run), (Some(seen), Some(ran)) if seen < ran),
+                "{order:#?}"
+            );
+        }
+
+        #[test]
+        fn a_recorded_request_the_page_no_longer_sends_does_not_hold_the_replay() {
+            let flow = two_clicks();
+            // The page sends none of the recorded requests this time.
+            let mut browser = ScriptBrowser::new(Vec::new(), Vec::new());
+            let started = Instant::now();
+            let run = block_on(replay::capture(
+                &flow,
+                &[],
+                &mut browser,
+                &[],
+                Duration::from_millis(300),
+                far(),
+            ))
+            .ok()
+            .unwrap();
+            assert!(run.failure.is_none(), "{:?}", run.failure);
+            assert_eq!(browser.ran.len(), 3);
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+
         #[test]
         fn wait_globs_on_the_site_pass_the_replay_host_check() {
             let flow = flow_of(
                 json!({ "startUrl": "https://example.com/app", "allowedHosts": ["example.com"] }),
             );
             let check = |url: &str| {
-                check_replay_commands(&flow, &[json!({ "action": "wait", "url": url })])
+                check_replay_commands(&flow, &[json!({ "action": "wait", "url": url })], None)
             };
             for ok in [
                 "https://example.com:*/x",
@@ -8730,6 +9610,61 @@ mod tests {
                 r.reason
             );
             drop(listener);
+        }
+
+        #[test]
+        fn http_preflight_obeys_the_run_deadline_before_sending() {
+            block_on(async {
+                let flow = flow_of(json!({}));
+                let client = http_client(None, &flow).await.unwrap();
+                for lookup in ["cookies", "routes"] {
+                    for write in [false, true] {
+                        let mut browser = ScriptBrowser::new(Vec::new(), Vec::new());
+                        browser.preflight_hangs = Some(lookup);
+                        let req = PreparedRequest {
+                            write,
+                            method: if write { "POST" } else { "GET" }.to_string(),
+                            ..prepared("s1r1")
+                        };
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            http::send(&client, &mut browser, &req, soon(20)),
+                        )
+                        .await
+                        .expect("HTTP preflight must stop at the run deadline");
+                        assert!(!result.ok && !result.drift && !result.transport);
+                        assert_eq!(result.status, None);
+                        assert_eq!(result.stop, None, "write was never sent");
+                        assert!(result.reason.unwrap().contains("time is up"));
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn page_send_aborts_in_page_fetch_at_run_budget() {
+            block_on(async {
+                let flow = flow_of(json!({}));
+                for write in [false, true] {
+                    let mut browser = ScriptBrowser::new(Vec::new(), Vec::new()).answering_in_page(
+                        json!({ "status": 200, "redirected": false, "url": "https://a.test/", "text": "{}" }),
+                    );
+                    let req = PreparedRequest {
+                        write,
+                        method: if write { "POST" } else { "GET" }.to_string(),
+                        ..prepared("s1r1")
+                    };
+                    let _ = page::send(&flow, &mut browser, &req, soon(500)).await;
+                    let script = browser.last_eval.expect("page::send must evaluate fetch");
+                    assert!(script.contains("AbortController"), "{script}");
+                    assert!(script.contains("controller.abort"), "{script}");
+                    assert!(script.contains("clearTimeout"), "{script}");
+                    assert!(script.contains("signal: controller.signal"), "{script}");
+                    if !write {
+                        assert!(script.contains("controller.signal.aborted"), "{script}");
+                    }
+                }
+            });
         }
 
         #[test]

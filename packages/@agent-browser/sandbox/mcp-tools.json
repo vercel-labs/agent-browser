@@ -87,7 +87,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values.",
+      "description": "Log in with a saved auth profile. Control selection checks layout size, computed visibility and opacity, and disabled/readonly state. Replaced or focus-redirected credential fields fail without submitting. Credential-provider errors omit response error text and unsupported protocol values. A credential plugin that fails with success: false may opt in to one public userMessage: a trimmed, non-empty string of at most 240 characters without control, bidi, or line-separator characters.",
       "inputSchema": {
         "properties": {
           "name": {
@@ -195,9 +195,13 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Navigate back.",
+      "description": "Navigate back in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -239,6 +243,10 @@
             },
             "minItems": 1,
             "type": "array"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
           },
           "omitCommand": {
             "description": "Replace only command arrays with a stable zero-based input index. Does not make output safe for secrets: errors and response data are unchanged; type echoes typed text, and get value/eval may return input values.",
@@ -301,9 +309,13 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Check a checkbox or switch.",
+      "description": "Check a checkbox or switch. Fails for elements that cannot be toggled and disabled ones; warns if the state does not change.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -329,7 +341,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys.",
+      "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. On WebDriver Classic, click is a plain left click without button, modifiers, or new-tab.",
       "inputSchema": {
         "properties": {
           "button": {
@@ -360,6 +372,10 @@
           "newTab": {
             "default": false,
             "description": "Open link targets in a new tab after applying session setup.",
+            "type": "boolean"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
           },
           "selector": {
@@ -530,11 +546,18 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Connect to a browser over CDP. With pinTab, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser.",
+      "description": "Connect to any browser endpoint: CDP over ws:// or http(s)://, WebDriver BiDi over ws(s)://, or a W3C WebDriver http(s):// endpoint. An explicit WebSocket URL is classified on the wire; an http(s):// URL or bare port probes CDP, then W3C WebDriver /status (upgrading to BiDi when webSocketUrl is negotiated), then direct WebDriver BiDi. Connect headers for the endpoint go in headers. W3C WebDriver launch capabilities (--capabilities) are intentionally excluded from MCP alongside --executable-path and --args so MCP callers cannot supply vendor binary or argument options; configure them in trusted server environment or config instead. With pinTab on a Chrome CDP session, the session is strictly bound to its own tab: it re-binds by target id after restarts and fails with a tab_gone error instead of adopting another tab. The pinTab binding and its tab_gone guarantee are enforced on CDP and on owned launches; attached BiDi and WebDriver sessions reject pinTab. Structured errors include code=tab_gone, data.targetId, and optional sanitized data.lastUrl. Pass pinTab: false to explicitly disable a sticky pin; omit it to keep the current state. The session stays attached until agent_browser_close, so later tools without a connection target use the same browser; after the daemon restarts those tools fail with code=attach_required instead of launching a local browser, so call this tool again with the same target (or pass --cdp, --auto-connect, or --provider on the CLI) to reconnect, or close the session first.",
       "inputSchema": {
         "properties": {
+          "headers": {
+            "description": "Connect headers for the endpoint, as an object or a JSON object string. Forwarded as --cdp-headers.",
+            "type": [
+              "object",
+              "string"
+            ]
+          },
           "pinTab": {
-            "description": "Strict session-to-tab binding (sticky for the session). Explicit false disables a sticky pin; omitted leaves it unchanged.",
+            "description": "Strict session-to-tab binding (sticky for the session; enforced on CDP and on owned launches, rejected on attached BiDi and WebDriver sessions). Explicit false disables a sticky pin; omitted leaves it unchanged.",
             "type": "boolean"
           },
           "session": {
@@ -542,7 +565,7 @@
             "type": "string"
           },
           "target": {
-            "description": "CDP port or URL.",
+            "description": "CDP port or URL, a WebDriver BiDi WebSocket URL such as ws://127.0.0.1:9333/session, or a W3C WebDriver endpoint such as http://127.0.0.1:4444.",
             "type": "string"
           }
         },
@@ -555,7 +578,7 @@
       "profiles": [
         "debug"
       ],
-      "title": "Connect CDP"
+      "title": "Connect to any CDP, WebDriver BiDi, or WebDriver endpoint"
     },
     {
       "annotations": {
@@ -607,7 +630,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Get cookies.",
+      "description": "Get cookies. When URLs are omitted, Firefox filters to the active page and its frames.",
       "inputSchema": {
         "properties": {
           "session": {
@@ -798,6 +821,10 @@
             "minItems": 1,
             "type": "array"
           },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -848,7 +875,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "List available iOS simulators.",
+      "description": "List iOS simulators and connected devices.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -891,6 +918,7 @@
       },
       "name": "agent_browser_dialog_accept",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog accept"
@@ -912,6 +940,7 @@
       },
       "name": "agent_browser_dialog_dismiss",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog dismiss"
@@ -933,6 +962,7 @@
       },
       "name": "agent_browser_dialog_status",
       "profiles": [
+        "core",
         "tabs"
       ],
       "title": "Dialog status"
@@ -942,7 +972,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Diff screenshot against a baseline image.",
+      "description": "Diff screenshot against a baseline image. fullPage is not supported over WebDriver Classic.",
       "inputSchema": {
         "properties": {
           "baseline": {
@@ -1017,7 +1047,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot.",
+      "description": "Compare two URLs. fullPage applies to the screenshot diff and requires screenshot; it is not supported over WebDriver Classic. selector scopes snapshots only.",
       "inputSchema": {
         "properties": {
           "compact": {
@@ -1140,12 +1170,16 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Drag one element to another.",
+      "description": "Drag one element to another. On Firefox, HTML5 drag-and-drop uses synthetic DOM events, so handlers that require trusted drag events are unsupported; other pointer dragging uses native pointer input.",
       "inputSchema": {
         "properties": {
           "human": {
             "default": false,
             "description": "Use seeded, curved mouse movement.",
+            "type": "boolean"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
             "type": "boolean"
           },
           "session": {
@@ -1200,7 +1234,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Run JavaScript in the page using stdin to avoid shell escaping. When the top-level result is a value JSON cannot represent, the structured response includes `response.data.unserializable` and the text content prints the JavaScript token.",
+      "description": "Run JavaScript in the page using stdin to avoid shell escaping. After `agent_browser_frame_switch` (in the `tabs` profile) selects an iframe, the script runs in that frame's context and reports the frame's own origin. When the top-level result is a value JSON cannot represent, the structured response includes `response.data.unserializable` and the text content prints the JavaScript token.",
       "inputSchema": {
         "properties": {
           "script": {
@@ -1234,9 +1268,13 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Clear and fill an input by @ref or CSS selector.",
+      "description": "Clear and fill an input by @ref or CSS selector. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. Chrome and Firefox.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -1302,6 +1340,10 @@
             "description": "Accessible name filter for role locator.",
             "type": "string"
           },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -1355,7 +1397,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Experimental. Run a saved task by sending its requests directly, falling back to the page, then to a replay of the recorded commands. Prefer this over snapshot and click when a saved flow covers the task. Fails and marks the flow unverified when the site changed; continue with the UI then.",
+      "description": "Experimental. Run a saved task by sending its requests directly, falling back to the page, then to a replay of the recorded commands. The in-page and replay tiers (and live session cookies for direct HTTP) need a Chrome DevTools Protocol session; on Firefox, Safari, Ladybird, iOS, and WebDriver sessions only direct HTTP without session cookies runs, the in-page tier is skipped, and the replay tier is refused. Prefer this over snapshot and click when a saved flow covers the task. Fails and marks the flow unverified when the site changed; continue with the UI then.",
       "inputSchema": {
         "properties": {
           "allowWrite": {
@@ -1518,9 +1560,13 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Navigate forward.",
+      "description": "Navigate forward in history. Reports whether prior refs remain valid after a BFCache restore or same-document navigation. BFCache ref preservation is Chrome CDP only; BiDi and WebDriver Classic report refsValid: false.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -1874,6 +1920,10 @@
       "description": "Hover an element.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -2024,6 +2074,10 @@
       "description": "Insert text at the current focus without key events.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -2051,6 +2105,10 @@
       "description": "Type text at the current focus using real key events.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -2258,6 +2316,10 @@
           "dy": {
             "type": "number"
           },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -2460,11 +2522,11 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values.",
+      "description": "Launch the browser and optionally navigate to a URL. On macOS, installed browsers are searched in /Applications, then ~/Applications. Set the proxy in the server environment or config; percent-encoded proxy URL credentials are decoded before authentication. On Windows, owned headless Chrome uses a private desktop and its process tree closes with the daemon, including forced termination. Headed browsers use the interactive desktop. Successful navigation responses include WebMCP availability metadata when the page exposes allowed tools. A plugin provider that returns directPage: true connects to a page socket, so console messages, network requests, HAR recording, tracing, and profiling apply to that page. Browser-provider and launch-mutation errors omit response error text and unsupported protocol values. Engine and driver failures set response.code to engine_not_installed, engine_unsupported_version, driver_not_installed, driver_failed_to_start, remote_automation_disabled, unknown_engine, or unknown_provider, and a command the running backend cannot run sets action_unsupported.",
       "inputSchema": {
         "properties": {
           "allowedDomains": {
-            "description": "Restrict browser and read traffic to these domain patterns. Omit it to run without domain containment; an empty list is rejected.",
+            "description": "Restrict browser and read traffic to these domain patterns, including non-HTTP document navigations. Chromium sessions also disable RTCPeerConnection while this is active. Omit it to run without domain containment; an empty list is rejected.",
             "items": {
               "type": "string"
             },
@@ -2472,7 +2534,7 @@
             "type": "array"
           },
           "capture": {
-            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on.",
+            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported.",
             "items": {
               "enum": [
                 "flow"
@@ -2492,12 +2554,16 @@
             "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults.",
             "type": "boolean"
           },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "relaunch": {
             "description": "Relaunch the session's browser even when no setting changed (--relaunch).",
             "type": "boolean"
           },
           "restore": {
-            "description": "Restore and auto-save browser state. true keys it by session; a string is an explicit key.",
+            "description": "Restore and auto-save browser state. true uses the current session as the key; a string uses that explicit key. Firefox auto-save includes active iframe origins and preserves saved origins it cannot read.",
             "oneOf": [
               {
                 "type": "boolean"
@@ -2510,6 +2576,10 @@
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
+          },
+          "smoothScrolling": {
+            "description": "Browsers launched by agent-browser disable smooth scrolling by default, so animated scrolls finish immediately. Set this to true to keep native smooth scrolling, so scroll and scrollintoview animate, which suits recordings that should show scroll animations. An attached browser takes it in place without reconnecting. Explicit true/false overrides AGENT_BROWSER_SMOOTH_SCROLLING and config; omit to use those defaults.",
+            "type": "boolean"
           },
           "timeoutMs": {
             "default": 120000,
@@ -2712,6 +2782,10 @@
           "key": {
             "description": "Key name such as Enter, Tab, or Control+a.",
             "type": "string"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
           },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
@@ -2964,7 +3038,7 @@
       "inputSchema": {
         "properties": {
           "allowedDomains": {
-            "description": "Restrict browser and read traffic to these domain patterns. Omit it to run without domain containment; an empty list is rejected.",
+            "description": "Restrict browser and read traffic to these domain patterns, including non-HTTP document navigations. Chromium sessions also disable RTCPeerConnection while this is active. Omit it to run without domain containment; an empty list is rejected.",
             "items": {
               "type": "string"
             },
@@ -3161,6 +3235,10 @@
       "description": "Reload the page.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -3280,7 +3358,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Scroll the page or an element.",
+      "description": "Scroll the page or an element. On WebDriver Classic, scroll reports the active frame position.",
       "inputSchema": {
         "properties": {
           "amount": {
@@ -3297,6 +3375,10 @@
               "right"
             ],
             "type": "string"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
           },
           "selector": {
             "description": "Optional element selector to scroll.",
@@ -3323,6 +3405,10 @@
       "description": "Scroll an element into view.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -3346,9 +3432,21 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Select one or more options in a select element.",
+      "description": "Select one or more options in a select element. A string that matches exactly one option by value or exact label selects it. Fails with ambiguous when it matches options with different values (pass `by`: `value` or `label` to match one attribute), and with option_not_found when none match; the options are then in structuredContent.response.data.options as [{value, label}] (page content, untrusted). On WebDriver Classic, select drives only a native <select>.",
       "inputSchema": {
         "properties": {
+          "by": {
+            "description": "Match only option values or only visible labels. Needed when a string matches options with different values.",
+            "enum": [
+              "value",
+              "label"
+            ],
+            "type": "string"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -3511,7 +3609,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Emulate a device by name.",
+      "description": "Emulate a device by name. Firefox does not support set device; use set viewport plus the --user-agent launch flag or AGENT_BROWSER_USER_AGENT instead of set device.",
       "inputSchema": {
         "properties": {
           "device": {
@@ -3599,7 +3697,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Set media emulation.",
+      "description": "Set media emulation. BiDi supports color scheme and reduced motion; Firefox supports color scheme and rejects reduced motion, and print media is not supported over BiDi.",
       "inputSchema": {
         "properties": {
           "colorScheme": {
@@ -3662,7 +3760,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Set viewport size. The optional scale must be finite.",
+      "description": "Set viewport size. The optional scale must be finite. Firefox does not support mobile mode.",
       "inputSchema": {
         "properties": {
           "height": {
@@ -3784,7 +3882,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Return an accessibility-tree snapshot with reusable element refs. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
+      "description": "Return an accessibility-tree snapshot with reusable element refs. A BFCache restore keeps a document's refs valid on Chrome CDP only (BiDi and WebDriver Classic return refsValid: false), while replaced elements in the restored document fail as stale. Presentational iframes use the Iframe role for snapshots and stale-ref recovery. If an action reports that a stale ref cannot be recovered, or that a ref is from a document that is no longer loaded, take a new snapshot and use a fresh ref. A snapshot that reports the document changed while it was being captured should be taken again. Controls with an empty or duplicated accessible name carry a hint=\"...\" read from the DOM after the ref. A capture that fails, such as a selector that matches nothing, leaves the previous refs in place while the document is unchanged.",
       "inputSchema": {
         "properties": {
           "compact": {
@@ -3818,7 +3916,7 @@
             "type": "boolean"
           },
           "selector": {
-            "description": "Scope the snapshot to every element matching a CSS selector.",
+            "description": "Scope the snapshot to every element matching a CSS selector. BiDi also accepts text= and xpath= scope selectors.",
             "type": "string"
           },
           "session": {
@@ -3867,7 +3965,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Clear saved state.",
+      "description": "Clear saved state for one restore key, or every saved state with all=true. One is required. Legacy files another restore key could own are kept and listed in skipped.",
       "inputSchema": {
         "properties": {
           "all": {
@@ -3973,7 +4071,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Save cookies and storage state.",
+      "description": "Save cookies and storage state, overwriting the target file.",
       "inputSchema": {
         "properties": {
           "path": {
@@ -4212,6 +4310,10 @@
             ],
             "type": "string"
           },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4321,7 +4423,7 @@
       "inputSchema": {
         "properties": {
           "allowedDomains": {
-            "description": "Restrict browser and read traffic to these domain patterns. Omit it to run without domain containment; an empty list is rejected.",
+            "description": "Restrict browser and read traffic to these domain patterns, including non-HTTP document navigations. Chromium sessions also disable RTCPeerConnection while this is active. Omit it to run without domain containment; an empty list is rejected.",
             "items": {
               "type": "string"
             },
@@ -4329,7 +4431,7 @@
             "type": "array"
           },
           "capture": {
-            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on.",
+            "description": "Record the session so flow steps and flow save can turn it into a reusable flow. On a running session without capture it relaunches the browser with capture on. Requires a Chrome DevTools Protocol session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported.",
             "items": {
               "enum": [
                 "flow"
@@ -4355,7 +4457,7 @@
             "type": "boolean"
           },
           "restore": {
-            "description": "Restore and auto-save browser state. true keys it by session; a string is an explicit key.",
+            "description": "Restore and auto-save browser state. true uses the current session as the key; a string uses that explicit key. Firefox auto-save includes active iframe origins and preserves saved origins it cannot read.",
             "oneOf": [
               {
                 "type": "boolean"
@@ -4425,6 +4527,10 @@
       "description": "Tap an element on iOS/touch backends.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -4516,7 +4622,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Type text into an element by @ref or CSS selector.",
+      "description": "Type text into an element by @ref or CSS selector. Fails for disabled fields, for readonly fields when `clear` is set (clearing would empty them), and for elements that can never take text (select, option, button, a label without a control, checkbox, radio, file, hidden, image, button, submit, reset, color, range and date-type inputs; use fill for date, time, color and range inputs, keyboard type for a focused element, press for a single key); warns if the page does not show the text.",
       "inputSchema": {
         "properties": {
           "clear": {
@@ -4528,6 +4634,10 @@
             "description": "Delay between keystrokes.",
             "minimum": 0,
             "type": "integer"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
@@ -4559,9 +4669,13 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Uncheck a checkbox or switch.",
+      "description": "Uncheck a checkbox or switch. Fails for elements that cannot be toggled, a checked radio and disabled ones; warns if the state does not change.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -4618,6 +4732,10 @@
             },
             "minItems": 1,
             "type": "array"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
           },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
@@ -4714,6 +4832,10 @@
           "expression": {
             "type": "string"
           },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4744,9 +4866,13 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Wait for a page load state. Uses the full wait timeout and returns an error when it expires.",
+      "description": "Wait for a page load state. Uses the full wait timeout and returns an error when it expires. networkidle is not supported on WebDriver Classic.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4790,6 +4916,10 @@
       "description": "Wait for an element with a CSS selector or @ref to reach a state. Bare integer selectors are rejected; use CSS selector syntax for numeric IDs or agent_browser_wait_ms for a delay.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -4839,6 +4969,10 @@
       "description": "Wait for text to appear.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4877,6 +5011,10 @@
       "description": "Wait for the current URL to match a pattern.",
       "inputSchema": {
         "properties": {
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -4917,6 +5055,10 @@
           "ms": {
             "minimum": 0,
             "type": "integer"
+          },
+          "observe": {
+            "description": "Attach a post-action delta snapshot to this reply (--observe), avoiding a separate snapshot call. For multi-step sequences, pass observe: true on agent_browser_batch or on an explicitly sequenced final action; set false to suppress observation when AGENT_BROWSER_OBSERVE=1 is set.",
+            "type": "boolean"
           },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
@@ -4972,7 +5114,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Invoke an experimental page-provided WebMCP tool.",
+      "description": "Invoke an experimental page-provided WebMCP tool. Inputs go to the tool's origin; before invoking a tool announced as cross-origin, confirm that its origin matches the user's task.",
       "inputSchema": {
         "properties": {
           "detach": {

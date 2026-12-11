@@ -97,17 +97,10 @@ pub fn options_from_command(cmd: &Value) -> Result<ReadOptions, String> {
         .and_then(|v| v.as_str())
         .map(parse_llms_mode)
         .transpose()?;
-    let mut headers = HashMap::new();
-    if let Some(value) = cmd.get("headers") {
-        let map = value
-            .as_object()
-            .ok_or_else(|| "read headers must be a JSON object".to_string())?;
-        for (key, value) in map {
-            if let Some(value) = value.as_str() {
-                headers.insert(key.to_string(), value.to_string());
-            }
-        }
-    }
+    let headers = match cmd.get("headers") {
+        Some(value) => crate::validation::headers_from_value(value)?,
+        None => HashMap::new(),
+    };
     // An absent key means no containment; a supplied one must list a domain.
     let allowed_domains = match cmd.get("allowedDomains") {
         Some(value) => {
@@ -366,7 +359,8 @@ async fn fetch_read_url(
         .unwrap_or("")
         .to_string();
     let success = response.status().is_success();
-    let (body, truncated) = read_limited_text(response).await?;
+    let (bytes, truncated) = read_limited_body(response).await?;
+    let body = decode_read_body(&bytes, &content_type);
 
     Ok(ReadFetch {
         final_url,
@@ -995,7 +989,7 @@ fn filter_markdown_sections(body: &str, filter: &str, no_match_message: &str) ->
     }
 }
 
-async fn read_limited_text(response: reqwest::Response) -> Result<(String, bool), String> {
+async fn read_limited_body(response: reqwest::Response) -> Result<(Vec<u8>, bool), String> {
     let mut bytes = Vec::new();
     let mut truncated = false;
     let mut stream = response.bytes_stream();
@@ -1013,7 +1007,263 @@ async fn read_limited_text(response: reqwest::Response) -> Result<(String, bool)
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((String::from_utf8_lossy(&bytes).to_string(), truncated))
+    Ok((bytes, truncated))
+}
+
+/// Bytes inspected for an early `<meta>` charset declaration.
+const META_PRESCAN_LIMIT: usize = 4096;
+
+/// Decodes the capped body once. Precedence: BOM, HTTP charset, an early
+/// HTML-only `<meta>` declaration, then lossy UTF-8.
+fn decode_read_body(bytes: &[u8], content_type: &str) -> String {
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, _) = encoding.decode_without_bom_handling(&bytes[bom_len..]);
+        return text.into_owned();
+    }
+    if let Some(encoding) = charset_from_content_type(content_type)
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+    {
+        let (text, _) = encoding.decode_without_bom_handling(bytes);
+        return text.into_owned();
+    }
+    if is_html_content_type(content_type) {
+        if let Some(encoding) = charset_from_html_meta(bytes)
+            .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            .map(html_meta_encoding)
+        {
+            let (text, _) = encoding.decode_without_bom_handling(bytes);
+            return text.into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+/// The `<meta>` prescan can only match bytes that are ASCII-compatible, so a
+/// UTF-16 declaration cannot describe the stream it appears in. The HTML5
+/// prescan rule maps it to UTF-8 instead of decoding the page as mojibake.
+fn html_meta_encoding(encoding: &'static encoding_rs::Encoding) -> &'static encoding_rs::Encoding {
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        encoding_rs::UTF_8
+    } else {
+        encoding
+    }
+}
+
+/// Splits on `separator` while ignoring separators inside quoted values.
+fn split_quoted(value: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    for (index, ch) in value.char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == separator => {
+                parts.push(&value[start..index]);
+                start = index + ch.len_utf8();
+            }
+            None => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+/// The `charset` parameter of a Content-Type header, ignoring text inside
+/// quoted parameter values.
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    let mut parameters = split_quoted(content_type, ';').into_iter();
+    parameters.next()?;
+    parameters.find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            return None;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            })
+            .unwrap_or(value)
+            .trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Scans the start of the document for a complete `<meta>` tag declaring a
+/// charset. A quote-aware tokenizer skips comments and quoted attribute values
+/// of other tags, `<script>` and `<style>` bodies are skipped as raw text, and
+/// a `<meta>` tag only counts when its `>` closes inside the window.
+fn charset_from_html_meta(bytes: &[u8]) -> Option<String> {
+    let window = &bytes[..bytes.len().min(META_PRESCAN_LIMIT)];
+    let mut cursor = 0;
+    while cursor < window.len() {
+        if window[cursor] != b'<' {
+            cursor += 1;
+            continue;
+        }
+        let rest = &window[cursor..];
+        if rest.starts_with(b"<!--") {
+            cursor += find_subslice(&rest[4..], b"-->")? + 4 + 3;
+            continue;
+        }
+        if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
+            let (_, consumed) = read_tag(&rest[2..])?;
+            cursor += 2 + consumed;
+            continue;
+        }
+        let after = &rest[1..];
+        let name_len = after
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-' || **byte == b':')
+            .count();
+        if name_len == 0 {
+            cursor += 1;
+            continue;
+        }
+        let name = &after[..name_len];
+        // Script and style bodies are raw text, not markup: a `<meta>` string
+        // inside one must not win, and an unbalanced `<` or quote inside one
+        // must not end the prescan.
+        if name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style") {
+            cursor += 1 + name_len + skip_raw_text_element(&after[name_len..], name)?;
+            continue;
+        }
+        let (tag, consumed) = read_tag(&after[name_len..])?;
+        if name.eq_ignore_ascii_case(b"meta") {
+            if let Some(label) = charset_from_meta_tag(tag) {
+                return Some(label);
+            }
+        }
+        cursor += 1 + name_len + consumed;
+    }
+    None
+}
+
+/// Advances past a `<script>` or `<style>` body to just after its closing tag,
+/// or `None` when the raw-text element does not close inside the slice.
+fn skip_raw_text_element(after_name: &[u8], name: &[u8]) -> Option<usize> {
+    let mut needle = Vec::with_capacity(name.len() + 2);
+    needle.extend_from_slice(b"</");
+    needle.extend_from_slice(name);
+    let mut from = 0;
+    while let Some(at) = find_subslice(&after_name[from..], &needle) {
+        let after_needle = from + at + needle.len();
+        match after_name.get(after_needle) {
+            None => return None,
+            Some(byte) if byte.is_ascii_whitespace() || *byte == b'/' || *byte == b'>' => {
+                let close = after_name[after_needle..]
+                    .iter()
+                    .position(|byte| *byte == b'>')?;
+                return Some(after_needle + close + 1);
+            }
+            Some(_) => from = after_needle,
+        }
+    }
+    None
+}
+
+/// Returns the tag body up to `>` and how many bytes it consumed, or `None`
+/// when the tag does not close inside the slice.
+fn read_tag(bytes: &[u8]) -> Option<(&[u8], usize)> {
+    let mut quote = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(expected) if *byte == expected => quote = None,
+            Some(_) => {}
+            None if *byte == b'"' || *byte == b'\'' => quote = Some(*byte),
+            None if *byte == b'>' => return Some((&bytes[..index], index + 1)),
+            None => {}
+        }
+    }
+    None
+}
+
+fn parse_attributes(tag: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(tag);
+    let bytes = text.as_bytes();
+    let mut attributes = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && bytes[index] != b'='
+            && bytes[index] != b'/'
+        {
+            index += 1;
+        }
+        if name_start == index {
+            index += 1;
+            continue;
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..index]).to_string();
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let mut value = String::new();
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            if index < bytes.len() && (bytes[index] == b'"' || bytes[index] == b'\'') {
+                let quote = bytes[index];
+                index += 1;
+                let value_start = index;
+                while index < bytes.len() && bytes[index] != quote {
+                    index += 1;
+                }
+                value = String::from_utf8_lossy(&bytes[value_start..index]).to_string();
+                index += 1;
+            } else {
+                let value_start = index;
+                while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                    index += 1;
+                }
+                value = String::from_utf8_lossy(&bytes[value_start..index]).to_string();
+            }
+        }
+        attributes.push((name, value));
+    }
+    attributes
+}
+
+fn charset_from_meta_tag(tag: &[u8]) -> Option<String> {
+    let attributes = parse_attributes(tag);
+    let attribute = |wanted: &str| {
+        attributes
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.as_str())
+    };
+    if let Some(label) = attribute("charset") {
+        let label = label.trim();
+        if !label.is_empty() {
+            return Some(label.to_string());
+        }
+    }
+    if !attribute("http-equiv")?
+        .trim()
+        .eq_ignore_ascii_case("content-type")
+    {
+        return None;
+    }
+    charset_from_content_type(attribute("content").unwrap_or(""))
 }
 
 fn html_to_markdownish(html: &str) -> String {
@@ -1228,6 +1478,149 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn read_decode_bom_header_meta_precedence() {
+        // 0x93/0x94 are curly quotes only in windows-1252.
+        let cp1252 = b"\x93Hi\x94";
+
+        assert_eq!(
+            decode_read_body(cp1252, "text/html; charset=windows-1252"),
+            "\u{201c}Hi\u{201d}"
+        );
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice("café".as_bytes());
+        assert_eq!(
+            decode_read_body(&with_bom, "text/html; charset=windows-1252"),
+            "café"
+        );
+
+        let meta_content = br#"<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1252"><title>x</title></head><body>"#;
+        let mut html = meta_content.to_vec();
+        html.extend_from_slice(cp1252);
+        html.extend_from_slice(b"</body></html>");
+        assert!(
+            decode_read_body(&html, "text/html").contains("\u{201c}Hi\u{201d}"),
+            "http-equiv meta declares windows-1252"
+        );
+        assert!(
+            !decode_read_body(&html, "text/plain").contains('\u{201c}'),
+            "meta prescan only applies to HTML"
+        );
+
+        let charset_attr = b"<meta charset=windows-1252><p>\x93Hi\x94</p>";
+        assert!(decode_read_body(charset_attr, "text/html").contains('\u{201c}'));
+
+        let commented = b"<!-- <meta charset=windows-1252> --><p>\x93Hi\x94</p>";
+        assert!(!decode_read_body(commented, "text/html").contains('\u{201c}'),);
+        let lookalike = b"<metadata charset=windows-1252><p>\x93Hi\x94</p>";
+        assert!(!decode_read_body(lookalike, "text/html").contains('\u{201c}'));
+        let no_http_equiv = b"<meta content=\"charset=windows-1252\"><p>\x93Hi\x94</p>";
+        assert!(!decode_read_body(no_http_equiv, "text/html").contains('\u{201c}'));
+
+        assert!(
+            !decode_read_body(&html, "text/html; charset=utf-8").contains('\u{201c}'),
+            "the HTTP header charset wins over the meta declaration"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(b"\xff").to_string(),
+            decode_read_body(b"\xff", "text/html")
+        );
+    }
+
+    #[test]
+    fn content_type_and_html_meta_charset_parsing_ignore_quoted_lookalikes() {
+        let cp1252 = b"\x93Hi\x94";
+
+        assert!(
+            !decode_read_body(cp1252, "text/html; note=\";charset=windows-1252\"")
+                .contains('\u{201c}')
+        );
+        assert!(
+            !decode_read_body(cp1252, "text/html; note='x;charset=windows-1252'")
+                .contains('\u{201c}')
+        );
+        assert!(decode_read_body(
+            cp1252,
+            "text/html; note=\"x;charset=windows-1252\"; charset=windows-1252"
+        )
+        .contains('\u{201c}'));
+        assert!(
+            decode_read_body(cp1252, r#"text/html; charset="windows-1252""#).contains('\u{201c}')
+        );
+
+        // A meta tag inside another tag's quoted attribute is not a tag.
+        let quoted = b"<div title=\"<meta charset=windows-1252>\"><p>\x93Hi\x94</p></div>";
+        assert!(!decode_read_body(quoted, "text/html").contains('\u{201c}'));
+
+        // A meta tag whose `>` falls outside the 4 KB window is ignored.
+        let mut truncated = vec![b' '; META_PRESCAN_LIMIT - 6];
+        truncated.extend_from_slice(b"<meta charset=windows-1252>\x93Hi\x94</p>");
+        assert!(!decode_read_body(&truncated, "text/html").contains('\u{201c}'));
+        let mut truncated_at_start = vec![b' '; META_PRESCAN_LIMIT - 5];
+        truncated_at_start.extend_from_slice(b"<meta charset=windows-1252>");
+        assert!(!decode_read_body(&truncated_at_start, "text/html").contains('\u{201c}'));
+
+        // The same tag just inside the window still applies.
+        let mut inside = vec![b' '; META_PRESCAN_LIMIT - 40];
+        inside.extend_from_slice(b"<meta charset=windows-1252><p>\x93Hi\x94</p>");
+        assert!(decode_read_body(&inside, "text/html").contains('\u{201c}'));
+    }
+
+    #[test]
+    fn utf16_meta_declarations_decode_ascii_html_as_utf8() {
+        for label in ["utf-16", "utf-16le", "utf-16be", "UTF-16"] {
+            let html = format!(
+                "<html><head><meta charset=\"{label}\"></head><body><p>hello</p></body></html>"
+            );
+            let decoded = decode_read_body(html.as_bytes(), "text/html");
+            assert!(decoded.contains("hello"), "{label}: {decoded}");
+            assert!(!decoded.contains('\u{fffd}'), "{label}: {decoded}");
+        }
+
+        // A real BOM still selects UTF-16 decoding over the label rule.
+        let mut little_endian = vec![0xFF, 0xFE];
+        for unit in "hello".encode_utf16() {
+            little_endian.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(decode_read_body(&little_endian, "text/html; charset=utf-16").contains("hello"));
+
+        let mut big_endian = vec![0xFE, 0xFF];
+        for unit in "hello".encode_utf16() {
+            big_endian.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert!(decode_read_body(&big_endian, "text/html").contains("hello"));
+    }
+
+    #[test]
+    fn meta_prescan_skips_script_and_style_bodies() {
+        let script = br#"<head><script>const s = '<meta charset="iso-8859-1">'; if (a < b) {}</script><meta charset="shift_jis"></head>"#;
+        assert_eq!(
+            charset_from_html_meta(script),
+            Some("shift_jis".to_string())
+        );
+
+        let style = br#"<style>/* <meta charset="latin1"> */</style><meta charset="windows-1252">"#;
+        assert_eq!(
+            charset_from_html_meta(style),
+            Some("windows-1252".to_string())
+        );
+
+        let with_attributes =
+            br#"<script type="module" src="/app.js"></script><meta charset=utf-8>"#;
+        assert_eq!(
+            charset_from_html_meta(with_attributes),
+            Some("utf-8".to_string())
+        );
+
+        // An unclosed raw-text element aborts the prescan instead of reading
+        // its body as markup.
+        assert_eq!(
+            charset_from_html_meta(br#"<script><meta charset="shift_jis">"#),
+            None
+        );
+    }
 
     #[test]
     fn normalize_url_adds_https() {
