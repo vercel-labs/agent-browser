@@ -136,6 +136,7 @@ agent-browser select @e4 "option-value"   # by value or visible label
 agent-browser check @e3                   # also: uncheck, hover, focus, dblclick
 agent-browser upload @e5 file.pdf         # upload file(s)
 agent-browser scroll down 500             # page scroll; scrollintoview @e1 for one element
+agent-browser swipe up 400                # touch swipe (trusted touch events; swipe up scrolls down)
 agent-browser drag @e1 @e2                # drag and drop
 ```
 

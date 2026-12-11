@@ -5277,6 +5277,8 @@ agent-browser swipe - Swipe gesture
 Usage: agent-browser swipe <direction> [distance]
 
 Performs a swipe gesture on CDP, WebDriver BiDi, and WebDriver Classic backends.
+It works with the default Chrome provider, not only with -p ios.
+In Chrome it dispatches trusted touch events, so it can test touch scrolling.
 The direction determines which way the content moves (swipe up scrolls down, etc.).
 
 Arguments:
@@ -5288,8 +5290,9 @@ Options:
   --session <name>     Session name: Unicode letters/numbers, hyphens, and underscores only
 
 Examples:
+  agent-browser swipe up
+  agent-browser swipe down 500
   agent-browser -p ios swipe up
-  agent-browser -p ios swipe down 500
   agent-browser -p ios swipe left
 "##
         }
@@ -5792,6 +5795,7 @@ Core Commands:
   download <sel> <path>      Download file by clicking element
   scroll <dir> [px]          Scroll (up/down/left/right)
   scrollintoview <sel>       Scroll element into view
+  swipe <dir> [px]           Touch swipe (up/down/left/right; swipe up scrolls down)
   wait <sel|ms>              Wait for element or time
   screenshot [path]          Take screenshot
   pdf <path>                 Save as PDF
