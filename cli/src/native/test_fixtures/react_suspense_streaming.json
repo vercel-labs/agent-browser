@@ -1,0 +1,254 @@
+[
+  {
+    "environments": [],
+    "id": 92,
+    "isSuspended": false,
+    "jsxSource": null,
+    "name": "Next.Metadata",
+    "owners": [
+      {
+        "env": "Prerender",
+        "name": "MetadataWrapper",
+        "source": null
+      }
+    ],
+    "parentID": 57,
+    "suspendedBy": [],
+    "unknownSuspenders": null
+  },
+  {
+    "environments": [
+      "Server"
+    ],
+    "id": 178,
+    "isSuspended": false,
+    "jsxSource": [
+      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?30",
+      277,
+      478
+    ],
+    "name": "StreamingPage",
+    "owners": [
+      {
+        "env": "Prerender",
+        "name": "StreamingPage",
+        "source": null
+      }
+    ],
+    "parentID": 57,
+    "suspendedBy": [
+      {
+        "awaiterName": "ServerSample",
+        "awaiterStack": [
+          [
+            "StreamingPage",
+            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+            285,
+            492
+          ]
+        ],
+        "description": "fulfilled Promise {undefined}",
+        "duration": 15,
+        "env": "Server",
+        "name": "io",
+        "ownerName": null,
+        "ownerStack": null
+      },
+      {
+        "awaiterName": "ServerSample",
+        "awaiterStack": [
+          [
+            "StreamingPage",
+            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+            285,
+            492
+          ]
+        ],
+        "description": "fulfilled Promise {undefined}",
+        "duration": 402,
+        "env": "Server",
+        "name": "wait",
+        "ownerName": "ServerSample",
+        "ownerStack": [
+          [
+            "StreamingPage",
+            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+            285,
+            492
+          ]
+        ]
+      },
+      {
+        "awaiterName": "ServerSample",
+        "awaiterStack": [
+          [
+            "StreamingPage",
+            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?4",
+            285,
+            492
+          ]
+        ],
+        "description": "fulfilled Promise {ReadableStream}",
+        "duration": 0,
+        "env": null,
+        "name": "rsc stream",
+        "ownerName": null,
+        "ownerStack": null
+      }
+    ],
+    "unknownSuspenders": null
+  },
+  {
+    "environments": [],
+    "id": 179,
+    "isSuspended": false,
+    "jsxSource": [
+      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?33",
+      297,
+      478
+    ],
+    "name": "StreamingPage",
+    "owners": [
+      {
+        "env": "Prerender",
+        "name": "StreamingPage",
+        "source": null
+      }
+    ],
+    "parentID": 57,
+    "suspendedBy": [],
+    "unknownSuspenders": null
+  },
+  {
+    "environments": [],
+    "id": 180,
+    "isSuspended": false,
+    "jsxSource": [
+      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?34",
+      315,
+      470
+    ],
+    "name": "StreamingPage",
+    "owners": [
+      {
+        "env": "Prerender",
+        "name": "StreamingPage",
+        "source": null
+      }
+    ],
+    "parentID": 57,
+    "suspendedBy": [
+      {
+        "awaiterName": "EffectSample",
+        "awaiterStack": [
+          [
+            "StreamingPage",
+            "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?35",
+            323,
+            484
+          ]
+        ],
+        "description": "fulfilled Promise {undefined}",
+        "duration": 1007,
+        "env": null,
+        "name": "Promise",
+        "ownerName": null,
+        "ownerStack": null
+      }
+    ],
+    "unknownSuspenders": null
+  },
+  {
+    "environments": [],
+    "id": 184,
+    "isSuspended": false,
+    "jsxSource": null,
+    "name": "Next.MetadataOutlet",
+    "owners": [
+      {
+        "env": "Prerender",
+        "name": "Next.MetadataOutlet",
+        "source": null
+      }
+    ],
+    "parentID": 57,
+    "suspendedBy": [],
+    "unknownSuspenders": null
+  },
+  {
+    "environments": [
+      "Server"
+    ],
+    "id": 191,
+    "isSuspended": false,
+    "jsxSource": [
+      "about://React/Prerender/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?36",
+      198,
+      461
+    ],
+    "name": "ResettableSample",
+    "owners": [],
+    "parentID": 179,
+    "suspendedBy": [
+      {
+        "awaiterName": "ServerSample",
+        "awaiterStack": [
+          [
+            "ResettableSample",
+            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+            200,
+            468
+          ]
+        ],
+        "description": "fulfilled Promise {undefined}",
+        "duration": 15,
+        "env": "Server",
+        "name": "io",
+        "ownerName": null,
+        "ownerStack": null
+      },
+      {
+        "awaiterName": "ServerSample",
+        "awaiterStack": [
+          [
+            "ResettableSample",
+            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+            200,
+            468
+          ]
+        ],
+        "description": "fulfilled Promise {undefined}",
+        "duration": 1803,
+        "env": "Server",
+        "name": "wait",
+        "ownerName": "ServerSample",
+        "ownerStack": [
+          [
+            "ResettableSample",
+            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+            200,
+            468
+          ]
+        ]
+      },
+      {
+        "awaiterName": "ServerSample",
+        "awaiterStack": [
+          [
+            "ResettableSample",
+            "about://React/Server/file:///app/.next/dev/server/chunks/ssr/%5Broot-of-the-server%5D__0fokeas66ye96._.js?14",
+            200,
+            468
+          ]
+        ],
+        "description": "fulfilled Promise {ReadableStream}",
+        "duration": 0,
+        "env": null,
+        "name": "rsc stream",
+        "ownerName": null,
+        "ownerStack": null
+      }
+    ],
+    "unknownSuspenders": null
+  }
+]
