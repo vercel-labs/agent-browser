@@ -245,6 +245,10 @@ impl CookieJar {
             names.push(cookie.name.clone());
             pairs.push(format!("{}={}", cookie.name, cookie.value));
         }
+        // Only a cookie the run's own answers set displaces a browser cookie
+        // of the same name. Same-name browser cookies on other paths are
+        // distinct cookies and go out as they came in.
+        let jar_names = names.len();
         for pair in browser_cookie_header.unwrap_or("").split(';') {
             let Some((name, value)) = pair.split_once('=') else {
                 continue;
@@ -261,7 +265,7 @@ impl CookieJar {
                 || name.is_empty()
                 || has_ctl(name)
                 || has_ctl(value)
-                || names.iter().any(|n| n == name)
+                || names[..jar_names].iter().any(|n| n == name)
             {
                 continue;
             }
@@ -750,7 +754,7 @@ mod tests {
             now(),
         );
         let merged = jar.merge_with_browser_header(
-            Some("sid=browser; other=keep"),
+            Some("sid=browser; sid=other; other=keep"),
             &url("https://app.example.com/x"),
             &policy,
             now(),
@@ -774,6 +778,21 @@ mod tests {
             None,
             "no cookie goes outside the policy"
         );
+    }
+
+    #[test]
+    fn same_name_browser_cookies_are_kept_with_an_empty_jar() {
+        let policy = HostPolicy::from_start("https://app.example.com/");
+        let jar = CookieJar::default();
+        let merged = jar.merge_with_browser_header(
+            Some("sid=a; sid=b"),
+            &url("https://app.example.com/x"),
+            &policy,
+            now(),
+        );
+        // Cookies of one name but different paths are distinct, so the header
+        // goes out as the browser sent it.
+        assert_eq!(merged.as_deref(), Some("sid=a; sid=b"));
     }
 
     #[test]
