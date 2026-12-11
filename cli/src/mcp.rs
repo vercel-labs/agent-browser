@@ -1846,7 +1846,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_REACT_SUSPENSE,
             "React suspense",
-            "Inspect Suspense boundaries, rects, owners, and unshared suspenders with status, timing, value, and stacks. loadOrder is the DevTools timeline step (0 for initial paint, null if skipped).",
+            "Inspect Suspense boundaries, rects, owners, and unshared suspenders with status, timing, value, and source-mapped stacks. loadOrder is the DevTools timeline step (0 for initial paint, null if skipped).",
             json!({ "onlyDynamic": { "type": "boolean" }, "json": { "type": "boolean" } }),
             &[],
         ),
