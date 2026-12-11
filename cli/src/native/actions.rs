@@ -15038,7 +15038,11 @@ async fn handle_react_suspense(cmd: &Value, state: &DaemonState) -> Result<Value
     let script =
         react::scripts::SUSPENSE_WALK.replace("{{PICK_RI}}", react::scripts::PICK_REACT_RENDERER);
     let result = mgr.evaluate(&script, None).await?;
-    let boundaries_json = parse_json_string(result, "react suspense")?;
+    let mut boundaries_json = parse_json_string(result, "react suspense")?;
+    {
+        let filter = state.domain_filter.read().await;
+        react::symbolicate_frames(mgr, filter.as_ref(), &mut boundaries_json).await;
+    }
     let boundaries: Vec<react::Boundary> = serde_json::from_value(boundaries_json.clone())
         .map_err(|e| format!("Failed to parse suspense boundaries: {}", e))?;
 

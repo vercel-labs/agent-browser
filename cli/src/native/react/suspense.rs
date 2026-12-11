@@ -11,15 +11,72 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// One stack frame as the DevTools backend reports it. For Server Components
-/// `file` is an `about://React/<Env>/<file>?<n>` URL and the position refers
-/// to the server bundle.
+use super::source_map::display_script;
+
+/// One stack frame. `file`, `line`, and `column` are what the DevTools backend
+/// reports: a position in the script that ran. For Server Components `file`
+/// is an `about://React/<Env>/<file>?<n>` URL and the position refers to the
+/// server bundle.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StackFrame {
     pub function: String,
     pub file: String,
     pub line: i64,
     pub column: i64,
+    /// The position in the original source, when a source map covers the
+    /// frame.
+    #[serde(default)]
+    pub source: Option<SourceLocation>,
+    /// Whether the source map lists the source as framework or library code.
+    #[serde(default)]
+    pub ignored: bool,
+}
+
+/// A position in an original source file.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceLocation {
+    pub file: String,
+    pub line: i64,
+    pub column: i64,
+}
+
+impl StackFrame {
+    /// The file to show for the frame: the original source when it is known,
+    /// otherwise the script path without the decoration React adds.
+    fn display_file(&self) -> String {
+        match &self.source {
+            Some(source) => source.file.clone(),
+            None => display_script(&self.file),
+        }
+    }
+
+    fn display_line(&self) -> i64 {
+        self.source.as_ref().map_or(self.line, |s| s.line)
+    }
+
+    fn display_column(&self) -> i64 {
+        self.source.as_ref().map_or(self.column, |s| s.column)
+    }
+
+    /// `file:line`.
+    fn display_line_ref(&self) -> String {
+        format!("{}:{}", self.display_file(), self.display_line())
+    }
+
+    /// `file:line:column`.
+    fn display_position(&self) -> String {
+        format!("{}:{}", self.display_line_ref(), self.display_column())
+    }
+
+    /// Whether the frame is framework or library code rather than the app's.
+    fn is_frameworkish(&self) -> bool {
+        self.ignored
+            || is_frameworkish_path(&self.file)
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|s| is_frameworkish_path(&s.file))
+    }
 }
 
 /// A rectangle a boundary's content occupies, in CSS pixels relative to the
@@ -444,7 +501,7 @@ fn build_actionable_blocker(s: &Suspender) -> ActionableBlocker {
     let suggestion = suggest_blocker_fix(kind);
     let mut actionability = kind.actionability();
     if let Some(ref frame) = source_frame {
-        if !is_frameworkish_path(&frame.file) {
+        if !frame.is_frameworkish() {
             actionability += 8;
         }
     }
@@ -515,7 +572,7 @@ fn classify_blocker(s: &Suspender, source_frame: Option<&StackFrame>) -> Blocker
         return BlockerKind::ClientHook;
     }
     if let Some(frame) = source_frame {
-        if is_frameworkish_path(&frame.file) {
+        if frame.is_frameworkish() {
             return BlockerKind::Framework;
         }
     }
@@ -580,7 +637,7 @@ fn pick_preferred_frame(stack: Option<&[StackFrame]>) -> Option<StackFrame> {
         return None;
     }
     s.iter()
-        .find(|f| !is_frameworkish_path(&f.file))
+        .find(|f| !f.is_frameworkish())
         .cloned()
         .or_else(|| s.first().cloned())
 }
@@ -592,7 +649,7 @@ fn is_frameworkish_path(file: &str) -> bool {
 fn build_blocker_key(name: &str, kind: BlockerKind, source_frame: Option<&StackFrame>) -> String {
     match source_frame {
         None => format!("{}:{}:unknown", kind.label(), name),
-        Some(f) => format!("{}:{}:{}:{}", kind.label(), name, f.file, f.line),
+        Some(f) => format!("{}:{}:{}", kind.label(), name, f.display_line_ref()),
     }
 }
 
@@ -641,24 +698,24 @@ fn build_root_causes(holes: &[BoundaryInsight]) -> Vec<RootCauseGroup> {
 
 fn collect_files_to_read(holes: &[BoundaryInsight], root_causes: &[RootCauseGroup]) -> Vec<String> {
     let mut counts: HashMap<String, i32> = HashMap::new();
-    let mut add = |f: Option<&str>| {
-        if let Some(path) = f {
+    let mut add = |f: Option<&StackFrame>| {
+        if let Some(path) = f.map(StackFrame::display_file) {
             if !path.is_empty() {
-                *counts.entry(path.to_string()).or_insert(0) += 1;
+                *counts.entry(path).or_insert(0) += 1;
             }
         }
     };
     for hole in holes {
-        add(hole.source.as_ref().map(|s| s.file.as_str()));
+        add(hole.source.as_ref());
         if let Some(pb) = &hole.primary_blocker {
-            add(pb.source_frame.as_ref().map(|f| f.file.as_str()));
+            add(pb.source_frame.as_ref());
         }
         for owner in &hole.rendered_by {
-            add(owner.source().map(|s| s.file.as_str()));
+            add(owner.source());
         }
     }
     for cause in root_causes {
-        add(cause.source_frame.as_ref().map(|f| f.file.as_str()));
+        add(cause.source_frame.as_ref());
     }
 
     let mut entries: Vec<(String, i32)> = counts.into_iter().collect();
@@ -718,9 +775,9 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
         for hole in &report.holes {
             let blocker = &hole.primary_blocker;
             let source = match blocker.as_ref().and_then(|b| b.source_frame.as_ref()) {
-                Some(f) => format!("{}:{}", f.file, f.line),
+                Some(f) => f.display_line_ref(),
                 None => match &hole.source {
-                    Some(s) => format!("{}:{}", s.file, s.line),
+                    Some(s) => s.display_line_ref(),
                     None => "unknown".to_string(),
                 },
             };
@@ -751,7 +808,7 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
             lines.push("## Root Causes".to_string());
             for cause in &report.root_causes {
                 let source = match &cause.source_frame {
-                    Some(f) => format!("{}:{}", f.file, f.line),
+                    Some(f) => f.display_line_ref(),
                     None => "unknown".to_string(),
                 };
                 lines.push(format!(
@@ -774,7 +831,7 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
         for b in &report.statics {
             let name = b.name.clone().unwrap_or_else(|| "(unnamed)".into());
             let src = match &b.source {
-                Some(s) => format!(" at {}:{}:{}", s.file, s.line, s.column),
+                Some(s) => format!(" at {}", s.display_position()),
                 None => String::new(),
             };
             lines.push(format!("  {}{}", name, src));
@@ -1038,10 +1095,12 @@ fn frame_text(frame: &StackFrame) -> String {
     } else {
         &frame.function
     };
-    code(&format!(
-        "{} ({}:{}:{})",
-        function, frame.file, frame.line, frame.column
-    ))
+    let text = code(&format!("{} ({})", function, frame.display_position()));
+    if frame.ignored {
+        format!("{} (ignore-listed)", text)
+    } else {
+        text
+    }
 }
 
 /// Wraps page-provided text in a Markdown code span on one line.
@@ -1082,6 +1141,8 @@ mod tests {
             file: file.to_string(),
             line,
             column,
+            source: None,
+            ignored: false,
         }
     }
 
@@ -1465,6 +1526,54 @@ mod tests {
             "react_suspense_streaming.only_dynamic.report.md",
             &format_suspense_report(&boundaries, true),
         );
+    }
+
+    /// A frame with a source map prints the original position everywhere,
+    /// and one without prints the script path without React's decoration.
+    #[test]
+    fn report_prints_original_positions_when_frames_are_mapped() {
+        let mut mapped = frame(
+            "Feed",
+            "about://React/Server/file:///app/.next/chunks/%5Broot%5D__0f._.js?7",
+            285,
+            492,
+        );
+        let unmapped = mapped.clone();
+        mapped.source = Some(SourceLocation {
+            file: "/app/feed.tsx".to_string(),
+            line: 12,
+            column: 3,
+        });
+        let mut library = frame("readCache", "http://localhost/chunk.js", 1, 900);
+        library.source = Some(SourceLocation {
+            file: "/app/vendor/cache.js".to_string(),
+            line: 40,
+            column: 9,
+        });
+        library.ignored = true;
+
+        assert_eq!(mapped.display_position(), "/app/feed.tsx:12:3");
+        assert_eq!(
+            unmapped.display_position(),
+            "/app/.next/chunks/[root]__0f._.js:285:492"
+        );
+        assert!(library.is_frameworkish());
+        assert_eq!(
+            pick_preferred_frame(Some(&[library.clone(), mapped.clone()])),
+            Some(mapped.clone())
+        );
+
+        let mut fetch = suspender("fetch");
+        fetch.stack = Some(vec![library, mapped]);
+        let mut panel = boundary(2, 1, "Panel");
+        panel.suspended_by = vec![fetch];
+        let report = format_suspense_report(&[panel], false);
+        assert!(report.contains("| fetch (server-fetch) | /app/feed.tsx:12 |"));
+        assert!(report.contains("## Files to Read\n- /app/feed.tsx\n"));
+        assert!(report.contains(
+            "     - `readCache (/app/vendor/cache.js:40:9)` (ignore-listed)\n     - `Feed (/app/feed.tsx:12:3)`"
+        ));
+        assert!(!report.contains("about://"));
     }
 
     #[test]

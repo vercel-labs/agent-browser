@@ -1846,7 +1846,7 @@ fn parity_tools() -> Vec<Value> {
         tool(
             TOOL_REACT_SUSPENSE,
             "React suspense",
-            "Inspect Suspense boundaries: state, rects, owners, and each suspender with timing, value, and stacks.",
+            "Inspect Suspense boundaries: state, rects, owners, and each suspender with timing, value, and source-mapped stacks.",
             json!({ "onlyDynamic": { "type": "boolean" }, "json": { "type": "boolean" } }),
             &[],
         ),

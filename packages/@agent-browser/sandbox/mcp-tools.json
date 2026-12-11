@@ -2983,7 +2983,7 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Inspect Suspense boundaries: state, rects, owners, and each suspender with timing, value, and stacks.",
+      "description": "Inspect Suspense boundaries: state, rects, owners, and each suspender with timing, value, and source-mapped stacks.",
       "inputSchema": {
         "properties": {
           "json": {

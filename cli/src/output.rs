@@ -5914,7 +5914,8 @@ React (requires `open --enable react-devtools`):
                              --only-dynamic hides the "static" list
                              The report details each boundary: state, rects,
                              fallback, owners, and every suspender with its
-                             timing, size, value, and stacks
+                             timing, size, value, and stacks. Frames show
+                             source positions when a source map is available
 
 Performance:
   vitals [url] [--json]      Core Web Vitals (LCP/CLS/TTFB/FCP/INP) +
