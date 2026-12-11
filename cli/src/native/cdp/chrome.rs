@@ -128,6 +128,12 @@ impl ChromeProcess {
         &self.launch_args
     }
 
+    /// The child's PID, so a test can assert a command kept the same browser.
+    #[cfg(test)]
+    pub fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
     #[cfg(all(test, not(unix)))]
     pub fn for_test(child: Child) -> Self {
         Self {
