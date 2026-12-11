@@ -14848,6 +14848,41 @@ async fn walked_lines(state: &mut DaemonState, id: &str) -> String {
         .to_string()
 }
 
+#[tokio::test]
+#[ignore = "requires Chrome"]
+async fn e2e_dom_walk_visual_hiding() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let html = include_str!("../../tests/fixtures/dom-walk/visibility.html");
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": url }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let lines = walked_lines(&mut state, "3").await;
+    let resp = execute_command(&json!({ "id": "4", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+    assert!(!lines.contains("marker"), "{lines}");
+    assert!(!lines.contains("private control name"), "{lines}");
+    for expected in [
+        "button|Save|",
+        "StaticText|Visible child|",
+        "checkbox|Receive updates|",
+        "button|Continue|",
+        "button|Below the fold|",
+        "button|At threshold|",
+    ] {
+        assert!(lines.contains(expected), "missing {expected}: {lines}");
+    }
+}
+
 /// Controls named after DOM properties must not break the walker, and a custom element's own
 /// `value` and `checked` stay readable.
 #[tokio::test]

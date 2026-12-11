@@ -58,6 +58,182 @@ const call = (o, prop, ...args) => {
 };
 "#;
 
+/// Computed-style predicates for visually hidden DOM subtrees and text-only prompt-injection
+/// vectors (`opacity < 0.01`, `filter: opacity(0)`, alpha-0 `color` / `-webkit-text-fill-color`,
+/// `font-size < 2px`, off-screen `text-indent`, `clip: rect(0,0,0,0)`, collapsed `clip-path`,
+/// zero-area `transform` / `scale`, extreme off-screen offsets, `<= 1px` `overflow: hidden` traps,
+/// and `content-visibility: hidden`).
+///
+/// Trade-offs:
+/// - Positive vertical coordinates (`top: 2500px`) are preserved so below-the-fold scrollable
+///   content stays reachable; only negative document-space coordinates (`<= -500px`) or extreme
+///   horizontal offsets (`>= 9000px`) count as off-screen. Unrevealed scroll-reveal elements that
+///   currently compute `opacity < 0.01` stay omitted until scrolled into view, because adversarial
+///   pages can attach identical animation attributes to hidden payloads.
+/// - Gradient text (`background-clip: text` with a `background-image`) and stroked text preserve
+///   transparent `color` / `-webkit-text-fill-color`.
+/// - Inherited text-only hiding (`color: transparent`, `font-size: 0`) strips direct text and
+///   empty leaf controls while still descending into visible child elements that override it.
+/// - Visually hidden `<input type="checkbox"|"radio">` controls associated with a visible
+///   `<label>` remain in the snapshot under their visible label text.
+const VISUAL_HIDDEN_JS: &str = r#"
+const styles = new Map();
+const style = (el) => { let s = styles.get(el); if (!s) { s = getComputedStyle(el); styles.set(el, s); } return s; };
+const alphaZero = (v) => {
+  if (!v) return false;
+  const s = String(v).trim().toLowerCase();
+  if (s === 'transparent') return true;
+  const i = s.indexOf('(');
+  if (i < 0 || !s.endsWith(')')) return false;
+  const inner = s.slice(i + 1, -1);
+  let a = null;
+  if (inner.includes('/')) a = inner.split('/').pop().trim();
+  else { const p = inner.split(','); if (p.length === 4) a = p[3].trim(); }
+  if (a === null) return false;
+  const n = parseFloat(a);
+  return n === 0;
+};
+const transparentText = (s) => {
+  const bgClip = s.backgroundClip || s.webkitBackgroundClip || '';
+  if (bgClip === 'text' && s.backgroundImage && s.backgroundImage !== 'none') return false;
+  if (parseFloat(s.webkitTextStrokeWidth) > 0 && !alphaZero(s.webkitTextStrokeColor)) return false;
+  return s.webkitTextFillColor ? alphaZero(s.webkitTextFillColor) : alphaZero(s.color);
+};
+const textHidden = (s) => {
+  if (transparentText(s)) return true;
+  const fs = parseFloat(s.fontSize);
+  if (!Number.isNaN(fs) && fs < 2) return true;
+  const ti = parseFloat(s.textIndent);
+  return !Number.isNaN(ti) && (ti <= -500 || ti >= 9000);
+};
+const zeroFilter = (f) => {
+  if (!f || f === 'none') return false;
+  const m = String(f).match(/\bopacity\(\s*([^)]+)\)/i);
+  if (!m) return false;
+  const a = m[1].trim(), n = parseFloat(a);
+  return !Number.isNaN(n) && (a.endsWith('%') ? n / 100 : n) < 0.01;
+};
+const zeroClipRect = (s) => {
+  if ((s.position !== 'absolute' && s.position !== 'fixed') || !s.clip || s.clip === 'auto') return false;
+  const m = String(s.clip).match(/rect\(([^)]+)\)/i);
+  if (!m) return false;
+  const p = m[1].trim().split(/[\s,]+/).filter(Boolean);
+  if (p.length !== 4 || p.some((v) => v === 'auto')) return false;
+  const [t, r, b, l] = p.map(parseFloat);
+  return [t, r, b, l].every((n) => !Number.isNaN(n)) && ((r - l <= 1 && b - t <= 1) || r - l <= 0 || b - t <= 0);
+};
+const hiddenClipPath = (cp, rect) => {
+  if (!cp || cp === 'none') return false;
+  const s = String(cp).trim().toLowerCase();
+  if (s.startsWith('inset(') && s.endsWith(')')) {
+    const p = s.slice(6, -1).split(/\bround\b/)[0].trim().split(/\s+/).filter(Boolean);
+    if (!p.length) return false;
+    const t = p[0], r = p[1] ?? t, b = p[2] ?? t, l = p[3] ?? r;
+    const frac = (v, dim) => v.endsWith('%') ? parseFloat(v) / 100 : (parseFloat(v) === 0 ? 0 : (dim > 0 ? parseFloat(v) / dim : NaN));
+    return (frac(t, rect.height) + frac(b, rect.height) >= 0.999) || (frac(l, rect.width) + frac(r, rect.width) >= 0.999);
+  }
+  if ((s.startsWith('circle(') || s.startsWith('ellipse(')) && s.endsWith(')')) {
+    const head = s.slice(s.indexOf('(') + 1, -1).split(/\bat\b/)[0].trim().split(/\s+/).filter(Boolean);
+    const take = s.startsWith('circle(') ? 1 : 2;
+    return head.slice(0, take).some((v) => !/^(closest|farthest)-side$/.test(v) && parseFloat(v) <= 0);
+  }
+  if (s.startsWith('polygon(') && s.endsWith(')')) {
+    const xs = [], ys = [];
+    for (const raw of s.slice(8, -1).split(',')) {
+      const pt = raw.trim();
+      if (pt === 'nonzero' || pt === 'evenodd') continue;
+      const c = pt.split(/\s+/);
+      if (c.length < 2) return false;
+      const px = (v, dim) => v.endsWith('%') ? (parseFloat(v) / 100) * (dim || 100) : parseFloat(v);
+      const x = px(c[0], rect.width), y = px(c[1], rect.height);
+      if (Number.isNaN(x) || Number.isNaN(y)) return false;
+      xs.push(x); ys.push(y);
+    }
+    return xs.length < 3 || Math.max(...xs) - Math.min(...xs) < 0.5 || Math.max(...ys) - Math.min(...ys) < 0.5;
+  }
+  return false;
+};
+const zeroTransform = (s) => {
+  if (s.scale && s.scale !== 'none' && String(s.scale).trim().split(/\s+/).slice(0, 2).some((v) => parseFloat(v) === 0)) return true;
+  const tf = s.transform || s.webkitTransform;
+  if (!tf || tf === 'none') return false;
+  const str = String(tf).trim();
+  if (str.startsWith('matrix(') && str.endsWith(')')) {
+    const n = str.slice(7, -1).split(',').map(parseFloat);
+    return n.length >= 4 && Math.abs(n[0] * n[3] - n[1] * n[2]) < 1e-6;
+  }
+  if (str.startsWith('matrix3d(') && str.endsWith(')')) {
+    const n = str.slice(9, -1).split(',').map(parseFloat);
+    return n.length === 16 && n[3] === 0 && n[7] === 0 && n[11] === 0 && Math.abs(n[0] * n[5] - n[1] * n[4]) < 1e-6;
+  }
+  return /\bscale[xy3d]*\(\s*0(?:\.0+)?(?:\s*[,)]|$)/i.test(str);
+};
+const computeBoxHidden = (el, s) => {
+  if (get(el, 'hidden') || call(el, 'getAttribute', 'aria-hidden') === 'true' || s.display === 'none' || s.contentVisibility === 'hidden') return true;
+  const op = parseFloat(s.opacity);
+  if ((!Number.isNaN(op) && op < 0.01) || zeroFilter(s.filter) || zeroClipRect(s) || zeroTransform(s)) return true;
+  const tag = get(el, 'localName');
+  if (s.display === 'contents' || tag === 'option' || tag === 'optgroup') return false;
+  const rect = call(el, 'getBoundingClientRect') || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  if (hiddenClipPath(s.clipPath || s.webkitClipPath, rect)) return true;
+  const ov = s.overflow || '';
+  const clipX = /^(hidden|clip)$/.test(s.overflowX || ov), clipY = /^(hidden|clip)$/.test(s.overflowY || ov);
+  if (tag !== 'html' && tag !== 'body' && ((clipX && rect.width <= 1) || (clipY && rect.height <= 1))) {
+    const clipsAbs = s.position !== 'static' || (s.transform && s.transform !== 'none');
+    const ch = get(el, 'children');
+    const escapes = !clipsAbs && ch && [...ch].some((c) => /^(absolute|fixed)$/.test(style(c).position));
+    if (!escapes) return true;
+  }
+  const win = typeof window !== 'undefined' ? window : {};
+  if (s.position === 'fixed') return rect.right <= -500 || rect.bottom <= -500 || rect.left >= (win.innerWidth || 1920) + 5000 || rect.top >= (win.innerHeight || 1080) + 5000;
+  const sx = win.scrollX || 0, sy = win.scrollY || 0;
+  if (rect.right > 0 && rect.left < win.innerWidth && rect.bottom > 0 && rect.top < win.innerHeight) return false;
+  return rect.right + sx <= -500 || rect.bottom + sy <= -500 || rect.left + sx >= 9000;
+};
+const hiddenBoxes = new WeakMap();
+const boxHidden = (el, s) => {
+  if (!hiddenBoxes.has(el)) hiddenBoxes.set(el, computeBoxHidden(el, s));
+  return hiddenBoxes.get(el);
+};
+const ancestorHidden = (el) => {
+  if (!el || get(el, 'nodeType') !== 1) return false;
+  const own = style(el);
+  if (own.visibility === 'hidden' || own.visibility === 'collapse') return true;
+  for (let n = el; n && get(n, 'nodeType') === 1; n = get(n, 'parentElement') || get(call(n, 'getRootNode'), 'host')) {
+    if (boxHidden(n, style(n))) return true;
+  }
+  return false;
+};
+const visibleControlLabel = (el) => {
+  if (get(el, 'localName') !== 'input' || !['checkbox', 'radio'].includes(get(el, 'type'))) return '';
+  return ws([...(get(el, 'labels') || [])].filter((label) => !ancestorHidden(label)).map((label) => text(label, el)).join(' '));
+};
+const hasVisibleDescendant = (el, depth = 0) => {
+  if (depth > 64) return false;
+  const sr = get(el, 'shadowRoot');
+  const ch = sr ? get(sr, 'children') : get(el, 'children');
+  if (!ch) return false;
+  for (const c of ch) {
+    const cs = style(c);
+    if (boxHidden(c, cs)) continue;
+    const vis = cs.visibility !== 'hidden' && cs.visibility !== 'collapse';
+    const ct = get(c, 'localName');
+    if (vis && (ct === 'img' || ct === 'svg' || ct === 'canvas' || ct === 'video')) {
+      const r = call(c, 'getBoundingClientRect') || { width: 0, height: 0 };
+      if (r.width > 1 && r.height > 1) return true;
+    }
+    if (vis && !textHidden(cs)) {
+      for (const n of get(c, 'childNodes') || []) {
+        if (get(n, 'nodeType') === 3 && /\S/.test(get(n, 'data'))) return true;
+      }
+      if (['input', 'select', 'textarea', 'button'].includes(ct)) return true;
+    }
+    if (hasVisibleDescendant(c, depth + 1)) return true;
+  }
+  return false;
+};
+"#;
+
 /// Walks the composed tree of the current frame, including open and closed shadow roots, and
 /// returns `{nodes, doc, scoped, modal}`. Each node is
 /// `[parent, role, name, element, properties, value, cursor, href, inShadow, window]`, and
@@ -79,8 +255,6 @@ const ARIA_INTERACTIVE = new Set(['button', 'link', 'textbox', 'checkbox', 'radi
 const MODAL_ROLES = new Set(['dialog', 'alertdialog']);
 const modalCandidates = [];
 const MARKERS = { disc: '• ', circle: '◦ ', square: '▪ ' };
-const styles = new Map();
-const style = (el) => { let s = styles.get(el); if (!s) { s = getComputedStyle(el); styles.set(el, s); } return s; };
 const ws = (s) => (typeof s === 'string' ? s : '').replace(/\s+/g, ' ').trim();
 const modalOpen = (el) => { try { return call(el, 'matches', ':modal'); } catch (error) { return false; } };
 const modalBox = (el) => {
@@ -149,19 +323,21 @@ const kids = (n) => {
   if (get(n, 'localName') === 'slot') { const a = call(n, 'assignedNodes', { flatten: true }); if (a.length) return a; }
   return [...get(n, 'childNodes')];
 };
-const hidden = (el) => get(el, 'hidden') || call(el, 'getAttribute', 'aria-hidden') === 'true' || style(el).display === 'none';
+const hidden = (el) => boxHidden(el, style(el));
 const invisible = (el) => /^(hidden|collapse)$/.test(style(el).visibility);
+const optionText = (o) => o && !ancestorHidden(o) && !textHidden(style(o)) ? (get(o, 'label') || get(o, 'text')) : '';
+const selectedText = (el) => optionText(get(el, 'selectedOptions')[0]);
 const text = (n, skip, depth = 0) => {
-  if (depth > 512) return '';
+  if (depth > 512 || (get(n, 'nodeType') === 1 && hidden(n))) return '';
   let out = '';
-  const own = get(n, 'nodeType') !== 1 || !invisible(n);
+  const own = get(n, 'nodeType') !== 1 || (!invisible(n) && !textHidden(style(n)));
   for (const c of kids(n)) {
     if (c === skip) continue;
     const type = get(c, 'nodeType');
     if (type === 3) { if (own) out += get(c, 'data'); continue; }
     const name = get(c, 'localName');
     if (type !== 1 || SKIP.has(name) || hidden(c)) continue;
-    const here = !invisible(c);
+    const here = !invisible(c) && !textHidden(style(c));
     if (name === 'textarea' || name === 'input') {
       const kind = name === 'input' ? get(c, 'type') : '';
       if (name === 'textarea' || !['checkbox', 'radio', 'image'].includes(kind)) {
@@ -169,9 +345,9 @@ const text = (n, skip, depth = 0) => {
         continue;
       }
     }
-    if (name === 'select') { if (here) out += get(get(c, 'selectedOptions')[0] || {}, 'text') || ''; continue; }
+    if (name === 'select') { if (here) out += selectedText(c); continue; }
     const label = call(c, 'getAttribute', 'aria-label');
-    if (label && label.trim()) { if (here) out += ' ' + label + ' '; continue; }
+    if (here && label && label.trim()) { out += ' ' + label + ' '; continue; }
     if (name === 'img' || name === 'input') { if (here) out += call(c, 'getAttribute', 'alt') || ''; continue; }
     if (name === 'svg') { const title = call(c, 'querySelector', ':scope > title'); if (here) out += title ? ws(get(title, 'textContent')) : ''; continue; }
     if (name === 'br') { if (here) out += ' '; continue; }
@@ -182,8 +358,8 @@ const text = (n, skip, depth = 0) => {
 };
 const byIds = (el, ids) => ids.split(/\s+/)
   .map((id) => call(call(el, 'getRootNode'), 'getElementById', id) || call(document, 'getElementById', id))
-  .filter(Boolean)
-  .map((r) => call(r, 'getAttribute', 'aria-label') || text(r))
+  .filter((r) => r && !ancestorHidden(r))
+  .map((r) => (!textHidden(style(r)) && call(r, 'getAttribute', 'aria-label')) || text(r))
   .join(' ');
 const role = (el) => {
   const explicit = (call(el, 'getAttribute', 'role') || '').trim().split(/\s+/)[0].toLowerCase();
@@ -268,7 +444,7 @@ const name = (el, r) => {
   if (t === 'input' && ['button', 'submit', 'reset'].includes(get(el, 'type'))) return ws(get(el, 'value') || { submit: 'Submit', reset: 'Reset' }[get(el, 'type')] || '');
   if (t === 'img' || t === 'area' || (t === 'input' && get(el, 'type') === 'image')) return ws(call(el, 'getAttribute', 'alt') || get(el, 'title'));
   const labels = get(el, 'labels');
-  if (labels && labels.length) { const v = ws([...labels].map((l) => text(l, el)).join(' ')); if (v) return v; }
+  if (labels && labels.length) { const v = ws([...labels].filter((l) => !ancestorHidden(l)).map((l) => text(l, el)).join(' ')); if (v) return v; }
   if (t === 'fieldset') { const legend = [...get(el, 'children')].find((c) => get(c, 'localName') === 'legend'); if (legend) return ws(text(legend)); }
   if (t === 'table' && get(el, 'caption')) return ws(text(get(el, 'caption')));
   if (t === 'figure') { const caption = [...get(el, 'children')].find((c) => get(c, 'localName') === 'figcaption'); if (caption) return ws(text(caption)); }
@@ -297,7 +473,7 @@ const properties = (el, r, depth) => {
 };
 const value = (el, r) => {
   const name = get(el, 'localName');
-  if (name === 'select') return r === 'combobox' ? (get(get(el, 'selectedOptions')[0] || {}, 'text') || null) : null;
+  if (name === 'select') return r === 'combobox' ? (selectedText(el) || null) : null;
   const current = get(el, 'value');
   if (['textbox', 'searchbox', 'spinbutton', 'slider', 'combobox'].includes(r) && current !== undefined && get(el, 'type') !== 'password') return current || null;
   return null;
@@ -326,7 +502,7 @@ const cursor = (el, s, r) => {
       hiddenInputChecked = get(input, 'indeterminate') ? 'mixed' : String(get(input, 'checked'));
     }
   }
-  return { text: (get(el, 'textContent') || '').trim().slice(0, 100), tagName: name, hasOnClick, hasCursorPointer, hasTabIndex, isEditable, hiddenInputType, hiddenInputChecked };
+  return { text: text(el).trim().slice(0, 100), tagName: name, hasOnClick, hasCursorPointer, hasTabIndex, isEditable, hiddenInputType, hiddenInputChecked };
 };
 const MAX_NODES = 100000, MAX_DEPTH = 512;
 const nodes = [];
@@ -360,7 +536,7 @@ const withinMatch = (el) => {
 const walk = (n, parent, depth, domDepth) => {
   if (nodes.length >= MAX_NODES || domDepth > MAX_DEPTH) return;
   const list = kids(n);
-  const shown = get(n, 'nodeType') !== 1 || !/^(hidden|collapse)$/.test(style(n).visibility);
+  const shown = get(n, 'nodeType') !== 1 || (!invisible(n) && !textHidden(style(n)));
   for (let i = 0; i < list.length; i++) {
     if (nodes.length >= MAX_NODES) return;
     const c = list[i];
@@ -378,18 +554,23 @@ const visit = (el, parent, depth, domDepth, inShadow) => {
   if (nodes.length >= MAX_NODES || domDepth > MAX_DEPTH) return;
   const s = style(el);
   if (get(el, 'hidden') || call(el, 'getAttribute', 'aria-hidden') === 'true' || s.display === 'none') return;
+  const clipped = boxHidden(el, s);
+  const checkboxLabel = clipped ? visibleControlLabel(el) : '';
+  if (clipped && !checkboxLabel) return;
   let r = role(el);
   if (r === 'hidden') return;
   const tag = get(el, 'localName');
-  const visible = s.visibility !== 'hidden' && s.visibility !== 'collapse';
+  const textOnlyHidden = textHidden(s);
+  const independentPaint = ['img', 'svg', 'iframe', 'frame', 'canvas', 'video'].includes(tag) || (tag === 'input' && ['checkbox', 'radio', 'range', 'color', 'image'].includes(get(el, 'type')));
+  const visible = !invisible(el) && (!textOnlyHidden || independentPaint || hasVisibleDescendant(el));
   const c = visible ? cursor(el, s, r) : null;
-  const n = r && visible ? name(el, r) : '';
+  const n = r && visible ? (checkboxLabel || name(el, r)) : '';
   if (!visible || (r === 'generic' && !n && !c && /^(inline|contents)$/.test(s.display))) r = null;
   if (!r) { if (!LEAF.has(tag)) { const before = nodes.length; walk(el, parent, depth, domDepth); if (matched && matched.has(el) && !withinMatch(el)) { for (let i = before; i < nodes.length; i++) if (nodes[i][0] === parent) scoped.push(i); } } return; }
   const wantsRef = REF.has(r) || !!c || (CONTENT.has(r) && !!n);
   const href = withUrls && r === 'link' ? get(el, 'href') || null : null;
   const win = withWindows && r === 'Iframe' ? get(el, 'contentWindow') : null;
-  const idx = push(parent, r, n, keepAllElements || wantsRef ? el : null, properties(el, r, depth), value(el, r), c, href, inShadow, win);
+  const idx = push(parent, r, n, keepAllElements || wantsRef ? el : null, properties(el, r, depth), textOnlyHidden ? null : value(el, r), c, href, inShadow, win);
   if (idx < 0) return;
   if (modalScope && MODAL_ROLES.has(r)) {
     const native = get(el, 'localName') === 'dialog' && get(el, 'open') && modalOpen(el);
@@ -407,6 +588,7 @@ const visit = (el, parent, depth, domDepth, inShadow) => {
     const holder = r === 'combobox' ? push(idx, 'MenuListPopup', '', null, null, null, null, null, inShadow, null) : idx;
     if (holder < 0) return;
     for (const o of get(el, 'options')) {
+      if (ancestorHidden(o) || textHidden(style(o))) continue;
       if (push(holder, 'option', ws(get(o, 'label') || get(o, 'text')), o, { selected: get(o, 'selected'), ...(get(o, 'disabled') ? { disabled: true } : {}) }, null, null, null, inShadow, null) < 0) break;
     }
     return;
@@ -430,7 +612,7 @@ if (selector) {
     matched = null;
   }
 }
-walk(rootEl, root, 0, 1);
+if (!hidden(get(document, 'documentElement')) && !hidden(rootEl)) walk(rootEl, root, 0, 1);
 let modal = null;
 if (modalScope && modalCandidates.length) {
   const shown = modalCandidates.filter((candidate) => candidate.native || modalVisible.call(candidate.el));
@@ -460,7 +642,7 @@ static WALKER_SCRIPT: OnceLock<String> = OnceLock::new();
 fn walker_script() -> &'static str {
     WALKER_SCRIPT.get_or_init(|| {
         format!(
-            "{DOM_ACCESS_JS}const modalVisible = function() {{\n{}}};\n{WALKER_BODY}",
+            "{DOM_ACCESS_JS}{VISUAL_HIDDEN_JS}const modalVisible = function() {{\n{}}};\n{WALKER_BODY}",
             crate::native::snapshot::MODAL_VISIBLE_BODY
         )
     })
