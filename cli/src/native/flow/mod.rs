@@ -682,38 +682,64 @@ fn with_page_query_params(
 /// browser's `Referer` or `Origin`, which repeat a page rather than send a
 /// field. A placeholder in a recorded command is no use either, since the
 /// requests a run sends are what the param has to reach.
+fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(at, _)| {
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + needle.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 fn unreached_param(
     flow: &Flow,
     explicit: &[(String, String)],
     typed: &[(String, String)],
 ) -> Option<String> {
     let mut sent: Vec<String> = Vec::new();
+    let mut persisted: Vec<String> = Vec::new();
     for request in flow.requests() {
         sent.push(request.url.clone());
-        sent.extend(
-            request
-                .headers
-                .iter()
-                .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "referer" | "origin"))
-                .map(|(_, v)| v.clone()),
-        );
-        sent.extend(request.body.clone());
+        persisted.push(request.url.clone());
+        for (k, v) in &request.headers {
+            persisted.push(v.clone());
+            if !matches!(k.to_ascii_lowercase().as_str(), "referer" | "origin") {
+                sent.push(v.clone());
+            }
+        }
+        if let Some(body) = &request.body {
+            sent.push(body.clone());
+            persisted.push(body.clone());
+        }
     }
-    let contains_literal = |value: &str| {
+    for write in &flow.writes {
+        persisted.push(write.url.clone());
+    }
+    let contains_literal = |pool: &[String], value: &str, bounded: bool| {
         if value.is_empty() {
             return false;
         }
         let encoded = urlencoding::encode(value).into_owned();
         let plus = encoded.replace("%20", "+");
-        sent.iter()
-            .any(|text| text.contains(value) || text.contains(&encoded) || text.contains(&plus))
+        let needles = [value, encoded.as_str(), plus.as_str()];
+        pool.iter().any(|text| {
+            needles.iter().any(|needle| {
+                if bounded {
+                    contains_at_boundary(text, needle)
+                } else {
+                    text.contains(needle)
+                }
+            })
+        })
     };
     for (name, value) in explicit {
         let placeholder = format!("{{{{{}}}}}", name);
         if sent.iter().any(|text| text.contains(&placeholder)) {
             continue;
         }
-        return Some(if contains_literal(value) {
+        return Some(if contains_literal(&sent, value, false) {
             format!(
                 "--param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would fill nothing; nothing was saved",
                 name
@@ -730,10 +756,21 @@ fn unreached_param(
             continue;
         }
         let placeholder = format!("{{{{{}}}}}", name);
-        if sent.iter().any(|text| text.contains(&placeholder)) {
-            continue;
-        }
-        if contains_literal(value) {
+        let reached = sent.iter().any(|text| text.contains(&placeholder));
+        let personal = is_pii_param_name(name) || looks_like_email(value);
+        // A typed value that still sits literally inside any saved request URL,
+        // header, body, or write URL would be persisted and sent verbatim even
+        // when another request parameterized it. Personal values fail on any
+        // literal match; ordinary values require a token boundary once reached
+        // so unrelated words such as `/api/team` do not collide with `tea`.
+        let leaked = if personal {
+            contains_literal(&persisted, value, false)
+        } else if reached {
+            contains_literal(&persisted, value, true)
+        } else {
+            contains_literal(&sent, value, false) || contains_literal(&persisted, value, true)
+        };
+        if leaked {
             return Some(format!(
                 "typed param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would remain literal in the saved request; nothing was saved",
                 name
@@ -8491,6 +8528,105 @@ mod tests {
             !err.contains("alice@example.com"),
             "value must not leak: {err}"
         );
+    }
+
+    #[test]
+    fn a_typed_pii_value_surviving_in_a_second_request_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#email", "value": "alice@example.com" }),
+            None,
+            Some(&traits("email", "", "email")),
+        );
+        r.tag_now("check");
+        let check = entry(
+            "check",
+            "https://app.test/api/check?email=alice%40example.com",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        r.tag_now("audit");
+        let mut audit = entry(
+            "audit",
+            "https://app.test/api/audit",
+            "Fetch",
+            "application/json",
+            r#"{"ok":true}"#,
+        );
+        audit.method = "POST".to_string();
+        audit.post_data = Some(r#"{"note":"user:alice@example.com"}"#.to_string());
+        let err = build_flow_value(SaveInput {
+            name: "audit",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[check, audit],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("typed param email"), "{err}");
+        assert!(!err.contains("alice@example.com"), "{err}");
+    }
+
+    #[test]
+    fn a_benign_typed_word_inside_an_unrelated_path_word_still_saves() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "tea" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("search");
+        let search = entry(
+            "search",
+            "https://app.test/api/search?q=tea",
+            "Fetch",
+            "application/json",
+            r#"{"items":[{"id":1}]}"#,
+        );
+        r.tag_now("team");
+        let team = entry(
+            "team",
+            "https://app.test/api/team/members",
+            "Fetch",
+            "application/json",
+            r#"{"members":[]}"#,
+        );
+        let (flow, _) = build_flow_value(SaveInput {
+            name: "search",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[search, team],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .expect("benign substring in /api/team must not block save");
+        assert!(flow.to_string().contains("?q={{q}}"), "{flow}");
     }
 
     #[test]
