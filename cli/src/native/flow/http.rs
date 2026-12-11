@@ -309,7 +309,6 @@ pub(crate) fn http_client_with<R: reqwest::dns::Resolve + 'static>(
     })
 }
 
-/// The browser's cookie header answers a hop only on the origin it was read
 /// Drops credentials and origin-bound headers before a redirect hop to a
 /// different origin (scheme, host, or port).
 fn strip_cross_origin_headers(headers: &mut Vec<(String, String)>) {
@@ -329,6 +328,7 @@ fn is_sensitive_redirect_header(name: &str) -> bool {
     ) || matches!(classify_header(&lower), HeaderClass::Credential)
 }
 
+/// The browser's cookie header answers a hop only on the origin it was read
 /// for: a redirect that changes scheme or port gets the run's own cookies
 /// alone, so an `https` header never follows a hop down to `http`.
 fn browser_header_for_hop<'a>(

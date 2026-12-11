@@ -448,10 +448,10 @@ fn month_number(month: &str) -> Option<u32> {
 
 fn parse_cookie_date(value: &str) -> Option<DateTime<Utc>> {
     let value = value.trim();
-    if let Ok(date) = DateTime::parse_from_rfc2822(value) {
-        return Some(date.with_timezone(&Utc));
-    }
-    // `Wed, 01-Jan-30 00:00:00 GMT` and `Wed, 01 Jan 30 00:00:00 GMT`.
+    // `Wed, 01-Jan-30 00:00:00 GMT` and `Wed, 01 Jan 69 00:00:00 GMT`.
+    // Only use chrono's RFC 2822 fast path for four-digit years: chrono maps
+    // two-digit years 50..=99 to 19xx, whereas RFC 6265 §5.1.1 maps 00..=69 to
+    // 2000..=2069 and 70..=99 to 1970..=1999.
     let rest = value.split_once(", ").map_or(value, |(_, rest)| rest);
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let (day, month, year, time) = match tokens.as_slice() {
@@ -460,8 +460,17 @@ fn parse_cookie_date(value: &str) -> Option<DateTime<Utc>> {
             (parts.next()?, parts.next()?, parts.next()?, *time)
         }
         [day, month, year, time, _zone] => (*day, *month, *year, *time),
-        _ => return None,
+        _ => {
+            return DateTime::parse_from_rfc2822(value)
+                .ok()
+                .map(|date| date.with_timezone(&Utc));
+        }
     };
+    if year.len() == 4 {
+        if let Ok(date) = DateTime::parse_from_rfc2822(value) {
+            return Some(date.with_timezone(&Utc));
+        }
+    }
     let year = match year.len() {
         2 => cookie_year(year.parse().ok()?),
         4 => year.parse().ok()?,
@@ -958,9 +967,21 @@ mod tests {
             &policy,
             now(),
         );
+        jar.absorb_set_cookie(
+            &url("https://app.example.com/"),
+            "yr69=2; Expires=Wed, 01 Jan 69 00:00:00 GMT; Path=/",
+            &policy,
+            now(),
+        );
+        jar.absorb_set_cookie(
+            &url("https://app.example.com/"),
+            "yr50=3; Expires=Wed, 01 Jan 50 00:00:00 GMT; Path=/",
+            &policy,
+            now(),
+        );
         assert_eq!(
             header(&jar, "https://app.example.com/x", &policy).as_deref(),
-            Some("sid=1")
+            Some("sid=1; yr69=2; yr50=3")
         );
         // A two-digit year past the cut-over stays in the 1900s.
         jar.absorb_set_cookie(
@@ -969,8 +990,16 @@ mod tests {
             &policy,
             now(),
         );
-        assert!(jar.cookies.is_empty());
-        assert_eq!(header(&jar, "https://app.example.com/x", &policy), None);
+        jar.absorb_set_cookie(
+            &url("https://app.example.com/"),
+            "yr69=x; Expires=Thu, 01 Jan 70 00:00:00 GMT; Path=/",
+            &policy,
+            now(),
+        );
+        assert_eq!(
+            header(&jar, "https://app.example.com/x", &policy).as_deref(),
+            Some("yr50=3")
+        );
     }
 
     #[test]
