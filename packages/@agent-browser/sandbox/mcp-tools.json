@@ -16,7 +16,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "tags": {
@@ -46,7 +46,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -70,7 +70,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -99,7 +99,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -133,7 +133,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "submitSelector": {
@@ -175,7 +175,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -203,7 +203,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -253,7 +253,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -286,7 +286,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "verbose": {
@@ -321,7 +321,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -383,7 +383,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -407,7 +407,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -428,7 +428,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -449,7 +449,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -470,7 +470,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -502,7 +502,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -526,7 +526,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -561,7 +561,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "target": {
@@ -592,7 +592,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -613,7 +613,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -634,7 +634,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -681,7 +681,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -718,7 +718,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -755,7 +755,7 @@
             "type": "integer"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -776,7 +776,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -830,7 +830,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -855,7 +855,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -886,7 +886,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -907,7 +907,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -932,7 +932,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -954,7 +954,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -988,7 +988,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "threshold": {
@@ -1027,7 +1027,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "urls": {
@@ -1066,7 +1066,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url1": {
@@ -1117,7 +1117,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "webgpu": {
@@ -1149,7 +1149,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1183,7 +1183,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "source": {
@@ -1217,7 +1217,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1242,7 +1242,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -1280,7 +1280,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -1345,7 +1345,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -1380,7 +1380,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1425,7 +1425,7 @@
             "type": "object"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeout": {
@@ -1483,7 +1483,7 @@
             "type": "object"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeout": {
@@ -1517,7 +1517,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1542,7 +1542,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1568,7 +1568,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -1596,7 +1596,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1620,7 +1620,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1651,7 +1651,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1678,7 +1678,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1700,7 +1700,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1723,7 +1723,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1749,7 +1749,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1775,7 +1775,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1801,7 +1801,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1825,7 +1825,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1846,7 +1846,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1871,7 +1871,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1897,7 +1897,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1929,7 +1929,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1951,7 +1951,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -1972,7 +1972,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "withDeps": {
@@ -2001,7 +2001,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2027,7 +2027,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2053,7 +2053,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2079,7 +2079,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -2110,7 +2110,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -2141,7 +2141,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2169,7 +2169,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2205,7 +2205,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2241,7 +2241,7 @@
             "type": "integer"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "steps": {
@@ -2290,7 +2290,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2321,7 +2321,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2353,7 +2353,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2377,7 +2377,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2401,7 +2401,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2434,7 +2434,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "status": {
@@ -2475,7 +2475,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -2502,7 +2502,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -2574,7 +2574,7 @@
             ]
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "smoothScrolling": {
@@ -2620,7 +2620,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2670,7 +2670,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2694,7 +2694,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2728,7 +2728,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2756,7 +2756,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2788,7 +2788,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2815,7 +2815,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2839,7 +2839,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2860,7 +2860,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2881,7 +2881,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -2915,7 +2915,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2942,7 +2942,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2966,7 +2966,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -2993,7 +2993,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3017,7 +3017,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3081,7 +3081,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -3136,7 +3136,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -3187,7 +3187,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -3215,7 +3215,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3240,7 +3240,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -3271,7 +3271,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3335,7 +3335,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "threshold": {
@@ -3385,7 +3385,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3414,7 +3414,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3452,7 +3452,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "values": {
@@ -3485,7 +3485,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3519,7 +3519,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3540,7 +3540,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3561,7 +3561,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3585,7 +3585,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "username": {
@@ -3616,7 +3616,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3646,7 +3646,7 @@
             "type": "number"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3677,7 +3677,7 @@
             "type": "object"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3716,7 +3716,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3740,7 +3740,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3770,7 +3770,7 @@
             "type": "number"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "width": {
@@ -3820,7 +3820,7 @@
             "type": "array"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3841,7 +3841,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3865,7 +3865,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3920,7 +3920,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3945,7 +3945,7 @@
             "type": "integer"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3975,7 +3975,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -3996,7 +3996,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4020,7 +4020,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4050,7 +4050,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4078,7 +4078,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4105,7 +4105,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4129,7 +4129,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "storageType": {
@@ -4163,7 +4163,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "storageType": {
@@ -4197,7 +4197,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "storageType": {
@@ -4233,7 +4233,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4257,7 +4257,7 @@
             "type": "integer"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4278,7 +4278,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4315,7 +4315,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4339,7 +4339,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "tab": {
@@ -4373,7 +4373,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "tab": {
@@ -4401,7 +4401,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4468,7 +4468,7 @@
             ]
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -4499,7 +4499,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "tab": {
@@ -4536,7 +4536,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4560,7 +4560,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4581,7 +4581,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4605,7 +4605,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4644,7 +4644,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -4681,7 +4681,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4705,7 +4705,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4742,7 +4742,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -4770,7 +4770,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "url": {
@@ -4798,7 +4798,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -4837,7 +4837,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -4874,7 +4874,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "state": {
@@ -4925,7 +4925,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "state": {
@@ -4974,7 +4974,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "text": {
@@ -5016,7 +5016,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -5061,7 +5061,7 @@
             "type": "boolean"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "timeoutMs": {
@@ -5094,7 +5094,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
@@ -5127,7 +5127,7 @@
             "type": "object"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "tool": {
@@ -5161,7 +5161,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "tool": {
@@ -5188,7 +5188,7 @@
             "type": "string"
           },
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           },
           "waitTimeoutMs": {
@@ -5216,7 +5216,7 @@
       "inputSchema": {
         "properties": {
           "session": {
-            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores. When the server sets AGENT_BROWSER_SESSION, the name is scoped inside it, so two servers cannot share a browser; a name equal to the server session is used as-is.",
             "type": "string"
           }
         },
