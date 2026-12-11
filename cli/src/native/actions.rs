@@ -5259,6 +5259,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         Err(e) => return error_response(&id, &e.to_string()),
     };
     let (mut patch, restore_patch) = wire_patch.split_restore_unit();
+    // `confirm` and `deny` resolve an existing parked command; repeating
+    // `--capture flow` on them must neither start capture on its own nor
+    // overwrite `pending_confirmation` with `confirm`/`deny`. The parked
+    // command keeps its own `capture` setting when `confirm` replays it.
+    if matches!(action, "confirm" | "deny") {
+        patch.remove(Key::Capture);
+    }
     let mut settings_outcome = if action == "close" {
         SettingsOutcome::default()
     } else {
@@ -10429,9 +10436,11 @@ async fn apply_settings_patch_with_engine(
     if capture_on && !state.flow.active() && state.har_recording {
         return Err(HAR_IN_USE_ERROR.to_string());
     }
-    if !will_launch && capture_on {
+    if !will_launch && capture_on && had_browser {
         // A browser the session already drives takes it in place: no relaunch,
-        // no reconnect, and a failure leaves the setting unstored.
+        // no reconnect, and a failure leaves the setting unstored. A
+        // browserless command on a fresh daemon (such as `flow list`) only
+        // stores the setting so the next launch starts capture.
         start_flow_capture_if(state, true).await?;
     }
     if capture_change && !next.captures_flow() && state.flow.active() && !will_launch {
@@ -37461,6 +37470,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     #[tokio::test]
     async fn confirm_and_deny_still_gate_capture_through_confirm_actions() {
         for category in ["network", "har_start"] {
+            // Without a pending confirmation, repeating `--capture flow` on
+            // `confirm` or `deny` must never start HAR or capture.
             for action in ["confirm", "deny"] {
                 let mut state = running_cdp_state().await;
                 state.confirm_actions = ConfirmActions::parse(category);
@@ -37474,18 +37485,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 )
                 .await;
                 assert_eq!(
-                    response["data"]["confirmation_required"], true,
-                    "{category}/{action}: {response}"
-                );
-                assert_eq!(
-                    response["data"]["action"], "har_start",
-                    "{category}/{action}: {response}"
-                );
-                assert!(
-                    state
-                        .pending_confirmation
-                        .as_ref()
-                        .is_some_and(|pending| pending.action == "har_start"),
+                    response["success"], false,
                     "{category}/{action}: {response}"
                 );
                 assert!(
@@ -37497,7 +37497,81 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                     "{category}/{action}: HAR must not start"
                 );
             }
+
+            // Confirming a parked command while repeating `--capture flow` on
+            // `confirm` must replay the parked command, not park `confirm`.
+            let mut state = running_cdp_state().await;
+            state.confirm_actions = ConfirmActions::parse(category);
+            let parked = execute_command(
+                &json!({
+                    "id": "c1",
+                    "action": "flow_steps",
+                    "settings": { "capture": ["flow"] },
+                }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(parked["data"]["confirmation_required"], true, "{parked}");
+            assert_eq!(parked["data"]["action"], "har_start", "{parked}");
+            assert_eq!(
+                state.pending_confirmation.as_ref().unwrap().cmd["action"],
+                "flow_steps"
+            );
+
+            let confirmed = execute_command(
+                &json!({
+                    "id": "c2",
+                    "action": "confirm",
+                    "settings": { "capture": ["flow"] },
+                }),
+                &mut state,
+            )
+            .await;
+            assert_eq!(confirmed["success"], true, "{category}: {confirmed}");
+            assert_eq!(
+                confirmed["data"]["confirmed"], true,
+                "{category}: {confirmed}"
+            );
+            assert_eq!(
+                confirmed["data"]["action"], "har_start",
+                "{category}: {confirmed}"
+            );
+            assert_eq!(
+                confirmed["data"]["result"]["success"], true,
+                "{category}: parked flow_steps should run: {confirmed}"
+            );
+            assert!(
+                state.pending_confirmation.is_none(),
+                "{category}: pending confirmation must be consumed"
+            );
+            assert!(
+                state.flow.active(),
+                "{category}: replayed parked command should enable capture"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn a_browserless_command_stores_capture_without_failing_on_a_fresh_daemon() {
+        let mut state = DaemonState::new();
+        let response = execute_command(
+            &json!({
+                "id": "list",
+                "action": "flow_list",
+                "settings": { "capture": ["flow"] },
+            }),
+            &mut state,
+        )
+        .await;
+        assert_eq!(response["success"], true, "{response}");
+        assert!(
+            state.settings.captures_flow(),
+            "setting should be stored for the next launch"
+        );
+        assert!(
+            !state.flow.active(),
+            "no browser is open yet, so capture waits for launch"
+        );
     }
 
     #[tokio::test]
