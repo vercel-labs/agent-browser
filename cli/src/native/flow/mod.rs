@@ -1656,7 +1656,13 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
         .create(dir)?;
     for d in [dir, flows_dir().as_path()] {
         if d.starts_with(flows_dir()) && d.exists() {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            // Strip group/other permissions without adding write bits back to
+            // a directory the owner explicitly made read-only (e.g. 0o500).
+            let current = std::fs::metadata(d)?.permissions().mode() & 0o777;
+            let narrowed = current & 0o700;
+            if narrowed != current {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(narrowed))?;
+            }
         }
     }
     Ok(())
@@ -1667,23 +1673,43 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-#[cfg(unix)]
+/// Write the flow file in one atomic step: a private temporary file in the
+/// same directory is written and synced, then renamed over `path`. A failed
+/// write removes the temp file and leaves the previous flow file intact; a
+/// crash before the rename can leave a `.flow-*.tmp` file, which loaders
+/// ignore.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", path.display()),
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".flow-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    {
+        let mut file = temp.as_file();
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    // Dropping the failed `NamedTempFile` in `PersistError` removes it.
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub fn write_flow(flow: &Flow) -> Result<PathBuf, String> {
@@ -1916,6 +1942,14 @@ impl StoredFlow {
     }
 }
 
+/// A saved flow is a visible `<name>.json` file. A temp file from a save that
+/// is still running, or one a crash left behind, is not a flow.
+fn is_flow_file(entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    !name.starts_with('.') && entry.path().extension().and_then(|e| e.to_str()) == Some("json")
+}
+
 fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     let mut out = Vec::new();
     let Ok(origins) = std::fs::read_dir(flows_dir()) else {
@@ -1933,7 +1967,7 @@ fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
         let Ok(files) = std::fs::read_dir(dir.path()) else {
             continue;
         };
-        let mut files: Vec<_> = files.flatten().collect();
+        let mut files: Vec<_> = files.flatten().filter(is_flow_file).collect();
         files.sort_by_key(|f| f.file_name());
         for f in files {
             let Ok(text) = std::fs::read_to_string(f.path()) else {
@@ -1951,35 +1985,176 @@ fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     out
 }
 
+/// Param names that hold personal data. Their recorded example stays in the
+/// flow file, but hints, errors and schemas show a placeholder instead of
+/// echoing the value into every model turn.
+pub(crate) fn is_pii_param_name(name: &str) -> bool {
+    const PII: &[&str] = &[
+        "email",
+        "e_mail",
+        "mail",
+        "phone",
+        "phonenumber",
+        "telephone",
+        "telefono",
+        "tel",
+        "mobile",
+        "name",
+        "first_name",
+        "last_name",
+        "full_name",
+        "firstname",
+        "lastname",
+        "fullname",
+        "surname",
+        "username",
+        "nombre",
+        "apellido",
+        "address",
+        "emailaddress",
+        "direccion",
+        "street",
+        "postcode",
+        "postal",
+        "postalcode",
+        "zip",
+        "zipcode",
+        "ssn",
+        "dob",
+        "birth",
+        "birthday",
+        "passport",
+        "license",
+        "correo",
+    ];
+    let tokens = param_name_tokens(name);
+    if tokens.is_empty() {
+        return false;
+    }
+    let joined = tokens.join("_");
+    let compact = tokens.join("");
+    PII.contains(&joined.as_str())
+        || PII.contains(&compact.as_str())
+        || tokens.iter().any(|t| PII.contains(&t.as_str()))
+}
+
+/// `first_name`, `firstName` and `first-name` all become `first`, `name`.
+fn param_name_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut after_lower = false;
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            after_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && after_lower {
+            tokens.push(std::mem::take(&mut current));
+        }
+        after_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// A value shaped like an email address, whatever the param is called.
+fn looks_like_email(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains(char::is_whitespace)
+        && trimmed
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+}
+
+/// Whether a recorded example must not be shown for this param.
+fn hides_example(name: &str, example: &str) -> bool {
+    is_pii_param_name(name) || looks_like_email(example)
+}
+
+/// The recorded example a hint or an error may show, if any.
+pub(crate) fn hint_example(name: &str, example: Option<&str>) -> Option<String> {
+    match example {
+        Some(value) if !hides_example(name, value) => Some(value.to_string()),
+        Some(_) => Some("<value>".to_string()),
+        None => None,
+    }
+}
+
+/// A URL as a hint may show it: a personal query value becomes `<value>`. The
+/// flow keeps the real URL, since the run sends it.
+pub(crate) fn mask_pii_query_in_url(url: &str) -> String {
+    let Some((head, rest)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let Some((key, value)) = pair.split_once('=') else {
+                return pair.to_string();
+            };
+            let decoded = |text: &str| {
+                urlencoding::decode(text)
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| text.to_string())
+            };
+            if hides_example(&decoded(key), &decoded(value)) {
+                format!("{}=<value>", key)
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    let mut out = format!("{}?{}", head, masked.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// One saved flow as the summary `flow list`, the hint and WebMCP show.
+fn flow_summary(stored: &StoredFlow) -> Value {
+    let flow = &stored.flow;
+    json!({
+        "name": flow.name,
+        "origin": stored.dir_origin,
+        "valid": stored.is_consistent(),
+        "params": flow.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        "examples": flow.params.iter()
+            .map(|p| (
+                p.name.clone(),
+                json!(hint_example(&p.name, p.example.as_deref()).unwrap_or_else(|| "<value>".to_string())),
+            ))
+            .collect::<Map<String, Value>>(),
+        "description": tool_description(flow),
+        "inputSchema": input_schema(flow),
+        "paramSources": flow.params.iter()
+            .filter_map(|p| {
+                let from = p.from.as_ref()?;
+                Some((p.name.clone(), json!(format!("{} {}", from.request.as_ref()?, from.list.as_ref()?))))
+            })
+            .collect::<Map<String, Value>>(),
+        "itemFields": flow.item_fields,
+        "recordedOn": mask_pii_query_in_url(&flow.start_url),
+        "provenance": flow.provenance,
+        "verifiedAt": flow.verified_at,
+    })
+}
+
 /// Saved flows as the summaries `flow list`, the hint and WebMCP show.
 pub fn list_flows(origin: Option<&str>) -> Vec<Value> {
-    stored_flows(origin)
-        .into_iter()
-        .map(|stored| {
-            let flow = &stored.flow;
-            json!({
-                "name": flow.name,
-                "origin": stored.dir_origin,
-                "valid": stored.is_consistent(),
-                "params": flow.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-                "examples": flow.params.iter()
-                    .map(|p| (p.name.clone(), json!(p.example.clone().unwrap_or_else(|| "<value>".to_string()))))
-                    .collect::<Map<String, Value>>(),
-                "description": tool_description(flow),
-                "inputSchema": input_schema(flow),
-                "paramSources": flow.params.iter()
-                    .filter_map(|p| {
-                        let from = p.from.as_ref()?;
-                        Some((p.name.clone(), json!(format!("{} {}", from.request.as_ref()?, from.list.as_ref()?))))
-                    })
-                    .collect::<Map<String, Value>>(),
-                "itemFields": flow.item_fields,
-                "recordedOn": flow.start_url,
-                "provenance": flow.provenance,
-                "verifiedAt": flow.verified_at,
-            })
-        })
-        .collect()
+    stored_flows(origin).iter().map(flow_summary).collect()
 }
 
 /// A one-line description in the shape of a WebMCP tool's.
@@ -1987,7 +2162,10 @@ fn tool_description(flow: &Flow) -> String {
     if let Some(text) = flow.description.as_deref().filter(|t| !t.trim().is_empty()) {
         return text.chars().take(300).collect();
     }
-    let mut out = format!("Runs the task recorded on {}", flow.start_url);
+    let mut out = format!(
+        "Runs the task recorded on {}",
+        mask_pii_query_in_url(&flow.start_url)
+    );
     if !flow.item_fields.is_empty() {
         out.push_str(&format!(
             "; returns items with {}",
@@ -2003,6 +2181,9 @@ pub fn input_schema(flow: &Flow) -> Value {
     let mut properties = Map::new();
     for p in &flow.params {
         let mut description = match p.example.as_deref() {
+            Some(example) if hides_example(&p.name, example) => {
+                "Recorded value hidden; omit to reuse it or pass your own".to_string()
+            }
             Some(example) => format!("Recorded value: {}", example),
             None => "Typed during the recording; pass a value".to_string(),
         };
@@ -3724,6 +3905,164 @@ mod tests {
     }
 
     #[test]
+    fn pii_param_names_match_words_and_concatenations_not_substrings() {
+        for name in [
+            "email",
+            "e_mail",
+            "E-Mail",
+            "phone",
+            "phoneNumber",
+            "tel",
+            "mobile",
+            "name",
+            "firstName",
+            "last_name",
+            "full-name",
+            "address",
+            "street",
+            "postcode",
+            "postalCode",
+            "zip",
+            "ssn",
+            "dob",
+            "date_of_birth",
+            "passport",
+            "license",
+            "firstname",
+            "lastname",
+            "fullname",
+            "surname",
+            "username",
+            "telephone",
+            "emailaddress",
+            "emailAddress",
+            "zipcode",
+            "birthday",
+            "mail",
+            "correo",
+            "telefono",
+            "nombre",
+            "direccion",
+        ] {
+            assert!(is_pii_param_name(name), "{name}");
+        }
+        for name in [
+            "q", "query", "product", "category", "city", "sort", "page", "film", "item", "theater",
+            "storeId", "op", "id",
+        ] {
+            assert!(!is_pii_param_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn pii_param_examples_are_hidden_from_hints_and_schemas() {
+        let flow = flow_of(json!({
+            "params": [
+                { "name": "email", "example": "alice@example.com" },
+                { "name": "phone", "example": "555-0100" },
+                { "name": "q", "example": "kettle" },
+                { "name": "city", "example": "Lima" },
+                // A benign name with an email-shaped value is still personal.
+                { "name": "ref", "example": "alice@example.com" },
+            ],
+        }));
+        let examples: Vec<_> = flow
+            .params
+            .iter()
+            .map(|p| hint_example(&p.name, p.example.as_deref()))
+            .collect();
+        assert_eq!(
+            examples,
+            vec![
+                Some("<value>".to_string()),
+                Some("<value>".to_string()),
+                Some("kettle".to_string()),
+                Some("Lima".to_string()),
+                Some("<value>".to_string()),
+            ],
+            "{examples:?}"
+        );
+        assert_eq!(
+            input_schema(&flow)["properties"]["email"]["description"],
+            "Recorded value hidden; omit to reuse it or pass your own"
+        );
+        assert_eq!(
+            input_schema(&flow)["properties"]["q"]["description"],
+            "Recorded value: kettle"
+        );
+    }
+
+    #[test]
+    fn a_start_url_masks_personal_query_values_in_hints() {
+        let flow = flow_of(json!({
+            "name": "search",
+            "origin": "site.test",
+            "startUrl": "https://site.test/search?email=alice@example.com&q=tea#results",
+        }));
+        let stored = StoredFlow {
+            dir_origin: "site.test".to_string(),
+            flow: flow.clone(),
+        };
+        let summary = flow_summary(&stored);
+        assert_eq!(
+            summary["recordedOn"],
+            "https://site.test/search?email=<value>&q=tea#results"
+        );
+        let description = summary["description"].as_str().unwrap();
+        assert!(description.contains("email=<value>"), "{description}");
+        assert!(!description.contains("alice@example.com"), "{description}");
+        assert!(description.contains("q=tea"), "{description}");
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(
+            hint.contains("recorded on https://site.test/search?email=<value>&q=tea#results"),
+            "{hint}"
+        );
+        // The flow keeps the recorded URL, since the run sends it.
+        assert!(flow.start_url.contains("alice@example.com"));
+    }
+
+    #[test]
+    fn a_failed_run_and_a_refused_replay_hide_pii_examples() {
+        let flow = flow_of(json!({
+            "params": [
+                { "name": "email", "example": "alice@example.com" },
+                { "name": "q", "example": "tea" },
+            ],
+            "steps": [{
+                "command": { "action": "navigate", "url": "https://site.test/search?q=tea" },
+                "requests": [],
+            }],
+        }));
+        let outcome = RunOutcome::failed(
+            &[attempt_result(
+                Tier::Http,
+                Some(400),
+                "HTTP 400",
+                false,
+                None,
+                None,
+            )],
+            &flow,
+        );
+        let message = outcome.message("f");
+        assert!(matches!(outcome, RunOutcome::Failed { .. }), "{outcome:?}");
+        assert!(!message.contains("alice@example.com"), "{message}");
+        assert!(message.contains("email=<value>"), "{message}");
+        assert!(message.contains("q=tea"), "{message}");
+
+        let refused = replay_commands(
+            &flow,
+            &[("email".to_string(), "bo@example.com".to_string())],
+        )
+        .unwrap_err();
+        assert!(!refused.contains("alice@example.com"), "{refused}");
+        assert!(!refused.contains("bo@example.com"), "{refused}");
+        assert!(refused.contains("param 'email'"), "{refused}");
+        assert!(refused.contains("recorded value <value>"), "{refused}");
+    }
+
+    #[test]
     fn replay_match_tells_graphql_operations_apart() {
         let mut a = entry(
             "a",
@@ -4083,6 +4422,81 @@ mod tests {
             & 0o777;
         assert_eq!(dir_mode, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flow_files_are_replaced_atomically_and_leave_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("abflow-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = dir.join("site.example");
+        create_private_dirs(&site).unwrap();
+        let path = site.join("f.json");
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        write_private(&path, "{\"old\":true}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        write_private(&path, "{\"new\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\":true}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            names(&site),
+            vec!["f.json".to_string()],
+            "a temp file leaked"
+        );
+
+        // A write that cannot replace its target fails without touching it.
+        let blocked = site.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "keep").unwrap();
+        assert!(write_private(&blocked, "nope").is_err());
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            names(&site),
+            vec!["blocked.json".to_string(), "f.json".to_string()],
+            "a temp file leaked"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_files_beside_a_flow_are_not_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("site.test");
+        std::fs::create_dir_all(&site).unwrap();
+        let flow = flow_of(json!({
+            "name": "f",
+            "origin": "site.test",
+            "startUrl": "https://site.test/",
+        }));
+        let text = serde_json::to_string_pretty(&flow).unwrap();
+        std::fs::write(site.join("f.json"), &text).unwrap();
+        // A save in flight, or a crash before its rename, leaves a temp file.
+        std::fs::write(site.join(".flow-x.tmp"), &text).unwrap();
+        std::fs::write(site.join("f.json.tmp"), &text).unwrap();
+
+        let flows = list_flows(None);
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        assert_eq!(flows[0]["name"], "f");
+        assert_eq!(load_flow("f", None).unwrap().name, "f");
     }
 
     #[test]

@@ -826,7 +826,7 @@ pub struct DaemonState {
     preloaded_flow: Option<Box<super::flow::Flow>>,
     pub har_recording: bool,
     pub har_entries: Vec<HarEntry>,
-    /// Commands and request tags captured by `flow start`.
+    /// Commands and request tags captured while `--capture flow` is on.
     pub flow: super::flow::FlowRecorder,
     /// Registrable domain whose saved flows were last announced.
     pub flow_hinted: Option<String>,
