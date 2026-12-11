@@ -682,7 +682,11 @@ fn with_page_query_params(
 /// browser's `Referer` or `Origin`, which repeat a page rather than send a
 /// field. A placeholder in a recorded command is no use either, since the
 /// requests a run sends are what the param has to reach.
-fn unreached_param(flow: &Flow, explicit: &[(String, String)]) -> Option<String> {
+fn unreached_param(
+    flow: &Flow,
+    explicit: &[(String, String)],
+    typed: &[(String, String)],
+) -> Option<String> {
     let mut sent: Vec<String> = Vec::new();
     for request in flow.requests() {
         sent.push(request.url.clone());
@@ -695,17 +699,21 @@ fn unreached_param(flow: &Flow, explicit: &[(String, String)]) -> Option<String>
         );
         sent.extend(request.body.clone());
     }
+    let contains_literal = |value: &str| {
+        if value.is_empty() {
+            return false;
+        }
+        let encoded = urlencoding::encode(value).into_owned();
+        let plus = encoded.replace("%20", "+");
+        sent.iter()
+            .any(|text| text.contains(value) || text.contains(&encoded) || text.contains(&plus))
+    };
     for (name, value) in explicit {
         let placeholder = format!("{{{{{}}}}}", name);
         if sent.iter().any(|text| text.contains(&placeholder)) {
             continue;
         }
-        let encoded = urlencoding::encode(value).into_owned();
-        let inside = !value.is_empty()
-            && sent
-                .iter()
-                .any(|text| text.contains(value.as_str()) || text.contains(&encoded));
-        return Some(if inside {
+        return Some(if contains_literal(value) {
             format!(
                 "--param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would fill nothing; nothing was saved",
                 name
@@ -716,6 +724,21 @@ fn unreached_param(flow: &Flow, explicit: &[(String, String)]) -> Option<String>
                 name
             )
         });
+    }
+    for (name, value) in typed {
+        if value.chars().count() < 3 {
+            continue;
+        }
+        let placeholder = format!("{{{{{}}}}}", name);
+        if sent.iter().any(|text| text.contains(&placeholder)) {
+            continue;
+        }
+        if contains_literal(value) {
+            return Some(format!(
+                "typed param {} was only recorded inside a longer value, never as a whole path segment, query value, header or field, so it would remain literal in the saved request; nothing was saved",
+                name
+            ));
+        }
     }
     None
 }
@@ -1141,7 +1164,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
     // A `--param` that no saved request or replayed command can carry would be
     // dropped from the run, so the save refuses instead of writing a flow that
     // quietly sends the recorded value.
-    if let Some(message) = unreached_param(&flow, input.params) {
+    if let Some(message) = unreached_param(&flow, input.params, &typed) {
         return Err(message);
     }
 
@@ -8421,6 +8444,53 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("only recorded inside a longer value"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_value_embedded_inside_a_longer_request_value_refuses_to_save() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://app.test/" }),
+            None,
+            None,
+        );
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#email", "value": "alice@example.com" }),
+            None,
+            Some(&traits("email", "", "email")),
+        );
+        r.tag_now("lookup");
+        let mut lookup = entry(
+            "lookup",
+            "https://app.test/api/lookup",
+            "Fetch",
+            "application/json",
+            r#"{"hits":[]}"#,
+        );
+        lookup.method = "POST".to_string();
+        lookup.post_data = Some(r#"{"filter":"user:alice@example.com"}"#.to_string());
+        let err = build_flow_value(SaveInput {
+            name: "lookup",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[lookup],
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap_err();
+        assert!(err.contains("typed param email"), "{err}");
+        assert!(err.contains("only recorded inside a longer value"), "{err}");
+        assert!(
+            !err.contains("alice@example.com"),
+            "value must not leak: {err}"
+        );
     }
 
     #[test]
