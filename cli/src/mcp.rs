@@ -188,7 +188,6 @@ const TOOL_CLOSE: &str = "agent_browser_close";
 const TOOL_TOOLS_PROFILES: &str = "agent_browser_tools_profiles";
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-const RAW_JSON_ARG: &str = "--raw-json";
 
 #[derive(Debug)]
 struct ProtocolError {
@@ -2824,6 +2823,32 @@ fn call_cli_tool_at(
     literal_start: Option<usize>,
     stdin_body: Option<String>,
 ) -> Result<Value, ProtocolError> {
+    call_cli_tool_rewriting(
+        arguments,
+        command_args,
+        literal_start,
+        stdin_body,
+        None,
+        false,
+    )
+}
+
+/// Runs a CLI command for a tool call. `rewrite_data` may reshape the `data`
+/// of a successful response before it becomes the tool result, so the text
+/// content and `structuredContent` are built from the reshaped response and
+/// pass through the same output safeguards as every other tool.
+///
+/// `attach_image` is set only for tools whose `data.path` names an image the
+/// command itself saved. Other responses can carry page-controlled data, so a
+/// `path` in them must never be read from disk.
+fn call_cli_tool_rewriting(
+    arguments: &Value,
+    command_args: Vec<String>,
+    literal_start: Option<usize>,
+    stdin_body: Option<String>,
+    rewrite_data: Option<fn(&mut Value)>,
+    attach_image: bool,
+) -> Result<Value, ProtocolError> {
     validate_arguments_object(arguments)?;
     let settings = server_settings();
     let pinned_session = settings.pinned_session.as_deref();
@@ -2889,13 +2914,33 @@ fn call_cli_tool_at(
         }
     }
 
-    let run = run_cli(&cli_args, stdin_body, timeout_ms).map_err(|e| {
+    let mut run = run_cli(&cli_args, stdin_body, timeout_ms).map_err(|e| {
         ProtocolError::invalid_params(format!("Failed to run agent-browser: {}", e))
     })?;
-    Ok(tool_result_from_run_with_options(
+    if let Some(rewrite_data) = rewrite_data {
+        rewrite_response_data(&mut run, rewrite_data);
+    }
+    Ok(tool_result_from_run_with_image(
         run,
         &settings.output_options(),
+        attach_image,
     ))
+}
+
+/// Applies `rewrite_data` to the `data` of a successful CLI response. Leaves
+/// failed and unparseable output as it is.
+fn rewrite_response_data(run: &mut CliRun, rewrite_data: fn(&mut Value)) {
+    let Ok(mut response) = serde_json::from_str::<Value>(run.stdout.trim()) else {
+        return;
+    };
+    if response.get("success").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(data) = response.get_mut("data").filter(|data| data.is_object()) else {
+        return;
+    };
+    rewrite_data(data);
+    run.stdout = response.to_string();
 }
 
 /// What the MCP server resolved once from its own environment and config: the
@@ -3989,7 +4034,7 @@ fn call_wait_download(arguments: &Value) -> Result<Value, ProtocolError> {
 
 fn call_screenshot(arguments: &Value) -> Result<Value, ProtocolError> {
     let (args, literal_start) = screenshot_command_args(arguments)?;
-    call_cli_tool_at(arguments, args, literal_start, None)
+    call_cli_tool_rewriting(arguments, args, literal_start, None, None, true)
 }
 
 fn screenshot_command_args(arguments: &Value) -> Result<LiteralArgs, ProtocolError> {
@@ -4681,36 +4726,32 @@ fn call_batch(arguments: &Value) -> Result<Value, ProtocolError> {
 }
 
 fn call_react_tree(arguments: &Value) -> Result<Value, ProtocolError> {
-    let mut args = vec!["react".to_string(), "tree".to_string()];
-    append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    let args = vec!["react".to_string(), "tree".to_string()];
+    call_react_tool(arguments, args, Some(react_tree_as_text))
 }
 
 fn call_react_inspect(arguments: &Value) -> Result<Value, ProtocolError> {
     let id = required_u64(arguments, "id")?;
-    let mut args = vec!["react".to_string(), "inspect".to_string(), id.to_string()];
-    append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    let args = vec!["react".to_string(), "inspect".to_string(), id.to_string()];
+    call_react_tool(arguments, args, None)
 }
 
 fn call_react_renders_start(arguments: &Value) -> Result<Value, ProtocolError> {
-    let mut args = vec![
+    let args = vec![
         "react".to_string(),
         "renders".to_string(),
         "start".to_string(),
     ];
-    append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    call_react_tool(arguments, args, None)
 }
 
 fn call_react_renders_stop(arguments: &Value) -> Result<Value, ProtocolError> {
-    let mut args = vec![
+    let args = vec![
         "react".to_string(),
         "renders".to_string(),
         "stop".to_string(),
     ];
-    append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    call_react_tool(arguments, args, Some(react_renders_as_text))
 }
 
 fn call_react_suspense(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -4718,18 +4759,67 @@ fn call_react_suspense(arguments: &Value) -> Result<Value, ProtocolError> {
     if optional_bool(arguments, "onlyDynamic")?.unwrap_or(false) {
         args.push("--only-dynamic".to_string());
     }
-    append_react_raw_json_arg(arguments, &mut args)?;
-    call_cli_tool(arguments, args, None)
+    call_react_tool(arguments, args, Some(react_suspense_as_text))
 }
 
-fn append_react_raw_json_arg(
+/// Runs a react command. The CLI always answers with structured data. With
+/// `json: true` the tool returns it as is. Otherwise `as_text` replaces the
+/// structured data with the text the CLI prints, which is what these tools
+/// returned before the daemon stopped formatting it.
+fn call_react_tool(
     arguments: &Value,
-    args: &mut Vec<String>,
-) -> Result<(), ProtocolError> {
-    if optional_bool(arguments, "json")?.unwrap_or(false) {
-        args.push(RAW_JSON_ARG.to_string());
+    args: Vec<String>,
+    as_text: Option<fn(&mut Value)>,
+) -> Result<Value, ProtocolError> {
+    let structured = optional_bool(arguments, "json")?.unwrap_or(false);
+    let rewrite = if structured { None } else { as_text };
+    call_cli_tool_rewriting(arguments, args, None, None, rewrite, false)
+}
+
+/// Replaces the `nodes` of a `react tree` response with the formatted `tree`.
+fn react_tree_as_text(data: &mut Value) {
+    let Some(tree) = crate::native::react::tree_text(data) else {
+        return;
+    };
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("nodes");
+        fields.insert("tree".to_string(), json!(tree));
     }
-    Ok(())
+}
+
+/// Replaces the render profile of a `react renders stop` response with the
+/// formatted `report`.
+fn react_renders_as_text(data: &mut Value) {
+    let Some(report) = crate::native::react::renders_text(data) else {
+        return;
+    };
+    if let Some(fields) = data.as_object_mut() {
+        for key in [
+            "elapsed",
+            "fps",
+            "totalRenders",
+            "totalMounts",
+            "totalReRenders",
+            "totalComponents",
+            "components",
+        ] {
+            fields.remove(key);
+        }
+        fields.insert("report".to_string(), json!(report));
+    }
+}
+
+/// Replaces the `boundaries` of a `react suspense` response with the
+/// formatted `report`.
+fn react_suspense_as_text(data: &mut Value) {
+    let Some(report) = crate::native::react::suspense_text(data) else {
+        return;
+    };
+    if let Some(fields) = data.as_object_mut() {
+        fields.remove("boundaries");
+        fields.remove("onlyDynamic");
+        fields.insert("report".to_string(), json!(report));
+    }
 }
 
 fn call_vitals(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -5337,8 +5427,22 @@ fn tool_result_from_run(run: CliRun) -> Value {
 }
 
 /// Convert CLI output into an MCP tool result, applying the server's
-/// `--max-output` and `--content-boundaries` settings to page content.
+/// `--max-output` and `--content-boundaries` settings to page content. Never
+/// attaches image content.
+#[cfg(test)]
 fn tool_result_from_run_with_options(run: CliRun, opts: &crate::output::OutputOptions) -> Value {
+    tool_result_from_run_with_image(run, opts, false)
+}
+
+/// Like `tool_result_from_run_with_options`. With `attach_image`, a small
+/// PNG/JPEG at the response's `data.path` is also returned as image content.
+/// Only pass `true` for a command that wrote that file itself: the path is
+/// read from disk, and other responses can carry page-controlled data.
+fn tool_result_from_run_with_image(
+    run: CliRun,
+    opts: &crate::output::OutputOptions,
+    attach_image: bool,
+) -> Value {
     let parsed = serde_json::from_str::<Value>(run.stdout.trim()).ok();
     let cli_success = parsed
         .as_ref()
@@ -5351,7 +5455,7 @@ fn tool_result_from_run_with_options(run: CliRun, opts: &crate::output::OutputOp
         "text": tool_text(parsed.as_ref(), &run.stdout, &run.stderr, opts),
     })];
 
-    if success {
+    if success && attach_image {
         if let Some(image) = parsed.as_ref().and_then(image_content_from_response) {
             content.push(image);
         }
@@ -8706,15 +8810,103 @@ mod tests {
         assert_eq!(parsed["action"], "mainframe");
     }
 
+    /// MCP always runs the CLI with the global `--json`, which is all a
+    /// react command needs to return structured data.
     #[test]
-    fn react_json_uses_structured_cli_mode_and_command_local_raw_json_flag() {
-        let mut args = vec!["react".to_string(), "tree".to_string()];
-        append_react_raw_json_arg(&json!({ "json": true }), &mut args).unwrap();
+    fn react_tools_need_no_command_local_json_flag() {
+        let args = vec!["react".to_string(), "tree".to_string()];
+        let cli_args = cli_tool_args(&json!({ "json": true }), args, None).unwrap();
 
-        assert_eq!(args, vec!["react", "tree", RAW_JSON_ARG]);
-        let cli_args = cli_tool_args(&json!({}), args, None).unwrap();
+        assert_eq!(cli_args, vec!["--json", "react", "tree"]);
+    }
 
-        assert_eq!(cli_args, vec!["--json", "react", "tree", RAW_JSON_ARG]);
+    fn rewritten(stdout: Value, rewrite: fn(&mut Value)) -> Value {
+        let mut run = CliRun {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        };
+        rewrite_response_data(&mut run, rewrite);
+        serde_json::from_str(&run.stdout).unwrap()
+    }
+
+    #[test]
+    fn react_tree_text_mode_replaces_nodes_with_the_formatted_tree() {
+        let response = json!({ "success": true, "data": {
+            "lifecycle": { "reused": true },
+            "nodes": [
+                { "id": 1, "type": 11, "name": null, "key": null, "parent": 0 },
+                { "id": 2, "type": 5, "name": "App", "key": null, "parent": 1 }
+            ]
+        }, "error": null });
+        let out = rewritten(response, react_tree_as_text);
+
+        assert!(out["data"].get("nodes").is_none());
+        assert_eq!(out["data"]["lifecycle"]["reused"], true);
+        let tree = out["data"]["tree"].as_str().unwrap();
+        assert!(
+            tree.starts_with("# React component tree") && tree.contains("App"),
+            "{tree}"
+        );
+    }
+
+    #[test]
+    fn react_suspense_text_mode_replaces_boundaries_with_the_report() {
+        let response = json!({ "success": true, "data": {
+            "lifecycle": { "reused": true },
+            "onlyDynamic": true,
+            "boundaries": [{
+                "id": 2, "parentID": 1, "name": "Panel", "isSuspended": true, "environments": [],
+                "suspendedBy": [], "unknownSuspenders": null, "owners": [], "jsxSource": null
+            }]
+        }, "error": null });
+        let out = rewritten(response, react_suspense_as_text);
+
+        assert!(out["data"].get("boundaries").is_none());
+        assert!(out["data"].get("onlyDynamic").is_none());
+        assert_eq!(out["data"]["lifecycle"]["reused"], true);
+        let report = out["data"]["report"].as_str().unwrap();
+        assert!(
+            report.contains("# 1 dynamic holes (static boundaries hidden"),
+            "{report}"
+        );
+
+        // The report is what the tool text shows, through the usual safeguards.
+        let run = CliRun {
+            exit_code: Some(0),
+            stdout: out.to_string(),
+            stderr: String::new(),
+        };
+        let result = tool_result_from_run(run);
+        assert_eq!(result["content"][0]["text"], report);
+    }
+
+    #[test]
+    fn react_text_mode_leaves_failures_and_unknown_shapes_alone() {
+        let failed = json!({ "success": false, "data": { "boundaries": [] }, "error": "boom" });
+        assert_eq!(rewritten(failed.clone(), react_suspense_as_text), failed);
+
+        let old_daemon = json!({ "success": true, "data": { "report": "text" }, "error": null });
+        assert_eq!(
+            rewritten(old_daemon.clone(), react_suspense_as_text),
+            old_daemon
+        );
+        assert_eq!(
+            rewritten(old_daemon.clone(), react_renders_as_text),
+            old_daemon
+        );
+        assert_eq!(
+            rewritten(old_daemon.clone(), react_tree_as_text),
+            old_daemon
+        );
+
+        let mut run = CliRun {
+            exit_code: Some(1),
+            stdout: "not json".to_string(),
+            stderr: String::new(),
+        };
+        rewrite_response_data(&mut run, react_tree_as_text);
+        assert_eq!(run.stdout, "not json");
     }
 
     #[test]
@@ -9642,6 +9834,29 @@ mod tests {
             webmcp_list_args(&json!({})).unwrap(),
             vec!["webmcp", "list"]
         );
+    }
+
+    #[test]
+    fn image_content_is_attached_only_for_image_producing_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.png");
+        fs::write(&path, b"not really a png").unwrap();
+        let run = || CliRun {
+            exit_code: Some(0),
+            stdout: json!({"success": true, "data": {"path": path.to_string_lossy()}}).to_string(),
+            stderr: String::new(),
+        };
+        let opts = crate::output::OutputOptions::default();
+
+        // A response that only happens to carry a `path`, which a page can
+        // forge in data it controls, must not have that file read from disk.
+        let result = tool_result_from_run_with_image(run(), &opts, false);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "text");
+
+        let result = tool_result_from_run_with_image(run(), &opts, true);
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
     }
 
     #[test]

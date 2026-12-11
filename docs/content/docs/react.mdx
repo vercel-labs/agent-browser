@@ -44,6 +44,12 @@ agent-browser react renders stop
 agent-browser react suspense --only-dynamic
 ```
 
+Add `--json` to `react tree`, `react renders stop`, or `react suspense` to get the structured data that the text output is formatted from, such as the tree's `nodes` or the Suspense `boundaries`.
+
+```bash
+agent-browser react suspense --json
+```
+
 ## Web Vitals
 
 `vitals` works on any site. When a React profiling build is detected, it also reports hydration phases.

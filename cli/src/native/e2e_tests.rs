@@ -22839,11 +22839,14 @@ async fn e2e_react_tree_with_enable_hook() {
 
     let resp = execute_command(&json!({ "id": "3", "action": "react_tree" }), &mut state).await;
     assert_success(&resp);
-    let tree = get_data(&resp)
-        .get("tree")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    // The daemon returns the nodes; the CLI formats the text from them.
+    let data = get_data(&resp);
+    assert!(
+        data.get("nodes").is_some_and(|nodes| nodes.is_array()) && data.get("tree").is_none(),
+        "Expected structured nodes: {}",
+        data
+    );
+    let tree = crate::native::react::tree_text(data).expect("nodes should format as a tree");
     assert!(
         tree.contains("App"),
         "Expected tree to contain 'App': {}",
@@ -22917,10 +22920,7 @@ async fn e2e_relaunch_when_enable_changes_installs_react_hook() {
 
     let resp = execute_command(&json!({ "id": "6", "action": "react_tree" }), &mut state).await;
     assert_success(&resp);
-    let tree = get_data(&resp)
-        .get("tree")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
+    let tree = crate::native::react::tree_text(get_data(&resp)).unwrap_or_default();
     assert!(
         tree.contains("App"),
         "Expected tree to contain App: {}",

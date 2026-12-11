@@ -17,9 +17,37 @@ mod renders;
 mod suspense;
 mod tree;
 
+use serde_json::Value;
+
 pub use renders::{format_renders_report, RendersData};
 pub use suspense::{format_suspense_report, Boundary};
 pub use tree::{format_tree, TreeNode};
+
+/// Text form of a `react tree` response, or `None` when `data` has no
+/// `nodes` array of the expected shape.
+pub fn tree_text(data: &Value) -> Option<String> {
+    let nodes: Vec<TreeNode> = serde_json::from_value(data.get("nodes")?.clone()).ok()?;
+    Some(format_tree(&nodes))
+}
+
+/// Text form of a `react renders stop` response, or `None` when `data` is not
+/// a render profile.
+pub fn renders_text(data: &Value) -> Option<String> {
+    let profile: RendersData = serde_json::from_value(data.clone()).ok()?;
+    Some(format_renders_report(&profile))
+}
+
+/// Text form of a `react suspense` response, or `None` when `data` has no
+/// `boundaries` array of the expected shape. `onlyDynamic` in `data` selects
+/// the report that hides static boundaries.
+pub fn suspense_text(data: &Value) -> Option<String> {
+    let boundaries: Vec<Boundary> = serde_json::from_value(data.get("boundaries")?.clone()).ok()?;
+    let only_dynamic = data
+        .get("onlyDynamic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(format_suspense_report(&boundaries, only_dynamic))
+}
 
 /// React DevTools hook script (MIT, from facebook/react).
 /// Registered via `addScriptToEvaluateOnNewDocument` to install

@@ -624,13 +624,22 @@ fn format_network_request_line(req: &serde_json::Value) -> String {
     }
 }
 
-/// Formats the daemon's preformatted React tree, including an empty-tree hint.
+/// Formats the React tree, including an empty-tree hint. A daemon started by
+/// an older release sends the tree preformatted as `tree`; current daemons
+/// send `nodes`.
 fn format_react_tree_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
     if action != Some("react_tree") {
         return None;
     }
 
-    let tree = data.get("tree")?.as_str()?;
+    let formatted;
+    let tree = match data.get("tree").and_then(|v| v.as_str()) {
+        Some(tree) => tree,
+        None => {
+            formatted = crate::native::react::tree_text(data)?;
+            &formatted
+        }
+    };
     if tree
         .lines()
         .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
@@ -638,6 +647,20 @@ fn format_react_tree_text(action: Option<&str>, data: &serde_json::Value) -> Opt
         Some(tree.to_string())
     } else {
         Some("No React component tree found. Confirm that a React root has mounted.".to_string())
+    }
+}
+
+/// Formats the report for `react renders stop` and `react suspense` from the
+/// structured data the daemon returns. `None` for other actions, and for a
+/// daemon started by an older release, which sends a preformatted `report`.
+fn format_react_report_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if data.get("report").is_some() {
+        return None;
+    }
+    match action {
+        Some("react_renders_stop") => crate::native::react::renders_text(data),
+        Some("react_suspense") => crate::native::react::suspense_text(data),
+        _ => None,
     }
 }
 
@@ -2189,7 +2212,11 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             println!("{}", cdp_url);
             return;
         }
-        // Rich command reports (React renders/suspense and older daemon responses)
+        if let Some(report) = format_react_report_text(action, data) {
+            println!("{}", report);
+            return;
+        }
+        // Preformatted reports from a daemon started by an older release.
         if let Some(report) = data.get("report").and_then(|v| v.as_str()) {
             println!("{}", report);
             return;
@@ -6489,10 +6516,11 @@ mod tests {
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
         format_auth_result_text, format_diagnostic, format_get_attribute_text,
         format_network_request_line, format_observation, format_observation_with_nonce,
-        format_react_tree_text, format_request_detail_text, format_snapshot_delta,
-        format_snapshot_delta_body, format_snapshot_delta_hunks, format_started_text,
-        format_storage_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
-        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, OutputOptions,
+        format_react_report_text, format_react_tree_text, format_request_detail_text,
+        format_snapshot_delta, format_snapshot_delta_body, format_snapshot_delta_hunks,
+        format_started_text, format_storage_text, format_vitals_text, format_webmcp_context,
+        format_webmcp_text, format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff,
+        OutputOptions,
     };
     use crate::color;
     use serde_json::json;
@@ -6788,6 +6816,60 @@ mod tests {
         assert_eq!(
             format_react_tree_text(Some("react_tree"), &data).as_deref(),
             Some(tree)
+        );
+    }
+
+    #[test]
+    fn test_format_react_tree_text_formats_structured_nodes() {
+        let data = json!({ "nodes": [
+            { "id": 1, "type": 11, "name": null, "key": null, "parent": 0 },
+            { "id": 2, "type": 5, "name": "App", "key": null, "parent": 1 }
+        ] });
+        let text = format_react_tree_text(Some("react_tree"), &data).unwrap();
+        assert!(text.starts_with("# React component tree"), "{text}");
+        assert!(text.contains("App"), "{text}");
+
+        assert_eq!(
+            format_react_tree_text(Some("react_tree"), &json!({ "nodes": [] })).as_deref(),
+            Some("No React component tree found. Confirm that a React root has mounted.")
+        );
+    }
+
+    #[test]
+    fn test_format_react_report_text_formats_structured_suspense_data() {
+        let boundary = json!({
+            "id": 2, "parentID": 1, "name": "Panel", "isSuspended": true, "environments": [],
+            "suspendedBy": [], "unknownSuspenders": null, "owners": [], "jsxSource": null
+        });
+        let all = json!({ "boundaries": [boundary] });
+        let text = format_react_report_text(Some("react_suspense"), &all).unwrap();
+        assert!(
+            text.contains("# 1 boundaries: 1 dynamic holes, 0 static"),
+            "{text}"
+        );
+
+        let dynamic = json!({ "boundaries": [boundary], "onlyDynamic": true });
+        let text = format_react_report_text(Some("react_suspense"), &dynamic).unwrap();
+        assert!(
+            text.contains("# 1 dynamic holes (static boundaries hidden"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_format_react_report_text_leaves_other_responses_alone() {
+        let boundaries = json!({ "boundaries": [] });
+        assert_eq!(
+            format_react_report_text(Some("snapshot"), &boundaries),
+            None
+        );
+        assert_eq!(format_react_report_text(None, &boundaries), None);
+        // An older daemon's preformatted report is printed as is.
+        let old = json!({ "report": "# Suspense Boundary Analysis" });
+        assert_eq!(format_react_report_text(Some("react_suspense"), &old), None);
+        assert_eq!(
+            format_react_report_text(Some("react_renders_stop"), &json!({ "nope": 1 })),
+            None
         );
     }
 
