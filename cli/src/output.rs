@@ -5914,6 +5914,9 @@ React (requires `open --enable react-devtools`):
   react suspense [--only-dynamic] [--json]
                              Walk Suspense boundaries + classifier report
                              --only-dynamic hides the "static" list
+                             The report details each boundary: state, rects,
+                             fallback, owners, and every suspender with its
+                             timing, size, value, and stacks
 
 Performance:
   vitals [url] [--json]      Core Web Vitals (LCP/CLS/TTFB/FCP/INP) +

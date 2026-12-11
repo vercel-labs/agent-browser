@@ -7,27 +7,64 @@
 //! and a high-level direction for fixing it. Framework-specific reasoning
 //! (e.g. Next.js PPR push vs goto semantics) is left to the caller.
 
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
-pub type StackFrame = (String, String, i64, i64);
+/// One stack frame as the DevTools backend reports it. For Server Components
+/// `file` is an `about://React/<Env>/<file>?<n>` URL and the position refers
+/// to the server bundle.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StackFrame {
+    pub function: String,
+    pub file: String,
+    pub line: i64,
+    pub column: i64,
+}
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+/// A rectangle a boundary's content occupies, in CSS pixels relative to the
+/// document.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A Suspense boundary as collected by `scripts::SUSPENSE_WALK`.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct Boundary {
     pub id: i64,
+    /// 0 for the root boundary, which stands for the shell.
     #[serde(rename = "parentID")]
     pub parent_id: i64,
     pub name: Option<String>,
-    #[serde(rename = "isSuspended")]
+    #[serde(default)]
+    pub key: Option<String>,
     pub is_suspended: bool,
     pub environments: Vec<String>,
-    #[serde(rename = "suspendedBy")]
-    pub suspended_by: Vec<Suspender>,
-    #[serde(rename = "unknownSuspenders")]
-    pub unknown_suspenders: Option<String>,
+    /// Whether any suspender is not already a suspender of an ancestor
+    /// boundary. Only such boundaries add a step to the loading sequence.
+    #[serde(default)]
+    pub has_unique_suspenders: bool,
+    /// When the last suspender finished, in milliseconds on the page's
+    /// performance timeline.
+    #[serde(default)]
+    pub end_time: Option<f64>,
+    /// `None` when the backend did not measure the boundary.
+    #[serde(default)]
+    pub rects: Option<Vec<Rect>>,
+    /// Preview of the `fallback` prop, for example `<section />`.
+    #[serde(default)]
+    pub fallback: Option<String>,
+    /// Where the boundary's JSX was created, innermost frame first.
+    #[serde(default)]
+    pub stack: Option<Vec<StackFrame>>,
     pub owners: Vec<Owner>,
-    #[serde(rename = "jsxSource")]
-    pub jsx_source: Option<(String, i64, i64)>,
+    pub suspended_by: Vec<Suspender>,
+    pub unknown_suspenders: Option<String>,
 }
 
 impl Boundary {
@@ -40,29 +77,121 @@ impl Boundary {
                 || !self.suspended_by.is_empty()
                 || self.unknown_suspenders.is_some())
     }
+
+    /// The innermost frame of the JSX that created the boundary.
+    fn source(&self) -> Option<&StackFrame> {
+        self.stack.as_ref().and_then(|s| s.first())
+    }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+/// A component in an owner chain.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Owner {
     pub name: String,
     pub env: Option<String>,
-    pub source: Option<(String, i64, i64)>,
+    /// Where the component's JSX was created, innermost frame first.
+    #[serde(default)]
+    pub stack: Option<Vec<StackFrame>>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+impl Owner {
+    fn source(&self) -> Option<&StackFrame> {
+        self.stack.as_ref().and_then(|s| s.first())
+    }
+}
+
+/// One thing a boundary waited for: an I/O entry and the await that made the
+/// boundary depend on it.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct Suspender {
+    /// Name of the I/O, for example `fetch`, `cookies`, or `rsc stream`.
     pub name: String,
     pub description: String,
+    /// Preview of the awaited value.
+    #[serde(default)]
+    pub value: String,
+    /// `fulfilled`, `rejected`, or `pending`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Start and end of the I/O in milliseconds on the page's performance
+    /// timeline.
+    #[serde(default)]
+    pub start: Option<f64>,
+    #[serde(default)]
+    pub end: Option<f64>,
     pub duration: i64,
+    #[serde(default)]
+    pub byte_size: Option<i64>,
+    /// Environment the I/O ran in, for example `Server`.
     pub env: Option<String>,
-    #[serde(rename = "ownerName")]
-    pub owner_name: Option<String>,
-    #[serde(rename = "ownerStack")]
-    pub owner_stack: Option<Vec<StackFrame>>,
-    #[serde(rename = "awaiterName")]
-    pub awaiter_name: Option<String>,
-    #[serde(rename = "awaiterStack")]
-    pub awaiter_stack: Option<Vec<StackFrame>>,
+    /// Where the I/O was started.
+    #[serde(default)]
+    pub stack: Option<Vec<StackFrame>>,
+    /// Component that started the I/O.
+    #[serde(default)]
+    pub owner: Option<Owner>,
+    /// Environment the await ran in.
+    #[serde(default)]
+    pub await_env: Option<String>,
+    /// Where the I/O was awaited.
+    #[serde(default)]
+    pub await_stack: Option<Vec<StackFrame>>,
+    /// Component that awaited the I/O.
+    #[serde(default)]
+    pub await_owner: Option<Owner>,
+}
+
+impl Suspender {
+    fn owner_name(&self) -> Option<&str> {
+        self.owner.as_ref().map(|o| o.name.as_str())
+    }
+
+    fn await_owner_name(&self) -> Option<&str> {
+        self.await_owner.as_ref().map(|o| o.name.as_str())
+    }
+
+    /// Where the component that started the I/O was rendered, or where the
+    /// I/O was started when it has no owner.
+    fn owner_frames(&self) -> Option<&[StackFrame]> {
+        self.owner
+            .as_ref()
+            .and_then(|o| o.stack.as_deref())
+            .or(self.stack.as_deref())
+    }
+
+    /// Where the awaiting component was rendered, or where the await happened
+    /// when it has no owner.
+    fn await_frames(&self) -> Option<&[StackFrame]> {
+        self.await_owner
+            .as_ref()
+            .and_then(|o| o.stack.as_deref())
+            .or(self.await_stack.as_deref())
+    }
+
+    /// The I/O description, or the awaited value's preview when it has none.
+    fn summary(&self) -> &str {
+        if self.description.is_empty() {
+            &self.value
+        } else {
+            &self.description
+        }
+    }
+}
+
+/// Reduces collector output to the boundaries `--only-dynamic` keeps. It
+/// filters the collected JSON rather than serializing `boundaries`, so every
+/// collected field survives.
+pub fn only_dynamic_json(collected: &Value, boundaries: &[Boundary]) -> Value {
+    let items = collected.as_array().map(Vec::as_slice).unwrap_or_default();
+    Value::Array(
+        items
+            .iter()
+            .zip(boundaries)
+            .filter(|(_, b)| b.is_dynamic_hole())
+            .map(|(item, _)| item.clone())
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +290,7 @@ pub struct BoundaryInsight {
     pub name: Option<String>,
     pub boundary_kind: BoundaryKind,
     pub environments: Vec<String>,
-    pub source: Option<(String, i64, i64)>,
+    pub source: Option<StackFrame>,
     pub rendered_by: Vec<Owner>,
     pub primary_blocker: Option<ActionableBlocker>,
     pub blockers: Vec<ActionableBlocker>,
@@ -194,13 +323,20 @@ pub struct AnalysisReport {
 #[derive(Debug, Clone)]
 pub struct StaticBoundarySummary {
     pub name: Option<String>,
-    pub source: Option<(String, i64, i64)>,
+    pub source: Option<StackFrame>,
     pub rendered_by: Vec<Owner>,
 }
 
 pub fn format_suspense_report(boundaries: &[Boundary], only_dynamic: bool) -> String {
     let report = analyze_boundaries(boundaries);
-    format_report(&report, only_dynamic)
+    let mut out = format_report(&report, only_dynamic);
+    let details = format_boundary_details(boundaries, only_dynamic);
+    if !details.is_empty() {
+        out.truncate(out.trim_end().len());
+        out.push_str("\n\n");
+        out.push_str(&details.join("\n"));
+    }
+    out
 }
 
 fn analyze_boundaries(boundaries: &[Boundary]) -> AnalysisReport {
@@ -238,7 +374,7 @@ fn analyze_boundaries(boundaries: &[Boundary]) -> AnalysisReport {
         .iter()
         .map(|b| StaticBoundarySummary {
             name: b.name.clone(),
-            source: b.jsx_source.clone(),
+            source: b.source().cloned(),
             rendered_by: b.owners.clone(),
         })
         .collect();
@@ -290,7 +426,7 @@ fn build_insight(b: &Boundary) -> BoundaryInsight {
         name: b.name.clone(),
         boundary_kind,
         environments: b.environments.clone(),
-        source: b.jsx_source.clone(),
+        source: b.source().cloned(),
         rendered_by: b.owners.clone(),
         primary_blocker: primary,
         blockers,
@@ -301,18 +437,18 @@ fn build_insight(b: &Boundary) -> BoundaryInsight {
 }
 
 fn build_actionable_blocker(s: &Suspender) -> ActionableBlocker {
-    let owner_frame = pick_preferred_frame(s.owner_stack.as_deref());
-    let awaiter_frame = pick_preferred_frame(s.awaiter_stack.as_deref());
+    let owner_frame = pick_preferred_frame(s.owner_frames());
+    let awaiter_frame = pick_preferred_frame(s.await_frames());
     let source_frame = owner_frame.clone().or_else(|| awaiter_frame.clone());
     let kind = classify_blocker(s, source_frame.as_ref());
     let suggestion = suggest_blocker_fix(kind);
     let mut actionability = kind.actionability();
     if let Some(ref frame) = source_frame {
-        if !is_frameworkish_path(&frame.1) {
+        if !is_frameworkish_path(&frame.file) {
             actionability += 8;
         }
     }
-    if s.owner_name.is_some() || s.awaiter_name.is_some() {
+    if s.owner_name().is_some() || s.await_owner_name().is_some() {
         actionability += 4;
     }
     if actionability > 100 {
@@ -325,9 +461,9 @@ fn build_actionable_blocker(s: &Suspender) -> ActionableBlocker {
         name: s.name.clone(),
         kind,
         env: s.env.clone(),
-        description: s.description.clone(),
-        owner_name: s.owner_name.clone(),
-        awaiter_name: s.awaiter_name.clone(),
+        description: s.summary().to_string(),
+        owner_name: s.owner_name().map(str::to_string),
+        awaiter_name: s.await_owner_name().map(str::to_string),
         source_frame,
         owner_frame,
         awaiter_frame,
@@ -372,14 +508,14 @@ fn classify_blocker(s: &Suspender, source_frame: Option<&StackFrame>) -> Blocker
     if name.contains("fetch") {
         return BlockerKind::ServerFetch;
     }
-    if name.contains("cache") || s.description.to_lowercase().contains("cache") {
+    if name.contains("cache") || s.summary().to_lowercase().contains("cache") {
         return BlockerKind::Cache;
     }
     if name.starts_with("use") {
         return BlockerKind::ClientHook;
     }
     if let Some(frame) = source_frame {
-        if is_frameworkish_path(&frame.1) {
+        if is_frameworkish_path(&frame.file) {
             return BlockerKind::Framework;
         }
     }
@@ -444,7 +580,7 @@ fn pick_preferred_frame(stack: Option<&[StackFrame]>) -> Option<StackFrame> {
         return None;
     }
     s.iter()
-        .find(|f| !is_frameworkish_path(&f.1))
+        .find(|f| !is_frameworkish_path(&f.file))
         .cloned()
         .or_else(|| s.first().cloned())
 }
@@ -456,7 +592,7 @@ fn is_frameworkish_path(file: &str) -> bool {
 fn build_blocker_key(name: &str, kind: BlockerKind, source_frame: Option<&StackFrame>) -> String {
     match source_frame {
         None => format!("{}:{}:unknown", kind.label(), name),
-        Some(f) => format!("{}:{}:{}:{}", kind.label(), name, f.1, f.2),
+        Some(f) => format!("{}:{}:{}:{}", kind.label(), name, f.file, f.line),
     }
 }
 
@@ -513,16 +649,16 @@ fn collect_files_to_read(holes: &[BoundaryInsight], root_causes: &[RootCauseGrou
         }
     };
     for hole in holes {
-        add(hole.source.as_ref().map(|s| s.0.as_str()));
+        add(hole.source.as_ref().map(|s| s.file.as_str()));
         if let Some(pb) = &hole.primary_blocker {
-            add(pb.source_frame.as_ref().map(|f| f.1.as_str()));
+            add(pb.source_frame.as_ref().map(|f| f.file.as_str()));
         }
         for owner in &hole.rendered_by {
-            add(owner.source.as_ref().map(|s| s.0.as_str()));
+            add(owner.source().map(|s| s.file.as_str()));
         }
     }
     for cause in root_causes {
-        add(cause.source_frame.as_ref().map(|f| f.1.as_str()));
+        add(cause.source_frame.as_ref().map(|f| f.file.as_str()));
     }
 
     let mut entries: Vec<(String, i32)> = counts.into_iter().collect();
@@ -582,9 +718,9 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
         for hole in &report.holes {
             let blocker = &hole.primary_blocker;
             let source = match blocker.as_ref().and_then(|b| b.source_frame.as_ref()) {
-                Some(f) => format!("{}:{}", f.1, f.2),
+                Some(f) => format!("{}:{}", f.file, f.line),
                 None => match &hole.source {
-                    Some((f, l, _)) => format!("{}:{}", f, l),
+                    Some(s) => format!("{}:{}", s.file, s.line),
                     None => "unknown".to_string(),
                 },
             };
@@ -615,7 +751,7 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
             lines.push("## Root Causes".to_string());
             for cause in &report.root_causes {
                 let source = match &cause.source_frame {
-                    Some(f) => format!("{}:{}", f.1, f.2),
+                    Some(f) => format!("{}:{}", f.file, f.line),
                     None => "unknown".to_string(),
                 };
                 lines.push(format!(
@@ -638,7 +774,7 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
         for b in &report.statics {
             let name = b.name.clone().unwrap_or_else(|| "(unnamed)".into());
             let src = match &b.source {
-                Some(s) => format!(" at {}:{}:{}", s.0, s.1, s.2),
+                Some(s) => format!(" at {}:{}:{}", s.file, s.line, s.column),
                 None => String::new(),
             };
             lines.push(format!("  {}{}", name, src));
@@ -648,10 +784,286 @@ fn format_report(report: &AnalysisReport, only_dynamic: bool) -> String {
     lines.join("\n")
 }
 
+/// The `## Boundaries` section: one block per boundary with everything the
+/// collector reports for it. With `only_dynamic` it lists the dynamic holes;
+/// otherwise every boundary, the root included.
+fn format_boundary_details(boundaries: &[Boundary], only_dynamic: bool) -> Vec<String> {
+    let shown: Vec<&Boundary> = tree_order(boundaries)
+        .into_iter()
+        .filter(|b| !only_dynamic || b.is_dynamic_hole())
+        .collect();
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let labels: HashMap<i64, String> = boundaries
+        .iter()
+        .map(|b| (b.id, boundary_label(b)))
+        .collect();
+
+    let mut lines = vec![
+        "## Boundaries".to_string(),
+        format!(
+            "{} in tree order. Times are milliseconds since the page started loading. Stack frames are innermost first.",
+            if only_dynamic {
+                "Dynamic holes"
+            } else {
+                "Every boundary"
+            }
+        ),
+    ];
+    for b in shown {
+        lines.push(String::new());
+        push_boundary_block(&mut lines, b, &labels);
+    }
+    lines
+}
+
+/// Boundaries with each parent before its children and siblings in collector
+/// order. A boundary whose parent was not collected starts its own tree.
+fn tree_order(boundaries: &[Boundary]) -> Vec<&Boundary> {
+    let ids: HashSet<i64> = boundaries.iter().map(|b| b.id).collect();
+    let mut children: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, b) in boundaries.iter().enumerate() {
+        if b.parent_id != b.id && ids.contains(&b.parent_id) {
+            children.entry(b.parent_id).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+
+    let mut visited = vec![false; boundaries.len()];
+    let mut out: Vec<&Boundary> = Vec::with_capacity(boundaries.len());
+    let mut pending: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(i) = pending.pop() {
+        if std::mem::replace(&mut visited[i], true) {
+            continue;
+        }
+        out.push(&boundaries[i]);
+        if let Some(kids) = children.get(&boundaries[i].id) {
+            pending.extend(kids.iter().rev());
+        }
+    }
+    // Boundaries only reachable through a parent cycle still get printed.
+    for (i, b) in boundaries.iter().enumerate() {
+        if !visited[i] {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn boundary_label(b: &Boundary) -> String {
+    format!("{} (id {})", b.name.as_deref().unwrap_or("(unnamed)"), b.id)
+}
+
+fn push_boundary_block(lines: &mut Vec<String>, b: &Boundary, labels: &HashMap<i64, String>) {
+    lines.push(format!("### {}", boundary_label(b)));
+    if b.parent_id == 0 {
+        lines.push("- Parent: none, this is the root boundary (the shell)".to_string());
+    } else {
+        let parent = labels
+            .get(&b.parent_id)
+            .cloned()
+            .unwrap_or_else(|| format!("id {}", b.parent_id));
+        lines.push(format!("- Parent: {}", parent));
+    }
+    lines.push(format!(
+        "- State: {}",
+        if b.is_suspended {
+            "suspended, showing its fallback"
+        } else {
+            "resolved"
+        }
+    ));
+    if !b.environments.is_empty() {
+        lines.push(format!("- Environments: {}", b.environments.join(", ")));
+    }
+    if let Some(key) = &b.key {
+        lines.push(format!("- Key: {}", code(key)));
+    }
+    if let Some(fallback) = &b.fallback {
+        lines.push(format!("- Fallback: {}", code(fallback)));
+    }
+    if let Some(end) = b.end_time {
+        lines.push(format!("- Last suspender finished: {} ms", number(end)));
+    }
+    lines.push(format!(
+        "- Suspenders not shared with an ancestor: {}",
+        if b.has_unique_suspenders { "yes" } else { "no" }
+    ));
+    lines.push(format!(
+        "- Rects: {}",
+        match b.rects.as_deref() {
+            None => "not measured".to_string(),
+            Some([]) => "none".to_string(),
+            Some(rects) => rects
+                .iter()
+                .map(|r| format!(
+                    "x={} y={} width={} height={}",
+                    number(r.x),
+                    number(r.y),
+                    number(r.width),
+                    number(r.height)
+                ))
+                .collect::<Vec<_>>()
+                .join("; "),
+        }
+    ));
+    push_stack(lines, "", "Created at", b.stack.as_deref());
+    if !b.owners.is_empty() {
+        lines.push("- Owners, nearest first:".to_string());
+        for owner in &b.owners {
+            lines.push(format!("  - {}", owner_label(owner)));
+            for frame in owner.stack.iter().flatten() {
+                lines.push(format!("    - {}", frame_text(frame)));
+            }
+        }
+    }
+    if let Some(reason) = &b.unknown_suspenders {
+        lines.push(format!("- Unknown suspenders: {}", reason));
+    }
+
+    if b.suspended_by.is_empty() {
+        lines.push("- Suspended by: nothing recorded".to_string());
+        return;
+    }
+    // Stable sort: suspenders without an end time keep their place at the end.
+    let mut suspenders: Vec<&Suspender> = b.suspended_by.iter().collect();
+    suspenders.sort_by(|a, b| match (a.end, b.end) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    lines.push(String::new());
+    lines.push(format!(
+        "Suspended by {}, in order of completion:",
+        suspenders.len()
+    ));
+    lines.push(String::new());
+    for (i, s) in suspenders.iter().enumerate() {
+        push_suspender(lines, i + 1, s);
+    }
+}
+
+fn push_suspender(lines: &mut Vec<String>, index: usize, s: &Suspender) {
+    const INDENT: &str = "   ";
+    lines.push(format!("{}. {}", index, s.name));
+    if let Some(status) = &s.status {
+        lines.push(format!("{}- Status: {}", INDENT, status));
+    }
+    let time = match (s.start, s.end) {
+        (Some(start), Some(end)) => Some(format!(
+            "{} ms to {} ms ({} ms)",
+            number(start),
+            number(end),
+            number(end - start)
+        )),
+        (Some(start), None) => Some(format!("started at {} ms, not finished", number(start))),
+        (None, Some(end)) => Some(format!("finished at {} ms", number(end))),
+        (None, None) if s.duration > 0 => Some(format!("took {} ms", s.duration)),
+        (None, None) => None,
+    };
+    if let Some(time) = time {
+        lines.push(format!("{}- Time: {}", INDENT, time));
+    }
+    if let Some(bytes) = s.byte_size {
+        lines.push(format!("{}- Size: {} bytes", INDENT, bytes));
+    }
+    if let Some(env) = &s.env {
+        lines.push(format!("{}- Environment: {}", INDENT, env));
+    }
+    if !s.description.is_empty() {
+        lines.push(format!("{}- Description: {}", INDENT, code(&s.description)));
+    }
+    if !s.value.is_empty() {
+        lines.push(format!("{}- Value: {}", INDENT, code(&s.value)));
+    }
+
+    push_stack(lines, INDENT, "Started at", s.stack.as_deref());
+    let await_label = match &s.await_env {
+        Some(env) => format!("Awaited in {} at", env),
+        None => "Awaited at".to_string(),
+    };
+    push_stack(lines, INDENT, &await_label, s.await_stack.as_deref());
+
+    let same_owner = s.owner.is_some() && s.owner == s.await_owner;
+    if same_owner {
+        push_owner(lines, INDENT, "Started and awaited by", s.owner.as_ref());
+    } else {
+        push_owner(lines, INDENT, "Started by", s.owner.as_ref());
+        push_owner(lines, INDENT, "Awaited by", s.await_owner.as_ref());
+    }
+}
+
+/// A labeled list of frames. Prints nothing for a missing or empty stack.
+fn push_stack(lines: &mut Vec<String>, indent: &str, label: &str, stack: Option<&[StackFrame]>) {
+    let Some(frames) = stack.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    lines.push(format!("{}- {}:", indent, label));
+    for frame in frames {
+        lines.push(format!("{}  - {}", indent, frame_text(frame)));
+    }
+}
+
+/// A component and where its JSX was created.
+fn push_owner(lines: &mut Vec<String>, indent: &str, label: &str, owner: Option<&Owner>) {
+    let Some(owner) = owner else {
+        return;
+    };
+    let text = format!("{} {}", label, owner_label(owner));
+    match owner.stack.as_deref().filter(|s| !s.is_empty()) {
+        Some(frames) => push_stack(
+            lines,
+            indent,
+            &format!("{}, rendered at", text),
+            Some(frames),
+        ),
+        None => lines.push(format!("{}- {}", indent, text)),
+    }
+}
+
+fn owner_label(owner: &Owner) -> String {
+    match &owner.env {
+        Some(env) => format!("{} ({})", owner.name, env),
+        None => owner.name.clone(),
+    }
+}
+
+fn frame_text(frame: &StackFrame) -> String {
+    let function = if frame.function.is_empty() {
+        "(anonymous)"
+    } else {
+        &frame.function
+    };
+    code(&format!(
+        "{} ({}:{}:{})",
+        function, frame.file, frame.line, frame.column
+    ))
+}
+
+/// Wraps page-provided text in a Markdown code span on one line.
+fn code(text: &str) -> String {
+    let text = text.replace(['\n', '\r'], " ");
+    if text.contains('`') {
+        format!("`` {} ``", text)
+    } else {
+        format!("`{}`", text)
+    }
+}
+
+/// A number with at most three decimals and no trailing zeros.
+fn number(value: f64) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    format!("{}", rounded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::json;
     use std::path::PathBuf;
 
     /// Collector output captured from a Next.js 16.5 dev server (Turbopack,
@@ -665,19 +1077,38 @@ mod tests {
     }
 
     fn frame(function: &str, file: &str, line: i64, column: i64) -> StackFrame {
-        (function.to_string(), file.to_string(), line, column)
+        StackFrame {
+            function: function.to_string(),
+            file: file.to_string(),
+            line,
+            column,
+        }
+    }
+
+    fn owner(name: &str, stack: Option<Vec<StackFrame>>) -> Owner {
+        Owner {
+            name: name.to_string(),
+            env: None,
+            stack,
+        }
     }
 
     fn suspender(name: &str) -> Suspender {
         Suspender {
             name: name.to_string(),
             description: String::new(),
+            value: String::new(),
+            status: None,
+            start: None,
+            end: None,
             duration: 0,
+            byte_size: None,
             env: None,
-            owner_name: None,
-            owner_stack: None,
-            awaiter_name: None,
-            awaiter_stack: None,
+            stack: None,
+            owner: None,
+            await_env: None,
+            await_stack: None,
+            await_owner: None,
         }
     }
 
@@ -686,13 +1117,26 @@ mod tests {
             id,
             parent_id,
             name: Some(name.to_string()),
+            key: None,
             is_suspended: false,
             environments: Vec::new(),
+            has_unique_suspenders: false,
+            end_time: None,
+            rects: None,
+            fallback: None,
+            stack: None,
+            owners: Vec::new(),
             suspended_by: Vec::new(),
             unknown_suspenders: None,
-            owners: Vec::new(),
-            jsx_source: None,
         }
+    }
+
+    fn functions(stack: &Option<Vec<StackFrame>>) -> Vec<&str> {
+        stack
+            .iter()
+            .flatten()
+            .map(|f| f.function.as_str())
+            .collect()
     }
 
     /// Compares `actual` with a golden file next to the fixtures. Run the
@@ -727,6 +1171,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "Initial Paint",
                 "Next.Metadata",
                 "StreamingPage",
                 "StreamingPage",
@@ -735,51 +1180,96 @@ mod tests {
                 "ResettableSample"
             ]
         );
+        assert_eq!(boundaries[0].parent_id, 0);
+        assert_eq!(boundaries[6].parent_id, boundaries[3].id);
+        assert!(boundaries[6].key.is_some());
+    }
 
-        let fast = &boundaries[1];
+    #[test]
+    fn fixture_keeps_what_devtools_reports_for_a_boundary() {
+        let boundaries = streaming_boundaries();
+        let fast = &boundaries[2];
         assert_eq!(fast.environments, ["Server"]);
         assert!(!fast.is_suspended);
+        assert!(fast.has_unique_suspenders);
+        assert_eq!(fast.fallback.as_deref(), Some("<section />"));
+        assert_eq!(
+            fast.rects,
+            Some(vec![Rect {
+                x: 176.0,
+                y: 456.188,
+                width: 456.0,
+                height: 130.0
+            }])
+        );
+        assert_eq!(functions(&fast.stack), ["StreamingPage"]);
+
         let suspenders: Vec<(&str, i64)> = fast
             .suspended_by
             .iter()
             .map(|s| (s.name.as_str(), s.duration))
             .collect();
-        assert_eq!(suspenders, [("io", 15), ("wait", 402), ("rsc stream", 0)]);
+        assert_eq!(suspenders, [("io", 34), ("wait", 401), ("rsc stream", 0)]);
+        let last_end = fast
+            .suspended_by
+            .iter()
+            .filter_map(|s| s.end)
+            .fold(f64::MIN, f64::max);
+        assert_eq!(fast.end_time, Some(last_end));
     }
 
-    /// `react suspense --only-dynamic --json` serializes the parsed structs,
-    /// while plain `--json` passes the collector output through. The two must
-    /// agree, so a round trip has to reproduce the collector output exactly.
+    /// The stacks of a suspender answer different questions, so the collector
+    /// must keep them apart: where the I/O started, where it was awaited, and
+    /// where the components involved were rendered.
     #[test]
-    fn fixture_round_trips_through_the_structs_unchanged() {
-        let original: Value = serde_json::from_str(STREAMING_FIXTURE).unwrap();
-        let round_tripped = serde_json::to_value(streaming_boundaries()).unwrap();
-        assert_eq!(round_tripped, original);
-    }
+    fn fixture_keeps_io_await_and_owner_stacks_apart() {
+        let boundaries = streaming_boundaries();
+        let wait = &boundaries[2].suspended_by[1];
+        assert_eq!(wait.name, "wait");
+        assert_eq!(wait.status.as_deref(), Some("fulfilled"));
+        assert_eq!(wait.env.as_deref(), Some("Server"));
+        assert_eq!(wait.await_env.as_deref(), Some("Server"));
+        assert!(wait.start.unwrap() < wait.end.unwrap());
 
-    #[test]
-    fn stack_frames_and_sources_serialize_as_arrays() {
-        let mut s = suspender("fetch");
-        s.owner_stack = Some(vec![frame("load", "/app/data.ts", 12, 3)]);
-        let mut b = boundary(2, 1, "Panel");
-        b.jsx_source = Some(("/app/page.tsx".to_string(), 7, 5));
-        b.owners.push(Owner {
-            name: "Page".to_string(),
-            env: Some("Server".to_string()),
-            source: Some(("/app/page.tsx".to_string(), 3, 1)),
-        });
-        b.suspended_by.push(s);
-
-        let value = serde_json::to_value(&b).unwrap();
         assert_eq!(
-            value["suspendedBy"][0]["ownerStack"],
-            json!([["load", "/app/data.ts", 12, 3]])
+            functions(&wait.stack),
+            ["wait", "", "measureWork", "ServerSample"]
         );
-        assert_eq!(value["suspendedBy"][0]["awaiterStack"], Value::Null);
-        assert_eq!(value["jsxSource"], json!(["/app/page.tsx", 7, 5]));
-        assert_eq!(value["owners"][0]["source"], json!(["/app/page.tsx", 3, 1]));
-        assert_eq!(value["parentID"], 1);
-        assert_eq!(value["isSuspended"], false);
+        assert_eq!(
+            functions(&wait.await_stack),
+            ["measureWork", "ServerSample"]
+        );
+        let io_owner = wait.owner.as_ref().unwrap();
+        assert_eq!(io_owner.name, "ServerSample");
+        assert_eq!(functions(&io_owner.stack), ["StreamingPage"]);
+        assert_eq!(wait.await_owner_name(), Some("ServerSample"));
+
+        let stream = &boundaries[2].suspended_by[2];
+        assert_eq!(stream.name, "rsc stream");
+        assert_eq!(stream.env, None);
+        assert_eq!(stream.owner_name(), None);
+        assert!(stream.byte_size.unwrap() > 0);
+        assert_eq!(stream.value, "fulfilled Promise {ReadableStream}");
+    }
+
+    /// `--only-dynamic --json` must return the collected objects untouched,
+    /// including fields the structs do not declare.
+    #[test]
+    fn only_dynamic_json_filters_without_reserializing() {
+        let collected: Value = serde_json::from_str(STREAMING_FIXTURE).unwrap();
+        let filtered = only_dynamic_json(&collected, &streaming_boundaries());
+        assert_eq!(filtered, json!([collected[2], collected[4], collected[6]]));
+
+        let extra = json!([
+            { "id": 1, "parentID": 0, "name": null, "isSuspended": true, "environments": [],
+              "owners": [], "suspendedBy": [], "unknownSuspenders": null },
+            { "id": 2, "parentID": 1, "name": "Panel", "isSuspended": true, "environments": [],
+              "owners": [], "suspendedBy": [], "unknownSuspenders": null, "futureField": 7 },
+            { "id": 3, "parentID": 1, "name": "Static", "isSuspended": false, "environments": [],
+              "owners": [], "suspendedBy": [], "unknownSuspenders": null }
+        ]);
+        let parsed: Vec<Boundary> = serde_json::from_value(extra.clone()).unwrap();
+        assert_eq!(only_dynamic_json(&extra, &parsed), json!([extra[1]]));
     }
 
     #[test]
@@ -807,6 +1297,7 @@ mod tests {
     #[test]
     fn analysis_splits_fixture_into_holes_and_statics() {
         let report = analyze_boundaries(&streaming_boundaries());
+        // The root boundary stands for the shell and is not counted.
         assert_eq!(report.total_boundaries, 6);
         assert_eq!(report.dynamic_hole_count, 3);
         assert_eq!(report.static_count, 3);
@@ -871,6 +1362,31 @@ mod tests {
         );
     }
 
+    /// The report locates a suspender by where its owner was rendered and
+    /// falls back to the I/O or await stack when there is no owner.
+    #[test]
+    fn suspender_frames_prefer_the_owner_stack() {
+        let rendered = frame("Page", "/app/page.tsx", 7, 5);
+        let started = frame("load", "/app/data.ts", 12, 3);
+        let awaited = frame("Feed", "/app/feed.tsx", 4, 9);
+
+        let mut s = suspender("fetch");
+        s.stack = Some(vec![started.clone()]);
+        s.await_stack = Some(vec![awaited.clone()]);
+        assert_eq!(s.owner_frames(), Some(std::slice::from_ref(&started)));
+        assert_eq!(s.await_frames(), Some(std::slice::from_ref(&awaited)));
+
+        s.owner = Some(owner("Feed", Some(vec![rendered.clone()])));
+        s.await_owner = Some(owner("Feed", Some(vec![rendered.clone()])));
+        assert_eq!(s.owner_frames(), Some(std::slice::from_ref(&rendered)));
+        assert_eq!(s.await_frames(), Some(std::slice::from_ref(&rendered)));
+
+        s.value = "fulfilled Promise".to_string();
+        assert_eq!(s.summary(), "fulfilled Promise");
+        s.description = "https://example.com/api".to_string();
+        assert_eq!(s.summary(), "https://example.com/api");
+    }
+
     #[test]
     fn boundary_kind_comes_from_name_and_owners() {
         assert_eq!(
@@ -887,11 +1403,7 @@ mod tests {
         );
 
         let mut loading = boundary(2, 1, "Panel");
-        loading.owners.push(Owner {
-            name: "LoadingBoundary".to_string(),
-            env: None,
-            source: None,
-        });
+        loading.owners.push(owner("LoadingBoundary", None));
         assert_eq!(infer_boundary_kind(&loading), BoundaryKind::RouteSegment);
     }
 
@@ -899,10 +1411,9 @@ mod tests {
     fn blockers_rank_by_actionability_and_share_root_causes() {
         let user = frame("load", "/app/data.ts", 12, 3);
         let mut hook = suspender("usePathname");
-        hook.owner_name = Some("Nav".to_string());
+        hook.owner = Some(owner("Nav", None));
         let mut fetch = suspender("fetch");
-        fetch.owner_stack = Some(vec![user.clone()]);
-        fetch.owner_name = Some("Feed".to_string());
+        fetch.owner = Some(owner("Feed", Some(vec![user.clone()])));
 
         let mut first = boundary(2, 1, "First");
         first.suspended_by = vec![suspender("rsc stream"), fetch.clone(), hook];
@@ -953,6 +1464,79 @@ mod tests {
         assert_matches_golden(
             "react_suspense_streaming.only_dynamic.report.md",
             &format_suspense_report(&boundaries, true),
+        );
+    }
+
+    #[test]
+    fn details_list_parents_before_children() {
+        let boundaries = [
+            boundary(1, 0, "Root"),
+            boundary(2, 1, "First"),
+            boundary(3, 1, "Second"),
+            boundary(4, 2, "Nested"),
+            boundary(5, 9, "Orphan"),
+        ];
+        let names: Vec<&str> = tree_order(&boundaries)
+            .iter()
+            .map(|b| b.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names, ["Root", "First", "Nested", "Second", "Orphan"]);
+
+        // A parent cycle must neither hang nor drop a boundary.
+        let cycle = [boundary(1, 2, "A"), boundary(2, 1, "B")];
+        assert_eq!(tree_order(&cycle).len(), 2);
+    }
+
+    #[test]
+    fn details_print_what_was_collected_for_a_suspender() {
+        let mut slow = suspender("fetch");
+        slow.description = "https://example.com/api".to_string();
+        slow.value = "pending `Promise`\n{}".to_string();
+        slow.status = Some("pending".to_string());
+        slow.start = Some(120.0);
+        slow.env = Some("Server".to_string());
+        slow.stack = Some(vec![frame("", "/app/data.ts", 12, 3)]);
+        slow.owner = Some(owner(
+            "Feed",
+            Some(vec![frame("Page", "/app/page.tsx", 7, 5)]),
+        ));
+        slow.await_owner = slow.owner.clone();
+        let mut fast = suspender("cookies");
+        fast.start = Some(10.0);
+        fast.end = Some(12.5);
+        fast.byte_size = Some(64);
+
+        let mut panel = boundary(2, 1, "Panel");
+        panel.is_suspended = true;
+        panel.suspended_by = vec![slow, fast];
+        let report = format_suspense_report(&[boundary(1, 0, "Root"), panel], true);
+        let details = report.split("## Boundaries\n").nth(1).unwrap();
+
+        assert_eq!(
+            details,
+            "Dynamic holes in tree order. Times are milliseconds since the page started loading. Stack frames are innermost first.
+
+### Panel (id 2)
+- Parent: Root (id 1)
+- State: suspended, showing its fallback
+- Suspenders not shared with an ancestor: no
+- Rects: not measured
+
+Suspended by 2, in order of completion:
+
+1. cookies
+   - Time: 10 ms to 12.5 ms (2.5 ms)
+   - Size: 64 bytes
+2. fetch
+   - Status: pending
+   - Time: started at 120 ms, not finished
+   - Environment: Server
+   - Description: `https://example.com/api`
+   - Value: `` pending `Promise` {} ``
+   - Started at:
+     - `(anonymous) (/app/data.ts:12:3)`
+   - Started and awaited by Feed, rendered at:
+     - `Page (/app/page.tsx:7:5)`"
         );
     }
 

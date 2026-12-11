@@ -22778,6 +22778,165 @@ fn react_fixture_url() -> String {
     )
 }
 
+/// A React development build with two named Suspense boundaries: one that
+/// resolves after 100 ms and one that stays suspended.
+const REACT_SUSPENSE_FIXTURE_HTML: &str = r#"<!doctype html>
+<html>
+  <head><title>React Suspense fixture</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { createElement as h, Suspense, use } from "https://esm.sh/react@19.2.0?dev";
+      import { createRoot } from "https://esm.sh/react-dom@19.2.0/client?dev";
+
+      function delay(ms, value) {
+        return new Promise((resolve) => setTimeout(() => resolve(value), ms));
+      }
+      const quick = delay(100, "quick done");
+      const never = new Promise(() => {});
+
+      function Quick() {
+        return h("p", { id: "quick" }, use(quick));
+      }
+      function Never() {
+        return h("p", { id: "never" }, use(never));
+      }
+      function App() {
+        return h("main", null,
+          h("h1", null, "Suspense fixture"),
+          h(Suspense, { name: "quick-panel", fallback: h("p", { id: "quick-fallback" }, "Loading quick") }, h(Quick)),
+          h(Suspense, { name: "never-panel", fallback: h("p", { id: "never-fallback" }, "Loading never") }, h(Never)),
+        );
+      }
+      createRoot(document.getElementById("root")).render(h(App));
+    </script>
+  </body>
+</html>
+"#;
+
+fn react_suspense_fixture_url() -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    format!(
+        "data:text/html;base64,{}",
+        STANDARD.encode(REACT_SUSPENSE_FIXTURE_HTML)
+    )
+}
+
+async fn react_suspense_boundaries(state: &mut DaemonState, cmd: Value) -> Vec<Value> {
+    let resp = execute_command(&cmd, state).await;
+    assert_success(&resp);
+    get_data(&resp)
+        .get("boundaries")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_else(|| panic!("Expected a boundaries array: {:?}", resp))
+}
+
+fn boundary_named<'a>(boundaries: &'a [Value], name: &str) -> &'a Value {
+    boundaries
+        .iter()
+        .find(|b| b["name"] == name)
+        .unwrap_or_else(|| panic!("Expected a boundary named {}: {:?}", name, boundaries))
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_react_suspense_collects_devtools_data() {
+    let guard = EnvGuard::new(&["AGENT_BROWSER_ENABLE"]);
+    guard.set("AGENT_BROWSER_ENABLE", "react-devtools");
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "navigate", "url": &react_suspense_fixture_url() }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    // Wait for React to load from the network, mount, and resolve the quick panel.
+    tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+
+    let boundaries = react_suspense_boundaries(
+        &mut state,
+        json!({ "id": "3", "action": "react_suspense", "json": true }),
+    )
+    .await;
+
+    // The root boundary stands for the shell and has no parent.
+    let root = boundaries
+        .iter()
+        .find(|b| b["parentID"] == 0)
+        .unwrap_or_else(|| panic!("Expected a root boundary: {:?}", boundaries));
+
+    let quick = boundary_named(&boundaries, "quick-panel");
+    assert_eq!(quick["parentID"], root["id"]);
+    assert_eq!(quick["isSuspended"], false);
+    assert_eq!(quick["hasUniqueSuspenders"], true);
+    assert_eq!(quick["fallback"], "<p />");
+    assert_eq!(quick["owners"][0]["name"], "App");
+    assert_eq!(quick["stack"][0]["function"], "App");
+    assert!(quick["stack"][0]["line"].as_i64().unwrap() > 0);
+    let rect = &quick["rects"][0];
+    assert!(
+        rect["width"].as_f64().unwrap() > 0.0 && rect["height"].as_f64().unwrap() > 0.0,
+        "Expected a measured rect: {:?}",
+        quick
+    );
+    let suspender = &quick["suspendedBy"][0];
+    assert_eq!(suspender["status"], "fulfilled", "{:?}", quick);
+    assert_eq!(suspender["awaitOwner"]["name"], "Quick");
+    let (start, end) = (
+        suspender["start"].as_f64().unwrap(),
+        suspender["end"].as_f64().unwrap(),
+    );
+    assert!(
+        end > start,
+        "Expected the I/O to take time: {:?}",
+        suspender
+    );
+    assert_eq!(quick["endTime"].as_f64(), Some(end));
+
+    let never = boundary_named(&boundaries, "never-panel");
+    assert_eq!(never["isSuspended"], true);
+    assert_eq!(never["fallback"], "<p />");
+
+    // --only-dynamic keeps the same objects and drops the root.
+    let dynamic = react_suspense_boundaries(
+        &mut state,
+        json!({ "id": "4", "action": "react_suspense", "onlyDynamic": true, "json": true }),
+    )
+    .await;
+    let names: Vec<&str> = dynamic.iter().filter_map(|b| b["name"].as_str()).collect();
+    assert_eq!(names, ["quick-panel", "never-panel"]);
+    assert_eq!(
+        boundary_named(&dynamic, "quick-panel")["suspendedBy"],
+        quick["suspendedBy"]
+    );
+
+    // Without `json` the daemon formats the report from the same data.
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "react_suspense" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let report = get_data(&resp)["report"].as_str().unwrap_or_default();
+    assert!(
+        report.contains("quick-panel") && report.contains("never-panel"),
+        "Expected both boundaries in the report: {}",
+        report
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_react_tree_errors_without_hook() {
