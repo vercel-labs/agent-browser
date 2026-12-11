@@ -479,7 +479,7 @@ fn is_line_separator(ch: char) -> bool {
 
 /// Escapes everything that can move the cursor or reorder text on a single
 /// line: tabs, CR/LF, ANSI controls, line separators, and Unicode bidi controls.
-fn escape_inline(value: &str) -> String {
+pub(crate) fn escape_inline(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch.is_control() || is_bidi_control(ch) || is_line_separator(ch) {
@@ -748,10 +748,9 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             .map(|m| {
                 m.iter()
                     .map(|(k, v)| {
-                        format!(
-                            "--param {}",
-                            shell_quote(&format!("{}={}", k, v.as_str().unwrap_or("")))
-                        )
+                        let value = crate::native::flow::hint_example(k, v.as_str())
+                            .unwrap_or_else(|| "<value>".to_string());
+                        format!("--param {}", shell_quote(&format!("{}={}", k, value)))
                     })
                     .collect()
             })
@@ -767,7 +766,10 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             }
         ));
         if let Some(page) = f["recordedOn"].as_str() {
-            lines.push(format!("    recorded on {}", page));
+            lines.push(format!(
+                "    recorded on {}",
+                crate::native::flow::mask_pii_query_in_url(page)
+            ));
         }
         if let Some(sources) = f["paramSources"].as_object() {
             for (name, source) in sources {
@@ -786,7 +788,7 @@ pub(crate) fn format_flow_hint(data: &serde_json::Value) -> Option<String> {
             lines.push(format!("    item fields: {}", names.join(", ")));
         }
     }
-    lines.push("Param values above are the recorded ones; keep or replace them with values of the same kind. Add --where field=value, --fields a,b and --limit n to return only what the task needs.".to_string());
+    lines.push("Param values above are the recorded ones (<value> hides a typed or personal value). Keep or replace them with values of the same kind. Add --where field=value, --fields a,b and --limit n to return only what the task needs.".to_string());
     Some(lines.join("\n"))
 }
 
@@ -1516,6 +1518,70 @@ fn recording_fps_suffix(data: &serde_json::Value) -> String {
         .and_then(|v| v.as_u64())
         .map(|fps| format!(" ({} fps)", fps))
         .unwrap_or_default()
+}
+
+/// Success line for a started action. Tracing, profiling, HAR, and screen
+/// recording all report `started: true`, but each keeps its own message.
+fn format_started_text(action: Option<&str>, data: &serde_json::Value) -> String {
+    match action {
+        Some("profiler_start") => format!("{} Profiling started", color::success_indicator()),
+        Some("har_start") => format!("{} HAR recording started", color::success_indicator()),
+        Some("trace_start") => format!("{} Tracing started", color::success_indicator()),
+        _ => {
+            let rate = recording_fps_suffix(data);
+            if let Some(path) = data.get("path").and_then(|v| v.as_str()) {
+                format!(
+                    "{} Recording started: {}{}",
+                    color::success_indicator(),
+                    path,
+                    rate
+                )
+            } else {
+                format!("{} Recording started{}", color::success_indicator(), rate)
+            }
+        }
+    }
+}
+
+/// Whether the action writes auth credentials, so a string `saved`/`deleted`
+/// value names a profile.
+fn is_auth_action(action: Option<&str>) -> bool {
+    matches!(
+        action,
+        Some("auth_save" | "auth_delete" | "credentials_set" | "credentials_delete")
+    )
+}
+
+/// Success line for `auth save` and `auth delete`. Native responses name the
+/// profile in the flag's value (`{"saved": "demo"}`), while daemon responses
+/// pair a boolean with a separate `name` field. Only auth actions treat a
+/// string value as a profile name: `state_clear` also reports
+/// `{"deleted": "<path>"}` for an explicit path, and a numeric `deleted` count
+/// is a state clear too.
+fn format_auth_result_text(action: Option<&str>, data: &serde_json::Value) -> Option<String> {
+    if let Some(saved) = data.get("saved") {
+        if saved.as_bool().unwrap_or(false) {
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            return Some(format!("Auth profile '{}' saved", name));
+        }
+        if is_auth_action(action) {
+            if let Some(name) = saved.as_str() {
+                return Some(format!("Auth profile '{}' saved", name));
+            }
+        }
+    }
+    if let Some(deleted) = data.get("deleted") {
+        if deleted.as_bool().unwrap_or(false) {
+            if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                return Some(format!("Auth profile '{}' deleted", name));
+            }
+        } else if is_auth_action(action) {
+            if let Some(name) = deleted.as_str() {
+                return Some(format!("Auth profile '{}' deleted", name));
+            }
+        }
+    }
+    None
 }
 
 /// One line per setting the daemon changed for this command, from
@@ -2600,30 +2666,10 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
             }
             return;
         }
-        // Started actions (profiling, HAR, recording)
+        // Started actions (profiling, HAR, tracing, recording)
         if let Some(started) = data.get("started").and_then(|v| v.as_bool()) {
             if started {
-                match action {
-                    Some("profiler_start") => {
-                        println!("{} Profiling started", color::success_indicator());
-                    }
-                    Some("har_start") => {
-                        println!("{} HAR recording started", color::success_indicator());
-                    }
-                    _ => {
-                        let rate = recording_fps_suffix(data);
-                        if let Some(path) = data.get("path").and_then(|v| v.as_str()) {
-                            println!(
-                                "{} Recording started: {}{}",
-                                color::success_indicator(),
-                                path,
-                                rate
-                            );
-                        } else {
-                            println!("{} Recording started{}", color::success_indicator(), rate);
-                        }
-                    }
-                }
+                println!("{}", format_started_text(action, data));
                 return;
             }
         }
@@ -2964,13 +3010,8 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
         }
 
         // Auth save/update/login/delete
-        if data.get("saved").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            println!(
-                "{} Auth profile '{}' saved",
-                color::success_indicator(),
-                name
-            );
+        if let Some(text) = format_auth_result_text(action, data) {
+            println!("{} {}", color::success_indicator(), text);
             return;
         }
         if data
@@ -3004,20 +3045,6 @@ fn print_primary_response(resp: &Response, action: Option<&str>, opts: &OutputOp
                 println!("{} Logged in as '{}'", color::success_indicator(), name);
             }
             return;
-        }
-        if data
-            .get("deleted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
-                println!(
-                    "{} Auth profile '{}' deleted",
-                    color::success_indicator(),
-                    name
-                );
-                return;
-            }
         }
 
         // Confirmation required (for orchestrator use)
@@ -6076,7 +6103,7 @@ Options:
                              (or AGENT_BROWSER_MAX_SESSIONS)
   --allowed-domains <list>   Restrict network domains and non-HTTP document navigation; must list at least one; rejects CDP, auto-connect, profiles, restore/state replay, direct-page providers, unsafe startup args, iOS/Safari/Ladybird (or AGENT_BROWSER_ALLOWED_DOMAINS)
   --capture <list>           Record the session as it runs; only flow is supported (or AGENT_BROWSER_CAPTURE)
-                             On a running session without capture, passing it relaunches with capture on
+                             On a running CDP session it starts capture in place, without relaunching the browser
                              Flow capture needs a CDP session; Firefox, Safari, Ladybird, iOS, and WebDriver sessions are not supported
   --action-policy <path>     Action policy JSON file (or AGENT_BROWSER_ACTION_POLICY)
   --confirm-actions <list>   Categories requiring confirmation (or AGENT_BROWSER_CONFIRM_ACTIONS)
@@ -6462,14 +6489,111 @@ mod tests {
 
     use super::{
         boundary_nonce, boundary_origin, boundary_origin_for_url, format_a11y_text,
-        format_diagnostic, format_get_attribute_text, format_network_request_line,
-        format_observation, format_observation_with_nonce, format_react_tree_text,
-        format_request_detail_text, format_snapshot_delta, format_snapshot_delta_body,
-        format_snapshot_delta_hunks, format_storage_text, format_vitals_text,
-        format_webmcp_context, format_webmcp_text, format_webmcp_tool_text, format_with_boundaries,
-        render_snapshot_diff, OutputOptions,
+        format_auth_result_text, format_diagnostic, format_get_attribute_text,
+        format_network_request_line, format_observation, format_observation_with_nonce,
+        format_react_tree_text, format_request_detail_text, format_snapshot_delta,
+        format_snapshot_delta_body, format_snapshot_delta_hunks, format_started_text,
+        format_storage_text, format_vitals_text, format_webmcp_context, format_webmcp_text,
+        format_webmcp_tool_text, format_with_boundaries, render_snapshot_diff, OutputOptions,
     };
+    use crate::color;
     use serde_json::json;
+
+    #[test]
+    fn auth_result_text_keeps_native_string_names_and_boolean_responses() {
+        assert_eq!(
+            format_auth_result_text(Some("auth_save"), &json!({ "saved": "demo" })).as_deref(),
+            Some("Auth profile 'demo' saved")
+        );
+        assert_eq!(
+            format_auth_result_text(Some("credentials_set"), &json!({ "saved": "demo" }))
+                .as_deref(),
+            Some("Auth profile 'demo' saved")
+        );
+        assert_eq!(
+            format_auth_result_text(Some("auth_delete"), &json!({ "deleted": "demo" })).as_deref(),
+            Some("Auth profile 'demo' deleted")
+        );
+        assert_eq!(
+            format_auth_result_text(Some("credentials_delete"), &json!({ "deleted": "demo" }))
+                .as_deref(),
+            Some("Auth profile 'demo' deleted")
+        );
+        assert_eq!(
+            format_auth_result_text(Some("auth_save"), &json!({ "saved": true, "name": "demo" }))
+                .as_deref(),
+            Some("Auth profile 'demo' saved")
+        );
+        assert_eq!(
+            format_auth_result_text(
+                Some("auth_delete"),
+                &json!({ "deleted": true, "name": "demo" })
+            )
+            .as_deref(),
+            Some("Auth profile 'demo' deleted")
+        );
+        assert_eq!(
+            format_auth_result_text(Some("auth_delete"), &json!({ "deleted": 2 })),
+            None
+        );
+        assert_eq!(
+            format_auth_result_text(Some("auth_save"), &json!({ "saved": false })),
+            None
+        );
+    }
+
+    #[test]
+    fn auth_result_text_leaves_state_clear_responses_to_the_generic_line() {
+        // An explicit-path state clear reports the deleted path as a string.
+        assert_eq!(
+            format_auth_result_text(
+                Some("state_clear"),
+                &json!({ "deleted": "/tmp/agent-browser/state.json" })
+            ),
+            None
+        );
+        assert_eq!(
+            format_auth_result_text(Some("state_clear"), &json!({ "deleted": 2 })),
+            None
+        );
+        assert_eq!(
+            format_auth_result_text(None, &json!({ "deleted": "demo" })),
+            None
+        );
+        // Boolean auth responses keep formatting even without an action.
+        assert_eq!(
+            format_auth_result_text(None, &json!({ "saved": true, "name": "demo" })).as_deref(),
+            Some("Auth profile 'demo' saved")
+        );
+    }
+
+    #[test]
+    fn started_text_gives_trace_start_its_own_message() {
+        let success = color::success_indicator();
+        assert_eq!(
+            format_started_text(Some("trace_start"), &json!({ "started": true })),
+            format!("{success} Tracing started")
+        );
+        assert_eq!(
+            format_started_text(Some("profiler_start"), &json!({ "started": true })),
+            format!("{success} Profiling started")
+        );
+        assert_eq!(
+            format_started_text(Some("har_start"), &json!({ "started": true })),
+            format!("{success} HAR recording started")
+        );
+        assert_eq!(
+            format_started_text(None, &json!({ "started": true })),
+            format!("{success} Recording started")
+        );
+        assert_eq!(
+            format_started_text(
+                Some("recording_start"),
+                &json!({ "started": true, "path": "clip.webm", "fps": 30 })
+            ),
+            format!("{success} Recording started: clip.webm (30 fps)")
+        );
+    }
 
     #[test]
     fn get_attr_text_prints_a_missing_attribute_as_an_empty_line() {
@@ -8502,6 +8626,26 @@ hydration: -  phases: 0  hydratedComponents: 0"
         assert!(hint.contains("--param 'q=kettle; rm -rf ~'"));
         assert!(hint.contains("--param id=401"));
         assert_eq!(super::shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn test_flow_hint_hides_pii_param_values() {
+        let data = json!({ "flows": [{
+            "name": "signup",
+            "examples": { "email": "alice@example.com", "phone": "555-0100", "q": "kettle" },
+            "recordedOn": "https://site.test/signup?email=alice@example.com&q=tea",
+            "verifiedAt": "now",
+        }] });
+        let hint = super::format_flow_hint(&data).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(!hint.contains("555-0100"), "{hint}");
+        assert!(hint.contains("--param 'email=<value>'"), "{hint}");
+        assert!(hint.contains("--param 'phone=<value>'"), "{hint}");
+        assert!(hint.contains("--param q=kettle"), "{hint}");
+        assert!(
+            hint.contains("recorded on https://site.test/signup?email=<value>&q=tea"),
+            "{hint}"
+        );
     }
 
     #[test]

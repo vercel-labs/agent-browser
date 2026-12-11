@@ -145,6 +145,20 @@ fn signature_at(v: &Value, depth: usize) -> Value {
     }
 }
 
+/// The `ok`/`success` booleans a recorded body reports as `true` at its root.
+/// A recorded `false` says the call failed, so it is never kept as an expected
+/// value.
+fn ok_flags(body: &Value) -> Vec<(String, bool)> {
+    let Some(map) = body.as_object() else {
+        return Vec::new();
+    };
+    ["ok", "success"]
+        .iter()
+        .filter(|key| map.get(**key).and_then(Value::as_bool) == Some(true))
+        .map(|key| (key.to_string(), true))
+        .collect()
+}
+
 fn signature_type(sig: &Value) -> &str {
     if sig.get("object").is_some() {
         "object"
@@ -855,6 +869,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
                     bytes: body_len as u64,
                     item_fields,
                     extract,
+                    ok_flags: ok_flags(&parsed),
                     // A key with a dot in it cannot be told from a nested path.
                     list: main_list(&parsed)
                         .and_then(|(path, _)| path)
@@ -1047,8 +1062,19 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         .find(|r| r.id == output)
         .map(|r| r.expect.item_fields.clone())
         .unwrap_or_default();
+    // A recorded flag is part of the format a run checks, so a file that keeps
+    // one says so in its version.
+    let version = if steps
+        .iter()
+        .flat_map(|s| &s.requests)
+        .any(|r| !r.expect.ok_flags.is_empty())
+    {
+        FLOW_VERSION_OK_FLAGS
+    } else {
+        FLOW_VERSION
+    };
     let flow = Flow {
-        version: FLOW_VERSION,
+        version,
         name: input.name.to_string(),
         origin: host.clone(),
         start_url: start.clone(),
@@ -1656,7 +1682,13 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
         .create(dir)?;
     for d in [dir, flows_dir().as_path()] {
         if d.starts_with(flows_dir()) && d.exists() {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            // Strip group/other permissions without adding write bits back to
+            // a directory the owner explicitly made read-only (e.g. 0o500).
+            let current = std::fs::metadata(d)?.permissions().mode() & 0o777;
+            let narrowed = current & 0o700;
+            if narrowed != current {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(narrowed))?;
+            }
         }
     }
     Ok(())
@@ -1667,23 +1699,43 @@ fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-#[cfg(unix)]
+/// Write the flow file in one atomic step: a private temporary file in the
+/// same directory is written and synced, then renamed over `path`. A failed
+/// write removes the temp file and leaves the previous flow file intact; a
+/// crash before the rename can leave a `.flow-*.tmp` file, which loaders
+/// ignore.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(text.as_bytes())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() && meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is read-only", path.display()),
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".flow-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    {
+        let mut file = temp.as_file();
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    // Dropping the failed `NamedTempFile` in `PersistError` removes it.
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub fn write_flow(flow: &Flow) -> Result<PathBuf, String> {
@@ -1916,6 +1968,139 @@ impl StoredFlow {
     }
 }
 
+/// A saved flow is a visible `<name>.json` file. A temp file from a save that
+/// is still running, or one a crash left behind, is not a flow.
+fn is_flow_file(entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    !name.starts_with('.') && entry.path().extension().and_then(|e| e.to_str()) == Some("json")
+}
+
+fn newer_version(name: &str, version: u64) -> String {
+    format!(
+        "flow '{}' has unsupported version {}: saved by a newer agent-browser, upgrade to run it",
+        name, version
+    )
+}
+
+/// Checks the declared `version` field before any strict schema decode, without
+/// narrowing away high bits. A future version names the upgrade path; a
+/// non-integer, zero, or out-of-range version fails closed instead of falling
+/// through to another origin's flow.
+fn check_declared_version(name: &str, value: &Value) -> Result<(), String> {
+    let Some(raw) = value.get("version") else {
+        return Err(format!("flow '{}' is missing a version; re-save it", name));
+    };
+    match raw.as_u64() {
+        Some(v) if v > u64::from(FLOW_VERSION_OK_FLAGS) => Err(newer_version(name, v)),
+        Some(v) if v == u64::from(FLOW_VERSION) || v == u64::from(FLOW_VERSION_OK_FLAGS) => Ok(()),
+        _ => Err(format!(
+            "flow '{}' has unsupported version {}; re-save it",
+            name, raw
+        )),
+    }
+}
+
+/// Whether any request's expectation lists `okFlags`, even an empty list that
+/// decodes to nothing.
+fn carries_flags(value: &Value) -> bool {
+    let steps = value.get("steps").and_then(Value::as_array);
+    steps.is_some_and(|steps| {
+        steps.iter().any(|step| {
+            let requests = step.get("requests").and_then(Value::as_array);
+            requests.is_some_and(|requests| {
+                requests.iter().any(|req| {
+                    req.get("expect")
+                        .and_then(Value::as_object)
+                        .is_some_and(|expect| expect.contains_key("okFlags"))
+                })
+            })
+        })
+    })
+}
+
+/// A recorded flag must be one a run can check: `ok` or `success`, `true`, and
+/// listed once per request. The first format has no flags at all.
+fn validate_flags(name: &str, value: &Value, flow: &Flow) -> Result<(), String> {
+    if flow.version == FLOW_VERSION && carries_flags(value) {
+        return Err(format!(
+            "flow '{}' is version {} but records okFlags; re-save it",
+            name, FLOW_VERSION
+        ));
+    }
+    for req in flow.requests() {
+        let mut seen: Vec<&str> = Vec::new();
+        for (key, value) in &req.expect.ok_flags {
+            if !matches!(key.as_str(), "ok" | "success") || !value {
+                return Err(format!(
+                    "flow '{}' records an okFlags entry that is not ok=true or success=true; re-save it",
+                    name
+                ));
+            }
+            if seen.contains(&key.as_str()) {
+                return Err(format!(
+                    "flow '{}' records the same okFlags key twice for one request; re-save it",
+                    name
+                ));
+            }
+            seen.push(key.as_str());
+        }
+    }
+    Ok(())
+}
+
+/// The saved flows named like `name`. A file is read once: its version is
+/// checked before the strict decode, so a file from a newer release is named
+/// instead of skipped in favor of another origin's flow.
+fn flow_candidates(name: &str, origin: Option<&str>) -> Result<Vec<StoredFlow>, String> {
+    let mut out = Vec::new();
+    let Ok(origins) = std::fs::read_dir(flows_dir()) else {
+        return Ok(out);
+    };
+    let mut dirs: Vec<_> = origins.flatten().filter(|d| d.path().is_dir()).collect();
+    dirs.sort_by_key(|d| d.file_name());
+    let file_name = format!("{}.json", name);
+    for dir in dirs {
+        let dir_origin = dir.file_name().to_string_lossy().to_string();
+        if let Some(o) = origin {
+            if base_domain(o) != base_domain(&dir_origin) {
+                continue;
+            }
+        }
+        let Ok(files) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        let mut files: Vec<_> = files.flatten().filter(is_flow_file).collect();
+        files.sort_by_key(|f| f.file_name());
+        for f in files {
+            let Ok(text) = std::fs::read_to_string(f.path()) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let named = value.get("name").and_then(Value::as_str) == Some(name);
+            // A file can say it is this flow by its JSON or by its name on disk.
+            if !named && f.file_name().to_string_lossy() != file_name {
+                continue;
+            }
+            check_declared_version(name, &value)?;
+            if !named {
+                continue;
+            }
+            let Ok(flow) = serde_json::from_value::<Flow>(value.clone()) else {
+                continue;
+            };
+            validate_flags(name, &value, &flow)?;
+            out.push(StoredFlow {
+                dir_origin: dir_origin.clone(),
+                flow,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     let mut out = Vec::new();
     let Ok(origins) = std::fs::read_dir(flows_dir()) else {
@@ -1933,7 +2118,7 @@ fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
         let Ok(files) = std::fs::read_dir(dir.path()) else {
             continue;
         };
-        let mut files: Vec<_> = files.flatten().collect();
+        let mut files: Vec<_> = files.flatten().filter(is_flow_file).collect();
         files.sort_by_key(|f| f.file_name());
         for f in files {
             let Ok(text) = std::fs::read_to_string(f.path()) else {
@@ -1951,35 +2136,176 @@ fn stored_flows(origin: Option<&str>) -> Vec<StoredFlow> {
     out
 }
 
+/// Param names that hold personal data. Their recorded example stays in the
+/// flow file, but hints, errors and schemas show a placeholder instead of
+/// echoing the value into every model turn.
+pub(crate) fn is_pii_param_name(name: &str) -> bool {
+    const PII: &[&str] = &[
+        "email",
+        "e_mail",
+        "mail",
+        "phone",
+        "phonenumber",
+        "telephone",
+        "telefono",
+        "tel",
+        "mobile",
+        "name",
+        "first_name",
+        "last_name",
+        "full_name",
+        "firstname",
+        "lastname",
+        "fullname",
+        "surname",
+        "username",
+        "nombre",
+        "apellido",
+        "address",
+        "emailaddress",
+        "direccion",
+        "street",
+        "postcode",
+        "postal",
+        "postalcode",
+        "zip",
+        "zipcode",
+        "ssn",
+        "dob",
+        "birth",
+        "birthday",
+        "passport",
+        "license",
+        "correo",
+    ];
+    let tokens = param_name_tokens(name);
+    if tokens.is_empty() {
+        return false;
+    }
+    let joined = tokens.join("_");
+    let compact = tokens.join("");
+    PII.contains(&joined.as_str())
+        || PII.contains(&compact.as_str())
+        || tokens.iter().any(|t| PII.contains(&t.as_str()))
+}
+
+/// `first_name`, `firstName` and `first-name` all become `first`, `name`.
+fn param_name_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut after_lower = false;
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            after_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && after_lower {
+            tokens.push(std::mem::take(&mut current));
+        }
+        after_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// A value shaped like an email address, whatever the param is called.
+fn looks_like_email(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains(char::is_whitespace)
+        && trimmed
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+}
+
+/// Whether a recorded example must not be shown for this param.
+fn hides_example(name: &str, example: &str) -> bool {
+    is_pii_param_name(name) || looks_like_email(example)
+}
+
+/// The recorded example a hint or an error may show, if any.
+pub(crate) fn hint_example(name: &str, example: Option<&str>) -> Option<String> {
+    match example {
+        Some(value) if !hides_example(name, value) => Some(value.to_string()),
+        Some(_) => Some("<value>".to_string()),
+        None => None,
+    }
+}
+
+/// A URL as a hint may show it: a personal query value becomes `<value>`. The
+/// flow keeps the real URL, since the run sends it.
+pub(crate) fn mask_pii_query_in_url(url: &str) -> String {
+    let Some((head, rest)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let masked: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let Some((key, value)) = pair.split_once('=') else {
+                return pair.to_string();
+            };
+            let decoded = |text: &str| {
+                urlencoding::decode(text)
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| text.to_string())
+            };
+            if hides_example(&decoded(key), &decoded(value)) {
+                format!("{}=<value>", key)
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect();
+    let mut out = format!("{}?{}", head, masked.join("&"));
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// One saved flow as the summary `flow list`, the hint and WebMCP show.
+fn flow_summary(stored: &StoredFlow) -> Value {
+    let flow = &stored.flow;
+    json!({
+        "name": flow.name,
+        "origin": stored.dir_origin,
+        "valid": stored.is_consistent(),
+        "params": flow.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        "examples": flow.params.iter()
+            .map(|p| (
+                p.name.clone(),
+                json!(hint_example(&p.name, p.example.as_deref()).unwrap_or_else(|| "<value>".to_string())),
+            ))
+            .collect::<Map<String, Value>>(),
+        "description": tool_description(flow),
+        "inputSchema": input_schema(flow),
+        "paramSources": flow.params.iter()
+            .filter_map(|p| {
+                let from = p.from.as_ref()?;
+                Some((p.name.clone(), json!(format!("{} {}", from.request.as_ref()?, from.list.as_ref()?))))
+            })
+            .collect::<Map<String, Value>>(),
+        "itemFields": flow.item_fields,
+        "recordedOn": mask_pii_query_in_url(&flow.start_url),
+        "provenance": flow.provenance,
+        "verifiedAt": flow.verified_at,
+    })
+}
+
 /// Saved flows as the summaries `flow list`, the hint and WebMCP show.
 pub fn list_flows(origin: Option<&str>) -> Vec<Value> {
-    stored_flows(origin)
-        .into_iter()
-        .map(|stored| {
-            let flow = &stored.flow;
-            json!({
-                "name": flow.name,
-                "origin": stored.dir_origin,
-                "valid": stored.is_consistent(),
-                "params": flow.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-                "examples": flow.params.iter()
-                    .map(|p| (p.name.clone(), json!(p.example.clone().unwrap_or_else(|| "<value>".to_string()))))
-                    .collect::<Map<String, Value>>(),
-                "description": tool_description(flow),
-                "inputSchema": input_schema(flow),
-                "paramSources": flow.params.iter()
-                    .filter_map(|p| {
-                        let from = p.from.as_ref()?;
-                        Some((p.name.clone(), json!(format!("{} {}", from.request.as_ref()?, from.list.as_ref()?))))
-                    })
-                    .collect::<Map<String, Value>>(),
-                "itemFields": flow.item_fields,
-                "recordedOn": flow.start_url,
-                "provenance": flow.provenance,
-                "verifiedAt": flow.verified_at,
-            })
-        })
-        .collect()
+    stored_flows(origin).iter().map(flow_summary).collect()
 }
 
 /// A one-line description in the shape of a WebMCP tool's.
@@ -1987,7 +2313,10 @@ fn tool_description(flow: &Flow) -> String {
     if let Some(text) = flow.description.as_deref().filter(|t| !t.trim().is_empty()) {
         return text.chars().take(300).collect();
     }
-    let mut out = format!("Runs the task recorded on {}", flow.start_url);
+    let mut out = format!(
+        "Runs the task recorded on {}",
+        mask_pii_query_in_url(&flow.start_url)
+    );
     if !flow.item_fields.is_empty() {
         out.push_str(&format!(
             "; returns items with {}",
@@ -2003,6 +2332,9 @@ pub fn input_schema(flow: &Flow) -> Value {
     let mut properties = Map::new();
     for p in &flow.params {
         let mut description = match p.example.as_deref() {
+            Some(example) if hides_example(&p.name, example) => {
+                "Recorded value hidden; omit to reuse it or pass your own".to_string()
+            }
             Some(example) => format!("Recorded value: {}", example),
             None => "Typed during the recording; pass a value".to_string(),
         };
@@ -2038,10 +2370,7 @@ fn unreadable_flow(name: &str, origin: Option<&str>) -> Option<String> {
 
 pub fn load_flow(name: &str, origin: Option<&str>) -> Result<Flow, String> {
     validate_name(name)?;
-    let mut matches: Vec<StoredFlow> = stored_flows(origin)
-        .into_iter()
-        .filter(|s| s.flow.name == name)
-        .collect();
+    let mut matches = flow_candidates(name, origin)?;
     match matches.len() {
         0 => Err(unreadable_flow(name, origin).unwrap_or_else(|| {
             format!(
@@ -2057,11 +2386,15 @@ pub fn load_flow(name: &str, origin: Option<&str>) -> Result<Flow, String> {
                     name, stored.dir_origin
                 ));
             }
-            if stored.flow.version != FLOW_VERSION {
-                return Err(format!(
-                    "flow '{}' has unsupported version {}",
-                    name, stored.flow.version
-                ));
+            if !matches!(stored.flow.version, FLOW_VERSION | FLOW_VERSION_OK_FLAGS) {
+                return Err(if stored.flow.version > FLOW_VERSION_OK_FLAGS {
+                    newer_version(name, u64::from(stored.flow.version))
+                } else {
+                    format!(
+                        "flow '{}' has unsupported version {}",
+                        name, stored.flow.version
+                    )
+                });
             }
             // A request that changes state must be listed as a write, or a run
             // would send it with no gate.
@@ -2675,6 +3008,250 @@ mod tests {
         );
     }
 
+    fn saved_flow(name: &str, body: &str) -> Value {
+        let rec = recorder();
+        let entries = vec![
+            entry(
+                "doc",
+                "https://www.example.com.ar/",
+                "Document",
+                "text/html",
+                "<html>",
+            ),
+            entry(
+                "api",
+                "https://api.example.com.ar/movies",
+                "XHR",
+                "application/json",
+                body,
+            ),
+            entry(
+                "ga",
+                "https://www.google-analytics.com/collect",
+                "XHR",
+                "application/json",
+                "{}",
+            ),
+        ];
+        let (flow, _) = build_flow_value(SaveInput {
+            name,
+            recorder: &rec,
+            commands: &rec.commands,
+            description: None,
+            entries: &entries,
+            params: &[],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        flow
+    }
+
+    #[test]
+    fn a_saved_body_that_reports_ok_records_the_flag_and_bumps_the_version() {
+        let flow = saved_flow("flagged", r#"{"ok":true,"movies":[{"id":1}],"total":1}"#);
+        let req = &flow["steps"][0]["requests"][0];
+        assert_eq!(req["expect"]["okFlags"], json!([["ok", true]]));
+        assert_eq!(flow["version"], FLOW_VERSION_OK_FLAGS);
+        // A body with no flag keeps the first format, and no `okFlags` at all.
+        let plain = saved_flow("plain", r#"{"movies":[{"id":1}],"total":1}"#);
+        assert!(plain["steps"][0]["requests"][0]["expect"]
+            .get("okFlags")
+            .is_none());
+        assert_eq!(plain["version"], FLOW_VERSION);
+        // A recorded `ok: false` says the call failed: never an expected value.
+        let failed = saved_flow("failed", r#"{"ok":false,"id":1}"#);
+        assert!(failed["steps"][0]["requests"][0]["expect"]
+            .get("okFlags")
+            .is_none());
+        assert_eq!(failed["version"], FLOW_VERSION);
+    }
+
+    #[test]
+    fn a_file_from_a_newer_version_says_so_even_with_a_field_this_build_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        std::fs::create_dir_all(dir.path().join("a.test")).unwrap();
+        let text = serde_json::to_string(&json!({
+            "version": 3, "name": "future", "origin": "a.test", "startUrl": "https://a.test/",
+            "futureField": 123, "steps": []
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("a.test").join("future.json"), text).unwrap();
+        let err = load_flow("future", None).unwrap_err();
+        assert!(err.contains("version 3"), "{err}");
+        assert!(err.contains("saved by a newer agent-browser"), "{err}");
+    }
+
+    #[test]
+    fn a_flow_file_cannot_carry_flags_its_version_does_not_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let base = json!({
+            "name": "flags", "origin": "a.test", "startUrl": "https://a.test/",
+            "steps": [{ "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/x",
+                "expect": { "okFlags": [["ok", true]] } }] }]
+        });
+        let with = |version: u32, flags: Value| {
+            let mut v = base.clone();
+            v["version"] = json!(version);
+            v["steps"][0]["requests"][0]["expect"]["okFlags"] = flags;
+            flow_of(v)
+        };
+        // The first format has no flags.
+        write_flow(&with(FLOW_VERSION, json!([["ok", true]]))).unwrap();
+        let err = load_flow("flags", None).unwrap_err();
+        assert!(
+            err.contains("version 1") && err.contains("okFlags"),
+            "{err}"
+        );
+        // A flag a run cannot check is refused, and so is keeping one twice.
+        for flags in [
+            json!([["foo", true]]),
+            json!([["ok", false]]),
+            json!([["ok", true], ["ok", true]]),
+        ] {
+            write_flow(&with(FLOW_VERSION_OK_FLAGS, flags.clone())).unwrap();
+            let err = load_flow("flags", None).unwrap_err();
+            assert!(err.contains("re-save it"), "{flags}: {err}");
+        }
+        write_flow(&with(
+            FLOW_VERSION_OK_FLAGS,
+            json!([["ok", true], ["success", true]]),
+        ))
+        .unwrap();
+        assert_eq!(
+            load_flow("flags", None).unwrap().version,
+            FLOW_VERSION_OK_FLAGS
+        );
+    }
+
+    #[test]
+    fn a_newer_file_is_never_skipped_for_another_origins_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for host in ["a.example", "b.example"] {
+            std::fs::create_dir_all(dir.path().join(host)).unwrap();
+        }
+        let future = serde_json::to_string(&json!({
+            "version": 3, "name": "search", "origin": "a.example", "startUrl": "https://a.example/",
+            "futureField": 1, "steps": []
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("a.example").join("search.json"), future).unwrap();
+        let older = flow_of(json!({
+            "name": "search", "origin": "b.example", "startUrl": "https://b.example/"
+        }));
+        std::fs::write(
+            dir.path().join("b.example").join("search.json"),
+            serde_json::to_string(&older).unwrap(),
+        )
+        .unwrap();
+        // Asking for the newer origin, or for no origin at all, names its version
+        // instead of quietly running the other origin's flow.
+        for origin in [Some("a.example"), None] {
+            let err = load_flow("search", origin).unwrap_err();
+            assert!(err.contains("version 3"), "{origin:?}: {err}");
+            assert!(err.contains("newer agent-browser"), "{origin:?}: {err}");
+        }
+        // An origin that names the readable flow still loads it.
+        assert_eq!(
+            load_flow("search", Some("b.example")).unwrap().origin,
+            "b.example"
+        );
+        // A version larger than u32::MAX (which would wrap to 1 if narrowed) or
+        // an undecodable version fails closed rather than loading another origin.
+        for bad_version in [json!(4_294_967_297_u64), json!("future")] {
+            let bad = serde_json::to_string(&json!({
+                "version": bad_version, "name": "search", "origin": "a.example",
+                "startUrl": "https://a.example/", "steps": []
+            }))
+            .unwrap();
+            std::fs::write(dir.path().join("a.example").join("search.json"), bad).unwrap();
+            for origin in [Some("a.example"), None] {
+                let err = load_flow("search", origin).unwrap_err();
+                assert!(
+                    err.contains("unsupported version"),
+                    "{bad_version} {origin:?}: {err}"
+                );
+            }
+        }
+        let missing = serde_json::to_string(&json!({
+            "name": "search", "origin": "a.example", "startUrl": "https://a.example/", "steps": []
+        }))
+        .unwrap();
+        std::fs::write(dir.path().join("a.example").join("search.json"), missing).unwrap();
+        for origin in [Some("a.example"), None] {
+            let err = load_flow("search", origin).unwrap_err();
+            assert!(
+                err.contains("missing a version"),
+                "missing {origin:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v1_file_cannot_list_an_empty_ok_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        std::fs::create_dir_all(dir.path().join("a.test")).unwrap();
+        let path = dir.path().join("a.test").join("empty.json");
+        let saved = |version: u32| {
+            serde_json::to_string(&json!({
+                "version": version, "name": "empty", "origin": "a.test",
+                "startUrl": "https://a.test/",
+                "steps": [{ "requests": [{ "id": "s1r1", "method": "GET",
+                    "url": "https://a.test/x", "expect": { "okFlags": [] } }] }]
+            }))
+            .unwrap()
+        };
+        std::fs::write(&path, saved(FLOW_VERSION)).unwrap();
+        let err = load_flow("empty", None).unwrap_err();
+        assert!(
+            err.contains("version 1") && err.contains("okFlags"),
+            "{err}"
+        );
+        // At the flag version an empty list is simply no flag.
+        std::fs::write(&path, saved(FLOW_VERSION_OK_FLAGS)).unwrap();
+        assert_eq!(
+            load_flow("empty", None).unwrap().version,
+            FLOW_VERSION_OK_FLAGS
+        );
+    }
+
+    #[test]
+    fn a_flow_without_ok_flags_keeps_the_first_format_and_a_future_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let flow = flow_of(json!({
+            "name": "plain", "origin": "a.test", "startUrl": "https://a.test/",
+            "steps": [{ "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/x" }] }]
+        }));
+        assert_eq!(flow.version, FLOW_VERSION);
+        write_flow(&flow).unwrap();
+        let path = dir.path().join("a.test").join("plain.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("okFlags"), "{text}");
+        let loaded = load_flow("plain", None).unwrap();
+        assert_eq!(loaded.version, FLOW_VERSION);
+        // What was loaded writes back the same file.
+        write_flow(&loaded).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // A file from a newer release says so instead of half-loading.
+        let mut future = loaded.clone();
+        future.version = 99;
+        write_flow(&future).unwrap();
+        let err = load_flow("plain", None).unwrap_err();
+        assert!(err.contains("newer agent-browser"), "{err}");
+    }
+
     #[test]
     fn save_fails_without_api_traffic() {
         let rec = recorder();
@@ -2783,7 +3360,7 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    fn prepared(id: &str) -> PreparedRequest {
+    pub(super) fn prepared(id: &str) -> PreparedRequest {
         PreparedRequest {
             id: id.to_string(),
             step: 1,
@@ -3724,6 +4301,164 @@ mod tests {
     }
 
     #[test]
+    fn pii_param_names_match_words_and_concatenations_not_substrings() {
+        for name in [
+            "email",
+            "e_mail",
+            "E-Mail",
+            "phone",
+            "phoneNumber",
+            "tel",
+            "mobile",
+            "name",
+            "firstName",
+            "last_name",
+            "full-name",
+            "address",
+            "street",
+            "postcode",
+            "postalCode",
+            "zip",
+            "ssn",
+            "dob",
+            "date_of_birth",
+            "passport",
+            "license",
+            "firstname",
+            "lastname",
+            "fullname",
+            "surname",
+            "username",
+            "telephone",
+            "emailaddress",
+            "emailAddress",
+            "zipcode",
+            "birthday",
+            "mail",
+            "correo",
+            "telefono",
+            "nombre",
+            "direccion",
+        ] {
+            assert!(is_pii_param_name(name), "{name}");
+        }
+        for name in [
+            "q", "query", "product", "category", "city", "sort", "page", "film", "item", "theater",
+            "storeId", "op", "id",
+        ] {
+            assert!(!is_pii_param_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn pii_param_examples_are_hidden_from_hints_and_schemas() {
+        let flow = flow_of(json!({
+            "params": [
+                { "name": "email", "example": "alice@example.com" },
+                { "name": "phone", "example": "555-0100" },
+                { "name": "q", "example": "kettle" },
+                { "name": "city", "example": "Lima" },
+                // A benign name with an email-shaped value is still personal.
+                { "name": "ref", "example": "alice@example.com" },
+            ],
+        }));
+        let examples: Vec<_> = flow
+            .params
+            .iter()
+            .map(|p| hint_example(&p.name, p.example.as_deref()))
+            .collect();
+        assert_eq!(
+            examples,
+            vec![
+                Some("<value>".to_string()),
+                Some("<value>".to_string()),
+                Some("kettle".to_string()),
+                Some("Lima".to_string()),
+                Some("<value>".to_string()),
+            ],
+            "{examples:?}"
+        );
+        assert_eq!(
+            input_schema(&flow)["properties"]["email"]["description"],
+            "Recorded value hidden; omit to reuse it or pass your own"
+        );
+        assert_eq!(
+            input_schema(&flow)["properties"]["q"]["description"],
+            "Recorded value: kettle"
+        );
+    }
+
+    #[test]
+    fn a_start_url_masks_personal_query_values_in_hints() {
+        let flow = flow_of(json!({
+            "name": "search",
+            "origin": "site.test",
+            "startUrl": "https://site.test/search?email=alice@example.com&q=tea#results",
+        }));
+        let stored = StoredFlow {
+            dir_origin: "site.test".to_string(),
+            flow: flow.clone(),
+        };
+        let summary = flow_summary(&stored);
+        assert_eq!(
+            summary["recordedOn"],
+            "https://site.test/search?email=<value>&q=tea#results"
+        );
+        let description = summary["description"].as_str().unwrap();
+        assert!(description.contains("email=<value>"), "{description}");
+        assert!(!description.contains("alice@example.com"), "{description}");
+        assert!(description.contains("q=tea"), "{description}");
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(
+            hint.contains("recorded on https://site.test/search?email=<value>&q=tea#results"),
+            "{hint}"
+        );
+        // The flow keeps the recorded URL, since the run sends it.
+        assert!(flow.start_url.contains("alice@example.com"));
+    }
+
+    #[test]
+    fn a_failed_run_and_a_refused_replay_hide_pii_examples() {
+        let flow = flow_of(json!({
+            "params": [
+                { "name": "email", "example": "alice@example.com" },
+                { "name": "q", "example": "tea" },
+            ],
+            "steps": [{
+                "command": { "action": "navigate", "url": "https://site.test/search?q=tea" },
+                "requests": [],
+            }],
+        }));
+        let outcome = RunOutcome::failed(
+            &[attempt_result(
+                Tier::Http,
+                Some(400),
+                "HTTP 400",
+                false,
+                None,
+                None,
+            )],
+            &flow,
+        );
+        let message = outcome.message("f");
+        assert!(matches!(outcome, RunOutcome::Failed { .. }), "{outcome:?}");
+        assert!(!message.contains("alice@example.com"), "{message}");
+        assert!(message.contains("email=<value>"), "{message}");
+        assert!(message.contains("q=tea"), "{message}");
+
+        let refused = replay_commands(
+            &flow,
+            &[("email".to_string(), "bo@example.com".to_string())],
+        )
+        .unwrap_err();
+        assert!(!refused.contains("alice@example.com"), "{refused}");
+        assert!(!refused.contains("bo@example.com"), "{refused}");
+        assert!(refused.contains("param 'email'"), "{refused}");
+        assert!(refused.contains("recorded value <value>"), "{refused}");
+    }
+
+    #[test]
     fn replay_match_tells_graphql_operations_apart() {
         let mut a = entry(
             "a",
@@ -4083,6 +4818,81 @@ mod tests {
             & 0o777;
         assert_eq!(dir_mode, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flow_files_are_replaced_atomically_and_leave_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("abflow-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = dir.join("site.example");
+        create_private_dirs(&site).unwrap();
+        let path = site.join("f.json");
+        let names = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        write_private(&path, "{\"old\":true}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        write_private(&path, "{\"new\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\":true}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            names(&site),
+            vec!["f.json".to_string()],
+            "a temp file leaked"
+        );
+
+        // A write that cannot replace its target fails without touching it.
+        let blocked = site.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "keep").unwrap();
+        assert!(write_private(&blocked, "nope").is_err());
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("keep")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            names(&site),
+            vec!["blocked.json".to_string(), "f.json".to_string()],
+            "a temp file leaked"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_files_beside_a_flow_are_not_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("site.test");
+        std::fs::create_dir_all(&site).unwrap();
+        let flow = flow_of(json!({
+            "name": "f",
+            "origin": "site.test",
+            "startUrl": "https://site.test/",
+        }));
+        let text = serde_json::to_string_pretty(&flow).unwrap();
+        std::fs::write(site.join("f.json"), &text).unwrap();
+        // A save in flight, or a crash before its rename, leaves a temp file.
+        std::fs::write(site.join(".flow-x.tmp"), &text).unwrap();
+        std::fs::write(site.join("f.json.tmp"), &text).unwrap();
+
+        let flows = list_flows(None);
+        assert_eq!(flows.len(), 1, "{flows:?}");
+        assert_eq!(flows[0]["name"], "f");
+        assert_eq!(load_flow("f", None).unwrap().name, "f");
     }
 
     #[test]
@@ -4817,7 +5627,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&text).unwrap()).unwrap();
         let err = load_flow("f", None).unwrap_err();
         assert!(err.contains("surprise"), "{err}");
-        flow.version = FLOW_VERSION + 1;
+        flow.version = FLOW_VERSION_OK_FLAGS + 1;
         write_flow(&flow).unwrap();
         assert!(load_flow("f", None)
             .unwrap_err()
@@ -7025,6 +7835,49 @@ mod tests {
         let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
         assert_eq!(results.last().unwrap().stop, Some(Stop::OutcomeUnknown));
         assert_eq!(senders.times("s1r1"), 1);
+    }
+
+    #[test]
+    fn a_write_answered_with_a_soft_error_is_never_sent_again() {
+        use memory::{MemorySenders, Scripted};
+        let (flow, requests) = run_flow(json!({
+            "version": FLOW_VERSION_OK_FLAGS,
+            "output": "s1r1",
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [{ "command": {}, "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/cart",
+                "expect": { "signature": signature(&json!({ "ok": true })), "okFlags": [["ok", true]] } }] }]
+        }));
+        let mut senders = MemorySenders::default()
+            .answer(
+                Tier::Http,
+                "s1r1",
+                Scripted::json(200, r#"{"ok":false,"error":"duplicate"}"#),
+            )
+            .answer(Tier::Page, "s1r1", Scripted::json(200, OK_JSON));
+        let results = block_on(run_requests(&flow, &requests, &mut senders, &|_| Ok(()))).unwrap();
+        let last = results.last().unwrap();
+        assert_eq!(last.stop, Some(Stop::OutcomeUnknown));
+        assert!(!last.ok && !last.drift);
+        assert!(
+            last.reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("reports ok=false"),
+            "{:?}",
+            last.reason
+        );
+        assert_eq!(senders.times("s1r1"), 1, "the page tier never re-sends it");
+        let outcome = RunOutcome::stopped(&results).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                RunOutcome::Stopped {
+                    stop: Stop::OutcomeUnknown,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
     }
 
     #[test]

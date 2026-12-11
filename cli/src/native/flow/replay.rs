@@ -64,9 +64,10 @@ pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<V
         let named = recorded.contains(&format!("{{{{{}}}}}", name));
         !named && !in_commands(example)
     }) {
+        let shown = hint_example(name, Some(example)).unwrap_or_default();
         return Err(format!(
             "param '{}' is not in the recorded commands, so a replay would return the recorded value {}",
-            name, example
+            name, shown
         ));
     }
     if flow.steps.iter().any(|s| s.command["redacted"] == true) {
@@ -86,7 +87,7 @@ pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<V
     Ok(replayed_steps(flow)
         .into_iter()
         .map(|step| match step {
-            Some(step) => step.command.clone(),
+            Some((_, step)) => step.command.clone(),
             // A flow recorded on an already open page starts with the URL it
             // was recorded on.
             None => json!({ "action": "navigate", "url": flow.start_url }),
@@ -95,13 +96,20 @@ pub fn replay_commands(flow: &Flow, cmd_params: &[(String, String)]) -> Result<V
         .collect())
 }
 
-/// The recorded step behind each command a replay sends, in order. The
+/// The recorded step behind each command a replay sends, in order, with its
+/// 1-based place in the flow, which is the number a write's `step` names. The
 /// navigation a replay adds for a flow recorded on an already open page has
 /// no step.
-fn replayed_steps(flow: &Flow) -> Vec<Option<&Step>> {
+fn replayed_steps(flow: &Flow) -> Vec<Option<(usize, &Step)>> {
     let opens_page = flow.steps.iter().any(|s| s.command["action"] == "navigate");
-    let mut steps: Vec<Option<&Step>> = if opens_page { Vec::new() } else { vec![None] };
-    steps.extend(flow.steps.iter().filter(|s| s.ok).map(Some));
+    let mut steps: Vec<Option<(usize, &Step)>> = if opens_page { Vec::new() } else { vec![None] };
+    steps.extend(
+        flow.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.ok)
+            .map(|(at, s)| Some((at + 1, s))),
+    );
     steps
 }
 
@@ -365,6 +373,168 @@ fn check_value(
     }
 }
 
+/// CSS and Playwright selectors that pick an element by where it sits on the
+/// page rather than by what it is, so a fresh page can put another control
+/// there.
+const POSITIONAL_SELECTORS: &[&str] = &[
+    ":nth-child(",
+    ":nth-of-type(",
+    ":nth-last-child(",
+    ":nth-last-of-type(",
+    ":first-child",
+    ":last-child",
+    ":first-of-type",
+    ":last-of-type",
+    ">> nth=",
+];
+
+/// Decodes CSS backslash escapes and strips CSS comments (`/* ... */`) so an
+/// escaped positional pseudo-class such as `button:\6e th-child(2)` cannot slip
+/// past the literal check below, while valid escaped IDs such as `#radix-\:r1\:`
+/// remain allowed.
+fn normalize_css_for_positional_check(selector: &str) -> String {
+    let mut out = String::with_capacity(selector.len());
+    let mut chars = selector.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if in_quote.is_none() && c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(inner) = chars.next() {
+                if inner == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\\' {
+            let mut hex = String::new();
+            while hex.len() < 6 && chars.peek().is_some_and(|ch| ch.is_ascii_hexdigit()) {
+                hex.push(chars.next().unwrap());
+            }
+            if !hex.is_empty() {
+                // CSS Syntax §4.3.7 consumes one optional whitespace after a hex escape.
+                if chars
+                    .peek()
+                    .is_some_and(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                {
+                    let ws = chars.next().unwrap();
+                    if ws == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(decoded) = char::from_u32(code).filter(|&ch| ch != '\0') {
+                        out.push(decoded.to_ascii_lowercase());
+                    }
+                }
+            } else if let Some(escaped) = chars.next() {
+                out.push(escaped.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if c == q {
+                in_quote = None;
+            }
+        } else if matches!(c, '"' | '\'') {
+            in_quote = Some(c);
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Whether the selector is XPath. `element.rs:1739` reads an exact lowercase
+/// `xpath=` prefix as XPath and sends everything else to `querySelector`, so
+/// the spellings below reach no valid CSS either: they can only fail when the
+/// browser runs them, and refusing them here says why.
+fn is_xpath(selector: &str) -> bool {
+    selector.starts_with("xpath=")
+        || selector.to_ascii_lowercase().starts_with("xpath=")
+        || selector.starts_with("//")
+        || selector.starts_with("(//")
+        || selector.starts_with(".//")
+}
+
+/// Why a replayed command aims at a place on the page rather than at a named
+/// element: a snapshot ref that only meant something in the recording, an
+/// ordinal among the elements a locator matches, or a selector that counts
+/// siblings. Any of them can send a write from a different control on a fresh
+/// page. This reads the recorded command before it is dispatched; refusing a
+/// locator that resolves to several elements at run time belongs to the
+/// element resolution, not here.
+fn ambiguous_target(cmd: &Value) -> Option<String> {
+    let locator = cmd.get("locator").filter(|v| !v.is_null());
+    // `stable_command` keeps the recorded selector beside the locator it adds,
+    // so a selector only stands alone when no locator replaced it.
+    if locator.is_none() {
+        if let Some(selector) = cmd.get("selector").and_then(Value::as_str) {
+            if let Some(reference) = crate::native::element::parse_ref(selector) {
+                return Some(format!("it targets the snapshot ref @{reference}"));
+            }
+            if is_xpath(selector) {
+                return Some("it uses an XPath selector".to_string());
+            }
+            let normalized = normalize_css_for_positional_check(selector);
+            if POSITIONAL_SELECTORS.iter().any(|p| normalized.contains(p)) {
+                return Some(format!("it picks the element by its position ({selector})"));
+            }
+        }
+    }
+    let index = locator
+        .and_then(|l| l.get("index"))
+        .filter(|v| !v.is_null())
+        .or_else(|| cmd.get("index"))
+        .filter(|v| !v.is_null());
+    if let Some(index) = index {
+        return Some(format!("it picks a match by index ({index})"));
+    }
+    // A locator that names no control cannot tell one match from another: a
+    // blank name matches every unnamed control of the role, and element
+    // resolution then acts on the first of them. The recorder keeps the empty
+    // name of an unnamed control, so a replayed write could land on another one.
+    let getbyrole = cmd.get("action").and_then(Value::as_str) == Some("getbyrole");
+    let top_level_name = if getbyrole { cmd.get("name") } else { None };
+    let names_nothing = locator
+        .and_then(|l| l.get("name"))
+        .or(top_level_name)
+        .and_then(Value::as_str)
+        .is_none_or(|name| name.trim().is_empty());
+    if (locator.is_some() || getbyrole) && names_nothing {
+        return Some(
+            "its locator has an empty name, which matches every unnamed control".to_string(),
+        );
+    }
+    None
+}
+
+/// Refuse a replay whose commands cannot tell which control they act on, when
+/// the flow sends writes. Every replayed step is held to the rule: a step
+/// before a write decides which record the write hits, and a replay-only write
+/// the recording sends twice is listed once, at the earliest step that sent
+/// it, so the later step would go unchecked. A write that names no step, or a
+/// step the flow does not have, is not trusted either, which the same rule
+/// covers. A flow with no writes keeps the behavior it had.
+fn check_write_targets(flow: &Flow, commands: &[Value]) -> Result<(), String> {
+    if flow.writes.is_empty() {
+        return Ok(());
+    }
+    let steps = replayed_steps(flow);
+    for (at, cmd) in commands.iter().enumerate() {
+        let Some((number, _)) = steps.get(at).copied().flatten() else {
+            continue;
+        };
+        if let Some(why) = ambiguous_target(cmd) {
+            return Err(format!(
+                "ambiguous element on step {}, on a flow that sends writes: {}; re-record with a uniquely named control or CSS id/testid",
+                number, why
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Check that every command a replay would send is a plain interaction, is
 /// supported by the active protocol, and keeps every URL on the flow's site.
 pub fn check_replay_commands(
@@ -372,6 +542,7 @@ pub fn check_replay_commands(
     commands: &[Value],
     protocol: Option<Protocol>,
 ) -> Result<(), String> {
+    check_write_targets(flow, commands)?;
     let policy = HostPolicy::of(flow);
     let base = url::Url::parse(&flow.start_url).ok();
     for cmd in commands {
@@ -710,16 +881,20 @@ pub(super) async fn capture(
     wait: Duration,
     run_deadline: Instant,
 ) -> Result<ReplayRun, Result<String, String>> {
-    browser.ensure_browser().await.map_err(Err)?;
-    let mark = browser.begin_capture().await.map_err(Err)?;
+    // What the replay would send is settled before the browser is touched, so
+    // a replay that can never run leaves the session as it was: no launch, no
+    // attach, and no request capture.
     let steps = replayed_steps(flow);
     let commands = match replay_commands(flow, params) {
         Ok(c) => c,
-        Err(e) => {
-            browser.end_capture().await;
-            return Err(Ok(e));
-        }
+        Err(reason) => return Err(Ok(reason)),
     };
+    if let Err(reason) = check_write_targets(flow, &commands) {
+        return Err(Ok(reason));
+    }
+    browser.ensure_browser().await.map_err(Err)?;
+    let mark = browser.begin_capture().await.map_err(Err)?;
+    // The session's protocol is known only once the browser runs.
     if let Err(reason) = check_replay_commands(flow, &commands, browser.protocol()) {
         browser.end_capture().await;
         return Err(Ok(reason));
@@ -772,7 +947,7 @@ pub(super) async fn capture(
         let recorded = steps
             .get(i)
             .and_then(|step| *step)
-            .map(|step| step.requests.as_slice())
+            .map(|(_, step)| step.requests.as_slice())
             .unwrap_or_default();
         let expected: Vec<&Request> = recorded
             .iter()
@@ -872,4 +1047,434 @@ pub(super) async fn capture(
         failure: failed,
         timed_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn flow(writes: Value, steps: Value) -> Flow {
+        serde_json::from_value(json!({
+            "version": 1,
+            "name": "t",
+            "origin": "a.test",
+            "startUrl": "https://a.test/",
+            "writes": writes,
+            "steps": steps,
+        }))
+        .expect("fixture is not a flow")
+    }
+
+    fn open() -> Value {
+        json!({ "seq": 1, "command": { "action": "navigate", "url": "https://a.test/" } })
+    }
+
+    /// The write a click sends, at the step that sent it.
+    fn delete_write(step: usize) -> Value {
+        json!([{
+            "id": "s2r1",
+            "method": "POST",
+            "url": "https://a.test/api/delete",
+            "kind": "explicit",
+            "step": step,
+        }])
+    }
+
+    fn two_step(writes: Value, command: Value) -> Flow {
+        let click = json!({ "seq": 2, "command": command });
+        flow(writes, json!([open(), click]))
+    }
+
+    fn check(flow: &Flow) -> Result<(), String> {
+        let commands = replay_commands(flow, &[]).expect("this fixture replays");
+        check_replay_commands(flow, &commands, None)
+    }
+
+    #[test]
+    fn a_write_step_that_picks_among_matches_by_index_is_refused() {
+        let indexed = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "name": "Delete", "exact": true, "index": 1 },
+        });
+        assert_eq!(
+            check(&two_step(delete_write(2), indexed)).unwrap_err(),
+            "ambiguous element on step 2, on a flow that sends writes: it picks a match by index (1); re-record with a uniquely named control or CSS id/testid"
+        );
+        let ordinal = json!({
+            "action": "getbyrole",
+            "role": "button",
+            "name": "Delete",
+            "index": 1,
+            "subaction": "click",
+        });
+        assert!(check(&two_step(delete_write(2), ordinal))
+            .unwrap_err()
+            .contains("it picks a match by index (1)"));
+    }
+
+    #[test]
+    fn a_write_step_with_a_blank_name_locator_is_refused() {
+        // An empty name matches every unnamed control of the role, so element
+        // resolution clicks the first and a write can land on another control.
+        let blank = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "name": "", "exact": true },
+        });
+        assert_eq!(
+            check(&two_step(delete_write(2), blank)).unwrap_err(),
+            "ambiguous element on step 2, on a flow that sends writes: its locator has an empty name, which matches every unnamed control; re-record with a uniquely named control or CSS id/testid"
+        );
+        // Whitespace-only and missing names match unnamed controls just the same.
+        let whitespace = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "name": "   ", "exact": true },
+        });
+        assert!(check(&two_step(delete_write(2), whitespace))
+            .unwrap_err()
+            .contains("its locator has an empty name"));
+        let no_name = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "exact": true },
+        });
+        assert!(check(&two_step(delete_write(2), no_name))
+            .unwrap_err()
+            .contains("its locator has an empty name"));
+        // The top-level role query resolves through the same path.
+        let role_only = json!({
+            "action": "getbyrole",
+            "role": "button",
+            "subaction": "click",
+        });
+        assert!(check(&two_step(delete_write(2), role_only))
+            .unwrap_err()
+            .contains("its locator has an empty name"));
+        // A read-only flow keeps it, as before.
+        let read = json!({
+            "seq": 2,
+            "command": {
+                "action": "gettext",
+                "selector": "@e6",
+                "locator": { "role": "button", "name": "", "exact": true },
+            },
+        });
+        check(&flow(json!([]), json!([open(), read]))).expect("a read replays as before");
+    }
+
+    #[test]
+    fn a_write_step_that_targets_a_raw_snapshot_ref_is_refused() {
+        let raw = json!({ "action": "click", "selector": "@e5" });
+        assert_eq!(
+            check(&two_step(delete_write(2), raw)).unwrap_err(),
+            "ambiguous element on step 2, on a flow that sends writes: it targets the snapshot ref @e5; re-record with a uniquely named control or CSS id/testid"
+        );
+    }
+
+    #[test]
+    fn a_write_step_is_named_by_its_place_in_the_flow_not_its_sequence() {
+        // A flow saved from the middle of a recording keeps the recording's
+        // sequence numbers, while a write's step counts from the flow's start.
+        let navigate = json!({
+            "seq": 10,
+            "command": { "action": "navigate", "url": "https://a.test/" },
+        });
+        let click = json!({
+            "seq": 11,
+            "command": { "action": "click", "selector": "@e5" },
+        });
+        let flow = flow(delete_write(2), json!([navigate, click]));
+        assert!(check(&flow)
+            .unwrap_err()
+            .starts_with("ambiguous element on step 2,"));
+    }
+
+    #[test]
+    fn read_only_steps_keep_their_ambiguous_targets() {
+        let clicks = json!({
+            "seq": 2,
+            "command": {
+                "action": "click",
+                "selector": "@e5",
+                "locator": { "role": "button", "name": "Delete", "exact": true, "index": 1 },
+            },
+        });
+        let raw = json!({ "seq": 3, "command": { "action": "gettext", "selector": "@e6" } });
+        check(&flow(json!([]), json!([open(), clicks, raw]))).expect("a read replays as before");
+    }
+
+    #[test]
+    fn a_write_step_with_a_unique_locator_or_a_stable_selector_still_replays() {
+        let unique = json!({
+            "action": "click",
+            "selector": "@e5",
+            "locator": { "role": "button", "name": "Delete Row 2", "exact": true },
+        });
+        check(&two_step(delete_write(2), unique)).expect("a unique locator replays");
+        let id = json!({ "action": "click", "selector": "#delete-btn" });
+        check(&two_step(delete_write(2), id)).expect("a stable selector replays");
+    }
+
+    #[test]
+    fn a_stable_selector_list_still_replays() {
+        for selector in [
+            "#delete-btn",
+            "[data-testid=\"delete-row-2\"]",
+            "button.row-2",
+            "form button.delete",
+        ] {
+            let id = json!({ "action": "click", "selector": selector });
+            check(&two_step(delete_write(2), id)).unwrap_or_else(|e| panic!("{selector}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_positional_selector_on_a_write_flow_is_refused() {
+        for selector in [
+            "button:nth-child(2)",
+            "li:nth-of-type(2) button",
+            "button:nth-last-child(1)",
+            "button:first-child",
+            "button:last-of-type",
+            "button >> nth=1",
+            "BUTTON:NTH-CHILD(2)",
+        ] {
+            let positional = json!({ "action": "click", "selector": selector });
+            assert!(
+                check(&two_step(delete_write(2), positional))
+                    .unwrap_err()
+                    .contains("it picks the element by its position"),
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn xpath_selectors_on_a_write_flow_are_refused() {
+        for selector in [
+            "xpath=//button[2]",
+            "//button[2]",
+            "XPATH=//button[2]",
+            "(//button)[2]",
+            ".//button[position()=2]",
+        ] {
+            let xpath = json!({ "action": "click", "selector": selector });
+            assert_eq!(
+                check(&two_step(delete_write(2), xpath)).unwrap_err(),
+                "ambiguous element on step 2, on a flow that sends writes: it uses an XPath selector; re-record with a uniquely named control or CSS id/testid",
+                "{selector}"
+            );
+        }
+        // A read-only flow keeps every selector it had.
+        let xpath = json!({ "seq": 2, "command": { "action": "gettext", "selector": "xpath=//button[2]" } });
+        check(&flow(json!([]), json!([open(), xpath]))).expect("a read replays as before");
+    }
+
+    #[test]
+    fn a_nested_null_index_does_not_mask_the_top_level_one() {
+        let masked = json!({
+            "action": "click",
+            "selector": "#delete",
+            "locator": { "role": "button", "name": "Delete", "exact": true, "index": null },
+            "index": 1,
+        });
+        assert!(check(&two_step(delete_write(2), masked))
+            .unwrap_err()
+            .contains("it picks a match by index (1)"));
+        // A null index on its own is no ordinal at all.
+        let absent = json!({
+            "action": "click",
+            "selector": "#delete",
+            "locator": { "role": "button", "name": "Delete", "exact": true, "index": null },
+        });
+        check(&two_step(delete_write(2), absent)).expect("a null index replays");
+    }
+
+    #[test]
+    fn a_step_before_a_write_cannot_pick_by_an_ordinal_either() {
+        let row = json!({
+            "seq": 2,
+            "command": {
+                "action": "click",
+                "selector": "@e7",
+                "locator": { "role": "row", "name": "Row 2", "exact": true, "index": 1 },
+            },
+        });
+        let delete = json!({
+            "seq": 3,
+            "command": {
+                "action": "click",
+                "selector": "@e9",
+                "locator": { "role": "button", "name": "Delete Selected", "exact": true },
+            },
+        });
+        assert_eq!(
+            check(&flow(delete_write(3), json!([open(), row, delete]))).unwrap_err(),
+            "ambiguous element on step 2, on a flow that sends writes: it picks a match by index (1); re-record with a uniquely named control or CSS id/testid"
+        );
+    }
+
+    #[test]
+    fn a_write_that_names_no_step_refuses_an_ambiguous_flow() {
+        for step in [0, 2, 9] {
+            let flow = two_step(
+                delete_write(step),
+                json!({ "action": "click", "selector": "@e5" }),
+            );
+            assert_eq!(
+                check(&flow).unwrap_err(),
+                "ambiguous element on step 2, on a flow that sends writes: it targets the snapshot ref @e5; re-record with a uniquely named control or CSS id/testid",
+                "write step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_step_before_a_write_still_names_the_right_step() {
+        // No navigate step, so the replay adds one and the failed step is never
+        // replayed: the write is the flow's second step, and the command list
+        // puts it second too.
+        let failed = json!({
+            "seq": 1,
+            "ok": false,
+            "command": { "action": "click", "selector": "@e9" },
+        });
+        let delete = json!({
+            "seq": 2,
+            "command": {
+                "action": "click",
+                "selector": "@e5",
+                "locator": { "role": "button", "name": "Delete", "exact": true, "index": 1 },
+            },
+        });
+        let flow = flow(delete_write(2), json!([failed, delete]));
+        let commands = replay_commands(&flow, &[]).expect("this fixture replays");
+        assert_eq!(commands.len(), 2, "the added navigate and the write");
+        assert_eq!(commands[0]["action"], "navigate");
+        assert!(check_replay_commands(&flow, &commands, None)
+            .unwrap_err()
+            .starts_with("ambiguous element on step 2,"));
+    }
+
+    /// Records what a replay asks of the browser.
+    #[derive(Default)]
+    struct Spy {
+        launches: Arc<AtomicUsize>,
+        captures: Arc<AtomicUsize>,
+        commands: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Browser for Spy {
+        async fn cookie_header(&mut self, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn routed_response(&mut self, _: &str) -> Option<RoutedResponse> {
+            None
+        }
+
+        async fn tab_url(&mut self) -> Option<String> {
+            None
+        }
+
+        async fn eval(&mut self, _: &str) -> Result<Value, String> {
+            Err("no page".to_string())
+        }
+
+        async fn ensure_browser(&mut self) -> Result<(), String> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn begin_capture(&mut self) -> Result<usize, String> {
+            self.captures.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+
+        async fn run(&mut self, cmd: &Value) -> Value {
+            self.commands.lock().unwrap().push(cmd.clone());
+            json!({ "success": true })
+        }
+
+        async fn captured_since(&mut self, _: usize) -> Vec<HarEntry> {
+            Vec::new()
+        }
+
+        async fn end_capture(&mut self) {}
+
+        fn write_approved(&self, _: &Write) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn protocol(&self) -> Option<Protocol> {
+            Some(Protocol::Cdp)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_replay_never_launches_the_browser() {
+        let flow = two_step(
+            delete_write(2),
+            json!({ "action": "click", "selector": "@e5" }),
+        );
+        let mut browser = Spy::default();
+        let wanted: &[&PreparedRequest] = &[];
+        let outcome = capture(
+            &flow,
+            &[],
+            &mut browser,
+            wanted,
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await;
+        let reason = match outcome {
+            Err(Ok(reason)) => reason,
+            _ => panic!("the replay is refused before it runs"),
+        };
+        assert!(reason.contains("ambiguous element on step 2"), "{reason}");
+        assert_eq!(browser.launches.load(Ordering::SeqCst), 0, "no launch");
+        assert_eq!(browser.captures.load(Ordering::SeqCst), 0, "no capture");
+        assert!(
+            browser.commands.lock().unwrap().is_empty(),
+            "no command sent"
+        );
+    }
+
+    #[test]
+    fn escaped_and_commented_positional_css_selectors_are_refused() {
+        for selector in [
+            r"button:\6e th-child(2)",
+            r"button:\nth-child(2)",
+            "button:/*x*/nth-child(2)",
+            r"li:\66 irst-child",
+            r#"[title="/*"]:nth-child(2)"#,
+            r#"[title='/*']:nth-of-type(2)"#,
+        ] {
+            let flow = two_step(
+                delete_write(2),
+                json!({ "action": "click", "selector": selector }),
+            );
+            let commands = replay_commands(&flow, &[]).expect("replay commands");
+            let err = check_write_targets(&flow, &commands)
+                .expect_err(&format!("expected refusal for {selector}"));
+            assert!(
+                err.contains("picks the element by its position"),
+                "{selector}: {err}"
+            );
+        }
+        let valid_escaped_id = two_step(
+            delete_write(2),
+            json!({ "action": "click", "selector": r"#radix-\:r1\:" }),
+        );
+        let commands = replay_commands(&valid_escaped_id, &[]).expect("replay commands");
+        check_write_targets(&valid_escaped_id, &commands)
+            .expect("escaped non-positional id must stay allowed");
+    }
 }
