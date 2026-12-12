@@ -189,17 +189,33 @@ impl Field {
         }
     }
 
-    /// Whether the value stayed literal here, read as data at a token boundary:
-    /// the whole of a path segment, query value, field or header, or a word of
-    /// one. A personal value also fails inside a longer word, which is what
-    /// `Field::holds_anywhere` is for.
-    pub(super) fn holds_bounded(&self, value: &str) -> bool {
+    /// Whether a typed value stayed literal here as a residual copy. Bodies,
+    /// custom headers, and URL query/fragment values always check loose
+    /// containment so alphanumeric prefixes or suffixes (such as `tel5550199`
+    /// or `5550199acct` in JSON) are never missed even after another request
+    /// parameterized the same input. Only URL path segments use a token
+    /// boundary for pure ASCII-alphabetic words so unrelated paths such as
+    /// `/api/team` do not collide with `tea`.
+    pub(super) fn holds_residual(&self, value: &str) -> bool {
         match self {
             Field::Header { name, value: text } => {
-                !formatted(name) && held_bounded(&drop_placeholders(text), value)
+                !formatted(name) && held_loose(&drop_placeholders(text), value)
             }
-            Field::Url(text) | Field::Text(text) | Field::Page(text) => {
-                held_bounded(&carried(text), value)
+            Field::Text(text) => held_loose(&carried(text), value),
+            Field::Url(text) | Field::Page(text) => {
+                let data = carried(text);
+                let (path, rest) = match data.find(['?', '#']) {
+                    Some(at) => (&data[..at], &data[at..]),
+                    None => (data.as_str(), ""),
+                };
+                if !rest.is_empty() && held_loose(rest, value) {
+                    return true;
+                }
+                if value.chars().all(|c| c.is_ascii_alphabetic()) {
+                    held_bounded(path, value)
+                } else {
+                    held_loose(path, value)
+                }
             }
         }
     }
@@ -562,5 +578,51 @@ mod tests {
         assert!(err.contains("typed param q"), "{err}");
         assert!(err.contains("would remain literal"), "{err}");
         assert!(!err.contains("555-0199"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_value_with_alphanumeric_affix_in_json_refuses_to_save() {
+        for body in [
+            r#"{"ref":"tel5550199"}"#,
+            r#"{"ref":"5550199acct"}"#,
+            r#"{"ref":"id5550199x"}"#,
+        ] {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://app.test/" }),
+                None,
+                None,
+            );
+            r.begin_command(
+                "fill",
+                &json!({ "action": "fill", "selector": "#q", "value": "5550199" }),
+                None,
+                Some(&traits("text", "", "q")),
+            );
+            r.tag_now("search");
+            let search = entry(
+                "search",
+                "https://app.test/api/search?q=5550199",
+                "Fetch",
+                "application/json",
+                r#"{"items":[]}"#,
+            );
+            r.tag_now("audit");
+            let mut audit = entry(
+                "audit",
+                "https://app.test/api/audit",
+                "Fetch",
+                "application/json",
+                r#"{"ok":true}"#,
+            );
+            audit.method = "POST".to_string();
+            audit.post_data = Some(body.to_string());
+            let err = save(&r, &[search, audit]).unwrap_err();
+            assert!(err.contains("typed param q"), "{body}: {err}");
+            assert!(err.contains("would remain literal"), "{body}: {err}");
+            assert!(!err.contains("5550199"), "{body}: {err}");
+        }
     }
 }
