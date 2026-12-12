@@ -569,16 +569,25 @@ impl DaemonOptions<'static> {
     }
 }
 
+/// Write one resolved boolean option into the daemon's environment. When the
+/// option is false the variable is removed rather than set to `0`: some of
+/// these variables (notably `AGENT_BROWSER_DEBUG`) are read for presence
+/// alone, and an explicit `--<flag> false` must also override a value the CLI
+/// inherited from its own environment.
+fn set_daemon_flag_env(cmd: &mut Command, name: &str, enabled: bool) {
+    if enabled {
+        cmd.env(name, "1");
+    } else {
+        cmd.env_remove(name);
+    }
+}
+
 fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     cmd.env("AGENT_BROWSER_DAEMON", "1")
         .env("AGENT_BROWSER_SESSION", session);
 
-    if opts.headed {
-        cmd.env("AGENT_BROWSER_HEADED", "1");
-    }
-    if opts.debug {
-        cmd.env("AGENT_BROWSER_DEBUG", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_HEADED", opts.headed);
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_DEBUG", opts.debug);
     if let Some(path) = opts.executable_path {
         cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", path);
     }
@@ -613,22 +622,22 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(pb) = opts.proxy_bypass {
         cmd.env("AGENT_BROWSER_PROXY_BYPASS", pb);
     }
-    if opts.ignore_https_errors {
-        cmd.env("AGENT_BROWSER_IGNORE_HTTPS_ERRORS", "1");
-    }
-    if opts.allow_file_access {
-        cmd.env("AGENT_BROWSER_ALLOW_FILE_ACCESS", "1");
-    }
+    set_daemon_flag_env(
+        cmd,
+        "AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+        opts.ignore_https_errors,
+    );
+    set_daemon_flag_env(
+        cmd,
+        "AGENT_BROWSER_ALLOW_FILE_ACCESS",
+        opts.allow_file_access,
+    );
     cmd.env(
         "AGENT_BROWSER_HIDE_SCROLLBARS",
         if opts.hide_scrollbars { "1" } else { "0" },
     );
-    if opts.webgpu {
-        cmd.env("AGENT_BROWSER_WEBGPU", "1");
-    }
-    if opts.smooth_scrolling {
-        cmd.env("AGENT_BROWSER_SMOOTH_SCROLLING", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_WEBGPU", opts.webgpu);
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_SMOOTH_SCROLLING", opts.smooth_scrolling);
     if let Some(prof) = opts.profile {
         cmd.env("AGENT_BROWSER_PROFILE", prof);
     }
@@ -673,18 +682,14 @@ fn apply_daemon_env(cmd: &mut Command, session: &str, opts: &DaemonOptions) {
     if let Some(engine) = opts.engine {
         cmd.env("AGENT_BROWSER_ENGINE", engine);
     }
-    if opts.pin_tab {
-        cmd.env("AGENT_BROWSER_PIN_TAB", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_PIN_TAB", opts.pin_tab);
     if let Some(idle) = opts.idle_timeout {
         cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", idle);
     }
     if let Some(timeout) = opts.default_timeout {
         cmd.env("AGENT_BROWSER_DEFAULT_TIMEOUT", timeout.to_string());
     }
-    if opts.no_auto_dialog {
-        cmd.env("AGENT_BROWSER_NO_AUTO_DIALOG", "1");
-    }
+    set_daemon_flag_env(cmd, "AGENT_BROWSER_NO_AUTO_DIALOG", opts.no_auto_dialog);
     if let Some(plugins) = opts.plugins {
         cmd.env("AGENT_BROWSER_PLUGINS", plugins);
     }
@@ -2321,6 +2326,60 @@ mod tests {
             apply_daemon_env(&mut cmd, "session", &opts);
             let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
             assert_eq!(envs.get(key), Some(&None), "max_sessions={unlimited:?}");
+        }
+    }
+
+    #[test]
+    fn apply_daemon_env_makes_resolved_booleans_authoritative() {
+        let flags: [(&str, fn(&mut DaemonOptions<'_>)); 8] = [
+            ("AGENT_BROWSER_HEADED", |opts| opts.headed = true),
+            ("AGENT_BROWSER_DEBUG", |opts| opts.debug = true),
+            ("AGENT_BROWSER_IGNORE_HTTPS_ERRORS", |opts| {
+                opts.ignore_https_errors = true
+            }),
+            ("AGENT_BROWSER_ALLOW_FILE_ACCESS", |opts| {
+                opts.allow_file_access = true
+            }),
+            ("AGENT_BROWSER_WEBGPU", |opts| opts.webgpu = true),
+            ("AGENT_BROWSER_SMOOTH_SCROLLING", |opts| {
+                opts.smooth_scrolling = true
+            }),
+            ("AGENT_BROWSER_PIN_TAB", |opts| opts.pin_tab = true),
+            ("AGENT_BROWSER_NO_AUTO_DIALOG", |opts| {
+                opts.no_auto_dialog = true
+            }),
+        ];
+
+        // A resolved `false` clears the inherited variable, so a falsy value
+        // such as AGENT_BROWSER_DEBUG=0 cannot switch the daemon on, and an
+        // explicit `--<flag> false` overrides a truthy inherited value.
+        let opts = test_daemon_options(None, false, None);
+        let mut cmd = Command::new("agent-browser");
+        for (name, _) in flags {
+            cmd.env(name, "1");
+        }
+        apply_daemon_env(&mut cmd, "session", &opts);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for (name, _) in flags {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(name)),
+                Some(&None),
+                "{name} should be removed when its option is false"
+            );
+        }
+
+        // A resolved `true` still reaches the daemon as `1`.
+        for (name, enable) in flags {
+            let mut opts = test_daemon_options(None, false, None);
+            enable(&mut opts);
+            let mut cmd = Command::new("agent-browser");
+            apply_daemon_env(&mut cmd, "session", &opts);
+            let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(name)),
+                Some(&Some(std::ffi::OsStr::new("1"))),
+                "{name} should be set when its option is true"
+            );
         }
     }
 

@@ -37370,6 +37370,19 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(plan.next.plan(&Patch::default()).is_empty());
     }
 
+    /// A session id of this state's own. `DaemonState::new` reads
+    /// `AGENT_BROWSER_SESSION` from the process, and a test holding the env lock
+    /// can have pointed it at a session that has an attach record, which would
+    /// refuse this state's launch with `attach_required`. A mock state keeps a
+    /// session no other test writes files for.
+    fn mock_session_id() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!(
+            "mock-cdp-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
     /// A session that already drives a CDP browser over a mock transport.
     async fn running_cdp_state() -> DaemonState {
         let (client, _calls) = mock_cdp(|_| Ok(json!({}))).await;
@@ -37384,6 +37397,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             target_type: "page".to_string(),
         });
         let mut state = DaemonState::new();
+        state.session_id = mock_session_id();
         state.event_rx = Some(browser.client.subscribe());
         state.browser = Some(browser);
         state.settings = Running::defaults();
@@ -37407,6 +37421,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             target_type: "page".to_string(),
         });
         let mut state = DaemonState::new();
+        state.session_id = mock_session_id();
         state.event_rx = Some(browser.client.subscribe());
         state.browser = Some(browser);
         state.settings = Running::defaults();
