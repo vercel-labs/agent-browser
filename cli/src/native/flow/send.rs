@@ -127,8 +127,9 @@ pub trait Browser: Send {
     /// Requests sent since `mark`, after letting pending responses land.
     async fn captured_since(&mut self, mark: usize) -> Vec<HarEntry>;
     async fn end_capture(&mut self);
-    /// Whether a write only the replay sends may go out.
-    fn write_approved(&self, write: &Write) -> Result<(), String>;
+    /// Whether writes only the replay sends may go out, all of them at once so
+    /// one refusal names every write that needs approval.
+    fn writes_approved(&self, writes: &[&Write]) -> Result<(), String>;
     /// The protocol of the session the replay runs in, when one is attached.
     fn protocol(&self) -> Option<crate::native::command_spec::Protocol>;
 }

@@ -1226,6 +1226,7 @@ pub fn build_flow(input: SaveInput<'_>) -> Result<(Flow, Value), String> {
         item_fields,
         provenance: "observed".to_string(),
         verified_at: None,
+        last_failed_at: None,
         writes: collect_writes(&input, &policy, &given, &har_ids),
         steps,
     };
@@ -1930,6 +1931,136 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The origin directories to work on, sorted by name. A filter picks the
+/// directory whose host matches it exactly; only when no directory does, the
+/// site's base domain decides, so `--origin a.example.com` never reaches
+/// `b.example.com`. A symbolic link is not an origin directory.
+fn origin_dirs(origin: Option<&str>) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(flows_dir()) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            )
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some(filter) = origin else {
+        return dirs;
+    };
+    if dirs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(filter))
+    {
+        return dirs
+            .into_iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(filter))
+            .collect();
+    }
+    dirs.into_iter()
+        .filter(|(name, _)| base_domain(filter) == base_domain(name))
+        .collect()
+}
+
+/// A saved flow file by name, in each origin directory that holds one.
+fn flow_files(name: &str, origin: Option<&str>) -> Vec<(String, PathBuf)> {
+    let file_name = format!("{}.json", name);
+    origin_dirs(origin)
+        .into_iter()
+        .filter_map(|(dir_origin, dir)| {
+            let path = dir.join(&file_name);
+            path.is_file().then_some((dir_origin, path))
+        })
+        .collect()
+}
+
+/// Remove an origin directory a delete left empty, so `flow list` and the
+/// filesystem agree. The flows directory itself stays.
+fn remove_empty_origin_dir(dir: &std::path::Path) {
+    if dir == flows_dir() || !dir.starts_with(flows_dir()) {
+        return;
+    }
+    // A symbolic link is never an origin directory of ours.
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    let empty = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
+    if empty {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Remove one saved flow by name.
+pub fn delete_flow(name: &str, origin: Option<&str>) -> Result<Value, String> {
+    validate_name(name)?;
+    let mut matches = flow_files(name, origin);
+    match matches.len() {
+        0 => Err(unreadable_flow(name, origin).unwrap_or_else(|| {
+            format!(
+                "no saved flow named '{}'. Run `flow list` to see saved flows",
+                name
+            )
+        })),
+        1 => {
+            let (dir_origin, path) = matches.remove(0);
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
+            if let Some(dir) = path.parent() {
+                remove_empty_origin_dir(dir);
+            }
+            Ok(json!({ "deleted": 1, "name": name, "origin": dir_origin }))
+        }
+        _ => {
+            let sites: Vec<&str> = matches.iter().map(|(o, _)| o.as_str()).collect();
+            Err(format!(
+                "flow '{}' is saved for {} sites ({}); rerun with --origin <host> to pick one",
+                name,
+                sites.len(),
+                sites.join(", ")
+            ))
+        }
+    }
+}
+
+/// Remove every saved flow, or only the auto-recorded ones. A file that is not
+/// a saved flow, or cannot be read, is kept: a flows directory can also hold
+/// other JSON, and only agent-browser's own files are ever removed.
+pub fn clear_flows(origin: Option<&str>, auto_only: bool) -> Result<Value, String> {
+    let mut names = Vec::new();
+    let mut skipped = 0usize;
+    for (_, dir) in origin_dirs(origin) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<_> = entries.flatten().filter(is_flow_file).collect();
+        files.sort_by_key(|f| f.file_name());
+        for file in files {
+            let path = file.path();
+            let flow = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Flow>(&text).ok());
+            let Some(flow) = flow else {
+                skipped += 1;
+                continue;
+            };
+            if auto_only && flow.provenance != "auto" {
+                skipped += 1;
+                continue;
+            }
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to delete {}: {}", path.display(), e))?;
+            names.push(flow.name);
+        }
+        remove_empty_origin_dir(&dir);
+    }
+    Ok(json!({ "deleted": names.len(), "names": names, "skipped": skipped }))
+}
+
 pub fn write_flow(flow: &Flow) -> Result<PathBuf, String> {
     // Whatever produced the flow, nothing sensitive reaches the file.
     let mut flow = flow.clone();
@@ -2480,6 +2611,9 @@ fn flow_summary(stored: &StoredFlow) -> Value {
                 json!(hint_example(&p.name, p.example.as_deref()).unwrap_or_else(|| "<value>".to_string())),
             ))
             .collect::<Map<String, Value>>(),
+        "paramLabels": flow.params.iter()
+            .filter_map(|p| Some((p.name.clone(), json!(param_label(p)?))))
+            .collect::<Map<String, Value>>(),
         "description": tool_description(flow),
         "inputSchema": input_schema(flow),
         "paramSources": flow.params.iter()
@@ -2492,7 +2626,93 @@ fn flow_summary(stored: &StoredFlow) -> Value {
         "recordedOn": mask_pii_query_in_url(&flow.start_url),
         "provenance": flow.provenance,
         "verifiedAt": flow.verified_at,
+        "lastFailedAt": flow.last_failed_at,
+        "fixedInputs": flow
+            .request(&flow.output)
+            .filter(|r| !is_write(&r.method, r.body.as_deref()))
+            .map(fixed_request_inputs)
+            .unwrap_or_default(),
+        "writes": hint_writes(flow).iter()
+            .map(|w| {
+                let fixed = flow
+                    .request(&w.id)
+                    .map(fixed_request_inputs)
+                    .unwrap_or_default();
+                json!({
+                    "id": w.id,
+                    "method": w.method,
+                    "url": mask_pii_query_in_url(&w.url),
+                    "fixedInputs": fixed,
+                })
+            })
+            .collect::<Vec<_>>(),
     })
+}
+
+/// Non-placeholder, non-PII literal inputs baked into a recorded request's JSON
+/// body or query string (such as `id=kettle`, `qty=1`, `method=standard`, or
+/// `limit=20`), so an agent can verify what a saved flow sends without driving
+/// the page or guessing blind.
+fn fixed_request_inputs(req: &Request) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut push_pair = |k: &str, v: String| {
+        if out.len() >= 6 || out.contains_key(k) {
+            return;
+        }
+        if k.is_empty()
+            || k.len() > 32
+            || v.is_empty()
+            || v.len() > 40
+            || v.contains("{{")
+            || is_pii_param_name(k)
+            || looks_like_email(&v)
+        {
+            return;
+        }
+        out.insert(k.to_string(), json!(v));
+    };
+    if let Some(body) = req.body.as_deref() {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) {
+            for (k, v) in map {
+                let shown = match v {
+                    Value::String(s) => s,
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                push_pair(&k, shown);
+            }
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(&req.url) {
+        for (k, v) in parsed.query_pairs() {
+            push_pair(k.as_ref(), v.into_owned());
+        }
+    }
+    out
+}
+
+/// What a hint says about a param whose value it does not show.
+fn param_label(param: &Param) -> Option<&'static str> {
+    match param.example.as_deref() {
+        None => Some("typed during the recording; pass a value"),
+        Some(example) if hides_example(&param.name, example) => {
+            Some("recorded value hidden; omit to reuse it or pass your own")
+        }
+        Some(_) => None,
+    }
+}
+
+/// The writes a default `flow run` needs `--allow-write` for, in run order. A
+/// flow whose output request starts at the replay repeats every recorded
+/// command, so every write it recorded is gated too.
+fn hint_writes(flow: &Flow) -> Vec<&Write> {
+    let run = flow.run_writes();
+    let replays = send::starts_at_replay(flow, &flow.output);
+    flow.writes
+        .iter()
+        .filter(|w| replays || run.iter().any(|r| r.id == w.id))
+        .collect()
 }
 
 /// Saved flows as the summaries `flow list`, the hint and WebMCP show.
@@ -2500,22 +2720,72 @@ pub fn list_flows(origin: Option<&str>) -> Vec<Value> {
     stored_flows(origin).iter().map(flow_summary).collect()
 }
 
+/// How many saved flows a navigation hint lists.
+pub const HINT_FLOW_LIMIT: usize = 5;
+
+/// The flows a navigation hint lists: manual flows before auto-recorded ones,
+/// newest first, and never more than [`HINT_FLOW_LIMIT`].
+pub fn hint_flows(origin: Option<&str>) -> Vec<Value> {
+    let mut stored = stored_flows(origin);
+    stored.sort_by(|a, b| {
+        let auto = |flow: &Flow| flow.provenance == "auto";
+        auto(&a.flow)
+            .cmp(&auto(&b.flow))
+            .then_with(|| b.flow.created_at.cmp(&a.flow.created_at))
+    });
+    stored.truncate(HINT_FLOW_LIMIT);
+    stored.iter().map(flow_summary).collect()
+}
+
 /// A one-line description in the shape of a WebMCP tool's.
 fn tool_description(flow: &Flow) -> String {
     if let Some(text) = flow.description.as_deref().filter(|t| !t.trim().is_empty()) {
         return text.chars().take(300).collect();
     }
-    let mut out = format!(
-        "Runs the task recorded on {}",
-        mask_pii_query_in_url(&flow.start_url)
-    );
+    let mut out = String::new();
+    let params: Vec<&str> = flow.params.iter().map(|p| p.name.as_str()).collect();
+    if !params.is_empty() {
+        out.push_str(&params.join(", "));
+        out.push_str(" -> ");
+    }
+    let target = flow
+        .request(&flow.output)
+        .or_else(|| flow.requests().last())
+        .map(|r| format!("{} {}", r.method, url_path(&r.url)));
+    match target {
+        Some(target) => out.push_str(&target),
+        None => out.push_str(&format!(
+            "Runs the task recorded on {}",
+            mask_pii_query_in_url(&flow.start_url)
+        )),
+    }
     if !flow.item_fields.is_empty() {
-        out.push_str(&format!(
-            "; returns items with {}",
-            flow.item_fields.join(", ")
-        ));
+        let fields: Vec<&str> = flow
+            .item_fields
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!("; returns items with {}", fields.join(", ")));
+        if flow.item_fields.len() > fields.len() {
+            out.push_str(", ...");
+        }
     }
     out
+}
+
+/// The path of a saved URL, as a hint shows it: no query, so no personal
+/// value can reach the description.
+fn url_path(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if parsed.path().len() > 1 {
+            return parsed.path().to_string();
+        }
+    }
+    match mask_pii_query_in_url(url).split_once('?') {
+        Some((head, _)) => head.to_string(),
+        None => url.to_string(),
+    }
 }
 
 /// The flow's params as a JSON Schema, the same shape WebMCP tools declare.
@@ -4612,6 +4882,333 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_saved_without_a_description_describes_its_params_and_output() {
+        let flow = flow_of(json!({
+            "name": "search",
+            "provenance": "observed",
+            "params": [{ "name": "q", "example": "kettle" }],
+            "output": "s1r1",
+            "itemFields": ["title", "price", "sku", "link", "stock", "rating", "seller"],
+            "steps": [{
+                "seq": 1,
+                "command": { "action": "navigate", "url": "https://a.test/search?q=kettle" },
+                "requests": [{
+                    "id": "s1r1", "method": "GET",
+                    "url": "https://a.test/search/api?q=kettle",
+                    "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }],
+            }],
+        }));
+        let summary = flow_summary(&StoredFlow {
+            dir_origin: "a.test".to_string(),
+            flow,
+        });
+        assert_eq!(
+            summary["description"],
+            "q -> GET /search/api; returns items with title, price, sku, link, stock, rating, ..."
+        );
+        assert_eq!(summary["provenance"], "observed");
+        assert!(summary["lastFailedAt"].is_null());
+        // A param whose recorded value the hint may show needs no label.
+        assert!(summary["paramLabels"]["q"].is_null());
+    }
+
+    #[test]
+    fn a_hint_names_the_writes_a_run_needs_and_masks_personal_query_values() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "output": "s2r1",
+            "params": [{ "name": "email", "example": "alice@example.com" }],
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add?email=alice@example.com", "kind": "explicit", "step": 1 },
+                { "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "kind": "explicit", "step": 2 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add",
+                    "body": "{}", "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "POST", "url": "https://a.test/api/order",
+                    "body": "{}", "expect": { "status": 200, "mime": "application/json", "signature": {}, "bytes": 2 },
+                }] },
+            ],
+        }));
+        let summary = flow_summary(&StoredFlow {
+            dir_origin: "a.test".to_string(),
+            flow,
+        });
+        let writes = summary["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0]["id"], "s1r1");
+        assert_eq!(
+            writes[0]["url"],
+            "https://a.test/api/cart/add?email=<value>"
+        );
+        assert_eq!(
+            summary["paramLabels"]["email"],
+            "recorded value hidden; omit to reuse it or pass your own"
+        );
+        let hint = crate::output::format_flow_hint(&json!({ "flows": [summary] })).unwrap();
+        assert!(!hint.contains("alice@example.com"), "{hint}");
+        assert!(
+            hint.contains("changes data: POST https://a.test/api/cart/add?email=<value> (s1r1), POST https://a.test/api/order (s2r1)"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("add --allow-write s1r1,s2r1 only if the task asks for these changes"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_hint_lists_manual_flows_first_and_stops_at_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for index in 0..6 {
+            let flow = flow_of(json!({
+                "name": format!("auto{}", index),
+                "origin": "a.test",
+                "createdAt": format!("2026-12-0{}T00:00:00Z", index + 1),
+                "provenance": "auto",
+            }));
+            write_flow(&flow).unwrap();
+        }
+        let manual = flow_of(json!({
+            "name": "mine",
+            "origin": "a.test",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "provenance": "observed",
+        }));
+        write_flow(&manual).unwrap();
+        let hinted = hint_flows(Some("a.test"));
+        assert_eq!(hinted.len(), HINT_FLOW_LIMIT, "{hinted:?}");
+        assert_eq!(hinted[0]["name"], "mine", "{hinted:?}");
+        // The newest auto flow follows, and the oldest ones are left out.
+        assert_eq!(hinted[1]["name"], "auto5", "{hinted:?}");
+        assert_eq!(hinted[4]["name"], "auto2", "{hinted:?}");
+        // `flow list` still returns every flow.
+        assert_eq!(list_flows(Some("a.test")).len(), 7);
+    }
+
+    #[test]
+    fn delete_removes_one_flow_and_refuses_a_shared_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let cart = |origin: &str| flow_of(json!({ "name": "cart", "origin": origin }));
+        write_flow(&cart("a.test")).unwrap();
+        write_flow(&cart("b.test")).unwrap();
+        write_flow(&flow_of(json!({ "name": "other", "origin": "a.test" }))).unwrap();
+
+        // The same name on two sites is not a guess to make.
+        let ambiguous = delete_flow("cart", None).unwrap_err();
+        assert!(ambiguous.contains("a.test"), "{ambiguous}");
+        assert!(ambiguous.contains("b.test"), "{ambiguous}");
+        assert!(ambiguous.contains("--origin"), "{ambiguous}");
+        assert_eq!(list_flows(None).len(), 3);
+
+        let removed = delete_flow("cart", Some("a.test")).unwrap();
+        assert_eq!(removed["deleted"], 1);
+        assert_eq!(removed["origin"], "a.test");
+        assert!(!dir.path().join("a.test").join("cart.json").exists());
+        assert!(dir.path().join("b.test").join("cart.json").exists());
+
+        let missing = delete_flow("cart", Some("a.test")).unwrap_err();
+        assert!(missing.contains("no saved flow named 'cart'"), "{missing}");
+
+        let traversal = delete_flow("../x", None).unwrap_err();
+        assert!(traversal.contains("invalid flow name"), "{traversal}");
+    }
+
+    #[test]
+    fn a_delete_removes_the_origin_directory_it_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        write_flow(&flow_of(json!({ "name": "only", "origin": "a.test" }))).unwrap();
+        assert!(dir.path().join("a.test").is_dir());
+        delete_flow("only", None).unwrap();
+        assert!(!dir.path().join("a.test").exists());
+    }
+
+    #[test]
+    fn clear_auto_keeps_flows_saved_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for (name, provenance) in [("auto1", "auto"), ("auto2", "auto"), ("mine", "observed")] {
+            write_flow(&flow_of(json!({
+                "name": name, "origin": "a.test", "provenance": provenance,
+            })))
+            .unwrap();
+        }
+        let cleared = clear_flows(Some("a.test"), true).unwrap();
+        assert_eq!(cleared["deleted"], 2, "{cleared}");
+        assert_eq!(cleared["names"], json!(["auto1", "auto2"]));
+        assert_eq!(cleared["skipped"], 1);
+        let left: Vec<Value> = list_flows(Some("a.test"));
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["name"], "mine");
+
+        let all = clear_flows(None, false).unwrap();
+        assert_eq!(all["deleted"], 1, "{all}");
+        assert!(list_flows(None).is_empty());
+        // The directory the last flow lived in is gone with it.
+        assert!(!dir.path().join("a.test").exists());
+    }
+
+    #[test]
+    fn a_delete_prefers_the_exact_origin_over_the_shared_base_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for origin in ["a.example.com", "b.example.com"] {
+            write_flow(&flow_of(json!({ "name": "search", "origin": origin }))).unwrap();
+        }
+        // Both sites share example.com, so only an exact match may pick one.
+        let removed = delete_flow("search", Some("a.example.com")).unwrap();
+        assert_eq!(removed["origin"], "a.example.com", "{removed}");
+        assert!(!dir
+            .path()
+            .join("a.example.com")
+            .join("search.json")
+            .exists());
+        assert!(dir
+            .path()
+            .join("b.example.com")
+            .join("search.json")
+            .exists());
+        // A base domain still reaches the directories that match it.
+        let removed = delete_flow("search", Some("example.com")).unwrap();
+        assert_eq!(removed["origin"], "b.example.com", "{removed}");
+        assert!(list_flows(None).is_empty());
+    }
+
+    #[test]
+    fn a_clear_prefers_the_exact_origin_over_the_shared_base_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        for origin in ["a.example.com", "b.example.com"] {
+            write_flow(&flow_of(json!({ "name": "search", "origin": origin }))).unwrap();
+        }
+        let cleared = clear_flows(Some("a.example.com"), false).unwrap();
+        assert_eq!(cleared["deleted"], 1, "{cleared}");
+        assert_eq!(cleared["names"], json!(["search"]));
+        assert!(!dir.path().join("a.example.com").exists());
+        assert!(dir
+            .path()
+            .join("b.example.com")
+            .join("search.json")
+            .exists());
+    }
+
+    /// A flows directory can hold other JSON, and a symbolic link is not an
+    /// origin directory of ours, so neither may lose data.
+    #[cfg(unix)]
+    #[test]
+    fn a_clear_keeps_json_that_is_not_a_flow_and_leaves_symlinked_directories_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("package.json"), r#"{"name":"pkg"}"#).unwrap();
+        write_flow(&flow_of(json!({ "name": "cart", "origin": "a.test" }))).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let linked = flow_of(json!({ "name": "keep", "origin": "linked.test" }));
+        std::fs::write(
+            outside.path().join("keep.json"),
+            serde_json::to_string(&linked).unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked.test")).unwrap();
+
+        let cleared = clear_flows(None, false).unwrap();
+        assert_eq!(cleared["deleted"], 1, "{cleared}");
+        assert_eq!(cleared["names"], json!(["cart"]));
+        assert_eq!(cleared["skipped"], 1, "{cleared}");
+        assert!(site.join("package.json").exists(), "other JSON is kept");
+        assert!(
+            outside.path().join("keep.json").exists(),
+            "the link is skipped"
+        );
+        assert!(dir.path().join("linked.test").is_symlink());
+    }
+
+    #[test]
+    fn a_flow_whose_output_replays_lists_every_write_the_replay_sends() {
+        let flow = flow_of(json!({
+            "name": "checkout",
+            "output": "s2r1",
+            "writes": [
+                { "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add", "kind": "explicit", "step": 1 },
+                { "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "kind": "explicit", "step": 2 },
+            ],
+            "steps": [
+                { "seq": 1, "command": { "action": "click" }, "requests": [{
+                    "id": "s1r1", "method": "POST", "url": "https://a.test/api/cart/add", "body": "{}",
+                }] },
+                { "seq": 2, "command": { "action": "click" }, "requests": [{
+                    "id": "s2r1", "method": "POST", "url": "https://a.test/api/order", "body": "{}",
+                }] },
+            ],
+        }));
+        // A run whose output starts at replay leaves the earlier write to the
+        // replay, but the hint still names every write the run can send.
+        let mut replayed = flow.clone();
+        replayed.steps[1].requests[0].tier = Some(Tier::Replay);
+        let run: Vec<&str> = replayed
+            .run_writes()
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert_eq!(run, vec!["s2r1"]);
+        let hinted: Vec<&str> = hint_writes(&replayed)
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert_eq!(hinted, vec!["s1r1", "s2r1"]);
+        // Without the replay pin the run sends both writes itself.
+        let run: Vec<&str> = flow.run_writes().iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(run, vec!["s1r1", "s2r1"]);
+    }
+
+    #[test]
+    fn a_run_that_drifted_records_when_and_a_clean_run_clears_it() {
+        let mut flow = flow_of(json!({ "name": "f", "output": "s1r1" }));
+        let shape = Shape::from_cmd(&json!({}));
+        finish_run(
+            &mut flow,
+            &[attempt_result(
+                Tier::Http,
+                Some(200),
+                "response changed",
+                true,
+                None,
+                None,
+            )],
+            "then",
+            5,
+            &shape,
+        );
+        assert_eq!(flow.verified_at, None);
+        assert_eq!(flow.last_failed_at.as_deref(), Some("then"));
+
+        finish_run(
+            &mut flow,
+            &[result(Tier::Http, true, Some(200), false, None)],
+            "later",
+            5,
+            &shape,
+        );
+        assert_eq!(flow.verified_at.as_deref(), Some("later"));
+        assert_eq!(flow.last_failed_at, None);
+    }
+
+    #[test]
     fn a_failed_run_and_a_refused_replay_hide_pii_examples() {
         let flow = flow_of(json!({
             "params": [
@@ -5860,7 +6457,7 @@ mod tests {
             Vec::new()
         }
         async fn end_capture(&mut self) {}
-        fn write_approved(&self, _: &Write) -> Result<(), String> {
+        fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
             Ok(())
         }
         fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
@@ -10362,7 +10959,7 @@ mod tests {
             self.entries.clone()
         }
         async fn end_capture(&mut self) {}
-        fn write_approved(&self, _: &Write) -> Result<(), String> {
+        fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
             Ok(())
         }
         fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
@@ -10882,7 +11479,7 @@ mod tests {
                 self.entries.clone()
             }
             async fn end_capture(&mut self) {}
-            fn write_approved(&self, _: &Write) -> Result<(), String> {
+            fn writes_approved(&self, _: &[&Write]) -> Result<(), String> {
                 Ok(())
             }
             fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
@@ -11411,6 +12008,34 @@ mod tests {
             };
             let r = replay::replay_result(&read, Instant::now(), Some(&posted(None, 200)));
             assert!(r.drift && r.stop.is_none());
+        }
+
+        #[test]
+        fn fixed_request_inputs_skips_placeholders_and_pii() {
+            let mut req: Request = serde_json::from_value(json!({
+                "id": "s1r1",
+                "method": "POST",
+                "url": "https://shop.test/api/order?limit=20&email=alice@example.com&q={{q}}",
+                "body": r#"{"id":"kettle","qty":1,"method":"standard","name":"{{name}}","email":"alice@example.com"}"#,
+                "expect": { "status": 200, "bytes": 40, "signature": null }
+            }))
+            .unwrap();
+            let fixed = fixed_request_inputs(&req);
+            assert_eq!(fixed.get("id").and_then(Value::as_str), Some("kettle"));
+            assert_eq!(fixed.get("qty").and_then(Value::as_str), Some("1"));
+            assert_eq!(
+                fixed.get("method").and_then(Value::as_str),
+                Some("standard")
+            );
+            assert_eq!(fixed.get("limit").and_then(Value::as_str), Some("20"));
+            assert!(!fixed.contains_key("name"), "placeholders skipped");
+            assert!(!fixed.contains_key("q"), "placeholders skipped");
+            assert!(!fixed.contains_key("email"), "PII key skipped");
+            req.body = Some(r#"{"note":"alice@example.com"}"#.to_string());
+            assert!(
+                !fixed_request_inputs(&req).contains_key("note"),
+                "email-shaped value skipped"
+            );
         }
     }
 }

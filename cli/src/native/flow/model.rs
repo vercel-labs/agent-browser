@@ -72,6 +72,10 @@ pub struct Flow {
     pub provenance: String,
     #[serde(default)]
     pub verified_at: Option<String>,
+    /// When the last run stopped matching the recording, so a hint can tell a
+    /// flow that never ran from one whose site changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_at: Option<String>,
     #[serde(default)]
     pub writes: Vec<Write>,
     pub steps: Vec<Step>,
