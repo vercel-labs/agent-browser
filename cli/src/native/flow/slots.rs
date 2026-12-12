@@ -178,8 +178,63 @@ impl Field {
     /// escaped. Nothing is blanked: a personal value must never slip through in
     /// a host, a field name or a formatted header.
     pub(super) fn holds_anywhere(&self, value: &str) -> bool {
-        holds_secret(self.raw(), &[value.to_string()])
+        holds_secret(self.raw(), &[value.to_string()]) || held_loose(self.raw(), value)
     }
+}
+
+/// Collect all object keys, string values, and numbers from a parsed JSON value
+/// so JSON escapes (such as `\u002b` -> `+`) are decoded before form/percent
+/// normalization while never skipping JSON keys.
+fn collect_json_atoms(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                collect_json_atoms(v, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_atoms(item, out);
+            }
+        }
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Number(n) => out.push(n.to_string()),
+        _ => {}
+    }
+}
+
+/// Extract and JSON-unescape quoted string literals from text that may not be
+/// valid JSON as a whole (for example when an unquoted `{{id}}` placeholder was
+/// removed earlier).
+fn unescape_json_string_literals(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                if let Ok(decoded) = serde_json::from_str::<String>(&text[start..=i]) {
+                    out.push(decoded);
+                }
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Whether `text` holds `value` standing alone, as it stands, URL-encoded,
@@ -201,8 +256,13 @@ fn held_bounded(text: &str, value: &str) -> bool {
             .any(|decoded| contains_at_boundary(decoded, value))
 }
 
-/// Whether `text` holds `value` anywhere, as it stands, encoded or decoded.
+/// Whether `text` holds `value` anywhere, as it stands, encoded or decoded
+/// (including JSON-unescape before form/percent decoding).
 fn held_loose(text: &str, value: &str) -> bool {
+    held_loose_depth(text, value, 0)
+}
+
+fn held_loose_depth(text: &str, value: &str, depth: u8) -> bool {
     if value.is_empty() {
         return false;
     }
@@ -210,11 +270,36 @@ fn held_loose(text: &str, value: &str) -> bool {
     let plus = encoded.replace("%20", "+");
     let escaped = serde_json::to_string(value).unwrap_or_default();
     let escaped = escaped.trim_matches('"');
-    text.contains(value)
+    if text.contains(value)
         || text.contains(&encoded)
         || text.contains(&plus)
         || text.contains(escaped)
-        || decoded_forms(text).iter().any(|d| d.contains(value))
+    {
+        return true;
+    }
+    let decoded = decoded_forms(text);
+    if decoded.iter().any(|d| d.contains(value)) {
+        return true;
+    }
+    if depth >= 2 {
+        return false;
+    }
+    let check_json = |candidate: &str| {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(candidate) {
+            let mut atoms = Vec::new();
+            collect_json_atoms(&parsed, &mut atoms);
+            return atoms
+                .iter()
+                .any(|atom| held_loose_depth(atom, value, depth + 1));
+        }
+        if candidate.contains('\\') && candidate.contains('"') {
+            return unescape_json_string_literals(candidate)
+                .iter()
+                .any(|atom| held_loose_depth(atom, value, depth + 1));
+        }
+        false
+    };
+    check_json(text) || decoded.iter().any(|d| check_json(d))
 }
 
 /// A kept header's value with the param's placeholder where the param stands as
@@ -644,5 +729,43 @@ mod tests {
         assert!(err.contains("typed param q"), "{err}");
         assert!(err.contains("would remain literal"), "{err}");
         assert!(!err.contains("alice"), "{err}");
+    }
+
+    #[test]
+    fn a_json_escaped_form_encoded_typed_value_refuses_to_save() {
+        for body in [
+            r#"{"params":"q=Jane\u002bDoe&hits=20"}"#,
+            r#"{"params":"q=Jane\u002520Doe&hits=20"}"#,
+            r#"{"q":"Jane Doe","params":"filter=Jane\u002bDoe"}"#,
+        ] {
+            let mut r = FlowRecorder::default();
+            r.begin_capture(None);
+            r.begin_command(
+                "navigate",
+                &json!({ "action": "navigate", "url": "https://app.test/" }),
+                None,
+                None,
+            );
+            r.begin_command(
+                "fill",
+                &json!({ "action": "fill", "selector": "#q", "value": "Jane Doe" }),
+                None,
+                Some(&traits("text", "", "q")),
+            );
+            r.tag_now("query");
+            let mut query = entry(
+                "query",
+                "https://app.test/api/query",
+                "Fetch",
+                "application/json",
+                r#"{"items":[]}"#,
+            );
+            query.method = "POST".to_string();
+            query.post_data = Some(body.to_string());
+            let err = save(&r, &[query]).unwrap_err();
+            assert!(err.contains("typed param q"), "{body}: {err}");
+            assert!(err.contains("would remain literal"), "{body}: {err}");
+            assert!(!err.contains("Jane Doe"), "{body}: {err}");
+        }
     }
 }
