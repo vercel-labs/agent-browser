@@ -3683,6 +3683,24 @@ impl DaemonState {
                                 }
                             }
                         }
+                        "Network.responseReceivedExtraInfo"
+                            if self.har_recording && self.flow.active() =>
+                        {
+                            if let Some(request_id) =
+                                event.params.get("requestId").and_then(|v| v.as_str())
+                            {
+                                let has_set_cookie = event
+                                    .params
+                                    .get("headers")
+                                    .and_then(|v| v.as_object())
+                                    .is_some_and(|map| {
+                                        map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
+                                    });
+                                if has_set_cookie {
+                                    self.flow.note_set_cookie(request_id);
+                                }
+                            }
+                        }
                         "Network.dataReceived" if self.har_recording => {
                             if let Some(id) = event.params.get("requestId").and_then(|v| v.as_str())
                             {

@@ -64,6 +64,11 @@ pub struct FlowRecorder {
     suspended: bool,
     pub(super) commands: Vec<(u64, Value)>,
     pub(super) meta: HashMap<u64, StepMeta>,
+    /// HAR request ids whose response carried a `Set-Cookie` header (observed
+    /// via CDP `Network.responseReceivedExtraInfo`, which Chrome uses instead
+    /// of putting `Set-Cookie` in `Network.responseReceived`). Only the id is
+    /// recorded; cookie values are never kept.
+    pub(crate) set_cookie_requests: std::collections::HashSet<String>,
     /// HAR request id to the sequence number of the command that was
     /// running when the request started.
     pub(super) request_tags: HashMap<String, u64>,
@@ -102,6 +107,14 @@ pub struct FlowRecorder {
 impl FlowRecorder {
     pub fn active(&self) -> bool {
         self.capturing
+    }
+
+    /// Note that a captured response carried a `Set-Cookie` header without
+    /// storing its value.
+    pub fn note_set_cookie(&mut self, request_id: &str) {
+        if self.capturing && !request_id.is_empty() {
+            self.set_cookie_requests.insert(request_id.to_string());
+        }
     }
 
     /// The step the command being executed was recorded under, if it began one.

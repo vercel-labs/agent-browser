@@ -35747,6 +35747,25 @@ async fn e2e_flow_keepalive_beacon_does_not_block_cold_http_run_and_checkout() {
         "Chrome keeps a keepalive fetch without loadingFinished (got {:?})",
         event_entry.loading_finished_timestamp
     );
+    assert!(
+        !state
+            .flow
+            .set_cookie_requests
+            .contains(&event_entry.request_id),
+        "beacon response carries no Set-Cookie"
+    );
+    let cart_entry = state
+        .har_entries
+        .iter()
+        .find(|e| e.url.ends_with("/api/cart/add"))
+        .expect("/api/cart/add should be recorded in HAR");
+    assert!(
+        state
+            .flow
+            .set_cookie_requests
+            .contains(&cart_entry.request_id),
+        "Network.responseReceivedExtraInfo should record Set-Cookie on /api/cart/add"
+    );
     let saved = exec(
         &run(
             &mut n,

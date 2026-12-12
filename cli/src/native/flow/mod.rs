@@ -2851,15 +2851,18 @@ fn collect_writes(
                 e.url,
                 e.post_data.as_deref().unwrap_or("")
             );
-            // A run only treats a write as a session-changing prerequisite when
-            // the browser finished receiving a 2xx/3xx response from a non-Ping
-            // request. Unfinished `keepalive` fetches (which Chrome leaves
-            // without `loadingFinished`) and one-way `navigator.sendBeacon`
-            // (`Ping`) beacons stay listed in `flow.writes` for replay consent
-            // without pinning HTTP flows to `replay`.
+            // A run treats an unkept write as a session-changing prerequisite
+            // when the browser finished receiving a 2xx/3xx response from a
+            // non-Ping request, or when a 2xx/3xx response carried `Set-Cookie`
+            // (which arrives with headers via `Network.responseReceivedExtraInfo`
+            // even if a `keepalive` fetch never emits `loadingFinished`).
+            let sets_cookie = input.recorder.set_cookie_requests.contains(&e.request_id)
+                || e.response_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
             let pinning_entry = e.status.is_some_and(|s| (200..400).contains(&s))
                 && e.resource_type != "Ping"
-                && e.loading_finished_timestamp.is_some();
+                && (e.loading_finished_timestamp.is_some() || sets_cookie);
             // A repeat that only the replay sends is listed once; a saved
             // request is always listed, or the flow would not load.
             if let Some((_, listed)) = seen.iter().find(|(k, _)| *k == key) {
@@ -5417,6 +5420,67 @@ mod tests {
         assert_eq!(flow["steps"][1]["requests"][0]["tier"], Value::Null);
         assert!(
             !report["gaps"].to_string().contains("replay tier"),
+            "{report}"
+        );
+    }
+
+    /// A `Set-Cookie` arrives via `Network.responseReceivedExtraInfo` with the
+    /// response headers before `loadingFinished`, so an unfinished write that
+    /// set a cookie still pins to the replay tier.
+    #[test]
+    fn an_unfinished_write_that_sets_a_cookie_still_pins_to_replay() {
+        let mut r = FlowRecorder::default();
+        r.begin_capture(None);
+        r.begin_command(
+            "navigate",
+            &json!({ "action": "navigate", "url": "https://www.example.com.ar/shop" }),
+            None,
+            None,
+        );
+        r.tag_now("cart");
+        r.note_set_cookie("cart");
+        r.begin_command(
+            "fill",
+            &json!({ "action": "fill", "selector": "#q", "value": "Kettle" }),
+            None,
+            Some(&traits("text", "", "q")),
+        );
+        r.tag_now("rows");
+        let mut cart = entry(
+            "cart",
+            "https://www.example.com.ar/api/cart/add",
+            "Fetch",
+            "text/plain",
+            "",
+        );
+        cart.method = "POST".to_string();
+        cart.post_data = Some("sku=kettle".to_string());
+        cart.status = Some(200);
+        cart.loading_finished_timestamp = None;
+        let rows = finished(entry(
+            "rows",
+            "https://www.example.com.ar/api/rows?q=Kettle",
+            "Fetch",
+            "application/json",
+            r#"{"rows":[{"id":1,"name":"Kettle"}]}"#,
+        ));
+        let (flow, report) = build_flow_value(SaveInput {
+            name: "rows",
+            recorder: &r,
+            commands: &r.commands,
+            description: None,
+            entries: &[cart, rows],
+            params: &[("q".to_string(), "Kettle".to_string())],
+            output: None,
+            created_at: String::new(),
+            login_wall: false,
+            local_names: &[],
+        })
+        .unwrap();
+        assert_eq!(flow["writes"][0]["id"], "s1w1");
+        assert_eq!(flow["steps"][1]["requests"][0]["tier"], "replay");
+        assert!(
+            report["gaps"].to_string().contains("replay tier"),
             "{report}"
         );
     }
