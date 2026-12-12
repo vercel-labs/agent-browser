@@ -3,6 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::backend::whole;
+use crate::native::browser_process::{self, ChildOutput};
 use crate::native::connect::Endpoint;
 use crate::native::webdriver::client::WebDriverClient;
 use crate::tls::TrustOptions;
@@ -14,6 +15,8 @@ const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct AppiumManager {
     /// The server this manager started, or `None` when it attached to one it does not own.
     appium_process: Option<Child>,
+    /// The server's pipes, read so a chatty server cannot block on a full pipe.
+    output: Option<ChildOutput>,
     pub device_udid: Option<String>,
 }
 
@@ -34,21 +37,30 @@ impl AppiumManager {
             return Ok((
                 Self {
                     appium_process: None,
+                    output: None,
                     device_udid: device_udid.map(String::from),
                 },
                 endpoint,
             ));
         }
 
-        let child = launch_appium(port)?;
+        let (child, output) = launch_appium(port)?;
         let mut manager = Self {
             appium_process: Some(child),
+            output: Some(output),
             device_udid: device_udid.map(String::from),
         };
         if let Err(error) = WebDriverClient::wait_until_ready(&endpoint, startup_timeout).await {
             manager.kill_process();
+            let detail = match manager.output.as_ref() {
+                Some(output) => {
+                    output.wait_for_eof().await;
+                    output.detail()
+                }
+                None => String::new(),
+            };
             return Err(format!(
-                "driver_failed_to_start: Appium failed to become ready: {error}"
+                "driver_failed_to_start: Appium failed to become ready: {error}{detail}"
             ));
         }
 
@@ -128,11 +140,17 @@ impl AppiumManager {
         client.execute_actions(&actions).await
     }
 
+    /// Stops the server this manager started and every process it spawned, so
+    /// nothing keeps port 4723 bound after the manager goes away.
     fn kill_process(&mut self) {
         if let Some(mut child) = self.appium_process.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            browser_process::kill_process_tree(&mut child);
         }
+    }
+
+    #[cfg(test)]
+    fn output(&self) -> Option<&ChildOutput> {
+        self.output.as_ref()
     }
 
     /// Whether this manager started the Appium server it talks to.
@@ -155,31 +173,42 @@ impl Drop for AppiumManager {
     }
 }
 
-fn launch_appium(port: u16) -> Result<Child, String> {
-    // Try npx appium first, then direct appium
-    let result = Command::new("npx")
-        .args(["appium", "--relaxed-security", "--port", &port.to_string()])
+/// Builds a server command that streams both pipes into the manager.
+fn appium_command(program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    command
+}
 
-    match result {
-        Ok(child) => Ok(child),
-        Err(_) => Command::new("appium")
-            .args(["--relaxed-security", "--port", &port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => {
-                    "driver_not_installed: Appium not found. Install it with: npm install -g appium"
-                        .to_string()
-                }
-                _ => format!("driver_failed_to_start: Failed to launch Appium: {error}"),
-            }),
+/// Spawns `command` in a process group of its own and starts draining both
+/// pipes, so the server never blocks on a full pipe and its whole tree can be
+/// stopped later.
+fn spawn_server(command: &mut Command) -> std::io::Result<(Child, ChildOutput)> {
+    browser_process::own_process_group(command);
+    let mut child = command.spawn()?;
+    let output = ChildOutput::capture(&mut child);
+    Ok((child, output))
+}
+
+fn launch_appium(port: u16) -> Result<(Child, ChildOutput), String> {
+    let port = port.to_string();
+    // Try npx appium first, then direct appium
+    let mut via_npx = appium_command("npx", &["appium", "--relaxed-security", "--port", &port]);
+    if let Ok(spawned) = spawn_server(&mut via_npx) {
+        return Ok(spawned);
     }
+    let mut direct = appium_command("appium", &["--relaxed-security", "--port", &port]);
+    spawn_server(&mut direct).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            "driver_not_installed: Appium not found. Install it with: npm install -g appium"
+                .to_string()
+        }
+        _ => format!("driver_failed_to_start: Failed to launch Appium: {error}"),
+    })
 }
 
 #[cfg(test)]
@@ -216,5 +245,108 @@ mod tests {
         assert!(caps.get("noReset").is_none());
         assert!(caps.get("deviceName").is_none());
         assert!(caps.get("udid").is_none());
+    }
+
+    /// A manager built the way `launch_appium` builds one, but running a shell
+    /// script instead of Appium.
+    #[cfg(unix)]
+    fn stub_manager(script: &str) -> AppiumManager {
+        let mut command = appium_command("/bin/sh", &["-c", script]);
+        let (child, output) = spawn_server(&mut command).unwrap();
+        AppiumManager {
+            appium_process: Some(child),
+            output: Some(output),
+            device_udid: None,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn first_output_line(manager: &AppiumManager) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(APPIUM_STARTUP_TIMEOUT_SECS);
+        loop {
+            let line = manager
+                .output()
+                .map(|output| {
+                    output
+                        .text()
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            if !line.is_empty() {
+                return line;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stub server never printed its child pid"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chatty_server_is_drained_and_runs_in_its_own_process_group() {
+        // 256 KiB is four times a pipe buffer: without a reader the server would
+        // block here forever instead of finishing.
+        let mut manager =
+            stub_manager("head -c 262144 /dev/zero | tr '\\0' 'x'; echo 'server ready' >&2");
+        let pid = manager.appium_process.as_ref().unwrap().id() as i32;
+        assert_eq!(
+            unsafe { libc::getpgid(pid) },
+            pid,
+            "the server must lead its own process group"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let exited = manager.appium_process.as_mut().unwrap().try_wait().unwrap();
+            if exited.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a full pipe blocked the server"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let output = manager.output().unwrap();
+        output.wait_for_eof().await;
+        let text = output.text();
+        assert!(text.starts_with('x'), "stdout tail was lost: {text:?}");
+        assert!(text.contains("server ready"), "stderr was lost: {text:?}");
+        assert!(
+            text.len() <= 3 * 8 * 1024,
+            "the captured output must stay bounded, got {} bytes",
+            text.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_process_stops_the_whole_server_tree() {
+        // The background sleep stands in for the Appium server a wrapper
+        // process starts: killing only the wrapper would orphan it.
+        let mut manager = stub_manager("sleep 30 & echo $!; wait");
+        let grandchild: i32 = first_output_line(&manager)
+            .await
+            .parse()
+            .expect("the stub server prints its child pid");
+
+        manager.kill_process();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(grandchild, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "kill_process orphaned process {grandchild}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!manager.owns_process());
     }
 }
