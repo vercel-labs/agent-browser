@@ -1537,6 +1537,66 @@ fn attached_browser_settings_follow_the_placement_table() {
 }
 
 #[test]
+fn capture_turns_on_in_place_in_the_browser_the_session_already_drives() {
+    let capture = patch_of(&[is(Key::Capture, json!(["flow"]))]);
+
+    // A local browser the session already runs takes it in place, after the
+    // gates: no relaunch, and nothing in the pre-gate pass.
+    let local = Running::defaults();
+    let plan = local.plan(&capture);
+    assert!(
+        !plan.relaunch,
+        "capture must not relaunch a running browser"
+    );
+    assert_eq!(changed_keys(&plan), vec![Key::Capture]);
+    assert_eq!(plan.changes[0].effect, Effect::Live);
+    assert!(plan.changes[0].in_place);
+    assert!(plan.next.captures_flow());
+    assert!(
+        plan.live_only(&local).changes.is_empty(),
+        "capture must wait for the policy gates"
+    );
+    assert_eq!(
+        plan.in_place_only(&local)
+            .changes
+            .iter()
+            .map(|change| change.key)
+            .collect::<Vec<_>>(),
+        vec![Key::Capture]
+    );
+
+    // An attached CDP browser takes it in place too, without reconnecting.
+    let attached = running_with(&[(Key::Cdp, json!("ws://127.0.0.1:9999/devtools/browser/x"))]);
+    let plan = attached.plan(&capture);
+    assert!(
+        !plan.relaunch,
+        "capture must not reconnect an attached browser"
+    );
+    assert_eq!(plan.changes[0].effect, Effect::Live);
+    assert!(plan.changes[0].in_place);
+    assert!(plan.next.captures_flow());
+    assert!(plan.ignored.is_empty());
+    assert!(plan.live_only(&attached).changes.is_empty());
+
+    // Attaching to a new target still goes through the attach, which refuses
+    // a protocol that cannot record a flow.
+    let moved = Running::defaults().plan(&patch_of(&[
+        is(Key::Cdp, json!("9550")),
+        is(Key::Capture, json!(["flow"])),
+    ]));
+    assert!(moved.relaunch);
+    let firefox = running_with(&[
+        (Key::Cdp, json!("http://127.0.0.1:9333")),
+        (Key::Engine, json!("firefox")),
+    ]);
+    assert!(firefox.plan(&capture).relaunch);
+
+    // A forced relaunch keeps planning the launch instead of an in-place change.
+    let forced = Patch::from_wire(Some(&json!({ "capture": ["flow"], "relaunch": true }))).unwrap();
+    assert!(local.plan(&forced).relaunch);
+}
+
+#[test]
 fn a_user_agent_for_a_new_target_waits_for_the_attach_to_name_its_engine() {
     let plan = Running::defaults().plan(&patch_of(&[
         is(Key::Cdp, json!("9550")),

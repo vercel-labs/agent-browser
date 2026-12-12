@@ -40,6 +40,7 @@ urlencoding = "2"
 rust-embed = "8"
 psl = "=2.1.246"
 encoding_rs = "0.8.35"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -48,7 +49,6 @@ libc = "0.2"
 windows-sys = { version = "0.52", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]

@@ -856,7 +856,7 @@ fn parse_command_inner(
         // A join runs discovery, the authorizer and a sign-in, so it is not a batch step.
         return Err(ParseError::InvalidValue {
             message: "poppy join cannot run inside batch".to_string(),
-            usage: "agent-browser poppy join <url> --authorizer <command>",
+            usage: "poppy join <url> --authorizer <command>",
         });
     }
     let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
@@ -1770,7 +1770,7 @@ fn parse_command_inner(
                 Some("save") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth save".to_string(),
-                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass>",
+                        usage: "auth save <name> --url <url> --username <user> --password <pass>",
                     })?;
 
                     let mut url = None;
@@ -1815,7 +1815,7 @@ fn parse_command_inner(
                                 if other.starts_with("--") {
                                     return Err(ParseError::InvalidValue {
                                         message: format!("unknown flag '{}' for auth save", other),
-                                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass>",
+                                        usage: "auth save <name> --url <url> --username <user> --password <pass>",
                                     });
                                 }
                             }
@@ -1825,17 +1825,17 @@ fn parse_command_inner(
 
                     let url_val = url.ok_or_else(|| ParseError::MissingArguments {
                         context: "auth save".to_string(),
-                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
+                        usage: "auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
                     })?;
                     let user_val = username.ok_or_else(|| ParseError::MissingArguments {
                         context: "auth save".to_string(),
-                        usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
+                        usage: "auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
                     })?;
 
                     if !password_stdin && password.is_none() {
                         return Err(ParseError::MissingArguments {
                             context: "auth save".to_string(),
-                            usage: "agent-browser auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
+                            usage: "auth save <name> --url <url> --username <user> --password <pass> [--password-stdin]",
                         });
                     }
 
@@ -1864,7 +1864,7 @@ fn parse_command_inner(
                     Ok(cmd)
                 }
                 Some("login") => {
-                    const AUTH_LOGIN_USAGE: &str = "agent-browser auth login <name> [--no-navigate] [--credential-provider <plugin>] [--item <ref>] [--url <url>] [--username-selector <s>] [--password-selector <s>] [--submit-selector <s>]";
+                    const AUTH_LOGIN_USAGE: &str = "auth login <name> [--no-navigate] [--credential-provider <plugin>] [--item <ref>] [--url <url>] [--username-selector <s>] [--password-selector <s>] [--submit-selector <s>]";
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth login".to_string(),
                         usage: AUTH_LOGIN_USAGE,
@@ -2001,14 +2001,14 @@ fn parse_command_inner(
                 Some("delete") | Some("remove") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth delete".to_string(),
-                        usage: "agent-browser auth delete <name>",
+                        usage: "auth delete <name>",
                     })?;
                     Ok(json!({ "id": id, "action": "auth_delete", "name": name }))
                 }
                 Some("show") => {
                     let name = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
                         context: "auth show".to_string(),
-                        usage: "agent-browser auth show <name>",
+                        usage: "auth show <name>",
                     })?;
                     Ok(json!({ "id": id, "action": "auth_show", "name": name }))
                 }
@@ -2023,14 +2023,14 @@ fn parse_command_inner(
         "confirm" => {
             let cid = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "confirm".to_string(),
-                usage: "agent-browser confirm <confirmation-id>",
+                usage: "confirm <confirmation-id>",
             })?;
             Ok(json!({ "id": id, "action": "confirm", "confirmationId": cid }))
         }
         "deny" => {
             let cid = rest.first().ok_or_else(|| ParseError::MissingArguments {
                 context: "deny".to_string(),
-                usage: "agent-browser deny <confirmation-id>",
+                usage: "deny <confirmation-id>",
             })?;
             Ok(json!({ "id": id, "action": "deny", "confirmationId": cid }))
         }
@@ -9729,6 +9729,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ParseError::InvalidValue { .. }));
+        assert_eq!(
+            err.format(),
+            "poppy join cannot run inside batch\nUsage: agent-browser poppy join <url> --authorizer <command>"
+        );
     }
 
     #[test]
@@ -9847,6 +9851,34 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, ParseError::InvalidValue { .. }));
+    }
+
+    #[test]
+    fn test_usage_errors_name_the_binary_once() {
+        for command in [
+            "auth save",
+            "auth save github --url",
+            "auth login",
+            "auth login github --no-navigate true",
+            "auth show",
+            "auth delete",
+            "confirm",
+            "deny",
+            "poppy join",
+        ] {
+            let err = parse_command(&args(command), &default_flags())
+                .unwrap_err()
+                .format();
+            assert_eq!(err.matches("agent-browser").count(), 1, "{command}: {err}");
+        }
+
+        let err = parse_command(&args("auth save"), &default_flags())
+            .unwrap_err()
+            .format();
+        assert!(
+            err.contains("\nUsage: agent-browser auth save <name> --url <url>"),
+            "{err}"
+        );
     }
 
     #[test]

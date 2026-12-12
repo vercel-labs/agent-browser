@@ -7,6 +7,15 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+/// An env var only counts as set when it holds a non-blank value, so an
+/// exported but empty variable is not treated as configuration. Shared by the
+/// provider report and the network probe so both agree on what is configured.
+pub(super) fn env_var_present(key: &str) -> bool {
+    std::env::var(key)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
 pub(super) fn is_writable_dir(path: &Path) -> bool {
     // `readonly()` only reports whether any write bit is set, so it accepts a
     // regular file and a directory this process cannot write to. The daemon
