@@ -823,8 +823,28 @@ const REPLAY_WAIT: Duration = Duration::from_secs(20);
 const REPLAY_REQUEST_APPEAR: Duration = Duration::from_secs(2);
 
 /// The replay tier over a browser. The recording runs at most once per run;
-/// every request that falls back to it reads from that capture.
+/// every request that falls back to it reads from that capture. Its answer is
+/// judged against the session it ran in, writes and reads alike: a denial in a
+/// browser this run launched is not the user's expired login.
 pub async fn send(
+    flow: &Flow,
+    params: &[(String, String)],
+    browser: &mut dyn Browser,
+    run: &mut Option<ReplayRun>,
+    req: &PreparedRequest,
+    ctx: &SendCtx<'_>,
+    run_deadline: Instant,
+) -> TierResult {
+    let result = replay_tier(flow, params, &mut *browser, run, req, ctx, run_deadline).await;
+    require_session(
+        result,
+        SessionKind::Cdp,
+        browser.launch_identity(),
+        browser.launched_by_run(),
+    )
+}
+
+async fn replay_tier(
     flow: &Flow,
     params: &[(String, String)],
     browser: &mut dyn Browser,

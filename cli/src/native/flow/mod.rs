@@ -9789,6 +9789,18 @@ mod tests {
                 Some("auth_expired"),
             ),
             (
+                vec![attempt_result(
+                    Tier::Http,
+                    Some(401),
+                    "HTTP 401: the session is signed out or lacks access; no browser session is open",
+                    false,
+                    Some(Stop::SessionRequired),
+                    None,
+                )],
+                "flow 'cart' step 1 (http): HTTP 401: the session is signed out or lacks access; no browser session is open. Open the site in a signed-in session (`agent-browser open <url>`, or `--profile`/`--state`), then rerun",
+                Some("session_required"),
+            ),
+            (
                 vec![
                     attempt_result(Tier::Http, Some(401), "soft", true, None, None),
                     attempt_result(Tier::Page, Some(403), "soft", true, None, None),
@@ -9951,6 +9963,378 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    /// A denial as the tier that sent the request reports it.
+    fn denied_by(tier: Tier, status: u16, req: &PreparedRequest) -> TierResult {
+        tier_result(req, tier, Instant::now(), Ok((status, "{}".to_string())))
+    }
+
+    #[test]
+    fn a_denial_with_no_session_open_asks_for_a_session() {
+        let req = prepared("s1r1");
+        let hints = [
+            (
+                SessionKind::None,
+                "; no browser session is open".to_string(),
+            ),
+            (
+                SessionKind::Other,
+                "; the open session is not a Chrome DevTools Protocol session, so its cookies are not sent".to_string(),
+            ),
+        ];
+        for status in [401, 403] {
+            for (kind, hint) in &hints {
+                let cold = denied_by(Tier::Http, status, &req);
+                assert_eq!(cold.stop, Some(Stop::AuthExpired), "{status}");
+                let r = require_session(cold, *kind, None, false);
+                assert_eq!(r.stop, Some(Stop::SessionRequired), "{status} {kind:?}");
+                assert_eq!(r.status, Some(status));
+                assert_eq!(r.soft_stop, None);
+                assert!(!r.drift, "{status} {kind:?}");
+                let reason = r.reason.unwrap_or_default();
+                assert!(reason.starts_with(&format!("HTTP {}", status)), "{reason}");
+                assert!(reason.ends_with(hint), "{kind:?}: {reason}");
+            }
+        }
+        // A CDP session was asked for its cookies, so the denial is about the session.
+        for status in [401, 403] {
+            let open = denied_by(Tier::Http, status, &req);
+            let before = open.reason.clone().unwrap_or_default();
+            let r = require_session(open, SessionKind::Cdp, None, false);
+            assert_eq!(r.stop, Some(Stop::AuthExpired), "{status}");
+            assert!(!r.drift);
+            assert_eq!(r.reason.as_deref(), Some(before.as_str()), "{status}");
+        }
+        // A configured identity is named, since loading it is what supplies
+        // the session and signing in again is not.
+        let cold = denied_by(Tier::Http, 401, &req);
+        let r = require_session(cold, SessionKind::None, Some("profile"), false);
+        assert_eq!(r.stop, Some(Stop::SessionRequired));
+        assert!(
+            r.reason
+                .as_deref()
+                .unwrap_or("")
+                .ends_with("; --profile is configured but not loaded"),
+            "{:?}",
+            r.reason
+        );
+    }
+
+    #[test]
+    fn a_credential_the_file_cannot_send_stays_soft_until_a_tier_supplies_it() {
+        let mut req = prepared("s1r1");
+        req.expect.stripped_auth = true;
+        // Nothing open and nothing configured: the page or the replay may mint
+        // a guest token, so the denial stays soft and the run goes on.
+        for (kind, identity) in [
+            (SessionKind::None, None),
+            (SessionKind::None, Some("state")),
+            (SessionKind::Other, None),
+            (SessionKind::Cdp, None),
+        ] {
+            for status in [401, 403] {
+                let soft = denied_by(Tier::Http, status, &req);
+                assert_eq!(soft.stop, None, "{status} {kind:?}");
+                assert_eq!(soft.soft_stop, Some(Stop::CredentialNotSendable));
+                let r = require_session(soft.clone(), kind, identity, false);
+                assert_eq!(r.stop, None, "{status} {kind:?} {identity:?}");
+                assert_eq!(
+                    r.soft_stop,
+                    Some(Stop::CredentialNotSendable),
+                    "{status} {kind:?} {identity:?}"
+                );
+                assert!(r.drift, "{status} {kind:?} {identity:?}");
+                assert_eq!(r.reason, soft.reason, "{status} {kind:?}");
+            }
+        }
+        // The same holds for a recorded signature the first tiers cannot make.
+        let mut signed = prepared("s1r1");
+        signed
+            .headers
+            .push(("X-Ts".to_string(), "1730000000".to_string()));
+        let soft = denied_by(Tier::Http, 401, &signed);
+        assert_eq!(soft.soft_stop, Some(Stop::RequestSigned));
+        for kind in [SessionKind::None, SessionKind::Other] {
+            let r = require_session(soft.clone(), kind, None, false);
+            assert_eq!(r.stop, None, "{kind:?}");
+            assert_eq!(r.soft_stop, Some(Stop::RequestSigned), "{kind:?}");
+        }
+    }
+
+    /// A server that answers every request with `status`.
+    fn deny_loopback(status: u16) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                counted.fetch_add(1, Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 {} Nope\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}",
+                    status
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{}", addr), hits)
+    }
+
+    /// The tiers over a scripted browser and a real HTTP client, so a run
+    /// stops or falls to the replay the way it does in the daemon.
+    struct ColdSenders<'a> {
+        client: HttpClients,
+        flow: &'a Flow,
+        browser: &'a mut ScriptBrowser,
+        run: Option<ReplayRun>,
+    }
+
+    #[async_trait::async_trait]
+    impl Senders for ColdSenders<'_> {
+        async fn send(
+            &mut self,
+            tier: Tier,
+            req: &PreparedRequest,
+            ctx: &SendCtx<'_>,
+        ) -> TierResult {
+            match tier {
+                Tier::Http => http::send(&self.client, self.browser, req, far()).await,
+                Tier::Page => tier_result(
+                    req,
+                    tier,
+                    Instant::now(),
+                    Err(Failure::skipped("no page".to_string())),
+                ),
+                Tier::Replay => {
+                    replay::send(self.flow, &[], self.browser, &mut self.run, req, ctx, far()).await
+                }
+            }
+        }
+
+        fn replay_ran(&self) -> bool {
+            self.run.is_some()
+        }
+    }
+
+    /// A cold write denied for a credential the file cannot hold still falls
+    /// to the replay: a page that mints a guest token answers it there. The
+    /// write itself went out once and is never sent again.
+    #[test]
+    fn a_cold_write_denied_for_its_credential_still_reaches_the_replay() {
+        let (url, hits) = deny_loopback(401);
+        let flow = flow_of(json!({
+            "output": "s1r1",
+            "startUrl": url.clone(),
+            "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+            "steps": [{ "command": { "action": "click", "selector": "#add" }, "requests": [
+                { "id": "s1r1", "method": "POST", "url": url, "body": "{}",
+                  "expect": { "signature": signature(&json!({ "ok": true })), "strippedAuth": true } }] }]
+        }));
+        let reqs = prepare_all(&flow, &[]).unwrap();
+        let mut browser = ScriptBrowser::new(Vec::new(), Vec::new()).cold();
+        let results = block_on(async {
+            let client = http_client(None, &flow).await.unwrap();
+            let mut senders = ColdSenders {
+                client,
+                flow: &flow,
+                browser: &mut browser,
+                run: None,
+            };
+            let check = |_: &PreparedRequest| Ok(());
+            run_requests(&flow, &reqs, &mut senders, &check)
+                .await
+                .unwrap()
+        });
+        let tiers: Vec<Tier> = results.iter().map(|r| r.tier).collect();
+        // The page tier has no tab to run in, so the replay is what answers.
+        assert_eq!(
+            tiers,
+            vec![Tier::Http, Tier::Page, Tier::Replay],
+            "{tiers:?}"
+        );
+        assert_eq!(results[0].stop, None, "a soft denial goes on");
+        assert_eq!(results[0].soft_stop, Some(Stop::CredentialNotSendable));
+        assert!(results[1].skipped, "the page tier was not tried");
+        assert_eq!(results[2].tier, Tier::Replay, "the replay was reached");
+        assert!(
+            !browser.ran.is_empty(),
+            "the replay ran the recorded commands"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            next_tier(&flow, &reqs[0], &results, &WriteLedger::default()),
+            None,
+            "the replay's answer ends the request"
+        );
+    }
+
+    #[test]
+    fn a_denial_that_is_not_about_a_session_is_left_alone() {
+        let req = prepared("s1r1");
+        let cases = [
+            (Some(429), Some(Stop::RateLimited)),
+            (Some(200), Some(Stop::Blocked)),
+            (Some(401), Some(Stop::OutcomeUnknown)),
+            (Some(403), Some(Stop::WriteApplied)),
+            (None, Some(Stop::AddressRefused)),
+        ];
+        for (status, stop) in cases {
+            let mut result = denied_by(Tier::Http, 401, &req);
+            result.status = status;
+            result.stop = stop;
+            for (kind, identity, launched) in [
+                (SessionKind::None, None, false),
+                (SessionKind::Other, None, false),
+                (SessionKind::Cdp, Some("profile"), true),
+            ] {
+                let r = require_session(result.clone(), kind, identity, launched);
+                assert_eq!(r.stop, stop, "{status:?} {stop:?} {kind:?}");
+                assert_eq!(r.reason, result.reason, "{status:?} {stop:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_answer_is_not_a_session_denial() {
+        block_on(async {
+            let flow = flow_of(json!({ "startUrl": "https://a.test/" }));
+            let client = http_client(None, &flow).await.unwrap();
+            let req = PreparedRequest {
+                url: "https://a.test/api".to_string(),
+                ..prepared("s1r1")
+            };
+            // A mock answers for the page, whatever session is open.
+            let mut browser =
+                ScriptBrowser::new(Vec::new(), Vec::new())
+                    .cold()
+                    .routed(RoutedResponse {
+                        abort: false,
+                        status: 401,
+                        body: "{}".to_string(),
+                    });
+            let r = http::send(&client, &mut browser, &req, far()).await;
+            assert_eq!(r.status, Some(401));
+            assert_eq!(r.stop, Some(Stop::AuthExpired), "{:?}", r.reason);
+        });
+    }
+
+    /// A replay denial says what the session it ran in was: a browser this run
+    /// launched has no login to lose, while the user's own configured session
+    /// can only be signed out again.
+    #[test]
+    fn a_replay_denial_names_the_session_it_ran_in() {
+        let denied_entry = |url: &str, write: bool| {
+            let mut denied = entry("p", url, "Fetch", "application/json", "{}");
+            denied.status = Some(401);
+            if write {
+                denied.method = "POST".to_string();
+                denied.post_data = Some("{}".to_string());
+            }
+            denied
+        };
+        let cases: [(&str, bool, Option<&'static str>, Option<Stop>); 4] = [
+            (
+                "read in a browser the run launched",
+                false,
+                None,
+                Some(Stop::SessionRequired),
+            ),
+            (
+                "read in the user's configured session",
+                false,
+                Some("profile"),
+                None,
+            ),
+            (
+                "write in a browser the run launched",
+                true,
+                None,
+                Some(Stop::SessionRequired),
+            ),
+            (
+                "write in the user's configured session",
+                true,
+                Some("restore"),
+                None,
+            ),
+        ];
+        for (label, write, identity, expected) in cases {
+            let (flow, req, url) = match write {
+                true => (
+                    flow_of(json!({
+                        "output": "s1r1",
+                        "writes": [{ "id": "s1r1", "method": "POST", "kind": "explicit" }],
+                        "steps": [{ "command": { "action": "click", "selector": "#add" },
+                          "requests": [{ "id": "s1r1", "method": "POST", "url": "https://a.test/cart",
+                            "body": "{}", "expect": { "signature": signature(&json!({ "ok": true })) } }] }]
+                    })),
+                    PreparedRequest {
+                        write: true,
+                        method: "POST".to_string(),
+                        body: Some("{}".to_string()),
+                        url: "https://a.test/cart".to_string(),
+                        ..prepared("s1r1")
+                    },
+                    "https://a.test/cart",
+                ),
+                false => (
+                    flow_of(json!({
+                        "output": "s1r1",
+                        "steps": [{ "command": { "action": "click", "selector": "#go" },
+                          "requests": [{ "id": "s1r1", "method": "GET", "url": "https://a.test/api",
+                            "expect": { "signature": signature(&json!({ "ok": true })) } }] }]
+                    })),
+                    PreparedRequest {
+                        url: "https://a.test/api".to_string(),
+                        ..prepared("s1r1")
+                    },
+                    "https://a.test/api",
+                ),
+            };
+            let mut browser = ScriptBrowser::new(
+                vec![json!({ "success": true })],
+                vec![denied_entry(url, write)],
+            )
+            .launched();
+            if let Some(identity) = identity {
+                browser = browser.with_identity(identity);
+            }
+            let ledger = WriteLedger::default();
+            let ctx = SendCtx {
+                ledger: &ledger,
+                wanted: &[],
+            };
+            let mut run = None;
+            let r = block_on(replay::send(
+                &flow,
+                &[],
+                &mut browser,
+                &mut run,
+                &req,
+                &ctx,
+                far(),
+            ));
+            let reason = r.reason.clone().unwrap_or_default();
+            match expected {
+                Some(stop) => {
+                    assert_eq!(r.stop, Some(stop), "{label}: {reason}");
+                    assert!(
+                        reason.ends_with("(the browser this run launched has no session)"),
+                        "{label}: {reason}"
+                    );
+                }
+                None => {
+                    assert_eq!(r.stop, Some(Stop::AuthExpired), "{label}: {reason}");
+                    assert!(r.soft_stop.is_none(), "{label}: {reason}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -10269,6 +10653,14 @@ mod tests {
         last_eval: Option<String>,
         /// Why the browser cannot start, if it cannot.
         launch_error: Option<String>,
+        /// The kind of session open, as the run can read it.
+        kind: SessionKind,
+        /// Whether this run launched the browser.
+        started_here: bool,
+        /// A session route's answer for every request.
+        route: Option<RoutedResponse>,
+        /// The configured way a launch would supply a session.
+        identity: Option<&'static str>,
     }
 
     impl ScriptBrowser {
@@ -10285,7 +10677,36 @@ mod tests {
                 preflight_hangs: None,
                 last_eval: None,
                 launch_error: None,
+                kind: SessionKind::Cdp,
+                started_here: false,
+                route: None,
+                identity: None,
             }
+        }
+
+        fn launched(mut self) -> ScriptBrowser {
+            self.started_here = true;
+            self
+        }
+
+        fn cold(mut self) -> ScriptBrowser {
+            self.kind = SessionKind::None;
+            self
+        }
+
+        fn non_cdp(mut self) -> ScriptBrowser {
+            self.kind = SessionKind::Other;
+            self
+        }
+
+        fn routed(mut self, route: RoutedResponse) -> ScriptBrowser {
+            self.route = Some(route);
+            self
+        }
+
+        fn with_identity(mut self, identity: &'static str) -> ScriptBrowser {
+            self.identity = Some(identity);
+            self
         }
 
         fn failing_launch(mut self, reason: &str) -> ScriptBrowser {
@@ -10326,7 +10747,7 @@ mod tests {
             if self.preflight_hangs == Some("routes") {
                 std::future::pending::<()>().await;
             }
-            None
+            self.route.take()
         }
         async fn tab_url(&mut self) -> Option<String> {
             if self.tab_hangs {
@@ -10367,6 +10788,15 @@ mod tests {
         }
         fn protocol(&self) -> Option<crate::native::command_spec::Protocol> {
             None
+        }
+        fn session_kind(&self) -> SessionKind {
+            self.kind
+        }
+        fn launch_identity(&self) -> Option<&'static str> {
+            self.identity
+        }
+        fn launched_by_run(&self) -> bool {
+            self.started_here
         }
     }
 

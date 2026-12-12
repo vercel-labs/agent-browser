@@ -18704,6 +18704,8 @@ struct FlowWiring<'a> {
     /// needed bodies the mode would not keep.
     restore_content: Option<HarContentMode>,
     mark: usize,
+    /// This run launched the browser it is sending from.
+    launched: bool,
 }
 
 impl<'a> FlowWiring<'a> {
@@ -18714,6 +18716,7 @@ impl<'a> FlowWiring<'a> {
             started_har: false,
             restore_content: None,
             mark: 0,
+            launched: false,
         }
     }
 }
@@ -18748,7 +18751,12 @@ impl super::flow::Browser for FlowWiring<'_> {
     }
 
     async fn ensure_browser(&mut self) -> Result<(), String> {
-        flow_ensure_browser(self.state).await
+        let was_none = self.state.browser.is_none();
+        flow_ensure_browser(self.state).await?;
+        if was_none && self.state.browser.is_some() {
+            self.launched = true;
+        }
+        Ok(())
     }
 
     async fn begin_capture(&mut self) -> Result<usize, String> {
@@ -18818,6 +18826,36 @@ impl super::flow::Browser for FlowWiring<'_> {
 
     fn protocol(&self) -> Option<Protocol> {
         self.state.protocol()
+    }
+
+    fn session_kind(&self) -> super::flow::SessionKind {
+        if self.state.browser.is_some() {
+            super::flow::SessionKind::Cdp
+        } else if self.state.protocol().is_some() {
+            super::flow::SessionKind::Other
+        } else {
+            super::flow::SessionKind::None
+        }
+    }
+
+    fn launch_identity(&self) -> Option<&'static str> {
+        let settings = &self.state.settings;
+        let options = settings.launch_options();
+        if options.profile.is_some() {
+            Some("profile")
+        } else if options.storage_state.is_some() {
+            Some("state")
+        } else if settings.restore().key.is_some() {
+            Some("restore")
+        } else if settings.connection() != Connection::Local {
+            Some("attach")
+        } else {
+            None
+        }
+    }
+
+    fn launched_by_run(&self) -> bool {
+        self.launched
     }
 }
 
@@ -36926,6 +36964,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         assert!(state.browser.is_none(), "the replay never started");
     }
 
+    /// A write the site rejected for its stripped credential is not applied, so
+    /// the run falls to the replay, where the page's own scripts can supply
+    /// what the file does not keep. The write is not sent a second time by any
+    /// tier, and the replay refuses the recorded script command.
     #[tokio::test]
     async fn a_rejected_write_with_stripped_credentials_still_reaches_the_replay() {
         let dir = tempfile::tempdir().unwrap();
@@ -37190,9 +37232,11 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
         guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
         // The fixture is a write, so a challenge in answer to it may have been applied.
+        // A cold run has no browser session, so a 401 or 403 asks for one
+        // instead of blaming the login.
         let cases: [(&'static str, &str, &str); 4] = [
-            ("HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "auth_expired", ""),
-            ("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "auth_expired", ""),
+            ("HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "session_required", ""),
+            ("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "session_required", ""),
             ("HTTP/1.1 429 Too Many Requests\r\nretry-after: 17\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}", "rate_limited", "17"),
             ("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 41\r\nconnection: close\r\n\r\n<html>cf-chl-bypass captcha challenge</html", "outcome_unknown", ""),
         ];
@@ -37248,10 +37292,110 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let run = json!({ "id": "r", "action": "flow_run", "name": "items", "params": {} });
         let resp = execute_command(&run, &mut state).await;
         assert_eq!(resp["success"], false, "{resp}");
+        // The denial is about a credential the file does not keep, not about a
+        // login, so it stays soft through every tier that could supply it.
         assert_eq!(resp["code"], "credential_not_sendable", "{resp}");
         let error = resp["error"].as_str().unwrap();
         assert!(error.contains("use the page UI"), "{error}");
         assert!(!error.contains("Sign in again"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_cold_run_that_needs_a_session_leaves_the_flow_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_FLOWS_DIR"]);
+        guard.set("AGENT_BROWSER_FLOWS_DIR", dir.path().to_str().unwrap());
+        let port = serve_fixed(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        );
+        let url = format!("http://127.0.0.1:{}/api/items", port);
+        save_flow_json(json!({
+            "version": 1, "name": "items", "origin": "127.0.0.1",
+            "startUrl": format!("http://127.0.0.1:{}/", port), "allowedHosts": ["127.0.0.1"],
+            "params": [], "output": "s1r1", "itemFields": [], "verifiedAt": "then", "writes": [],
+            "steps": [{ "seq": 1, "requests": [{
+                "id": "s1r1", "method": "GET", "url": url, "headers": {}, "body": null,
+                "expect": { "status": 200, "mime": "application/json",
+                    "signature": super::super::flow::signature(&json!({ "ok": true })),
+                    "bytes": 11, "itemFields": [], "extract": null }
+            }] }]
+        }));
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        let run = json!({ "id": "r", "action": "flow_run", "name": "items", "params": {} });
+        let resp = execute_command(&run, &mut state).await;
+        assert_eq!(resp["code"], "session_required", "{resp}");
+        assert!(state.browser.is_none(), "{resp}");
+        let path = dir.path().join("127.0.0.1").join("items.json");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["verifiedAt"],
+            json!("then"),
+            "a stop keeps it: {saved}"
+        );
+        assert_eq!(
+            saved["steps"][0]["requests"][0]["tier"],
+            Value::Null,
+            "a stop learns no tier: {saved}"
+        );
+    }
+
+    /// The wiring marks a browser this run started, so a denial inside it is
+    /// never reported as the user's expired login.
+    #[tokio::test]
+    #[ignore = "launches a real Chrome browser"]
+    async fn ensure_browser_marks_the_browser_this_run_launched() {
+        use super::super::flow::Browser as _;
+        let mut state = DaemonState::new();
+        state.policy = None;
+        state.confirm_actions = None;
+        let allow = super::super::flow::AllowWrite::default();
+        let mut wiring = FlowWiring::new(&mut state, &allow);
+        assert!(!wiring.launched_by_run(), "a cold run launched nothing yet");
+        match wiring.ensure_browser().await {
+            Ok(()) => {
+                assert!(wiring.state.browser.is_some(), "the launch left a browser");
+                assert!(
+                    wiring.launched_by_run(),
+                    "the run marks the browser it launched"
+                );
+                // A second call finds the browser open and leaves the mark.
+                assert!(wiring.ensure_browser().await.is_ok());
+                assert!(wiring.launched_by_run());
+                let _ = close_current_browser(wiring.state).await;
+            }
+            Err(reason) => {
+                // No browser on this machine: nothing started, nothing marked.
+                assert!(wiring.state.browser.is_none(), "{reason}");
+                assert!(!wiring.launched_by_run(), "{reason}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wiring_names_the_session_and_the_launch_identity_it_would_use() {
+        use super::super::flow::Browser as _;
+        let mut state = DaemonState::new();
+        let allow = super::super::flow::AllowWrite::default();
+        {
+            let wiring = FlowWiring::new(&mut state, &allow);
+            assert_eq!(wiring.session_kind(), super::super::flow::SessionKind::None);
+            assert_eq!(wiring.launch_identity(), None);
+            assert!(!wiring.launched_by_run());
+        }
+        let cases = [
+            (Key::Profile, json!("/tmp/profile"), "profile"),
+            (Key::StorageState, json!("/tmp/state.json"), "state"),
+            (Key::RestoreKey, json!("login"), "restore"),
+            (Key::Cdp, json!("http://127.0.0.1:9222"), "attach"),
+        ];
+        for (key, value, name) in cases {
+            let mut state = DaemonState::new();
+            state.settings.set(key, value);
+            let wiring = FlowWiring::new(&mut state, &allow);
+            assert_eq!(wiring.launch_identity(), Some(name), "{key:?}");
+        }
     }
 
     #[tokio::test]
