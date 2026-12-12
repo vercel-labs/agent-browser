@@ -5438,7 +5438,7 @@ mod tests {
             None,
         );
         r.tag_now("cart");
-        r.note_set_cookie("cart");
+        r.note_set_cookie("cart", 5000);
         r.begin_command(
             "fill",
             &json!({ "action": "fill", "selector": "#q", "value": "Kettle" }),
@@ -5483,6 +5483,15 @@ mod tests {
             report["gaps"].to_string().contains("replay tier"),
             "{report}"
         );
+
+        // The set_cookie_requests tracker is bounded by max_entries.
+        let mut bounded = FlowRecorder::default();
+        bounded.begin_capture(None);
+        bounded.note_set_cookie("r1", 2);
+        bounded.note_set_cookie("r2", 2);
+        bounded.note_set_cookie("r3", 2);
+        assert_eq!(bounded.set_cookie_requests.len(), 2);
+        assert!(!bounded.set_cookie_requests.contains("r3"));
     }
 
     /// A write the site answered is a real session change, so the flow still

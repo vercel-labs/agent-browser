@@ -110,9 +110,11 @@ impl FlowRecorder {
     }
 
     /// Note that a captured response carried a `Set-Cookie` header without
-    /// storing its value.
-    pub fn note_set_cookie(&mut self, request_id: &str) {
-        if self.capturing && !request_id.is_empty() {
+    /// storing its value. Bounded to match HAR entry retention so sustained
+    /// traffic cannot grow this set without limit.
+    pub fn note_set_cookie(&mut self, request_id: &str, max_entries: usize) {
+        if self.capturing && !request_id.is_empty() && self.set_cookie_requests.len() < max_entries
+        {
             self.set_cookie_requests.insert(request_id.to_string());
         }
     }

@@ -3689,15 +3689,22 @@ impl DaemonState {
                             if let Some(request_id) =
                                 event.params.get("requestId").and_then(|v| v.as_str())
                             {
-                                let has_set_cookie = event
-                                    .params
-                                    .get("headers")
-                                    .and_then(|v| v.as_object())
-                                    .is_some_and(|map| {
-                                        map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
-                                    });
+                                let retained = self
+                                    .har_entries
+                                    .iter()
+                                    .rev()
+                                    .any(|e| e.request_id == request_id);
+                                let has_set_cookie = retained
+                                    && event
+                                        .params
+                                        .get("headers")
+                                        .and_then(|v| v.as_object())
+                                        .is_some_and(|map| {
+                                            map.keys().any(|k| k.eq_ignore_ascii_case("set-cookie"))
+                                        });
                                 if has_set_cookie {
-                                    self.flow.note_set_cookie(request_id);
+                                    self.flow
+                                        .note_set_cookie(request_id, network::HAR_MAX_ENTRIES);
                                 }
                             }
                         }
